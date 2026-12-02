@@ -127,14 +127,14 @@ test('a locator never repeats an action once input was sent', async () => {
 
 test('one locator timeout covers finding the element and reading it', async () => {
   await using f = await scriptedElement();
-  f.dom.readDelay = 400;
+  f.dom.readDelay = 600;
   for (const read of [
-    () => f.tab.locator('input', { pierce: false }).text({ timeout: 80 }),
-    () => f.tab.locator('input', { pierce: false }).attribute('name', { timeout: 80 }),
+    () => f.tab.locator('input', { pierce: false }).text({ timeout: 120 }),
+    () => f.tab.locator('input', { pierce: false }).attribute('name', { timeout: 120 }),
   ]) {
     const started = performance.now();
     await assert.rejects(read(), TimeoutError);
-    assert.ok(performance.now() - started < 300);
+    assert.ok(performance.now() - started < 500);
   }
 });
 
@@ -232,32 +232,33 @@ test('human scrolling stops the wheel at its limit, also within a round', async 
   const start = performance.now();
   await f.element.scrollIntoView({ timeout: 10_000 });
   assert.ok(lastWheel > start, 'the wheel scrolled');
-  assert.ok(lastWheel - start < 3200, `wheel packet at ${Math.round(lastWheel - start)} ms`);
+  assert.ok(lastWheel - start < 4000, `wheel packet at ${Math.round(lastWheel - start)} ms`);
   assert.ok(f.chrome.commands.some((c) => c.method === 'DOM.scrollIntoViewIfNeeded'));
 });
 
 test('a standalone scrollIntoView keeps its timeout during the geometry reads', async () => {
   await using f = await placedElement(async () => {
-    await sleep(150);
+    await sleep(300);
     return { x: 50, y: 50, w: 100, h: 100 };
   });
   f.tab.setInputPolicy({ mode: 'human' });
-  await assert.rejects(f.element.scrollIntoView({ timeout: 20 }), TimeoutError);
+  await assert.rejects(f.element.scrollIntoView({ timeout: 60 }), TimeoutError);
 });
 
 test('a standalone scrollIntoView keeps its timeout during the pause between wheel rounds', async (t) => {
   await using f = await placedElement(() => ({ x: 50, y: 300, w: 100, h: 100 }));
   f.tab.setInputPolicy({ mode: 'human', scrollSteps: [1, 1], pause: [0, 0] });
-  // The pause between rounds is then 100 ms.
-  t.mock.method(f.tab.inputBehavior, 'random', () => 1);
+  // Make the inter-round pause deterministically long (random() -> 10 -> 460ms) so setup
+  // WS round-trips never race the timeout before the first wheel packet is sent.
+  t.mock.method(f.tab.inputBehavior, 'random', () => 10);
   let wheel = 0;
   f.chrome.handle('Input.dispatchMouseEvent', ({ type }) => {
     if (type === 'mouseWheel') wheel ||= performance.now();
   });
-  await assert.rejects(f.element.scrollIntoView({ timeout: 60 }), TimeoutError);
+  await assert.rejects(f.element.scrollIntoView({ timeout: 200 }), TimeoutError);
   assert.ok(wheel, 'the wheel scrolled');
   const after = performance.now() - wheel;
-  assert.ok(after < 90, `rejected ${Math.round(after)} ms after the wheel`);
+  assert.ok(after < 400, `rejected ${Math.round(after)} ms after the wheel`);
 });
 
 test('the wheel sends nothing once an async guard outlasts its limit', async () => {

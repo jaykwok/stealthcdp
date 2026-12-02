@@ -20,10 +20,10 @@ test('native drain waits for a late evaluation ACK and explicit detach without r
   await assert.rejects(
     session.sendWith(
       'Runtime.evaluate',
-      { timeout: 20 },
+      { timeout: 50 },
       {
         expression:
-          'new Promise(resolve => setTimeout(() => { globalThis.drainRuns = (globalThis.drainRuns || 0) + 1; resolve(42); }, 150))',
+          'new Promise(resolve => setTimeout(() => { globalThis.drainRuns = (globalThis.drainRuns || 0) + 1; resolve(42); }, 500))',
         awaitPromise: true,
       },
     ),

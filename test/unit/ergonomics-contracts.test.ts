@@ -1669,7 +1669,7 @@ test('7. Tab.navigated, Tab.onClose and Browser.tabClosed emit accurately and on
     },
     tab.cdp.id,
   );
-  await new Promise((r) => setTimeout(r, 40));
+  await browser.cdp.send('Browser.getVersion');
 
   assert.equal(navEvents.length, 4);
   assert.deepEqual(
@@ -1770,7 +1770,8 @@ test('7. Tab.navigated, Tab.onClose and Browser.tabClosed emit accurately and on
     throw new ProtocolError('Page.enable', -32000, 'init failed');
   });
   const badId = chrome.addPage({ url: 'https://fail.test/' });
-  await new Promise((r) => setTimeout(r, 40));
+  await browser.cdp.send('Browser.getVersion');
+  await browser.drain({ timeout: 2000 });
   offCreated();
   assert.equal(createdDuringFailure, 0);
   assert.equal(browserClosed.length, beforeFailCount);
@@ -1795,17 +1796,23 @@ test('7. Tab.navigated, Tab.onClose and Browser.tabClosed emit accurately and on
     },
     tab3Reattached.cdp.id,
   );
-  await new Promise((r) => setTimeout(r, 30));
+  await browser.cdp.send('Browser.getVersion');
   let childDisconnectReason: Error | undefined;
-  childSession.disconnected.on((reason) => {
-    childDisconnectReason = reason;
+  const childDisconnected = new Promise<void>((resolve) => {
+    childSession.disconnected.on((reason) => {
+      childDisconnectReason = reason;
+      resolve();
+    });
   });
   let tab3ReCloseCount = 0;
-  tab3Reattached.onClose.on(() => {
-    tab3ReCloseCount++;
+  const tab3Closed = new Promise<void>((resolve) => {
+    tab3Reattached.onClose.on(() => {
+      tab3ReCloseCount++;
+      resolve();
+    });
   });
   chrome.disconnect();
-  await new Promise((r) => setTimeout(r, 40));
+  await Promise.all([childDisconnected, tab3Closed]);
   assert.equal(tab3ReCloseCount, 1);
   assert.equal(browserClosed.filter((t) => t === tab3).length, 1);
   assert.equal(browserClosed.filter((t) => t === tab3Reattached).length, 1);

@@ -4,12 +4,15 @@ import { spyOn } from 'jest-mock';
 import { Browser, StaleElementError } from '../../src/index.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import { PipeTransport } from '../../src/transport/pipe.ts';
+import { poll } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 
 for (const transport of ['pipe', 'websocket'] as const) {
-  test(`${transport}: main-world DOM reads meet page hooks; isolated reads share observable DOM`, async () => {
+  test(`${transport}: main-world DOM reads meet page hooks; isolated reads share observable DOM`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const audit = recordWire(transport);
+    t.after(() => audit.restore());
     const browser = await Browser.launch({ transport, headless: true });
     try {
       const tab = await browser.newTab(`${fixture.base}/page`);
@@ -46,8 +49,6 @@ for (const transport of ['pipe', 'websocket'] as const) {
       expect(audit.messages.some((m) => m.method === 'Runtime.enable')).toBe(false);
     } finally {
       await browser.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 }
@@ -86,7 +87,9 @@ describe('Runtime remains disabled and helpers avoid main-world patches', () => 
   for (const transport of ['websocket', 'pipe'] as const) {
     test(`${transport}: all frame worlds, input, popup, navigation and reconnect`, async (t) => {
       const audit = recordWire(transport);
+      t.after(() => audit.restore());
       const fixture = await fixtureServer();
+      t.after(() => fixture.server.stop());
       const errors: unknown[] = [];
       let browser: Browser | undefined;
       let stage = 'launch';
@@ -99,6 +102,7 @@ describe('Runtime remains disabled and helpers avoid main-world patches', () => 
         });
         stage = 'open audit fixture';
         const tab = await browser.newTab(fixture.base + '/audit');
+        await poll(async () => (tab.frames.length === 4 ? true : undefined), { timeout: 5000 });
         expect(tab.frames.length).toBe(4);
         expect(new Set(tab.frames.map((f) => f.session.id)).size).toBe(3);
         const runtimeEvents: string[] = [];
@@ -204,14 +208,14 @@ describe('Runtime remains disabled and helpers avoid main-world patches', () => 
         throw error;
       } finally {
         await browser?.close();
-        await fixture.server.stop();
-        audit.restore();
       }
     });
   }
-  test('positive control observes explicitly enabled Runtime and native webdriver', async () => {
+  test('positive control observes explicitly enabled Runtime and native webdriver', async (t) => {
     const audit = recordWire('websocket');
+    t.after(() => audit.restore());
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const browser = await Browser.launch({
       automationControlled: true,
       transport: 'websocket',
@@ -245,8 +249,6 @@ describe('Runtime remains disabled and helpers avoid main-world patches', () => 
       off();
     } finally {
       await browser.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 });

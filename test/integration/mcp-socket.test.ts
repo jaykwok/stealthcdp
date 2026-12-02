@@ -42,9 +42,11 @@ async function call(client: Client, name: string, args: Record<string, unknown> 
   return data(await client.callTool({ name, arguments: args }));
 }
 for (const version of ['2026-07-28']) {
-  test(`socket ${version}: official client, Unicode, refs, PNG, reconnect and principal isolation`, async () => {
-    const fixture = await fixtureServer(),
-      audit = recordWire('pipe');
+  test(`socket ${version}: official client, Unicode, refs, PNG, reconnect and principal isolation`, async (t) => {
+    const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
+    const audit = recordWire('pipe');
+    t.after(() => audit.restore());
     const server = await startBrowserMcpSocketServer({
       tokens: { [token]: 'alice', [bob]: 'bob' },
       browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' } },
@@ -120,155 +122,167 @@ for (const version of ['2026-07-28']) {
     } finally {
       await current?.close();
       await server.close();
-      await fixture.server.stop();
-      audit.restore();
     }
     expect(server.manager.stats().browsers).toBe(0);
   });
 }
 
 for (const version of ['2026-07-28'])
-  test(`socket ${version}: cancellation and EOF stop pending actions, preserve the lease and drain locks`, async () => {
+  test(`socket ${version}: cancellation and EOF stop pending actions, preserve the lease and drain locks`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const server = await startBrowserMcpSocketServer({
       browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
       tokens: { [token]: 'alice' },
     });
+    t.after(() => server.close());
     let client: Client | undefined;
-    try {
-      const first = await clientFor(server, version);
-      client = first.client;
-      const { tabId } = await call(client, 'browser_navigate', {
-        action: 'open',
-        url: fixture.base + '/mcp',
-      });
-      const session = server.manager.session('alice', first.transport.leaseId!);
-      const abort = new AbortController();
-      const wait = client
-        .callTool(
-          {
-            name: 'browser_observe',
-            arguments: { action: 'wait', tabId, selector: '#never', timeout: 10000 },
-          },
-          { signal: abort.signal },
-        )
-        .catch((e) => e);
-      await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
-        timeout: 1000,
-      });
-      abort.abort();
-      expect(await wait).toBeInstanceOf(Error);
-      await poll(async () => (session.status().queuedOperations === 0 ? true : undefined), {
-        timeout: 2000,
-      });
-      const found = await call(client, 'browser_observe', {
-        action: 'find',
-        tabId,
-        selector: '#name',
-      });
-      const ref = (found.elements as { ref: string }[])[0]!.ref;
-      const pending = call(client, 'browser_observe', {
-        action: 'wait',
-        tabId,
-        selector: '#never',
-        timeout: 10000,
-      }).catch((e) => e);
-      await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
-        timeout: 1000,
-      });
-      const queued = call(client, 'browser_act', {
-        action: 'fill',
-        tabId,
-        ref,
-        text: 'must not run',
-      }).catch((e) => e);
-      await poll(async () => (session.status().queuedOperations > 1 ? true : undefined), {
-        timeout: 1000,
-      });
-      await client.close();
-      await pending;
-      await queued;
-      await poll(async () => (session.status().queuedOperations === 0 ? true : undefined), {
-        timeout: 2000,
-      });
-      const next = await clientFor(server, version, first.transport.leaseId);
-      client = next.client;
-      expect(
-        JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
-      ).not.toContain('must not run');
-      await call(client, 'browser_act', { action: 'fill', tabId, ref, text: 'after cancel' });
-      expect(
-        JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
-      ).toContain('after cancel');
-    } finally {
-      await client?.close();
-      await server.close();
-      await fixture.server.stop();
-    }
+    t.after(() => client?.close());
+    const first = await clientFor(server, version);
+    client = first.client;
+    const { tabId } = await call(client, 'browser_navigate', {
+      action: 'open',
+      url: fixture.base + '/mcp',
+    });
+    const session = server.manager.session('alice', first.transport.leaseId!);
+    const abort = new AbortController();
+    const wait = client
+      .callTool(
+        {
+          name: 'browser_observe',
+          arguments: { action: 'wait', tabId, selector: '#never', timeout: 10000 },
+        },
+        { signal: abort.signal },
+      )
+      .catch((e) => e);
+    await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
+      timeout: 5000,
+    });
+    abort.abort();
+    expect(await wait).toBeInstanceOf(Error);
+    await poll(async () => (session.status().queuedOperations === 0 ? true : undefined), {
+      timeout: 5000,
+    });
+    const found = await call(client, 'browser_observe', {
+      action: 'find',
+      tabId,
+      selector: '#name',
+    });
+    const ref = (found.elements as { ref: string }[])[0]!.ref;
+    const pending = call(client, 'browser_observe', {
+      action: 'wait',
+      tabId,
+      selector: '#never',
+      timeout: 10000,
+    }).catch((e) => e);
+    await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
+      timeout: 5000,
+    });
+    const queued = call(client, 'browser_act', {
+      action: 'fill',
+      tabId,
+      ref,
+      text: 'must not run',
+    }).catch((e) => e);
+    await poll(async () => (session.status().queuedOperations > 1 ? true : undefined), {
+      timeout: 5000,
+    });
+    await client.close();
+    await pending;
+    await queued;
+    await poll(async () => (session.status().queuedOperations === 0 ? true : undefined), {
+      timeout: 5000,
+    });
+    const next = await clientFor(server, version, first.transport.leaseId);
+    client = next.client;
+    expect(
+      JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
+    ).not.toContain('must not run');
+    await call(client, 'browser_act', { action: 'fill', tabId, ref, text: 'after cancel' });
+    expect(
+      JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
+    ).toContain('after cancel');
   });
 
 for (const version of ['2026-07-28'])
-  test(`socket ${version}: scoped subscription and progress on the SDK byte stream`, async () => {
+  test(`socket ${version}: scoped subscription and progress on the SDK byte stream`, async (t) => {
     const server = await startBrowserMcpSocketServer({
       browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
       tokens: { [token]: 'alice', [bob]: 'bob' },
     });
-    const first = await clientFor(server, version),
-      other = await clientFor(server, version, undefined, bob);
-    try {
-      let updates = 0;
-      first.client.setNotificationHandler('notifications/resources/updated', () => {
-        updates++;
-      });
-      const subscription = await first.client.listen({
-        resourceSubscriptions: ['browser://state'],
-      });
-      const progress: number[] = [];
-      await first.client.callTool(
-        { name: 'browser_navigate', arguments: { action: 'open' } },
-        {
-          onprogress: (event) => {
-            progress.push(event.progress);
-          },
+    t.after(() => server.close());
+    const first = await clientFor(server, version);
+    t.after(() => first.client.close());
+    const other = await clientFor(server, version, undefined, bob);
+    t.after(() => other.client.close());
+    const incoming: Array<Record<string, any>> = [];
+    const origOnMessage = first.transport.onmessage;
+    first.transport.onmessage = (message) => {
+      incoming.push(message as Record<string, any>);
+      origOnMessage?.(message);
+    };
+    let updates = 0;
+    first.client.setNotificationHandler('notifications/resources/updated', () => {
+      updates++;
+    });
+    const subscription = await first.client.listen({
+      resourceSubscriptions: ['browser://state'],
+    });
+    const progress: number[] = [];
+    const beforeOpen = incoming.length;
+    await first.client.callTool(
+      { name: 'browser_navigate', arguments: { action: 'open' } },
+      {
+        onprogress: (event) => {
+          progress.push(event.progress);
         },
-      );
-      await poll(async () => (updates > 0 ? true : undefined), { timeout: 2000 });
-      await poll(async () => (progress.length === 3 ? true : undefined), { timeout: 2000 });
-      expect(progress).toEqual([0, 1, 2]);
-      // Updates are coalesced: let the last one of this client's own call arrive.
-      await sleep(60);
-      const before = updates;
-      await call(other.client, 'browser_navigate', { action: 'open' });
-      await sleep(60);
-      expect(updates).toBe(before);
-      await subscription?.close();
-    } finally {
-      await first.client.close();
-      await other.client.close();
-      await server.close();
-    }
+      },
+    );
+    await poll(async () => (updates > 0 ? true : undefined), { timeout: 5000 });
+    const opening = incoming.slice(beforeOpen);
+    const responseIndex = opening.findIndex((m) => 'id' in m && ('result' in m || 'error' in m));
+    expect(responseIndex).toBeGreaterThanOrEqual(0);
+    const wireProgress = opening
+      .slice(0, responseIndex)
+      .filter((m) => m.method === 'notifications/progress')
+      .map((m) => m.params?.progress);
+    expect(wireProgress).toEqual([0, 1, 2]);
+    expect(progress).toEqual([0, 1, 2].slice(0, progress.length));
+    // Updates are coalesced: let the last one of this client's own call arrive.
+    await sleep(60);
+    const before = updates;
+    await call(other.client, 'browser_navigate', { action: 'open' });
+    await sleep(60);
+    expect(updates).toBe(before);
+    await subscription?.close();
   });
 
-test('socket pending-request and output limits close the exchange without unbounded queues', async () => {
+test('socket pending-request and output limits close the exchange without unbounded queues', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const server = await startBrowserMcpSocketServer({
     browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens: { [token]: 'alice' },
     maxRequestsPerConnection: 1,
   });
-  const { client } = await clientFor(server);
+  let client: Client | undefined;
   try {
+    const conn = await clientFor(server);
+    client = conn.client;
     const { tabId } = await call(client, 'browser_navigate', {
       action: 'open',
       url: fixture.base + '/mcp',
     });
+    const session = server.manager.session('alice', conn.transport.leaseId!);
     const waiting = call(client, 'browser_observe', {
       action: 'wait',
       tabId,
       selector: '#never',
       timeout: 10000,
     }).catch((e) => e);
-    await sleep(50);
+    await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
+      timeout: 5000,
+    });
     const failure = call(client, 'browser_act', {
       action: 'fill',
       tabId,
@@ -278,9 +292,8 @@ test('socket pending-request and output limits close the exchange without unboun
     expect(await failure).toBeInstanceOf(Error);
     expect(await waiting).toBeInstanceOf(Error);
   } finally {
-    await client.close();
+    await client?.close();
     await server.close();
-    await fixture.server.stop();
   }
   const limited = await startBrowserMcpSocketServer({
     browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },

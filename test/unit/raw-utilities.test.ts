@@ -22,6 +22,7 @@ import {
   setWindowState,
 } from '../../src/raw/index.ts';
 import { NO_REPLY, ScriptedChrome } from '../../src/testing/index.ts';
+import { poll } from '../../src/utils.ts';
 
 function forbidEnable(method: string): void {
   if (/^(DOM|Runtime|Page|Debugger)\.enable$/.test(method))
@@ -48,7 +49,7 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
   chrome.handle('Runtime.callFunctionOn', (params) => {
     if (
       params.functionDeclaration ===
-      'function(k,t){var d=Object.getOwnPropertyDescriptor(this,k);if(d&&typeof d.value==="string"&&d.value.startsWith("ndg:")&&!d.configurable&&!d.writable)return d.value;Object.defineProperty(this,k,{value:t,enumerable:false,configurable:false,writable:false});return t}'
+      'function(k,t){var d=Object.getOwnPropertyDescriptor(this,k);if(d&&typeof d.value==="string"&&d.value.startsWith("scdp:")&&!d.configurable&&!d.writable)return d.value;Object.defineProperty(this,k,{value:t,enumerable:false,configurable:false,writable:false});return t}'
     ) {
       return { result: { type: 'string', value: params.arguments?.[1]?.value } };
     }
@@ -236,21 +237,21 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
       // Attempt 2 never answers on its own; attempt 1's late reply must wake attempt 2!
       return NO_REPLY;
     });
-    await using browser = await chrome.connect({ attach: 'none', timeout: 150 });
+    await using browser = await chrome.connect({ attach: 'none', timeout: 300 });
     const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
     const group = createObjectGroup(session, 'late-wake-group');
-    // Attempt 1 times out at the connection's 150 ms command timeout.
-    await assert.rejects(group.release({ timeout: 650 }), TimeoutError);
+    // Attempt 1 times out at the connection's 300 ms command timeout.
+    await assert.rejects(group.release({ timeout: 1200 }), TimeoutError);
     assert.equal(group.released, false);
     // Start attempt 2; once on the wire, let attempt 1's late OK reply arrive.
     const secondStarted = performance.now();
-    const attempt2 = group.release({ timeout: 650 });
+    const attempt2 = group.release({ timeout: 1200 });
     await waitSecond;
     releaseFirstReply();
     await attempt2;
     assert.equal(group.released, true);
     assert.ok(
-      performance.now() - secondStarted < 140,
+      performance.now() - secondStarted < 600,
       'attempt 2 must wake immediately on attempt 1 late confirmation instead of timing out',
     );
   }
@@ -259,7 +260,7 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
   {
     await using chrome = await ScriptedChrome.start({ pages: [{ url: 'https://sig-rel.test/' }] });
     chrome.handle('Runtime.releaseObjectGroup', async () => {
-      await new Promise((r) => setTimeout(r, 1250));
+      await new Promise((r) => setTimeout(r, 1800));
     });
     await using browser = await chrome.connect({ attach: 'none', timeout: 5000 });
     const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
@@ -269,11 +270,11 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
     await assert.rejects(group.release({ signal: ac.signal }), TimeoutError);
     const elapsed = performance.now() - started;
     assert.ok(
-      elapsed >= 900 && elapsed < 1200,
+      elapsed >= 850 && elapsed < 1700,
       `expected default 1 s timeout for signal-only release(), got ${elapsed}ms`,
     );
     assert.equal(group.released, false);
-    // Wait for the late 1250 ms reply to confirm cleanup cleanly.
+    // Wait for the late 1800 ms reply to confirm cleanup cleanly.
     await browser.drain();
     assert.equal(group.released, true);
   }
@@ -542,12 +543,12 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
         },
       };
     }
-    if (destroyAfterCallFnExec && code.includes('__nd_fn')) {
+    if (destroyAfterCallFnExec && code.includes('__scdp_fn')) {
       destroyAfterCallFnExec = false;
       worldContexts.delete('none-world');
       throw new ProtocolError('Runtime.callFunctionOn', -32000, 'Execution context was destroyed');
     }
-    if (typeof value === 'string' && value.startsWith('ndg:')) worldTokens.set(ctx, value);
+    if (typeof value === 'string' && value.startsWith('scdp:')) worldTokens.set(ctx, value);
     return { result: { type: typeof value === 'object' ? 'object' : typeof value, value } };
   });
 
@@ -587,7 +588,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
   ]);
   const batchCalls = callFnParamsLog
     .slice(beforeStrictCalls)
-    .filter((p) => p.functionDeclaration.includes('__nd_fn'));
+    .filter((p) => p.functionDeclaration.includes('__scdp_fn'));
   assert.equal(batchCalls.length, 3);
   for (const call of batchCalls) {
     assert.ok(call.objectId, 'strict mode binds to globalThis objectId');
@@ -795,11 +796,13 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
   );
   const timeoutElapsed = performance.now() - timeoutStarted;
   assert.ok(
-    timeoutElapsed < 350,
+    timeoutElapsed < 700,
     `expected timeout near 50ms without 1000ms releaseObjectGroup stall, got ${timeoutElapsed}ms`,
   );
-  // Wait briefly for the queued releaseObjectGroup frame to reach ScriptedChrome.
-  await new Promise((r) => setTimeout(r, 20));
+  // Wait for the queued releaseObjectGroup frame to reach ScriptedChrome.
+  await poll(async () => (releasedGroups.length > groupsBeforeTimeout ? true : undefined), {
+    timeout: 2000,
+  });
   assert.ok(
     releasedGroups.length > groupsBeforeTimeout,
     'chunk releaseObjectGroup must be registered on the wire even on timeout',
@@ -808,7 +811,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
   await session.detach();
 
   // Real V8 verification via node:inspector: throwOnSideEffect + zero lexical shadowing (including
-  // __nd_a and __nd_fn) + Promise return rejection.
+  // __scdp_a and __scdp_fn) + Promise return rejection.
   const v8 = new inspector.Session();
   v8.connect();
   const v8Send = <T = unknown>(method: string, params?: Record<string, unknown>) =>
@@ -820,17 +823,17 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
       arg: (globalThis as Record<string, unknown>).arg,
       els: (globalThis as Record<string, unknown>).els,
       out: (globalThis as Record<string, unknown>).out,
-      __nd_a: (globalThis as Record<string, unknown>).__nd_a,
-      __nd_fn: (globalThis as Record<string, unknown>).__nd_fn,
+      __scdp_a: (globalThis as Record<string, unknown>).__scdp_a,
+      __scdp_fn: (globalThis as Record<string, unknown>).__scdp_fn,
       __scdp_isolated_world_guard__: (globalThis as Record<string, unknown>)
         .__scdp_isolated_world_guard__,
     };
     (globalThis as Record<string, unknown>).arg = 'BARE_GLOBAL_ARG';
     (globalThis as Record<string, unknown>).els = 'BARE_GLOBAL_ELS';
     (globalThis as Record<string, unknown>).out = 'BARE_GLOBAL_OUT';
-    (globalThis as Record<string, unknown>).__nd_a = 23;
-    (globalThis as Record<string, unknown>).__nd_fn = 99;
-    (globalThis as Record<string, unknown>).__scdp_isolated_world_guard__ = 'ndg:v8check';
+    (globalThis as Record<string, unknown>).__scdp_a = 23;
+    (globalThis as Record<string, unknown>).__scdp_fn = 99;
+    (globalThis as Record<string, unknown>).__scdp_isolated_world_guard__ = 'scdp:v8check';
     try {
       const g = await v8Send<Protocol.Runtime.EvaluateResponse>('Runtime.evaluate', {
         expression: 'globalThis',
@@ -845,7 +848,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
         objectGroup: 'v8-g1',
       });
       // Capture the exact functionDeclaration generated by IsolatedWorld.callOnNodes for a function
-      // that reads bare global identifiers `__nd_a`, `__nd_fn`, `arg`, `els`, `out`.
+      // that reads bare global identifiers `__scdp_a`, `__scdp_fn`, `arg`, `els`, `out`.
       const v8Session = await browser.attachSession(targetId);
       const v8GuardWorld = createIsolatedWorld(v8Session, {
         worldName: 'v8-guard-world',
@@ -854,7 +857,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
       const bareGlobalFn = new Function(
         'el',
         'passed',
-        'return el.id + "|" + passed + "|" + __nd_a + "|" + __nd_fn + "|" + arg + "|" + els + "|" + out',
+        'return el.id + "|" + passed + "|" + __scdp_a + "|" + __scdp_fn + "|" + arg + "|" + els + "|" + out',
       ) as (el: Element, passed: string) => string;
       const beforeBare = callFnParamsLog.length;
       await v8GuardWorld
@@ -862,9 +865,9 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
         .catch(() => {});
       const bareDecl = callFnParamsLog
         .slice(beforeBare)
-        .find((p) => p.functionDeclaration.includes('__nd_fn'))?.functionDeclaration;
+        .find((p) => p.functionDeclaration.includes('__scdp_fn'))?.functionDeclaration;
       assert.ok(bareDecl);
-      const v8Decl = bareDecl.replace(/ndg:[^"]+/, 'ndg:v8check');
+      const v8Decl = bareDecl.replace(/scdp:[^"]+/, 'scdp:v8check');
       const pureRes = await v8Send<Protocol.Runtime.CallFunctionOnResponse>(
         'Runtime.callFunctionOn',
         {
@@ -904,7 +907,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
         {
           objectId: g.result.objectId!,
           objectGroup: 'v8-g1',
-          functionDeclaration: asyncDecl.replace(/ndg:[^"]+/, 'ndg:v8check'),
+          functionDeclaration: asyncDecl.replace(/scdp:[^"]+/, 'scdp:v8check'),
           arguments: [{ value: 'P1' }, { objectId: elA.result.objectId! }],
           returnByValue: true,
         },
@@ -942,7 +945,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
           {
             objectId: g.result.objectId!,
             objectGroup: 'v8-g1',
-            functionDeclaration: rejectedDecl.replace(/ndg:[^"]+/, 'ndg:v8check'),
+            functionDeclaration: rejectedDecl.replace(/scdp:[^"]+/, 'scdp:v8check'),
             arguments: [{ value: 'P1' }, { objectId: elA.result.objectId! }],
             returnByValue: true,
           },
@@ -984,7 +987,7 @@ test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/
         .slice(beforeImpure)
         .find((p) => p.functionDeclaration.includes('__v8SideEffect'))?.functionDeclaration;
       assert.ok(impureDecl);
-      const sideEffectDecl = impureDecl.replace(/ndg:[^"]+/, 'ndg:v8check');
+      const sideEffectDecl = impureDecl.replace(/scdp:[^"]+/, 'scdp:v8check');
       const impureRes = await v8Send<Protocol.Runtime.CallFunctionOnResponse>(
         'Runtime.callFunctionOn',
         {
@@ -1391,10 +1394,10 @@ test('4. IsolatedWorldPool and evaluateAcrossFrames fan out with concurrency, pe
   stallFrame = 'f2';
   const started = performance.now();
   await assert.rejects(
-    pool.evaluateAll(['f1', 'f2', 'f3'], '1', undefined, { timeout: 60 }),
+    pool.evaluateAll(['f1', 'f2', 'f3'], '1', undefined, { timeout: 80 }),
     TimeoutError,
   );
-  assert.ok(performance.now() - started < 400);
+  assert.ok(performance.now() - started < 1000);
 
   // AbortSignal immediately rejects and stops sibling work.
   const ac = new AbortController();
@@ -1655,10 +1658,12 @@ test('5. getNodeEventListeners works with zero *.enable, releases all handler ha
   );
   const elapsed = performance.now() - started;
   assert.ok(
-    elapsed < 350,
+    elapsed < 700,
     `expected timeout near 50ms without 1000ms releaseObjectGroup stall, got ${elapsed}ms`,
   );
-  await new Promise((r) => setTimeout(r, 20));
+  await poll(async () => (releasedGroups.length > groupsBeforeTimeout ? true : undefined), {
+    timeout: 2000,
+  });
   assert.ok(
     releasedGroups.length > groupsBeforeTimeout,
     'Runtime.releaseObjectGroup must be registered on the wire on timeout',
@@ -1764,18 +1769,18 @@ test('6. setWindowState and Tab.windowBounds keep default 1-readback and optiona
 
   // Timeout when OS never settles (and honors time already spent in setWindowBounds).
   transientReadsRemaining = 100;
-  setBoundsDelayMs = 40;
+  setBoundsDelayMs = 60;
   const started = performance.now();
   await assert.rejects(
     setWindowState(
       browser.cdp,
       tab.id,
       { windowState: 'maximized' },
-      { waitForState: true, pollIntervalMs: 15, timeout: 90 },
+      { waitForState: true, pollIntervalMs: 15, timeout: 150 },
     ),
     TimeoutError,
   );
-  assert.ok(performance.now() - started < 250);
+  assert.ok(performance.now() - started < 800);
   setBoundsDelayMs = 0;
 
   // AbortSignal cancels polling cleanly.

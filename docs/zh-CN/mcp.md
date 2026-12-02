@@ -19,15 +19,15 @@
 
 ## 单端点双时代协议自动协商
 
-所有传输方式（`stdio`、Streamable HTTP `/mcp` 与本地 `socket`）均在单一端点上自动识别并协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`（`MCP_SUPPORTED_VERSIONS`），无需传递 `--mcp-compat` 参数或区分 `/mcp/compat` 路径。
+所有传输方式（`stdio`、Streamable HTTP `/mcp` 与本地 `socket`）均在单一端点上自动识别并协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`（`MCP_SUPPORTED_VERSIONS`）。
 
 ```bash
 # 默认 stdio MCP 服务（首次调用 open 时按需延迟启动浏览器）
-npx stealthcdp-mcp
+npx -y --package=stealthcdp stealthcdp-mcp
 
 # 启动有头模式、拟人输入节奏与远程人工接管的 HTTP MCP 服务
 STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
-  npx stealthcdp-mcp --http --port 3100 --headful --input-mode human --remote-handoff
+  npx -y --package=stealthcdp stealthcdp-mcp --http --port 3100 --headful --input-mode human --remote-handoff
 ```
 
 ## 多租户传输接入（`stdio`、`http`、`socket`）

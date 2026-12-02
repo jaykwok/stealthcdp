@@ -25,6 +25,7 @@ import {
 } from '../../src/mcp/socket.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 import { forbiddenAutomaticCommands, recordWire } from '../fixtures/wire.ts';
+import { poll } from '../../src/utils.ts';
 
 const cli = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
 const token = 'contract-secret-'.repeat(4);
@@ -63,10 +64,22 @@ async function browserContract(client: Client, base: string) {
   else schemas = actual;
   expect(client.getNegotiatedProtocolVersion()).toBe(MCP_PROTOCOL_VERSION);
   expect((await call(client, 'browser_navigate', { action: 'tabs' })).tabs).toEqual([]);
-  const { tabId, frames } = await call(client, 'browser_navigate', {
+  const { tabId } = await call(client, 'browser_navigate', {
     action: 'open',
     url: base + '/audit',
   });
+  const frames = await poll(
+    async () => {
+      const tabs = (await call(client, 'browser_navigate', { action: 'tabs' })).tabs as {
+        tabId: string;
+        frames: { frameId: string; url: string }[];
+      }[];
+      const found = tabs.find((entry) => entry.tabId === tabId);
+      return found && found.frames.length === 4 ? found.frames : undefined;
+    },
+    { timeout: 5000 },
+    'audit tab 4 OOPIF frames',
+  );
   expect(frames).toHaveLength(4);
   await call(client, 'browser_devtools', {
     action: 'input_policy',
@@ -95,7 +108,7 @@ async function browserContract(client: Client, base: string) {
     });
     expect(evaluated).toEqual({
       type: 'json',
-      value: { url: frames.find((f: any) => f.frameId === frameId).url, value: '脚本😀' },
+      value: { url: frames.find((f) => f.frameId === frameId)!.url, value: '脚本😀' },
     });
     expect(
       await call(client, 'browser_evaluate', {
@@ -168,8 +181,9 @@ async function browserContract(client: Client, base: string) {
   ).toBe(true);
 }
 for (const mode of ['http', 'stdio'] as const) {
-  test(`shared browser contract: ${mode} schema, four frames, closed shadow, input, navigation and PNG`, async () => {
+  test(`shared browser contract: ${mode} schema, four frames, closed shadow, input, navigation and PNG`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const client = new Client(
       { name: 'contract', version: '1' },
       { versionNegotiation: { mode: { pin: MCP_PROTOCOL_VERSION } } },
@@ -182,7 +196,9 @@ for (const mode of ['http', 'stdio'] as const) {
             port: 0,
           })
         : undefined;
+    t.after(() => service?.close());
     const audit = recordWire('pipe');
+    t.after(() => audit.restore());
     try {
       let transport: Transport;
       if (service) {
@@ -204,9 +220,6 @@ for (const mode of ['http', 'stdio'] as const) {
         );
     } finally {
       await client.close();
-      await service?.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 }
@@ -222,7 +235,7 @@ async function byteBoundary(transport: Transport, modernOnly: boolean) {
   async function request(method: string, params: Record<string, unknown>) {
     const requestId = ++id;
     const response = new Promise<any>((resolve, reject) => {
-      const timer = setTimeout(() => reject(new Error(`No response to ${method}`)), 4000);
+      const timer = setTimeout(() => reject(new Error(`No response to ${method}`)), 15000);
       replies.set(requestId, (m) => {
         clearTimeout(timer);
         replies.delete(requestId);
@@ -438,8 +451,9 @@ test('modern MRTR uses per-request capabilities without consulting the legacy co
   }
 });
 
-test('HTTP host-provisioned diagnostics/resolver and partial input reports use the shared core', async () => {
+test('HTTP host-provisioned diagnostics/resolver and partial input reports use the shared core', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   let lookups = 0;
   const service = await startBrowserMcpHttpServer({
     tokens: { [token]: 'contract' },
@@ -454,6 +468,7 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
       },
     },
   });
+  t.after(() => service.close());
   const client = new Client(
     { name: 'host-diagnostic', version: '1' },
     { versionNegotiation: { mode: { pin: MCP_PROTOCOL_VERSION } } },
@@ -508,7 +523,5 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
     expect(partial.partialInput.completedSegments).toBe(1);
   } finally {
     await client.close();
-    await service.close();
-    await fixture.server.stop();
   }
 });

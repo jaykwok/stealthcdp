@@ -9,7 +9,7 @@
 - **静默纯净的 CDP 协议栈。** 默认路径绝不发送 `Runtime.enable`、`Runtime.addBinding`、`Console.enable`、`Debugger.enable` 或 `DOM.getDocument`。通过 `DOM.describeNode` + `DOM.resolveNode` 定位主世界与隔离世界，精准收窄 `Target.setAutoAttach` 范围而不暴露任何页面可观测的调试代理，并全程保留 Chrome 沙箱与站点隔离。
 - **全帧与闭合 Shadow DOM 支持。** 同进程与跨进程 `<iframe>`（OOPIF）自动路由至独立 CDP 会话；CSS（含 `>>>` Shadow 穿透组合符）、XPath、文本与原生 ARIA `{ role, name }` 查询均可穿透 open 与 closed Shadow DOM。
 - **可信且拟人的交互输入。** 动作执行前校验可见性、稳定性与坐标命中，已发出的输入绝不重放。可选 `human` 模式由 32 位 Mulberry32 种子驱动，生成可复现的 Fitts/最小加加速度曲线轨迹、微颤、HTML5 与指针拖拽及字素级键盘输入。
-- **Agent 原生 6 工具 MCP 与零 Token CLI。** `stealthcdp` 收敛为 6 个正交工具（`browser_navigate`、`browser_observe`、`browser_act`、`browser_evaluate`、`browser_devtools`、`browser_handoff`），在单一 `stdio`、`/mcp` 与 `socket` 端点上自动协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`，并提供 24 个本地守护进程子命令（`stealthcdp open|snap|fill|batch|...`）。
+- **Agent 原生 6 工具 MCP 与零 Token CLI。** `stealthcdp` 收敛为 6 个正交工具（`browser_navigate`、`browser_observe`、`browser_act`、`browser_evaluate`、`browser_devtools`、`browser_handoff`），在单一 `stdio`、`/mcp` 与 `socket` 端点上自动协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`，并提供 25 个本地守护进程子命令（`stealthcdp open|snap|fill|batch|...`）与 `daemon` 生命周期管理。
 
 ## 架构概览
 
@@ -63,7 +63,7 @@ await tab.screenshot({ path: 'page.png', fullPage: true });
   "mcpServers": {
     "browser": {
       "command": "npx",
-      "args": ["-y", "stealthcdp-mcp"]
+      "args": ["-y", "--package=stealthcdp", "stealthcdp-mcp"]
     }
   }
 }
@@ -122,9 +122,9 @@ npm run format:check
 | [环境与 Worker](docs/zh-CN/environment.md)（[EN](docs/environment.md)）   | 协议卫生、HiDPI 视口、三类 Worker 统一对齐、`ProxyForwarder`、`XvfbSession`、一致性诊断                                        |
 | [原始 CDP 会话](docs/zh-CN/raw-sessions.md)（[EN](docs/raw-sessions.md)） | `stealthcdp/raw`、`attach: 'none'`、`TargetSession`、`IsolatedWorldPool`、闭合 Shadow DOM、`DOMSnapshot`、`hitTestPoint`       |
 | [MCP 与 CLI](docs/zh-CN/mcp.md)（[EN](docs/mcp.md)）                      | 6 工具正交架构、单端点双时代协议自动协商、零 Token CLI 子命令、安全沙箱                                                        |
-| [性能基准与审计](docs/zh-CN/benchmarks.md)（[EN](docs/benchmarks.md)）    | `bench:mcp`、`bench:compare`、`bench:audit`、`bench:worker-environment`、`bench:ax-subtree`、`test:soak`                       |
+| [性能基准与审计](docs/zh-CN/benchmarks.md)（[EN](docs/benchmarks.md)）    | `bench:mcp`、`bench:audit`、`bench:worker-environment`、`bench:ax-subtree`、`test:soak`                                        |
 
-版本变更记录与迁移说明见 [CHANGELOG.md](CHANGELOG.md)。
+版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 许可证
 

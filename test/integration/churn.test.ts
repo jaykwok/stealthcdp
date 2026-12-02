@@ -86,6 +86,9 @@ for (const transport of ['websocket', 'pipe'] as const) {
           const context = await browser.newContext();
           try {
             const history = await context.newTab(fixture.base + '/audit');
+            await poll(async () => (history.frames.length === 4 ? true : undefined), {
+              timeout: 5000,
+            });
             expect(history.frames.length).toBe(4);
             await history.goto(fixture.base + '/empty');
             await history.go(-1);

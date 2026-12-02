@@ -10,10 +10,13 @@ export async function socksFixture() {
     socket.on('close', () => sockets.delete(socket));
     let buffer = Buffer.alloc(0);
     let state: 'greeting' | 'auth' | 'connect' | 'tunnel' = 'greeting';
-    const fragmented = (bytes: Buffer) => {
+    const fragmented = (bytes: Buffer, onDone?: () => void) => {
       socket.write(bytes.subarray(0, 1));
       setTimeout(() => {
-        if (!socket.destroyed) socket.write(bytes.subarray(1));
+        if (!socket.destroyed) {
+          socket.write(bytes.subarray(1));
+          onDone?.();
+        }
       }, 2);
     };
     const data = (chunk: Buffer) => {
@@ -63,10 +66,11 @@ export async function socksFixture() {
         socket.removeListener('data', data);
         const rest = buffer.subarray(start + len + 2);
         remote.once('connect', () => {
-          fragmented(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]));
-          if (rest.length) remote.write(rest);
-          socket.pipe(remote);
-          remote.pipe(socket);
+          fragmented(Buffer.from([5, 0, 0, 1, 127, 0, 0, 1, 0, 0]), () => {
+            if (rest.length) remote.write(rest);
+            socket.pipe(remote);
+            remote.pipe(socket);
+          });
         });
       }
     };

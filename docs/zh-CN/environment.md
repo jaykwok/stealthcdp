@@ -43,18 +43,19 @@ import { Browser, resolveProxyEnvironment, XvfbSession } from 'stealthcdp';
 
 // Linux 无显示器服务器上可按需启动虚拟 X11 显示器运行有头渲染
 await using xvfb =
-  process.platform === 'linux' ? await XvfbSession.start({ width: 1920, height: 1080 }) : undefined;
+  process.platform === 'linux' ? await XvfbSession.start({ screen: '1920x1080x24' }) : undefined;
 
-const nativeEnv = await resolveProxyEnvironment({
-  proxy: 'http://127.0.0.1:8080',
-  resolver: async () => ({ timezone: 'Europe/London', locale: 'en-GB' }),
+const proxyServer = 'http://127.0.0.1:8080';
+const nativeEnv = await resolveProxyEnvironment(proxyServer, {
+  endpoint: 'https://geo.example.internal/tz.json',
+  locale: 'en-GB',
 });
 
 await using browser = await Browser.launch({
+  proxyServer,
+  nativeEnvironment: nativeEnv,
   headless: !xvfb,
-  env: xvfb
-    ? { ...process.env, ...xvfb.env, ...nativeEnv.env }
-    : { ...process.env, ...nativeEnv.env },
+  env: xvfb ? { ...process.env, ...xvfb.env } : undefined,
 });
 ```
 
@@ -65,7 +66,7 @@ await using browser = await Browser.launch({
 ```ts
 const report = await tab.inspectEnvironment({ worker: true, webgl: true });
 const diagnostics = await tab.diagnoseEnvironment({ worker: true, webgl: true });
-console.log(report.document.timezone, diagnostics.consistent, diagnostics.mismatches);
+console.log(report.document.timezone, report.differences, diagnostics.frames.length);
 ```
 
 - `inspectEnvironment`：采集 `EnvironmentReport`（`NavigatorSnapshot`、`DocumentEnvironment`、屏幕与视口指标、可选 Dedicated Worker 快照及 WebGL 渲染器信息）。

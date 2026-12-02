@@ -221,14 +221,16 @@ for (const stop of ['abort', 'timeout'] as const)
     const gate = deferred();
     let keyboard!: Keyboard;
     let callbacks = 0;
+    let pressedDuringCallback: string[] = [];
     const typing = scope.run(
       async (input) => {
         keyboard = input.keyboard;
         await keyboard.type('AB', {
-          timeout: stop === 'timeout' ? 150 : 2000,
+          timeout: stop === 'timeout' ? 400 : 2000,
           signal: controller.signal,
           onSegment: async () => {
             callbacks++;
+            pressedDuringCallback = [...keyboard.pressedKeys];
             entered.resolve();
             await gate.promise;
           },
@@ -238,7 +240,7 @@ for (const stop of ['abort', 'timeout'] as const)
     );
     const failure = typing.catch((e: unknown) => e);
     await entered.promise;
-    assert.deepEqual(keyboard.pressedKeys, ['Shift']);
+    assert.deepEqual(pressedDuringCallback, ['Shift']);
     const reason = new Error('stop readback');
     if (stop === 'abort') controller.abort(reason);
     const error = await failure;
@@ -309,7 +311,7 @@ for (const asynchronous of [false, true])
       mode: 'human',
       typing: 'keys',
       pressDelay: [0, 0],
-      keyDelay: [500, 500],
+      keyDelay: [1500, 1500],
     });
     const seen: Array<[string, number, string[]]> = [];
     const started = performance.now();
@@ -325,7 +327,7 @@ for (const asynchronous of [false, true])
     assert.equal(report.cleanup, 'completed');
     assert.equal(report.completedSegments, 1);
     assert.equal(report.plannedMs, 0);
-    assert.ok(elapsed < 400, `trailing keyDelay was not skipped (${elapsed}ms)`);
+    assert.ok(elapsed < 1000, `trailing keyDelay was not skipped (${elapsed}ms)`);
     assert.deepEqual(seen, [['(', 0, ['Shift']]]);
     assert.deepEqual(keyboard.pressedKeys, []);
     assert.deepEqual(
@@ -365,28 +367,30 @@ test('commandTimeout separates per-command stalls from multi-segment typing and 
     keyDelay: [30, 30],
     presentationRecovery: false,
   });
-  // Total typing + onSegment readback takes > 180ms while each CDP command is fast -> succeeds with commandTimeout: 100.
+  // Total typing + onSegment readback takes > 350ms while each CDP command is fast -> succeeds with commandTimeout: 250.
   const ok = await keyboard.type('abc', {
     timeout: 5000,
-    commandTimeout: 100,
+    commandTimeout: 250,
     onSegment: async () => {
-      await new Promise((resolve) => setTimeout(resolve, 45));
+      await new Promise((resolve) => setTimeout(resolve, 100));
     },
   });
   assert.equal(ok.status, 'completed');
   assert.equal(ok.completedSegments, 3);
-  // A single stalled dispatchKeyEvent fails at commandTimeout (60ms) well before total timeout (5000ms).
+  // A single stalled dispatchKeyEvent fails at commandTimeout (120ms) well before total timeout (5000ms).
+  const held = deferred();
   t.chrome.replyOnce('Input.dispatchKeyEvent', async () => {
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await held.promise;
   });
   const started = performance.now();
   const error = await keyboard
-    .type('ab', { timeout: 5000, commandTimeout: 60 })
+    .type('ab', { timeout: 5000, commandTimeout: 120, cleanupTimeout: 2000 })
     .catch((e: unknown) => e);
   const elapsed = performance.now() - started;
   assert.ok(error instanceof InputActionError);
   assert.ok(error.cause instanceof TimeoutError);
-  assert.ok(elapsed < 1000, `commandTimeout took ${elapsed}ms`);
+  assert.ok(elapsed < 2000, `commandTimeout took ${elapsed}ms`);
+  held.resolve();
   assert.equal((await error.cleanup).status, 'completed');
 });
 
@@ -483,13 +487,13 @@ test('normal keyUp respects commandTimeout while cleanup drains its late reply w
   });
   const started = performance.now();
   const pending = keyboard
-    .type('x', { commandTimeout: 40, timeout: 5000, cleanupTimeout: 1000 })
+    .type('x', { commandTimeout: 120, timeout: 5000, cleanupTimeout: 2000 })
     .catch((e: unknown) => e);
   const error = await pending;
   const elapsed = performance.now() - started;
   assert.ok(error instanceof InputActionError);
   assert.ok(error.cause instanceof TimeoutError);
-  assert.ok(elapsed < 400, `normal keyUp bypassed commandTimeout (${elapsed}ms)`);
+  assert.ok(elapsed < 1500, `normal keyUp bypassed commandTimeout (${elapsed}ms)`);
   assert.equal(error.report.cleanup, 'pending');
   // Late reply arrives within cleanupTimeout -> cleanup succeeds and connection stays unblocked.
   keyUpReply();

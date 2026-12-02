@@ -65,7 +65,7 @@ for (const kind of ['move', 'insert', 'key', 'wheel'] as const) {
         await reply.promise;
         return;
       });
-      const options = { timeout: 70, cleanupTimeout: 1000 };
+      const options = { timeout: 250, cleanupTimeout: 1000 };
       const calls: Record<typeof kind, () => Promise<InputReport>> = {
         move: () => mouse.move(10, 20, options),
         insert: () => keyboard.insertText('once', options),
@@ -277,27 +277,34 @@ test('a JavaScript dialog pauses the cleanup budget until it closes', async () =
   await using browser = await chrome.connect({ attach: 'none' });
   const session = await browser.attachSession([...browser.targetInfo.values()][0]!.targetId);
   const sent = gate(),
-    reply = gate();
+    reply = gate(),
+    controller = new AbortController();
   // Chrome holds the reply to input a page was handling until its dialog closes.
   chrome.handle('Input.insertText', async () => {
+    chrome.emit(
+      'Page.javascriptDialogOpening',
+      {
+        url: 'about:blank',
+        frameId: session.targetId,
+        message: '?',
+        type: 'confirm',
+        hasBrowserHandler: false,
+      },
+      session.id,
+    );
     sent.resolve();
     await reply.promise;
   });
   const failure = interrupted(
-    new Keyboard(session).insertText('confirm', { timeout: 50, cleanupTimeout: 100 }),
+    new Keyboard(session).insertText('confirm', {
+      signal: controller.signal,
+      cleanupTimeout: 100,
+    }),
   );
   await sent.promise;
-  chrome.emit(
-    'Page.javascriptDialogOpening',
-    {
-      url: 'about:blank',
-      frameId: session.targetId,
-      message: '?',
-      type: 'confirm',
-      hasBrowserHandler: false,
-    },
-    session.id,
-  );
+  // Ensure Page.javascriptDialogOpening has been processed by the client before cancelling.
+  await browser.cdp.send('Browser.getVersion');
+  controller.abort(new Error('timeout-simulated'));
   const error = await failure;
   let settled = false;
   void error.cleanup.then(() => {
@@ -345,8 +352,8 @@ for (const method of [
     const element = new Element(tab.mainFrame, 1, tab.mainFrame.generation, tab.session);
     const operation =
       method === 'DOM.scrollIntoViewIfNeeded'
-        ? element.click({ timeout: 70 })
-        : element.fill('never replay', { timeout: 70 });
+        ? element.click({ timeout: 300 })
+        : element.fill('never replay', { timeout: 300 });
     const failure = interrupted(operation);
     await sent.promise;
     const error = await failure;
@@ -479,15 +486,20 @@ test('nested input cancellation keeps an enclosing withInput lock through cleanu
   chrome.handle('Input.insertText', () => {});
   await using browser = await chrome.connect();
   const tab = browser.tabs[0]!,
-    reply = gate();
+    sent = gate(),
+    reply = gate(),
+    timedOut = gate();
   chrome.replyOnce('Input.insertText', async () => {
+    sent.resolve();
     await reply.promise;
   });
   let captured!: InputActionError;
   const owner = tab.withInput(async () => {
-    captured = await interrupted(tab.keyboard.insertText('once', { timeout: 30 }));
+    captured = await interrupted(tab.keyboard.insertText('once', { timeout: 150 }));
+    timedOut.resolve();
   });
-  await sleep(70);
+  await sent.promise;
+  await timedOut.promise;
   let nextDone = false;
   const next = tab.keyboard.insertText('next').then(() => {
     nextDone = true;
@@ -617,10 +629,9 @@ test('input cleanup waits for its own late replies, not unrelated pending raw co
     sent.resolve();
     await reply.promise;
   });
-  const error = await interrupted(
-    keyboard.insertText('late', { timeout: 50, cleanupTimeout: 1000 }),
-  );
+  const pending = interrupted(keyboard.insertText('late', { timeout: 250, cleanupTimeout: 1000 }));
   await sent.promise;
+  const error = await pending;
   let cleaned = false;
   const cleanup = error.cleanup.then((result) => {
     cleaned = true;

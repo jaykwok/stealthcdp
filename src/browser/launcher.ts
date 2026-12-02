@@ -19,7 +19,11 @@ import type { Transport } from '../transport/transport.ts';
 import type { ConnectionOptions } from '../protocol/connection.ts';
 import type { AttachPolicy } from './browser.ts';
 import type { InputPolicy } from '../input/behavior.ts';
-import { StartupTracker, type StartupProcessDiagnostics } from './startup.ts';
+import {
+  consumeStartupTracker,
+  StartupTracker,
+  type StartupProcessDiagnostics,
+} from './startup.ts';
 import { Guardian, ReleaseUncertainError } from './guardian.ts';
 import { checkXvfbOptions, XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
 import {
@@ -544,15 +548,13 @@ export class BrowserProcess {
       });
     }
   }
-  static async start(
-    options: LaunchOptions = {},
-    startup = new StartupTracker(options.signal),
-  ): Promise<{
+  static async start(options: LaunchOptions = {}): Promise<{
     process: BrowserProcess;
     transport: Transport;
     endpoint?: string;
     nativeEnvironment?: NativeEnvironment;
   }> {
+    const startup = consumeStartupTracker(options) ?? new StartupTracker(options.signal);
     const step = budget(
       { timeout: options.timeout ?? CONNECT_TIMEOUT, signal: options.signal },
       'Chrome launch',

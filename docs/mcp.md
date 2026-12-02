@@ -19,15 +19,15 @@ Instead of bloating the LLM context window with ~30 granular tools, `createBrows
 
 ## Automatic Dual-Era Protocol Negotiation
 
-Every transport (`stdio`, Streamable HTTP `/mcp`, and local `socket`) negotiates **both** MCP `2026-07-28` and `2025-11-25` / `2025-06-18` (`MCP_SUPPORTED_VERSIONS`) automatically on the single endpoint—no `--mcp-compat` flag or `/mcp/compat` URL is required.
+Every transport (`stdio`, Streamable HTTP `/mcp`, and local `socket`) negotiates **both** MCP `2026-07-28` and `2025-11-25` / `2025-06-18` (`MCP_SUPPORTED_VERSIONS`) automatically on a single endpoint.
 
 ```bash
 # Default stdio MCP server (lazy browser launch on first open)
-npx stealthcdp-mcp
+npx -y --package=stealthcdp stealthcdp-mcp
 
 # Headed browser with human input pacing and remote handoff enabled over HTTP
 STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
-  npx stealthcdp-mcp --http --port 3100 --headful --input-mode human --remote-handoff
+  npx -y --package=stealthcdp stealthcdp-mcp --http --port 3100 --headful --input-mode human --remote-handoff
 ```
 
 ## Multi-Tenant Transports (`stdio`, `http`, `socket`)

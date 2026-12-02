@@ -483,7 +483,7 @@ test('hitTestPoint converts visualViewport + scale, flags opaqueHost/wheelMutabl
     ]);
 
     // Verify the inspected browser function supports includeSelf and clips strictly from ancestors.
-    assert.ok(inspectFnSource.includes('const __nd_includeSelf = __nd_a[1] !== false;'));
+    assert.ok(inspectFnSource.includes('const __scdp_includeSelf = __scdp_a[1] !== false;'));
     assert.ok(inspectFnSource.includes('const clipByAncestors = (rect, startNode, ownerWin) =>'));
 
     // Cross-frame hit ignores mainFrameId's `discovered` and scans childFrameId itself.
@@ -750,7 +750,7 @@ test('Element.unobscuredInSession uses cssVisualViewport offset and closed-shado
       if (code.includes('document.documentElement||document')) {
         return { result: { type: 'object', objectId: 'doc-el' } };
       }
-      if (code.includes('__nd_lookup.isInComposedTree(__nd_hit,this)')) {
+      if (code.includes('__scdp_lookup.isInComposedTree(__scdp_hit,this)')) {
         sawClosedFallbackCount++;
         assert.deepEqual(params?.arguments, [{ objectId: 'obj-200' }, { objectId: 'obj-11' }]);
         return { result: { type: 'boolean', value: true } };

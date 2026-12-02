@@ -42,6 +42,7 @@ import {
   startBrowserMcpSocketServer,
 } from '../../src/mcp/socket.ts';
 import { NO_REPLY, ScriptedChrome } from '../../src/testing/index.ts';
+import { poll } from '../../src/utils.ts';
 
 interface MiniNode {
   backendNodeId: number;
@@ -1029,7 +1030,7 @@ test('8. isFrameGone(), StaleElementError.reason, parseDOMSnapshot (non-isotropi
   }));
   chrome.handle('Browser.setWindowBounds', () => {});
   chrome.handle('Browser.getWindowBounds', async () => {
-    await sleep(30);
+    await sleep(60);
     return { bounds: { windowState: 'normal' } };
   });
   await using browser = await chrome.connect({ attach: 'none' });
@@ -1038,7 +1039,9 @@ test('8. isFrameGone(), StaleElementError.reason, parseDOMSnapshot (non-isotropi
 
   const world = createIsolatedWorld(session, { scope: 'session', verification: 'strict' });
   const pendingEval = world.evaluate('1', undefined, { timeout: 5000 });
-  await sleep(15);
+  await poll(async () => (browser.connection.pendingCount === 1 ? true : undefined), {
+    timeout: 2000,
+  });
   assert.equal(browser.connection.pendingCount, 1);
   world.dispose();
   await assert.rejects(pendingEval, (error: unknown) => {
@@ -1055,7 +1058,7 @@ test('8. isFrameGone(), StaleElementError.reason, parseDOMSnapshot (non-isotropi
       browser.cdp,
       targetId,
       { windowState: 'maximized' },
-      { waitForState: true, timeout: 45, pollIntervalMs: 10 },
+      { waitForState: true, timeout: 120, pollIntervalMs: 10 },
     ),
     (error: unknown) => {
       assert.ok(error instanceof TimeoutError);
@@ -1229,6 +1232,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     chrome.handle('Runtime.evaluate', () => NO_REPLY);
     await using browser = await chrome.connect();
     const tab = browser.tabs[0]!;
+    const sync = () => browser.cdp.send('Browser.getVersion');
 
     // Command times out BEFORE Target.targetCrashed -> unansweredCount is 1 until crash retires it.
     await assert.rejects(
@@ -1237,7 +1241,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     );
     assert.equal(browser.connection.unansweredCount, 1);
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
-    await sleep(10);
+    await sync();
     assert.equal(browser.connection.unansweredCount, 0);
     await browser.drain({ timeout: 300 });
     // Recover the crashed tab before triggering the next renderer crash lifecycle.
@@ -1251,7 +1255,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang2' },
     );
-    await sleep(10);
+    await sync();
     assert.equal(browser.connection.unansweredCount, 1);
     let recovery!: Promise<string>;
     const offCrash = tab.cdp.on('Inspector.targetCrashed', () => {
@@ -1276,7 +1280,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang3' },
     );
-    await sleep(10);
+    await sync();
     chrome.crashTarget(tab.id);
     await assert.rejects(inFlight2, SessionEndedError);
     assert.equal(tab.crashed, true);
@@ -1312,7 +1316,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     // Late paired root Target.targetCrashed arriving AFTER recovery main-frame commit must NOT
     // retire an in-flight Runtime.evaluate on the new document; a later REAL crash still must.
     chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-before-root.example/', { waitUntil: 'load', timeout: 1000 });
     assert.equal(tab.crashed, false);
@@ -1334,7 +1338,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     await evalReached;
     // Lagging Target.targetCrashed from the earlier crash crosses the recovery commit:
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, false);
     assert.equal(browser.connection.unansweredCount, 1);
     releaseNewDocEval();
@@ -1346,7 +1350,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang-after-late-pair' },
     );
-    await sleep(10);
+    await sync();
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
     await assert.rejects(realCrashEval, SessionEndedError);
     assert.equal(tab.crashed, true);
@@ -1360,7 +1364,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     assert.equal(tab.crashed, false);
     await browser.cdp.send('Target.setDiscoverTargets', { discover: false });
     chrome.crashTarget(tab.id); // discovering is false -> only Inspector.targetCrashed is emitted
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-after-toggle.example/', { waitUntil: 'load', timeout: 1000 });
     assert.equal(tab.crashed, false);
@@ -1370,7 +1374,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang-after-discovery-reenable' },
     );
-    await sleep(10);
+    await sync();
     assert.equal(browser.connection.unansweredCount, 1);
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
     await assert.rejects(postToggleEval, SessionEndedError);
@@ -1403,7 +1407,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
 
     // Crash arrives while first discover:true is in flight; recover, then send second discover:true.
     chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-during-overlap.example/', {
       waitUntil: 'load',
@@ -1435,7 +1439,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     await overlapEvalArrived;
     // Lagging root Target.targetCrashed from the crash during enable1 must pair cleanly:
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, false);
     assert.equal(browser.connection.unansweredCount, 1);
     releaseOverlapEval();
@@ -1463,7 +1467,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     releaseStaleTrue();
     await staleTrue;
     chrome.crashTarget(tab.id); // peer discovering is false -> Inspector-only crash
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-after-stale-true.example/', {
       waitUntil: 'load',
@@ -1476,7 +1480,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang-after-stale-true' },
     );
-    await sleep(10);
+    await sync();
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
     await assert.rejects(afterStaleTrueEval, SessionEndedError);
     assert.equal(tab.crashed, true);
@@ -1518,7 +1522,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     const pendingDisable = browser.cdp.send('Target.setDiscoverTargets', { discover: false });
     await disableReached;
     chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-during-disable.example/', {
       waitUntil: 'load',
@@ -1537,7 +1541,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang-after-false-true-interleave' },
     );
-    await sleep(10);
+    await sync();
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
     await assert.rejects(afterInterleaveEval, SessionEndedError);
     assert.equal(tab.crashed, true);
@@ -1571,7 +1575,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     await browser.cdp.send('Target.setDiscoverTargets', { discover: true });
     // Inspector crash + recovery happen AFTER enable #1.
     chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-between-two-trues.example/', {
       waitUntil: 'load',
@@ -1604,7 +1608,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     await doubleTrueEvalArrived;
     // Lagging root Target.targetCrashed from the crash after enable #1 must pair cleanly:
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, false);
     assert.equal(browser.connection.unansweredCount, 1);
     releaseDoubleTrueEval();
@@ -1655,7 +1659,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       await failEnableReached;
 
       chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-      await sleep(10);
+      await sync();
       assert.equal(tab.crashed, true);
       await tab.goto(`https://recovered-fail-enable-${replyOrder}.example/`, {
         waitUntil: 'load',
@@ -1683,7 +1687,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
         { timeout: 5000 },
         { expression: `hang-${replyOrder}` },
       );
-      await sleep(10);
+      await sync();
       chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
       await assert.rejects(afterOrderEval, SessionEndedError);
       assert.equal(tab.crashed, true);
@@ -1716,7 +1720,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     const failingEnable = browser.cdp.send('Target.setDiscoverTargets', { discover: true });
     await failAfterConfirmedReached;
     chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-confirmed-disable-fail-enable.example/', {
       waitUntil: 'load',
@@ -1731,7 +1735,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { timeout: 5000 },
       { expression: 'hang-after-confirmed-disable-fail-enable' },
     );
-    await sleep(10);
+    await sync();
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
     await assert.rejects(afterConfirmedFailEval, SessionEndedError);
     assert.equal(tab.crashed, true);
@@ -1763,7 +1767,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     const enableF1 = browser.cdp.send('Target.setDiscoverTargets', { discover: true });
     await enableF1Reached;
     chrome.emit('Inspector.targetCrashed', undefined, tab.cdp.id);
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, true);
     await tab.goto('https://recovered-failed-disable.example/', {
       waitUntil: 'load',
@@ -1799,7 +1803,7 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     await failedDisableEvalArrived;
     // Lagging root Target.targetCrashed from the crash during enableF1 must pair cleanly:
     chrome.emit('Target.targetCrashed', { targetId: tab.id, status: 'crashed', errorCode: 1 });
-    await sleep(10);
+    await sync();
     assert.equal(tab.crashed, false);
     assert.equal(browser.connection.unansweredCount, 1);
     releaseFailedDisableEval();
@@ -1828,7 +1832,9 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       browser.cdp.sendWith('Target.setDiscoverTargets', { timeout: 25 }, { discover: true }),
       TimeoutError,
     );
-    while (disableReleases.length < 64) await sleep(5);
+    await poll(async () => (disableReleases.length === 64 ? true : undefined), {
+      timeout: 5000,
+    });
     for (let i = disableReleases.length - 1; i >= 0; i--) disableReleases[i]!();
     await Promise.all(disables);
     await hungEnable;
@@ -1864,11 +1870,11 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
     const targetId = browser.pageTargets[0]!.targetId;
     assert.equal(browser.tabs.length, 0);
 
-    // 2a) Single waiter timeout (25ms vs 90ms reply): late session is detached cleanly.
-    chrome.attachReplyDelayMs = 90;
-    await assert.rejects(browser.attachTarget(targetId, { timeout: 25 }), TimeoutError);
+    // 2a) Single waiter timeout (80ms vs 250ms reply): late session is detached cleanly.
+    chrome.attachReplyDelayMs = 250;
+    await assert.rejects(browser.attachTarget(targetId, { timeout: 80 }), TimeoutError);
     // drain() waits for the late attach reply AND the automatic Target.detachFromTarget cleanup.
-    await browser.drain({ timeout: 1000 });
+    await browser.drain({ timeout: 2000 });
     assert.equal(browser.tabs.length, 0);
     assert.equal(chrome.commands.filter((c) => c.method === 'Target.detachFromTarget').length, 1);
     assert.equal(
@@ -1876,17 +1882,17 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       false,
     );
 
-    // 2b) Two concurrent callers (25ms & 40ms vs 90ms reply): both time out -> last waiter exit
+    // 2b) Two concurrent callers (60ms & 100ms vs 250ms reply): both time out -> last waiter exit
     //     aborts shared attach and cleans up late session.
     const [r1, r2] = await Promise.allSettled([
-      browser.attachTarget(targetId, { timeout: 25 }),
-      browser.attachTarget(targetId, { timeout: 40 }),
+      browser.attachTarget(targetId, { timeout: 60 }),
+      browser.attachTarget(targetId, { timeout: 100 }),
     ]);
     assert.equal(r1.status, 'rejected');
     assert.ok(r1.reason instanceof TimeoutError);
     assert.equal(r2.status, 'rejected');
     assert.ok(r2.reason instanceof TimeoutError);
-    await browser.drain({ timeout: 1000 });
+    await browser.drain({ timeout: 2000 });
     assert.equal(browser.tabs.length, 0);
     assert.equal(chrome.commands.filter((c) => c.method === 'Target.detachFromTarget').length, 2);
     assert.equal(
@@ -1894,16 +1900,16 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       false,
     );
 
-    // 2c) Concurrent callers (25ms & 1000ms vs 90ms reply): short waiter fails at 25ms, long waiter
-    //     succeeds at 90ms on the same single Target.attachToTarget with zero spurious detach!
+    // 2c) Concurrent callers (60ms & 2000ms vs 250ms reply): short waiter fails at 60ms, long waiter
+    //     succeeds at 250ms on the same single Target.attachToTarget with zero spurious detach!
     const attachCountBefore = chrome.commands.filter(
       (c) => c.method === 'Target.attachToTarget',
     ).length;
     const detachCountBefore = chrome.commands.filter(
       (c) => c.method === 'Target.detachFromTarget',
     ).length;
-    const shortWait = browser.attachTarget(targetId, { timeout: 25 });
-    const longWait = browser.attachTarget(targetId, { timeout: 1000 });
+    const shortWait = browser.attachTarget(targetId, { timeout: 60 });
+    const longWait = browser.attachTarget(targetId, { timeout: 2000 });
     await assert.rejects(shortWait, TimeoutError);
     const adopted = await longWait;
     assert.equal(adopted.id, targetId);
@@ -1933,14 +1939,14 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       enableStarted();
       await enableGate;
     });
-    const firstInit = browser.attachTarget(targetId, { timeout: 40 });
+    const firstInit = browser.attachTarget(targetId, { timeout: 250 });
     await enableReached;
     let secondResolvedEarly = false;
-    const secondInit = browser.attachTarget(targetId, { timeout: 1000 }).then((tab) => {
+    const secondInit = browser.attachTarget(targetId, { timeout: 2000 }).then((tab) => {
       secondResolvedEarly = true;
       return tab;
     });
-    await sleep(10);
+    await sleep(20);
     assert.equal(secondResolvedEarly, false);
     await assert.rejects(firstInit, TimeoutError);
     releaseEnable();
@@ -1966,11 +1972,11 @@ test('10. Plain Tab crash retires unanswered requests while preserving navigatio
       { frameId: 'grandchild', parentFrameId: 'child' },
       tab.cdp.id,
     );
-    await sleep(10);
+    await browser.cdp.send('Browser.getVersion');
 
     chrome.commitNavigation(tab.cdp.id!, 'https://child.example/', { frameId: 'child' });
     chrome.commitNavigation(tab.cdp.id!, 'https://grandchild.example/', { frameId: 'grandchild' });
-    await sleep(10);
+    await browser.cdp.send('Browser.getVersion');
 
     assert.equal(tab.mainFrame.id, mainId);
     assert.equal(tab.url, 'https://parent.example/');
@@ -2129,7 +2135,7 @@ test('11. Partial clearSiteData retains origins for follow-up allKnown, MCP desc
       { frameId: 'sub', parentFrameId: tab.mainFrame.id },
       tab.cdp.id,
     );
-    await sleep(10);
+    await browser.cdp.send('Browser.getVersion');
     const sub = tab.frames.find((f) => f.id === 'sub')!;
 
     chrome.replyOnce('Runtime.evaluate', async () => {
@@ -2202,7 +2208,7 @@ test('11. Partial clearSiteData retains origins for follow-up allKnown, MCP desc
 
     // Passing releaseHandles: 'none' on { backendNodeId } still preserves late-reply group cleanup.
     chrome.replyOnce('DOMDebugger.getEventListeners', async () => {
-      await sleep(60);
+      await sleep(250);
       return {
         listeners: [
           {
@@ -2222,25 +2228,25 @@ test('11. Partial clearSiteData retains origins for follow-up allKnown, MCP desc
       getNodeEventListeners(
         session,
         { backendNodeId: 10 },
-        { releaseHandles: 'none', timeout: 25 },
+        { releaseHandles: 'none', timeout: 80 },
       ),
       TimeoutError,
     );
-    await session.drain({ timeout: 500 });
+    await session.drain({ timeout: 2000 });
     assert.equal(releasedObjects.length, 0);
     // 1 (first call) + 1 (finally on timeout) + 1 (late-reply group release after timeout) = 3.
     assert.equal(releasedGroups.length, 3);
 
     // Late DOM.resolveNode reply after timeout also cleans up via Runtime.releaseObjectGroup (0 Runtime.releaseObject).
     chrome.replyOnce('DOM.resolveNode', async () => {
-      await sleep(75);
+      await sleep(250);
       return { object: { type: 'object', objectId: 'node-late-10' } };
     });
     await assert.rejects(
-      getNodeEventListeners(session, { backendNodeId: 10 }, { timeout: 25 }),
+      getNodeEventListeners(session, { backendNodeId: 10 }, { timeout: 80 }),
       TimeoutError,
     );
-    await session.drain({ timeout: 500 });
+    await session.drain({ timeout: 2000 });
     assert.equal(releasedObjects.length, 0);
     // +1 (finally on timeout) + 1 (late DOM.resolveNode group release) = 5.
     assert.equal(releasedGroups.length, 5);

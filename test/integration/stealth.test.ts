@@ -4,11 +4,13 @@ import { Browser } from '../../src/index.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 import { recordWire, forbiddenAutomaticCommands } from '../fixtures/wire.ts';
 
-test('headless mask, pointer pressure, screen offsets and key-event typing stay consistent', async () => {
+test('headless mask, pointer pressure, screen offsets and key-event typing stay consistent', async (t) => {
   const headless = process.env.STEALTHCDP_HEADFUL !== '1';
-  const fixture = await fixtureServer(),
-    audit = recordWire('pipe'),
-    browser = await Browser.launch({ transport: 'pipe', headless, maskHeadless: true });
+  const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
+  const audit = recordWire('pipe');
+  t.after(() => audit.restore());
+  const browser = await Browser.launch({ transport: 'pipe', headless, maskHeadless: true });
   try {
     const tab = await browser.newTab(fixture.base + '/input-events');
     const ua = await tab.evaluate<string>('navigator.userAgent');
@@ -57,7 +59,5 @@ test('headless mask, pointer pressure, screen offsets and key-event typing stay 
     expect(audit.messages.filter((m) => forbiddenAutomaticCommands.includes(m.method))).toEqual([]);
   } finally {
     await browser.close();
-    await fixture.server.stop();
-    audit.restore();
   }
 });

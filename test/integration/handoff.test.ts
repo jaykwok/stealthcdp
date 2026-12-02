@@ -175,9 +175,9 @@ test('raw CDP supports target lifecycle events and acknowledged screencast frame
     assert.equal(browser.frontTab, tab);
     assert.equal(await tab.evaluate('document.hasFocus()'), true);
     let frames = 0;
-    const off = tab.cdp.on('Page.screencastFrame', async (event) => {
+    const off = tab.cdp.on('Page.screencastFrame', (event) => {
       frames++;
-      await tab.cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId });
+      void tab.cdp.send('Page.screencastFrameAck', { sessionId: event.sessionId }).catch(() => {});
     });
     try {
       const frame = tab.cdp.waitFor('Page.screencastFrame');

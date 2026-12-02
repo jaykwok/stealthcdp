@@ -20,25 +20,24 @@
 Use `Browser.launch(options)` to start an owned Chrome/Edge process or `Browser.connect(options)` to attach to an existing DevTools endpoint. Both support `await using` (`Symbol.asyncDispose`).
 
 ```ts
-import { Browser, findExecutable, acquireProfileLock, updateProfileSettings } from 'stealthcdp';
+import { Browser, findExecutable } from 'stealthcdp';
 
-const executablePath = await findExecutable({ channel: 'stable' });
+const executablePath = await findExecutable({ prefer: ['chrome', 'chromium', 'edge'] });
 await using browser = await Browser.launch({
   executablePath,
   headless: false,
   transport: 'pipe', // 'pipe' | 'websocket'
   preset: 'agent', // applies AGENT_ARGS background-rendering flags
-  supervised: true, // launches OS-level guardian for crash/kill cleanup
 });
 
 const tab = await browser.newTab('https://example.com');
-console.log(await tab.title(), browser.version.product);
+console.log(await tab.evaluate<string>('document.title'), browser.version.product);
 ```
 
 Key `Browser` capabilities:
 
 - **`Browser.launch(options)`**: Launches Chrome with an ephemeral temporary profile (deleted on `close()`) or a persistent `userDataDir` protected by `acquireProfileLock` (`.stealthcdp.lock`, with automatic dead-PID recovery on the same host). Use `updateProfileSettings` to configure Chrome preferences before launch and `getStartupDiagnostics` to inspect startup failures (`StartupDiagnostics`, `ReleaseUncertainError`).
-- **`Browser.connect({ endpoint, headers, attach })`**: Connects to `http://127.0.0.1:9222` or `ws://...`. Disposing or calling `disconnect()` detaches without killing the external Chrome process; calling `close()` sends `Browser.close` over CDP. `attach` accepts `'all'` (default), `'pages'`, or `'none'` (for [`stealthcdp/raw`](./raw-sessions.md)).
+- **`Browser.connect({ endpoint, attach })`**: Connects to `http://127.0.0.1:9222` or `ws://...`. Disposing or calling `close()` / `disconnect()` on an external browser detaches without killing the Chrome process. `attach` accepts `'all'` (default), `'created'`, or `'none'` (for [`stealthcdp/raw`](./raw-sessions.md)).
 - **`browser.release()`**: Releases ownership of a launched persistent browser so it remains open after Node.js exits.
 
 ## Contexts, Tab Scopes, and Storage State
@@ -59,9 +58,9 @@ const tab = await scope.newTab('https://example.com');
 
 const state = await context.storageState({ include: ['indexedDB', 'sessionStorage'] });
 const key = Buffer.alloc(32, 1);
-const sealed = encryptState(state, key);
+const sealed = await encryptState(state, key);
 if (isEncryptedState(sealed)) {
-  const opened = decryptState(sealed, key);
+  const opened = await decryptState(sealed, key);
   await context.restoreStorage(opened, { sessionStorageTab: tab });
 }
 
@@ -80,13 +79,14 @@ await tab.go(-1);
 
 // Isolated world evaluation (invisible to page globals) vs main world
 const title = await tab.evaluate<string>('document.title');
-const isoValue = await tab.mainFrame.evaluate((prefix) => `${prefix}: ${document.location.href}`, {
-  world: 'isolated',
-  args: ['URL'],
-});
+const isoValue = await tab.mainFrame.evaluate(
+  (prefix: string) => `${prefix}: ${document.location.href}`,
+  'URL',
+  { world: 'isolated' },
+);
 
 const bodyHandle = await tab.mainFrame.evaluateHandle('document.body');
-console.log(await bodyHandle.jsonValue());
+console.log(title, isoValue, await bodyHandle.jsonValue());
 await bodyHandle.dispose();
 ```
 
@@ -110,12 +110,12 @@ const button = await tab.waitForSelector(
 await button.click();
 
 const email = tab.locator('form >>> input[name="email"]').filter({ visible: true });
-await email.fill('agent@example.com', { cadence: 'auto' });
+await email.fill('agent@example.com', { cadence: 'chunked' });
 
 const agree = await tab.query('input[type="checkbox"]');
 if (agree) {
   await agree.setChecked(true);
-  console.log(await agree.readControlValue()); // { checked: true }
+  console.log(await agree.readControlValue()); // true
 }
 
 const source = await tab.waitForSelector('#card-1');
@@ -123,14 +123,14 @@ const target = await tab.waitForSelector('#drop-zone');
 await source.dragTo(target, { mode: 'auto' }); // auto-detects HTML5 draggable vs pointer drag
 ```
 
-`Element` methods include `click`, `dblclick`, `hover`, `dragTo`, `fill`, `type`, `press`, `clear`, `select`, `setChecked`, `readControlValue`, `upload`, `scrollIntoView`, `box`, `text`, `html`, `attr`, `property`, `visible`, `enabled`, `screenshot`, `evaluate`, and `locator`. `Locator` re-resolves fresh elements on every action (`first()`, `nth(i)`, `all()`, `count()`, `wait({ state })`).
+`Element` methods include `click`, `hover`, `dragTo`, `fill`, `type`, `select`, `setChecked`, `readControlValue`, `upload`, `focus`, `scrollIntoView`, `clickablePoint`, `text`, `html`, `attribute`, `isVisible`, `isEnabled`, `isChecked`, `describe`, `query`, `queryAll`, `screenshot`, `evaluate`, and `withObject`. `Locator` re-resolves fresh elements on every action (`first()`, `nth(i)`, `all()`, `count()`, `waitFor({ state })`).
 
 ## Network Interception and Downloads
 
 `tab.network` enables request observation and interception (`Fetch.enable` is activated lazily only when routes or auth handlers are installed). `context.setDownloadDirectory(dir)` captures downloads as `Download` objects.
 
 ```ts
-const handle = tab.network.route('**/api/items', async (route) => {
+const remove = await tab.network.route(/\/api\/items/, async (route) => {
   if (route.request.request.method === 'POST') {
     await route.fulfill({
       status: 200,
@@ -142,9 +142,8 @@ const handle = tab.network.route('**/api/items', async (route) => {
   }
 });
 
-await handle.installed;
 // Later:
-await handle.remove();
+await remove();
 ```
 
 ## Error Hierarchy and Offline Testing (`stealthcdp/testing`)
@@ -152,9 +151,9 @@ await handle.remove();
 All domain errors extend `StealthCdpError`:
 
 - `ProtocolError`, `DisconnectedError`, `SessionEndedError`, `CommandBlockedError`, `TimeoutError`, `UnsupportedError`
-- `NavigationError`, `EvaluationError`, `FetchCancelledError`, `ContextDestroyedError`, `StaleElementError`
+- `EvaluationError`, `FetchCancelledError`, `StaleElementError`
 - `ActionabilityError`, `InputActionError`, `InputBlockedError`, `ActionBlockedError`
-- `ClearSiteDataError`, `ProfileInUseError`, `PresentationError`, `HandoffActiveError`, `ReleaseUncertainError`
+- `ClearSiteDataError`, `ProfileInUseError`, `HandoffActiveError`, `ReleaseUncertainError`
 
 For fast, deterministic unit tests without launching Chrome, import `ScriptedChrome`, `NO_REPLY`, and `createInputReport` from `stealthcdp/testing`:
 
@@ -162,9 +161,9 @@ For fast, deterministic unit tests without launching Chrome, import `ScriptedChr
 import { ScriptedChrome } from 'stealthcdp/testing';
 import { Browser } from 'stealthcdp';
 
-const fake = await ScriptedChrome.start();
-fake.setPage({ url: 'https://example.test/', title: 'Fake Page' });
-await using browser = await Browser.connect({ endpoint: fake.wsEndpoint });
+await using fake = await ScriptedChrome.start({
+  pages: [{ url: 'https://example.test/', title: 'Fake Page' }],
+});
+await using browser = await Browser.connect({ endpoint: fake.endpoint });
 console.log(browser.tabs[0]?.url);
-await fake.close();
 ```

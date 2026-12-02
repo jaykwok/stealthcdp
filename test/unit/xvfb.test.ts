@@ -53,7 +53,7 @@ async function fake(t: TestContext, body: string) {
   const record = join(directory, 'args');
   await writeFile(
     executable,
-    `#!/bin/sh\necho "$@" > ${record}\necho $$ > ${record}.pid\n${body}\n`,
+    `#!/bin/sh\necho "$@" > ${record}\necho $$ > ${record}.pid.tmp && mv ${record}.pid.tmp ${record}.pid\n${body}\n`,
   );
   await chmod(executable, 0o755);
   return { executable, record };
@@ -75,6 +75,7 @@ test(
     const before = await leftovers();
     const { executable, record } = await fake(t, REPORT);
     const session = await XvfbSession.start({ executable, screen: '800x600x16' });
+    t.after(() => session.stop());
     assert.equal(session.display, ':77');
     assert.equal(session.env.DISPLAY, ':77');
     const args = (await readFile(record, 'utf8')).trim().split(' ');
@@ -115,14 +116,31 @@ test('start reports a missing program and an invalid display', { skip: !linux },
 
 test('a timeout or abort ends a server that does not report', { skip: !linux }, async (t) => {
   const before = await leftovers();
-  const { executable, record } = await fake(t, 'exec sleep 60');
-  await assert.rejects(XvfbSession.start({ executable, timeout: 100 }), TimeoutError);
-  assert.ok(!alive(Number(await readFile(`${record}.pid`, 'utf8'))));
+  const readPid = async (path: string): Promise<number> => {
+    for (let i = 0; i < 200; i++) {
+      try {
+        const pid = Number((await readFile(path, 'utf8')).trim());
+        if (Number.isInteger(pid) && pid > 0) return pid;
+      } catch {}
+      await new Promise((r) => setTimeout(r, 10));
+    }
+    throw new Error(`PID file was not written: ${path}`);
+  };
+  const first = await fake(t, 'exec sleep 60');
+  await assert.rejects(
+    XvfbSession.start({ executable: first.executable, timeout: 400 }),
+    TimeoutError,
+  );
+  const firstPid = await readPid(`${first.record}.pid`);
+  assert.ok(!alive(firstPid));
+
+  const second = await fake(t, 'exec sleep 60');
   const controller = new AbortController();
-  const starting = XvfbSession.start({ executable, signal: controller.signal });
-  setTimeout(() => controller.abort(new Error('Stopped by test')), 100);
+  const starting = XvfbSession.start({ executable: second.executable, signal: controller.signal });
+  const secondPid = await readPid(`${second.record}.pid`);
+  controller.abort(new Error('Stopped by test'));
   await assert.rejects(starting, /Stopped by test/);
-  assert.ok(!alive(Number(await readFile(`${record}.pid`, 'utf8'))));
+  assert.ok(!alive(secondPid));
   assert.equal(await leftovers(), before);
 });
 

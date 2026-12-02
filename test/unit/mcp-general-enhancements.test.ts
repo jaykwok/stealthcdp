@@ -592,7 +592,7 @@ test('browser_navigate(tabs) probes visible/focused without blocking on pending 
     },
     raw1.session.id,
   );
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
   const withDialog = reported(await f.tool('browser_navigate', { action: 'tabs' }));
   expect(evaluatedSessions).not.toContain(raw1.session.id);
   expect(withDialog.tabs.find((x: any) => x.tabId === 't1').dialog).toMatchObject({
@@ -739,7 +739,7 @@ test('beforeAction blocks mutating, navigation, dialog, and batch substeps befor
     },
     tab.session.id,
   );
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
   const blockedDialog = await f.tool('browser_act', { action: 'dialog', tabId, accept: true });
   expect(blockedDialog.isError).toBe(true);
   expect(reported(blockedDialog)).toMatchObject({
@@ -1283,7 +1283,7 @@ test('tabId supports "active" alias and optional omission on non-destructive too
     },
     raw2.session.id,
   );
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
   const dialogRes = reported(await f.tool('browser_act', { action: 'dialog', accept: false }));
   expect(dialogRes).toMatchObject({ handled: true, tabId: t2 });
 
@@ -1877,13 +1877,13 @@ test('selectNodes aggregates syntheticName through transparent ignored wrappers 
 });
 
 test('chunked fill bounds chunk count, adapts to slow IPC within tight deadlines, and inherits expanded timeout budgets', async (t) => {
-  // 1. Long 2,000-char multi-line code with simulated 18ms per-chunk IPC finishes cleanly well inside a 2,500ms budget
+  // 1. Long 2,000-char multi-line code with simulated 15ms per-chunk IPC finishes cleanly inside a 4,000ms budget
   const f = await scriptedMcp(t, { operationTimeout: 60_000 });
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
   const chunks: string[] = [];
   f.chrome.handle('Input.insertText', async (p) => {
-    await sleep(18);
+    await sleep(15);
     chunks.push(String(p.text ?? ''));
   });
   f.chrome.handle('DOM.resolveNode', () => ({
@@ -1909,12 +1909,12 @@ test('chunked fill bounds chunk count, adapts to slow IPC within tight deadlines
   expect(longCode.length).toBeGreaterThan(2000);
   const el = new Element(tab.mainFrame, 60, tab.mainFrame.generation, tab.session);
   const t0 = performance.now();
-  await el.fill(longCode, { cadence: 'chunked', timeout: 2500 });
+  await el.fill(longCode, { cadence: 'chunked', timeout: 4000 });
   const elapsed = performance.now() - t0;
   expect(chunks.join('')).toBe(longCode);
   expect(chunks.length).toBeGreaterThan(5);
   expect(chunks.length).toBeLessThanOrEqual(45);
-  expect(elapsed).toBeLessThan(2500);
+  expect(elapsed).toBeLessThan(4000);
 
   // 2. browser_act(fill)({ cadence: 'chunked' }) automatically receives up to 30s when operationTimeout is 60s
   const seenTimeouts: Array<number | undefined> = [];

@@ -247,7 +247,7 @@ test('font probes spend the caller budget and leave no attachment behind', async
   const { chrome, tab, dispose } = await fontTab();
   try {
     await expect(
-      tab.diagnoseEnvironment({ fontSelectors: ['body'], timeout: 100 }),
+      tab.diagnoseEnvironment({ fontSelectors: ['body'], timeout: 300 }),
     ).rejects.toBeInstanceOf(TimeoutError);
     expect(chrome.commands.filter((c) => c.method === 'Target.detachFromTarget')).toHaveLength(1);
     chrome.assertDone();
@@ -286,7 +286,7 @@ test('an unanswered font probe detach cannot hold the diagnostic', async () => {
     chrome.replyOnce('Target.detachFromTarget', () => NO_REPLY);
     const started = performance.now();
     await expect(
-      tab.diagnoseEnvironment({ fontSelectors: ['body'], timeout: 100 }),
+      tab.diagnoseEnvironment({ fontSelectors: ['body'], timeout: 300 }),
     ).rejects.toBeInstanceOf(TimeoutError);
     expect(performance.now() - started).toBeLessThan(3000);
     await poll(
@@ -390,7 +390,7 @@ test('a frame attaching while alignment runs out of time gets the configuration 
       timezone: 'Europe/Paris',
       acceptLanguage: 'fr-FR',
     },
-    timeout: 150,
+    timeout: 400,
   });
   const viewport = () =>
     chrome.commands.some((c) => c.method === 'Emulation.setDeviceMetricsOverride');

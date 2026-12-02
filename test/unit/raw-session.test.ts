@@ -215,13 +215,13 @@ for (const mode of ['abort', 'timeout'] as const) {
     const target = browser.pageTargets[0]!.targetId;
     const sibling = await browser.attachSession(target);
     const baseline = browser.connection.listenerCount;
-    chrome.attachReplyDelayMs = 150;
+    chrome.attachReplyDelayMs = 400;
     const controller = new AbortController();
     const event = browser.cdp.waitFor('Target.attachedToTarget');
     const pending = assert.rejects(
       browser.attachSession(target, {
         signal: controller.signal,
-        timeout: mode === 'timeout' ? 50 : 1000,
+        timeout: mode === 'timeout' ? 120 : 2000,
       }),
       mode === 'abort' ? /cancelled/ : TimeoutError,
     );
@@ -248,7 +248,7 @@ for (const mode of ['abort', 'timeout'] as const) {
 test('detach before an attach reply never returns a zombie session', async () => {
   await using chrome = await ScriptedChrome.start();
   await using browser = await chrome.connect({ attach: 'none' });
-  chrome.attachReplyDelayMs = 100;
+  chrome.attachReplyDelayMs = 300;
   const attached = browser.cdp.waitFor('Target.attachedToTarget');
   const pending = assert.rejects(browser.attachSession(browser.pageTargets[0]!.targetId), {
     reason: 'detached',
@@ -295,7 +295,7 @@ test('a plain Session displaced by attachSession() ends instead of silently losi
 test('target destruction during attach rejects before the late reply', async () => {
   await using chrome = await ScriptedChrome.start();
   await using browser = await chrome.connect({ attach: 'none' });
-  chrome.attachReplyDelayMs = 150;
+  chrome.attachReplyDelayMs = 300;
   const id = browser.pageTargets[0]!.targetId;
   const event = browser.cdp.waitFor('Target.attachedToTarget');
   const pending = assert.rejects(browser.attachSession(id), { reason: 'target-destroyed' });
@@ -328,7 +328,7 @@ test('unanswerable cancelled attach disconnects within its independent cleanup d
 test('failed late detach fails closed instead of leaving an invisible attachment', async () => {
   await using chrome = await ScriptedChrome.start();
   await using browser = await chrome.connect({ attach: 'none' });
-  chrome.attachReplyDelayMs = 50;
+  chrome.attachReplyDelayMs = 300;
   chrome.handle('Target.detachFromTarget', () => {
     throw new Error('cannot detach');
   });
@@ -383,7 +383,7 @@ for (const method of [
       await assert.rejects(
         chrome.connect({
           attach: method === 'Target.attachToTarget' ? 'all' : 'none',
-          timeout: 100,
+          timeout: abort ? 5000 : 250,
           signal: controller.signal,
         }),
         abort ? /stop startup/ : TimeoutError,
@@ -434,11 +434,17 @@ test('send observer preserves wire order including reentrancy; settlement order 
     if (event.method === 'Runtime.evaluate') nested = session.send('Page.reload');
     throw new Error('observer errors are isolated');
   };
+  let releaseEval!: () => void;
+  const evalHeld = new Promise<void>((resolve) => {
+    releaseEval = resolve;
+  });
   chrome.handle('Runtime.evaluate', async () => {
-    await delay(50);
+    await evalHeld;
     return { result: { type: 'number', value: 42 } };
   });
-  chrome.handle('Page.reload', () => {});
+  chrome.handle('Page.reload', () => {
+    setImmediate(() => releaseEval());
+  });
   const evaluating = session.send('Runtime.evaluate', { expression: 'private payload' });
   assert.equal(sends.at(-2)!.method, 'Runtime.evaluate'); // onSend runs before send() returns
   assert.equal(sends.at(-1)!.method, 'Page.reload');

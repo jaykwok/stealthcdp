@@ -67,7 +67,7 @@ test('CLI rejects removed --mcp-compat flag since all transports negotiate dual-
   const result = spawnSync(
     process.execPath,
     [cli, '--mcp-transport', 'socket', '--socket-path', 'test', '--mcp-compat'],
-    { encoding: 'utf8', timeout: 5000 },
+    { encoding: 'utf8', timeout: 20_000 },
   );
   assert.equal(result.status, 1);
   assert.match(result.stderr, /Unknown option|--mcp-compat/);
@@ -92,7 +92,10 @@ test('CLI rejects a missing value and options for another transport', () => {
     [['constructor', '5'], /Unknown option or invalid value: constructor/],
     [['--mcp-transport', 'http', '--socket-path', 'x'], /--socket-path requires/],
   ] as const) {
-    const result = spawnSync(process.execPath, [cli, ...args], { encoding: 'utf8', timeout: 5000 });
+    const result = spawnSync(process.execPath, [cli, ...args], {
+      encoding: 'utf8',
+      timeout: 20_000,
+    });
     assert.equal(result.status, 1);
     assert.match(result.stderr, message);
   }

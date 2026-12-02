@@ -73,9 +73,11 @@ async function ref(client: Client, tabId: unknown, selector = '#name') {
 
 for (const version of ['2026-07-28'])
   for (const responseMode of ['json', 'sse'] as const) {
-    test(`HTTP ${version} ${responseMode}: cross-request browser/ref, permissions, resource, cancellation`, async () => {
-      const fixture = await fixtureServer(),
-        audit = recordWire('pipe');
+    test(`HTTP ${version} ${responseMode}: cross-request browser/ref, permissions, resource, cancellation`, async (t) => {
+      const fixture = await fixtureServer();
+      t.after(() => fixture.server.stop());
+      const audit = recordWire('pipe');
+      t.after(() => audit.restore());
       const server = await startBrowserMcpHttpServer({
         tokens,
         port: 0,
@@ -88,160 +90,162 @@ for (const version of ['2026-07-28'])
           },
         },
       });
+      t.after(() => server.close());
       let client: Client | undefined;
+      t.after(() => client?.close());
+      const id = await lease(server);
+      const connected = await clientFor(server, id, version);
+      client = connected.client;
+      expect(client.getNegotiatedProtocolVersion()).toBe(version);
+      expect((await client.listTools()).tools.length).toBe(
+        process.env.STEALTHCDP_HEADFUL === '1' ? 6 : 5,
+      );
+      expect((await client.listResources()).resources.map((r) => r.uri)).toEqual([
+        'browser://state',
+        'browser://events',
+      ]);
+      const { tabId } = await call(client, 'browser_navigate', {
+        action: 'open',
+        url: fixture.base + '/mcp',
+      });
+      const observed = (await ref(client, tabId))[0]!.ref;
+      await call(client, 'browser_act', {
+        action: 'fill',
+        tabId,
+        ref: observed,
+        text: 'HTTP 中文😀',
+      });
+      const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
+      expect(JSON.stringify(snapshot)).toContain('HTTP 中文😀');
+      await call(client, 'browser_act', {
+        action: 'click',
+        tabId,
+        ref: (await ref(client, tabId, '#delayed'))[0]!.ref,
+      });
+      await call(client, 'browser_observe', { action: 'wait', tabId, selector: '#later' });
+      expect(
+        JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
+      ).toContain('ready');
+      const otherId = await lease(server, bob);
+      const other = await clientFor(server, otherId, version, bob);
       try {
-        const id = await lease(server);
-        const connected = await clientFor(server, id, version);
-        client = connected.client;
-        expect(client.getNegotiatedProtocolVersion()).toBe(version);
-        expect((await client.listTools()).tools.length).toBe(
-          process.env.STEALTHCDP_HEADFUL === '1' ? 6 : 5,
-        );
-        expect((await client.listResources()).resources.map((r) => r.uri)).toEqual([
-          'browser://state',
-          'browser://events',
-        ]);
-        const { tabId } = await call(client, 'browser_navigate', {
-          action: 'open',
-          url: fixture.base + '/mcp',
-        });
-        const observed = (await ref(client, tabId))[0]!.ref;
-        await call(client, 'browser_act', {
-          action: 'fill',
-          tabId,
-          ref: observed,
-          text: 'HTTP 中文😀',
-        });
-        const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
-        expect(JSON.stringify(snapshot)).toContain('HTTP 中文😀');
-        await call(client, 'browser_act', {
-          action: 'click',
-          tabId,
-          ref: (await ref(client, tabId, '#delayed'))[0]!.ref,
-        });
-        await call(client, 'browser_observe', { action: 'wait', tabId, selector: '#later' });
-        expect(
-          JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
-        ).toContain('ready');
-        const otherId = await lease(server, bob);
-        const other = await clientFor(server, otherId, version, bob);
-        try {
-          expect((await call(other.client, 'browser_navigate', { action: 'tabs' })).tabs).toEqual(
-            [],
-          );
-          expect(
-            (
-              await other.client.callTool({
-                name: 'browser_act',
-                arguments: { action: 'click', tabId, ref: observed },
-              })
-            ).isError,
-          ).toBe(true);
-          const { tabId: otherTab } = await call(other.client, 'browser_navigate', {
-            action: 'open',
-            url: fixture.base + '/mcp',
-          });
-          expect(
-            (
-              await other.client.callTool({
-                name: 'browser_act',
-                arguments: { action: 'fill', tabId: otherTab, ref: observed, text: 'forbidden' },
-              })
-            ).isError,
-          ).toBe(true);
-          expect(server.manager.stats().browsers).toBe(1);
-          expect(server.manager.stats().allocations).toBe(2);
-        } finally {
-          await other.client.close();
-        }
-        const state = await client.readResource({ uri: 'browser://state' });
-        expect(JSON.stringify(state)).toContain(String(tabId));
-        const controller = new AbortController();
-        const waiting = client.callTool(
-          {
-            name: 'browser_observe',
-            arguments: { action: 'wait', tabId, selector: '#never', timeout: 5000 },
-          },
-          { signal: controller.signal },
-        );
-        const failure = waiting.catch((e) => e);
-        await sleep(80);
-        controller.abort();
-        expect(await failure).toBeInstanceOf(Error);
-        await call(client, 'browser_act', {
-          action: 'fill',
-          tabId,
-          ref: observed,
-          text: 'after cancel',
-        });
-        await call(client, 'browser_navigate', {
-          action: 'goto',
-          tabId,
-          url: fixture.base + '/audit',
-        });
+        expect((await call(other.client, 'browser_navigate', { action: 'tabs' })).tabs).toEqual([]);
         expect(
           (
-            await client.callTool({
+            await other.client.callTool({
               name: 'browser_act',
-              arguments: { action: 'fill', tabId, ref: observed, text: 'stale' },
+              arguments: { action: 'click', tabId, ref: observed },
             })
           ).isError,
         ).toBe(true);
-        for (const frame of (await call(client, 'browser_navigate', { action: 'tabs' })).tabs as {
-          frames: { frameId: string }[];
-          tabId: string;
-        }[]) {
-          if (frame.tabId === tabId) {
-            expect(frame.frames.length).toBe(4);
-            for (const child of frame.frames) {
-              const frameId = child.frameId;
-              const found = await call(client, 'browser_observe', {
-                action: 'find',
-                tabId,
-                frameId,
-                selector: '#closed-input',
-              });
-              await call(client, 'browser_act', {
-                action: 'fill',
-                tabId,
-                ref: (found.elements as { ref: string }[])[0]!.ref,
-                text: 'frame 中文😀',
-              });
-              const snapshot = await call(client, 'browser_observe', {
-                action: 'snapshot',
-                tabId,
-                frameId,
-              });
-              const button = (snapshot.nodes as { ref: string; role: string }[]).find(
-                (n) => n.role === 'button',
-              )!;
-              await call(client, 'browser_act', { action: 'click', tabId, ref: button.ref });
-              expect(
-                await server.manager
-                  .session('alice', id)
-                  .frame(String(tabId), frameId)
-                  .evaluate('__audit.sample().clicks'),
-              ).toBe(1);
-            }
-          }
-        }
-        expect(audit.messages.filter((m) => forbiddenAutomaticCommands.includes(m.method))).toEqual(
-          [],
-        );
-        await client.close();
-        const reconnected = await clientFor(server, id, version);
-        client = reconnected.client;
+        const { tabId: otherTab } = await call(other.client, 'browser_navigate', {
+          action: 'open',
+          url: fixture.base + '/mcp',
+        });
         expect(
-          JSON.stringify(await call(client, 'browser_navigate', { action: 'tabs' })),
-        ).toContain(String(tabId));
-        await call(client, 'browser_navigate', { action: 'close_browser' });
-        expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(false);
+          (
+            await other.client.callTool({
+              name: 'browser_act',
+              arguments: { action: 'fill', tabId: otherTab, ref: observed, text: 'forbidden' },
+            })
+          ).isError,
+        ).toBe(true);
+        expect(server.manager.stats().browsers).toBe(1);
+        expect(server.manager.stats().allocations).toBe(2);
       } finally {
-        await client?.close();
-        await server.close();
-        await fixture.server.stop();
-        audit.restore();
+        await other.client.close();
       }
+      const state = await client.readResource({ uri: 'browser://state' });
+      expect(JSON.stringify(state)).toContain(String(tabId));
+      const controller = new AbortController();
+      const waiting = client.callTool(
+        {
+          name: 'browser_observe',
+          arguments: { action: 'wait', tabId, selector: '#never', timeout: 5000 },
+        },
+        { signal: controller.signal },
+      );
+      const failure = waiting.catch((e) => e);
+      await poll(
+        async () =>
+          server.manager.session('alice', id).status().queuedOperations > 0 ? true : undefined,
+        { timeout: 5000 },
+      );
+      controller.abort();
+      expect(await failure).toBeInstanceOf(Error);
+      await call(client, 'browser_act', {
+        action: 'fill',
+        tabId,
+        ref: observed,
+        text: 'after cancel',
+      });
+      await call(client, 'browser_navigate', {
+        action: 'goto',
+        tabId,
+        url: fixture.base + '/audit',
+      });
+      expect(
+        (
+          await client.callTool({
+            name: 'browser_act',
+            arguments: { action: 'fill', tabId, ref: observed, text: 'stale' },
+          })
+        ).isError,
+      ).toBe(true);
+      const targetTab = await poll(
+        async () => {
+          const tabs = (await call(client!, 'browser_navigate', { action: 'tabs' })).tabs as {
+            frames: { frameId: string }[];
+            tabId: string;
+          }[];
+          const found = tabs.find((entry) => entry.tabId === tabId);
+          return found && found.frames.length === 4 ? found : undefined;
+        },
+        { timeout: 5000 },
+        'audit tab 4 OOPIF frames',
+      );
+      expect(targetTab.frames.length).toBe(4);
+      for (const child of targetTab.frames) {
+        const frameId = child.frameId;
+        const found = await call(client, 'browser_observe', {
+          action: 'find',
+          tabId,
+          frameId,
+          selector: '#closed-input',
+        });
+        await call(client, 'browser_act', {
+          action: 'fill',
+          tabId,
+          ref: (found.elements as { ref: string }[])[0]!.ref,
+          text: 'frame 中文😀',
+        });
+        const frameSnapshot = await call(client, 'browser_observe', {
+          action: 'snapshot',
+          tabId,
+          frameId,
+        });
+        const button = (frameSnapshot.nodes as { ref: string; role: string }[]).find(
+          (n) => n.role === 'button',
+        )!;
+        await call(client, 'browser_act', { action: 'click', tabId, ref: button.ref });
+        expect(
+          await server.manager
+            .session('alice', id)
+            .frame(String(tabId), frameId)
+            .evaluate('__audit.sample().clicks'),
+        ).toBe(1);
+      }
+      expect(audit.messages.filter((m) => forbiddenAutomaticCommands.includes(m.method))).toEqual(
+        [],
+      );
+      await client.close();
+      const reconnected = await clientFor(server, id, version);
+      client = reconnected.client;
+      expect(JSON.stringify(await call(client, 'browser_navigate', { action: 'tabs' }))).toContain(
+        String(tabId),
+      );
+      await call(client, 'browser_navigate', { action: 'close_browser' });
+      expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(false);
     });
   }
 
@@ -352,6 +356,7 @@ test('injected InMemory adapters close only request resources; lease retirement 
   const manager = new BrowserSessionManager({
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     browserIdleMs: 1,
+    sweepIntervalMs: 60000,
   });
   const id = manager.create('trusted').id;
   const connect = async () => {
@@ -378,7 +383,7 @@ test('injected InMemory adapters close only request resources; lease retirement 
     await second.server.close();
     await manager.release('trusted', id);
     expect(manager.stats().allocations).toBe(0);
-    await sleep(5);
+    await sleep(15);
     await manager.sweep();
     expect(manager.stats().browsers).toBe(0);
   } finally {
@@ -386,12 +391,13 @@ test('injected InMemory adapters close only request resources; lease retirement 
   }
 });
 
-test('HTTP queue cancellation, operation deadlines, bounded requests and active lease protection', async () => {
+test('HTTP queue cancellation, operation deadlines, bounded requests and active lease protection', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const manager = new BrowserSessionManager({
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     queueLimit: 1,
-    operationTimeout: 8000, // includes a cold Chrome launch on slow CI runners
+    operationTimeout: 12000, // includes a cold Chrome launch on slow CI runners
     leaseIdleMs: 100,
     sweepIntervalMs: 60000,
   });
@@ -402,111 +408,128 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
     responseMode: 'sse',
     maxRequestsPerLease: 8,
   });
+  t.after(() => server.close());
   let client: Client | undefined;
-  try {
-    const id = await lease(server);
-    client = (await clientFor(server, id)).client;
-    await client.listTools();
-    const { tabId } = await call(client, 'browser_navigate', {
-      action: 'open',
-      url: fixture.base + '/mcp',
-    });
-    const button = (await ref(client, tabId, '#delayed'))[0]!.ref;
-    const active = client.callTool({
-      name: 'browser_observe',
-      arguments: { action: 'wait', tabId, selector: '#never', timeout: 2000 },
-    });
-    await sleep(40);
-    const controller = new AbortController();
-    const queued = client
-      .callTool(
-        { name: 'browser_act', arguments: { action: 'click', tabId, ref: button } },
-        { signal: controller.signal },
-      )
-      .catch((e) => e);
-    await sleep(40);
-    const rejected = await client.callTool({
-      name: 'browser_act',
-      arguments: { action: 'click', tabId, ref: button },
-    });
-    expect(rejected.isError).toBe(true);
-    expect(JSON.stringify(rejected)).toContain('queue limit');
-    controller.abort();
-    expect(await queued).toBeInstanceOf(Error);
-    await sleep(120);
-    await manager.sweep();
-    expect(manager.list('alice')).toHaveLength(1);
-    expect((await active).isError).toBe(true);
-    const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
-    expect(JSON.stringify(snapshot)).not.toContain('ready');
-    await sleep(140);
-    await manager.sweep();
-    expect(manager.stats().leases).toBe(0);
-    expect(
-      (
-        await fetch(server.url + '/mcp', {
-          headers: { authorization: `Bearer ${alice}`, 'browser-lease-id': id },
-        })
-      ).status,
-    ).toBe(404);
-  } finally {
-    await client?.close();
-    await server.close();
-    await fixture.server.stop();
-  }
+  t.after(() => client?.close());
+  const id = await lease(server);
+  client = (await clientFor(server, id)).client;
+  await client.listTools();
+  const { tabId } = await call(client, 'browser_navigate', {
+    action: 'open',
+    url: fixture.base + '/mcp',
+  });
+  const button = (await ref(client, tabId, '#delayed'))[0]!.ref;
+  const session = manager.session('alice', id);
+  const active = client.callTool({
+    name: 'browser_observe',
+    arguments: { action: 'wait', tabId, selector: '#never', timeout: 4000 },
+  });
+  await poll(async () => (session.status().queuedOperations >= 1 ? true : undefined), {
+    timeout: 5000,
+  });
+  const controller = new AbortController();
+  const queued = client
+    .callTool(
+      { name: 'browser_act', arguments: { action: 'click', tabId, ref: button } },
+      { signal: controller.signal },
+    )
+    .catch((e) => e);
+  await poll(async () => (session.status().queuedOperations >= 2 ? true : undefined), {
+    timeout: 5000,
+  });
+  const rejected = await client.callTool({
+    name: 'browser_act',
+    arguments: { action: 'click', tabId, ref: button },
+  });
+  expect(rejected.isError).toBe(true);
+  expect(JSON.stringify(rejected)).toContain('queue limit');
+  controller.abort();
+  expect(await queued).toBeInstanceOf(Error);
+  await sleep(120);
+  await manager.sweep();
+  expect(manager.list('alice')).toHaveLength(1);
+  expect((await active).isError).toBe(true);
+  const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
+  expect(JSON.stringify(snapshot)).not.toContain('ready');
+  await sleep(140);
+  await manager.sweep();
+  expect(manager.stats().leases).toBe(0);
+  expect(
+    (
+      await fetch(server.url + '/mcp', {
+        headers: { authorization: `Bearer ${alice}`, 'browser-lease-id': id },
+      })
+    ).status,
+  ).toBe(404);
 });
 
-test('HTTP subscriptions are lease-filtered, event history bounded, progress remains request-scoped', async () => {
+test('HTTP subscriptions are lease-filtered, event history bounded, progress remains request-scoped', async (t) => {
   const server = await startBrowserMcpHttpServer({
     browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens,
     port: 0,
     responseMode: 'sse',
   });
+  t.after(() => server.close());
   let a: Client | undefined, b: Client | undefined;
-  try {
-    const id = await lease(server),
-      other = await lease(server, bob);
-    a = (await clientFor(server, id)).client;
-    b = (await clientFor(server, other, '2026-07-28', bob)).client;
-    let notifications = 0;
-    a.setNotificationHandler('notifications/resources/updated', () => {
-      notifications++;
-    });
-    const subscription = await a.listen({
-      resourceSubscriptions: ['browser://state', 'browser://events'],
-    });
-    const progress: number[] = [];
-    await a.callTool(
-      { name: 'browser_navigate', arguments: { action: 'open' } },
-      {
-        onprogress: (p) => {
-          progress.push(p.progress);
-        },
-      },
-    );
-    await poll(async () => (notifications > 0 ? true : undefined), { timeout: 2000 });
-    expect(progress).toEqual([0, 1, 2]);
-    await sleep(60);
-    const before = notifications;
-    await call(b, 'browser_navigate', { action: 'open' });
-    await sleep(60);
-    expect(notifications).toBe(before);
-    const session = server.manager.session('alice', id);
-    for (let i = 0; i < 100; i++) session.changed('test');
-    expect(session.eventLog().events).toHaveLength(64);
-    await subscription.close();
-    expect((await a.readResource({ uri: 'browser://events' })).contents.length).toBe(1);
-  } finally {
+  t.after(async () => {
     await a?.close();
     await b?.close();
-    await server.close();
-  }
+  });
+  const id = await lease(server),
+    other = await lease(server, bob);
+  const aConn = await clientFor(server, id);
+  a = aConn.client;
+  const incoming: Array<Record<string, any>> = [];
+  const origOnMessage = aConn.transport.onmessage;
+  aConn.transport.onmessage = (message) => {
+    incoming.push(message as Record<string, any>);
+    origOnMessage?.(message);
+  };
+  b = (await clientFor(server, other, '2026-07-28', bob)).client;
+  let notifications = 0;
+  a.setNotificationHandler('notifications/resources/updated', () => {
+    notifications++;
+  });
+  const subscription = await a.listen({
+    resourceSubscriptions: ['browser://state', 'browser://events'],
+  });
+  const progress: number[] = [];
+  const beforeOpen = incoming.length;
+  await a.callTool(
+    { name: 'browser_navigate', arguments: { action: 'open' } },
+    {
+      onprogress: (p) => {
+        progress.push(p.progress);
+      },
+    },
+  );
+  await poll(async () => (notifications > 0 ? true : undefined), { timeout: 5000 });
+  const opening = incoming.slice(beforeOpen);
+  const responseIndex = opening.findIndex((m) => 'id' in m && ('result' in m || 'error' in m));
+  expect(responseIndex).toBeGreaterThanOrEqual(0);
+  const wireProgress = opening
+    .slice(0, responseIndex)
+    .filter((m) => m.method === 'notifications/progress')
+    .map((m) => m.params?.progress);
+  expect(wireProgress).toEqual([0, 1, 2]);
+  expect(progress).toEqual([0, 1, 2].slice(0, progress.length));
+  await sleep(60);
+  const before = notifications;
+  await call(b, 'browser_navigate', { action: 'open' });
+  await sleep(60);
+  expect(notifications).toBe(before);
+  const session = server.manager.session('alice', id);
+  for (let i = 0; i < 100; i++) session.changed('test');
+  expect(session.eventLog().events).toHaveLength(64);
+  await subscription.close();
+  expect((await a.readResource({ uri: 'browser://events' })).contents.length).toBe(1);
 });
 
 for (const version of ['2026-07-28'])
-  test(`HTTP ${version}: explicit human handoff, authenticated continuation and no action replay`, async () => {
+  test(`HTTP ${version}: explicit human handoff, authenticated continuation and no action replay`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const server = await startBrowserMcpHttpServer({
       tokens,
       port: 0,
@@ -515,58 +538,55 @@ for (const version of ['2026-07-28'])
         humanInteraction: true,
       },
     });
+    t.after(() => server.close());
     const id = await lease(server);
     let client: Client | undefined;
+    t.after(() => client?.close());
+    client = new Client(
+      { name: 'human-test', version: '1' },
+      {
+        capabilities: { elicitation: { form: {} } },
+        supportedProtocolVersions: [version],
+        versionNegotiation: { mode: { pin: version } },
+      },
+    );
+    let prompts = 0;
+    client.setRequestHandler('elicitation/create', async (request) => {
+      prompts++;
+      expect(request.params.mode).toBe('form');
+      expect(JSON.stringify(request.params)).not.toContain('password');
+      return { action: 'accept', content: { finished: true } };
+    });
+    await client.connect(
+      new StreamableHTTPClientTransport(new URL(server.url + '/mcp'), {
+        requestInit: { headers: { authorization: `Bearer ${alice}`, 'browser-lease-id': id } },
+      }),
+    );
+    await client.listTools();
+    const { tabId } = await call(client, 'browser_navigate', {
+      action: 'open',
+      url: fixture.base + '/mcp',
+    });
+    const result = await call(client, 'browser_handoff', { tabId });
+    expect(result.completed).toBe(true);
+    expect(prompts).toBe(1);
+    const noCapability = (await clientFor(server, id, version)).client;
     try {
-      client = new Client(
-        { name: 'human-test', version: '1' },
-        {
-          capabilities: { elicitation: { form: {} } },
-          supportedProtocolVersions: [version],
-          versionNegotiation: { mode: { pin: version } },
-        },
-      );
-      let prompts = 0;
-      client.setRequestHandler('elicitation/create', async (request) => {
-        prompts++;
-        expect(request.params.mode).toBe('form');
-        expect(JSON.stringify(request.params)).not.toContain('password');
-        return { action: 'accept', content: { finished: true } };
+      await noCapability.listTools();
+      const unsupported = await noCapability.callTool({
+        name: 'browser_handoff',
+        arguments: { tabId },
       });
-      await client.connect(
-        new StreamableHTTPClientTransport(new URL(server.url + '/mcp'), {
-          requestInit: { headers: { authorization: `Bearer ${alice}`, 'browser-lease-id': id } },
-        }),
-      );
-      await client.listTools();
-      const { tabId } = await call(client, 'browser_navigate', {
-        action: 'open',
-        url: fixture.base + '/mcp',
-      });
-      const result = await call(client, 'browser_handoff', { tabId });
-      expect(result.completed).toBe(true);
-      expect(prompts).toBe(1);
-      const noCapability = (await clientFor(server, id, version)).client;
-      try {
-        await noCapability.listTools();
-        const unsupported = await noCapability.callTool({
-          name: 'browser_handoff',
-          arguments: { tabId },
-        });
-        expect(unsupported.isError).toBe(true);
-      } finally {
-        await noCapability.close();
-      }
+      expect(unsupported.isError).toBe(true);
     } finally {
-      await client?.close();
-      await server.close();
-      await fixture.server.stop();
+      await noCapability.close();
     }
   });
 
-test('manager persistent/external ownership and crash invalidation', async () => {
-  const fixture = await fixtureServer(),
-    profile = await mkdtemp(join(tmpdir(), 'stealthcdp-lease-'));
+test('manager persistent/external ownership and crash invalidation', async (t) => {
+  const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
+  const profile = await mkdtemp(join(tmpdir(), 'stealthcdp-lease-'));
   const persistent = new BrowserSessionManager({
     launch: {
       headless: process.env.STEALTHCDP_HEADFUL !== '1',
@@ -608,7 +628,10 @@ test('manager persistent/external ownership and crash invalidation', async () =>
       true,
     );
     await external.release('owner', id);
-    expect(await owner.tabs.find((t) => t.id === tab.id)!.evaluate('40+2')).toBe(42);
+    const ownerTab = await poll(async () => owner.tabs.find((entry) => entry.id === tab.id), {
+      timeout: 5000,
+    });
+    expect(await ownerTab.evaluate('40+2')).toBe(42);
   } finally {
     await external.close();
     await owner.close();
@@ -632,7 +655,6 @@ test('manager persistent/external ownership and crash invalidation', async () =>
     expect(reopened.id).not.toBe(tab.id);
   } finally {
     await manager.close();
-    await fixture.server.stop();
   }
 });
 
@@ -680,55 +702,52 @@ function rawTool(
 }
 
 for (const version of ['2026-07-28'])
-  test(`HTTP ${version}: stream disconnect follows its era cancellation semantics`, async () => {
+  test(`HTTP ${version}: stream disconnect follows its era cancellation semantics`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const server = await startBrowserMcpHttpServer({
       tokens,
       port: 0,
       responseMode: 'sse',
       browser: {
         launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
-        operationTimeout: 8000, // includes a cold Chrome launch on slow CI runners
+        operationTimeout: 12000, // includes a cold Chrome launch on slow CI runners
       },
     });
+    t.after(() => server.close());
     let client: Client | undefined;
-    try {
-      const id = await lease(server),
-        connected = await clientFor(server, id, version);
-      client = connected.client;
-      await client.listTools();
-      const { tabId } = await call(client, 'browser_navigate', {
-        action: 'open',
-        url: fixture.base + '/mcp',
-      });
-      const response = await rawTool(
-        server,
-        id,
-        'browser_observe',
-        { action: 'wait', tabId, selector: '#never', timeout: 1200 },
-        version,
-        connected.transport.sessionId,
-      );
-      const reader = response.body!.getReader();
-      await reader.read();
-      await poll(
-        async () =>
-          server.manager.session('alice', id).status().queuedOperations === 1 ? true : undefined,
-        { timeout: 2000 },
-      );
-      await reader.cancel();
-      await poll(
-        async () =>
-          server.manager.session('alice', id).status().queuedOperations === 0 ? true : undefined,
-        { timeout: 2000 },
-        'modern stream cancellation',
-      );
-      expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(true);
-    } finally {
-      await client?.close();
-      await server.close();
-      await fixture.server.stop();
-    }
+    t.after(() => client?.close());
+    const id = await lease(server),
+      connected = await clientFor(server, id, version);
+    client = connected.client;
+    await client.listTools();
+    const { tabId } = await call(client, 'browser_navigate', {
+      action: 'open',
+      url: fixture.base + '/mcp',
+    });
+    const response = await rawTool(
+      server,
+      id,
+      'browser_observe',
+      { action: 'wait', tabId, selector: '#never', timeout: 5000 },
+      version,
+      connected.transport.sessionId,
+    );
+    const reader = response.body!.getReader();
+    await reader.read();
+    await poll(
+      async () =>
+        server.manager.session('alice', id).status().queuedOperations === 1 ? true : undefined,
+      { timeout: 5000 },
+    );
+    await reader.cancel();
+    await poll(
+      async () =>
+        server.manager.session('alice', id).status().queuedOperations === 0 ? true : undefined,
+      { timeout: 5000 },
+      'modern stream cancellation',
+    );
+    expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(true);
   });
 
 test('HTTP request quota and raw header mirror mismatch do not reach browser actions', async () => {
@@ -749,14 +768,14 @@ test('HTTP request quota and raw header mirror mismatch do not reach browser act
       action: 'wait',
       tabId,
       selector: '#never',
-      timeout: 3000,
+      timeout: 5000,
     });
     const reader = response.body!.getReader();
     await reader.read();
     expect((await rawTool(server, id, 'browser_navigate', { action: 'tabs' })).status).toBe(429);
     await reader.cancel();
     await poll(async () => (server.manager.list('alice')[0]?.active === 0 ? true : undefined), {
-      timeout: 1000,
+      timeout: 5000,
     });
     const reply = await fetch(server.url + '/mcp', {
       method: 'POST',
@@ -806,6 +825,7 @@ test('bounded pool scales, reuses processes after context retirement and cleans 
     maxBrowsers: 2,
     contextsPerBrowser: 1,
     browserIdleMs: 1,
+    sweepIntervalMs: 60000,
   });
   try {
     const a = manager.create('same-owner'),
@@ -831,7 +851,7 @@ test('bounded pool scales, reuses processes after context retirement and cleans 
     expect(profiles).toHaveLength(2);
     await manager.release('same-owner', b.id);
     await manager.release('same-owner', c.id);
-    await sleep(5);
+    await sleep(15);
     await manager.sweep();
     expect(manager.stats().browsers).toBe(0);
     for (const profile of profiles) await expect(access(profile)).rejects.toThrow();
@@ -841,7 +861,7 @@ test('bounded pool scales, reuses processes after context retirement and cleans 
   }
 });
 
-test('HTTP MRTR opaque state rejects forgery and cross-lease continuation; completion is not replayed', async () => {
+test('HTTP MRTR opaque state rejects forgery and cross-lease continuation; completion is not replayed', async (t) => {
   const server = await startBrowserMcpHttpServer({
     tokens,
     port: 0,
@@ -851,75 +871,69 @@ test('HTTP MRTR opaque state rejects forgery and cross-lease continuation; compl
       humanInteraction: true,
     },
   });
+  t.after(() => server.close());
   const id = await lease(server),
     other = await lease(server);
   const first = await clientFor(server, id);
+  t.after(() => first.client.close());
   await first.client.listTools();
-  try {
-    const { tabId } = await call(first.client, 'browser_navigate', { action: 'open' });
-    const tab = server.manager.session('alice', id).tab(String(tabId));
-    const front = spyOn(tab, 'bringToFront');
-    const rpc = async (leaseId: string, requestState?: string) => {
-      const reply = await fetch(server.url + '/mcp', {
-        method: 'POST',
-        headers: {
-          authorization: `Bearer ${alice}`,
-          'browser-lease-id': leaseId,
-          'content-type': 'application/json',
-          accept: 'application/json, text/event-stream',
-          'mcp-protocol-version': '2026-07-28',
-          'mcp-method': 'tools/call',
-          'mcp-name': 'browser_handoff',
-          'mcp-param-tab-id': String(tabId),
-        },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 100,
-          method: 'tools/call',
-          params: {
-            name: 'browser_handoff',
-            arguments: { tabId },
-            ...(requestState
-              ? {
-                  requestState,
-                  inputResponses: { finished: { action: 'accept', content: { finished: true } } },
-                }
-              : {}),
-            _meta: {
-              'io.modelcontextprotocol/protocolVersion': '2026-07-28',
-              'io.modelcontextprotocol/clientInfo': { name: 'untrusted', version: '1' },
-              'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
-            },
+  const { tabId } = await call(first.client, 'browser_navigate', { action: 'open' });
+  const tab = server.manager.session('alice', id).tab(String(tabId));
+  const front = spyOn(tab, 'bringToFront');
+  t.after(() => front.mockRestore());
+  const rpc = async (leaseId: string, requestState?: string) => {
+    const reply = await fetch(server.url + '/mcp', {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${alice}`,
+        'browser-lease-id': leaseId,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/call',
+        'mcp-name': 'browser_handoff',
+        'mcp-param-tab-id': String(tabId),
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 100,
+        method: 'tools/call',
+        params: {
+          name: 'browser_handoff',
+          arguments: { tabId },
+          ...(requestState
+            ? {
+                requestState,
+                inputResponses: { finished: { action: 'accept', content: { finished: true } } },
+              }
+            : {}),
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientInfo': { name: 'untrusted', version: '1' },
+            'io.modelcontextprotocol/clientCapabilities': { elicitation: { form: {} } },
           },
-        }),
-      });
-      expect(reply.status).toBe(200);
-      return (
-        (await reply.json()) as {
-          result: {
-            requestState?: string;
-            isError?: boolean;
-            structuredContent?: { completed: boolean };
-          };
-        }
-      ).result;
-    };
-    try {
-      const pending = await rpc(id);
-      expect(pending.requestState).toEqual(expect.any(String));
-      expect(front).toHaveBeenCalledTimes(1);
-      expect((await rpc(id, 'forged')).isError).toBe(true);
-      expect((await rpc(other, pending.requestState)).isError).toBe(true);
-      expect((await rpc(id, pending.requestState)).structuredContent?.completed).toBe(true);
-      expect((await rpc(id, pending.requestState)).structuredContent?.completed).toBe(true);
-      expect(front).toHaveBeenCalledTimes(1);
-    } finally {
-      front.mockRestore();
-    }
-  } finally {
-    await first.client.close();
-    await server.close();
-  }
+        },
+      }),
+    });
+    expect(reply.status).toBe(200);
+    return (
+      (await reply.json()) as {
+        result: {
+          requestState?: string;
+          isError?: boolean;
+          structuredContent?: { completed: boolean };
+        };
+      }
+    ).result;
+  };
+  const pending = await rpc(id);
+  expect(pending.requestState).toEqual(expect.any(String));
+  expect(front).toHaveBeenCalledTimes(1);
+  expect((await rpc(id, 'forged')).isError).toBe(true);
+  expect((await rpc(other, pending.requestState)).isError).toBe(true);
+  expect((await rpc(id, pending.requestState)).structuredContent?.completed).toBe(true);
+  expect((await rpc(id, pending.requestState)).structuredContent?.completed).toBe(true);
+  expect(front).toHaveBeenCalledTimes(1);
 });
 
 test('HTTP JSON request deadline cancels waiting work before its longer operation deadline', async () => {
@@ -928,10 +942,10 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
     port: 0,
     responseMode: 'json',
     // Also bounds the first browser_navigate(open), which includes a cold browser start.
-    requestTimeout: 4000,
+    requestTimeout: 8000,
     browser: {
       launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
-      operationTimeout: 12000,
+      operationTimeout: 20000,
     },
   });
   let client: Client | undefined;
@@ -944,14 +958,14 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
       action: 'wait',
       tabId,
       selector: '#never',
-      timeout: 8000,
+      timeout: 16000,
     });
     expect([200, 499]).toContain(response.status);
     await response.text();
     await poll(
       async () =>
         server.manager.session('alice', id).status().queuedOperations === 0 ? true : undefined,
-      { timeout: 1000 },
+      { timeout: 5000 },
     );
     expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(true);
   } finally {

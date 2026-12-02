@@ -57,17 +57,20 @@ test('a stalled input command gets one frame and is never sent again', async () 
 test('a command a frame does not release is recovered once; cleanup waits for the frame', async () => {
   await using t = await target(20);
   const answer = gate(),
+    shotSeen = gate(),
     drawn = gate();
   t.chrome.handle('Input.dispatchMouseEvent', async () => {
     await answer.promise;
   });
   t.chrome.handle('Page.captureScreenshot', async () => {
+    shotSeen.resolve();
     await drawn.promise;
     return { data: '' };
   });
-  const error = await t.mouse.move(1, 1, { timeout: 150, cleanupTimeout: 2000 }).catch((e) => e);
+  const error = await t.mouse.move(1, 1, { timeout: 400, cleanupTimeout: 2000 }).catch((e) => e);
   assert.ok(error instanceof InputActionError);
   assert.ok(error.cause instanceof TimeoutError);
+  await shotSeen.promise;
   assert.equal(t.screenshots(), 1);
   let done = false;
   const cleanup = error.cleanup.then((result) => {
@@ -86,7 +89,7 @@ test('a command a frame does not release is recovered once; cleanup waits for th
 });
 
 test('a command left unanswered by a cancelled action is still recovered during cleanup', async () => {
-  await using t = await target(40);
+  await using t = await target(250);
   const sent = gate(),
     drawn = gate();
   t.chrome.handle('Page.captureScreenshot', () => {
@@ -98,7 +101,7 @@ test('a command left unanswered by a cancelled action is still recovered during 
     await drawn.promise;
   });
   const controller = new AbortController();
-  const failure = t.mouse.move(1, 1, { signal: controller.signal, cleanupTimeout: 2000 });
+  const failure = t.mouse.move(1, 1, { signal: controller.signal, cleanupTimeout: 3000 });
   await sent.promise;
   const reason = new Error('stop');
   controller.abort(reason);
@@ -130,6 +133,8 @@ test('no frame is requested while a dialog holds replies, nor when recovery is o
     { url: 'about:blank', frameId: 'f', message: 'hi', type: 'alert', hasBrowserHandler: true },
     t.session.id,
   );
+  // Ensure the dialog event has arrived on the client before starting the move.
+  await t.browser.cdp.send('Browser.getVersion');
   const move = t.mouse.move(1, 1);
   await sleep(100);
   assert.equal(t.screenshots(), 0);
@@ -153,7 +158,7 @@ test('no frame is requested while a dialog holds replies, nor when recovery is o
 });
 
 test('commands answered in time request no frame', async () => {
-  await using t = await target(20);
+  await using t = await target(500);
   t.chrome.handle('Input.dispatchMouseEvent', () => {});
   await t.mouse.click(3, 3);
   await sleep(60);
@@ -161,9 +166,9 @@ test('commands answered in time request no frame', async () => {
   t.chrome.assertDone();
   // Only Input commands are watched.
   t.chrome.handle('Page.getLayoutMetrics', () => NO_REPLY);
-  t.mouse.behavior.configure({ mode: 'human', presentationRecovery: 20 });
+  t.mouse.behavior.configure({ mode: 'human', presentationRecovery: 30 });
   const error = await new Mouse(t.session, t.mouse.behavior)
-    .move(9, 9, { timeout: 100, cleanupTimeout: 100 })
+    .move(9, 9, { timeout: 150, cleanupTimeout: 150 })
     .catch((e) => e);
   assert.ok(error instanceof InputActionError);
   await error.cleanup;

@@ -2,6 +2,27 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.1.1 — 2026-12-02
+
+### Fixed
+
+- **CLI production dependency & Unix bin invocation**:
+  - Moved `@modelcontextprotocol/client` from `devDependencies` to `dependencies` so `stealthcdp` and `stealthcdp-mcp` run in production-only installs (`npm install --omit=dev`).
+  - Normalized `process.argv[1]` with `realpathSync()` in `src/mcp/cli.ts` so symlinked Unix/macOS `node_modules/.bin/stealthcdp*` and `npx` invocations execute `main()` instead of exiting silently, and scoped `-h`/`-v` checks so CLI subcommand arguments are not intercepted.
+- **CLI daemon lifecycle & subcommand parsing**:
+  - Serialized `ensureDaemon()` and `daemon stop` with an exclusive lockfile, atomic state-file writes, and `realpath()` resolution for Unix socket directories.
+  - Added authenticated local socket shutdown (`daemon stop`) so Windows daemons close owned browsers gracefully and stale state files never signal recycled OS PIDs.
+  - Fixed `stealthcdp close --tab <id>` (previously discarded `--tab` and closed the browser), registered `--all` as a boolean flag, and rejected unknown `--flags` explicitly.
+- **Strict TypeScript declarations (`skipLibCheck: false`)**:
+  - Removed `@internal` `StartupTracker` and `PointerState` references from public `BrowserProcess.start` and `Mouse` constructor `.d.ts` signatures and added `scripts/check-dist-types.ts` to `npm run test:dist`.
+- **Documentation & cleanup**:
+  - Fixed all failing TypeScript code examples and API descriptions across English and Simplified Chinese guides and added automated TS snippet type-checking to `scripts/check-docs.ts`.
+  - Updated `npx` examples in README and MCP guides to `npx -y --package=stealthcdp stealthcdp-mcp` and corrected the CLI subcommand count (25 browser subcommands plus `daemon`).
+  - Removed the legacy comparison benchmark (`benchmarks/compare`), renamed internal wrapper/guard prefixes (`__nd_*` -> `__scdp_*`, `ndg:` -> `scdp:`), and switched encrypted storage state files to the new `SCDPSTA1` magic header (breaking change from pre-StealthCDP state files).
+- **Test suite & CI determinism**:
+  - Guarded `Element.select()` against running after its input-queue acquisition timeout/abort has already rejected due to timer jitter.
+  - Audited and hardened unit/integration tests and Windows close diagnostics against timing races, event-delivery barriers, OOPIF readiness windows, background idle-sweep interference, and resource cleanup leaks.
+
 ## 0.1.0 — 2026-12-02
 
 Initial release of **StealthCDP** (`stealthcdp`), the agent-native, low-trace successor to `nodriver-ts`.

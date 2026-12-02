@@ -210,23 +210,23 @@ test('a frame attaching during a change that succeeds keeps it past its deadline
     } else if (timezoneId === 'Europe/Paris') await released;
   });
   const start = performance.now();
-  const applying = tab.setEnvironment({ timezone: 'Europe/Paris' }, { timeout: 250 });
+  const applying = tab.setEnvironment({ timezone: 'Europe/Paris' }, { timeout: 1500 });
   // The main page's Paris override, after Tokyo, is waiting for its reply.
   const zones = () => chrome.commands.filter((c) => c.method === 'Emulation.setTimezoneOverride');
-  await poll(async () => zones().length === 2 || undefined, { timeout: 1000 });
+  await poll(async () => zones().length === 2 || undefined, { timeout: 2000 });
   attachFrame(chrome, tab, 'frame-session');
   // The frame's setup reaches its configuration while the change still runs.
   const autoAttach = () =>
     chrome.commands.some(
       (c) => c.method === 'Target.setAutoAttach' && c.sessionId === 'frame-session',
     );
-  await poll(async () => autoAttach() || undefined, { timeout: 1000 });
+  await poll(async () => autoAttach() || undefined, { timeout: 2000 });
   await sleep(20);
   open = true;
   release();
   await applying;
   await poll(async () => !tab.framesManager.setup.has('frame-session') || undefined, {
-    timeout: 1000,
+    timeout: 2000,
   });
   await sleep(Math.max(0, start + 300 - performance.now()));
   expect(frameZones).not.toContain('Asia/Tokyo');

@@ -2,7 +2,6 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import type { Protocol } from 'devtools-protocol';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
@@ -117,7 +116,7 @@ test('short t1/f1 aliases are emitted consistently, accept raw IDs, track titles
       canAccessOpener: false,
     },
   });
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
 
   // browser_navigate(tabs) returns full tabInfo including title & inputPolicy.
   const tabs = reported(await f.tool('browser_navigate', { action: 'tabs' }));
@@ -484,7 +483,7 @@ test('action snapshot follows child iframe and falls back to main frame when ifr
   // 2. If the action detaches the child frame, snapshot falls back to the main frame!
   t.mock.method(Element.prototype, 'hover', async () => {
     f.chrome.emit('Page.frameDetached', { frameId: 'child-raw', reason: 'remove' }, tab.session.id);
-    await sleep(10);
+    await f.browser.cdp.send('Browser.getVersion');
   });
   const afterDetach = await f.tool('browser_act', {
     action: 'hover',
@@ -557,7 +556,7 @@ test('browser_observe(wait) supports already-detached ref, dialog interruption, 
     },
     tab.session.id,
   );
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
   const idleWait = await f.tool('browser_observe', {
     action: 'wait',
     tabId,
@@ -1399,7 +1398,7 @@ test('MCP reports modifier release failures and unacknowledged input without inv
     await reply.promise;
   });
   t.mock.method(Element.prototype, 'click', () =>
-    second.keyboard.insertText('once', { timeout: 100 }),
+    second.keyboard.insertText('once', { timeout: 200 }),
   );
   try {
     const failed = await fresh.tool('browser_act', {
@@ -1716,7 +1715,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
     },
     tab.session.id,
   );
-  await sleep(15);
+  await f.browser.cdp.send('Browser.getVersion');
 
   // onlyErrors + resourceTypes filtering
   const errOnly = reported(
@@ -1880,7 +1879,7 @@ test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and
     },
     tab.session.id,
   );
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
 
   const onlyErr = reported(
     await f.tool('browser_devtools', {
@@ -1949,7 +1948,7 @@ test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and
     },
     rtTabObj.session.id,
   );
-  await sleep(10);
+  await rt.browser.cdp.send('Browser.getVersion');
 
   const allRt = reported(
     await rt.tool('browser_devtools', {

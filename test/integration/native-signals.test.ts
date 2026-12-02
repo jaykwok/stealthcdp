@@ -2,13 +2,16 @@ import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { appendFile } from 'node:fs/promises';
 import { Browser } from '../../src/index.ts';
+import { poll } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 import { recordWire, forbiddenAutomaticCommands } from '../fixtures/wire.ts';
 
 for (const transport of ['pipe', 'websocket'] as const) {
-  test(`${transport}: actual platform fonts and HTTP peer address across four frames`, async () => {
-    const fixture = await fixtureServer(),
-      audit = recordWire(transport);
+  test(`${transport}: actual platform fonts and HTTP peer address across four frames`, async (t) => {
+    const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
+    const audit = recordWire(transport);
+    t.after(() => audit.restore());
     const browser = await Browser.launch({
       transport,
       args: ['--site-per-process'],
@@ -16,6 +19,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
     });
     try {
       const tab = await browser.newTab(fixture.base + '/signals');
+      await poll(async () => (tab.frames.length === 4 ? true : undefined), { timeout: 5000 });
       expect(tab.frames).toHaveLength(4);
       const samples = [];
       for (const frame of tab.frames) {
@@ -78,14 +82,14 @@ for (const transport of ['pipe', 'websocket'] as const) {
         );
     } finally {
       await browser.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 
-  test(`${transport}: native WebRTC local data channel transfers Unicode and closes peers`, async () => {
-    const fixture = await fixtureServer(),
-      audit = recordWire(transport);
+  test(`${transport}: native WebRTC local data channel transfers Unicode and closes peers`, async (t) => {
+    const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
+    const audit = recordWire(transport);
+    t.after(() => audit.restore());
     const browser = await Browser.launch({
       headless: process.env.STEALTHCDP_HEADFUL !== '1',
       transport,
@@ -209,8 +213,6 @@ for (const transport of ['pipe', 'websocket'] as const) {
         );
     } finally {
       await browser.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 }

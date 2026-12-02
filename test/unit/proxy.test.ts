@@ -48,11 +48,8 @@ test('a socks4a upstream leaves hostname resolution to the proxy', async () => {
         socket.on('error', reject);
         socket.on('data', (chunk: string) => {
           body += chunk;
-          if (body.includes('served')) {
-            resolve(body);
-            socket.destroy();
-          }
         });
+        socket.on('end', () => resolve(body));
         socket.write(`GET /tunnel HTTP/1.1\r\nHost: ${host}\r\nConnection: close\r\n\r\n`);
       });
       req.end();

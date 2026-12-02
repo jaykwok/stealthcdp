@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from 'node:timers/promises';
-import { poll, removeTree } from '../../src/utils.ts';
+import { bounded, poll, removeTree } from '../../src/utils.ts';
 import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { spyOn } from 'jest-mock';
@@ -92,8 +92,23 @@ for (const mode of ['websocket', 'pipe'] as const) {
         url: fixture.base + '/page?frames=1',
       });
       const { tabId } = opened;
-      expect(opened.frames.length).toBe(4);
-      for (const frame of opened.frames) {
+      const frames = await poll(
+        async () => {
+          const tabs = await call<{ tabs: Array<{ id: string; frames?: TabInfo['frames'] }> }>(
+            client,
+            'browser_navigate',
+            { action: 'tabs' },
+          );
+          const list =
+            opened.frames.length === 4
+              ? opened.frames
+              : (tabs.tabs.find((t) => t.id === tabId)?.frames ?? []);
+          return list.length === 4 ? list : undefined;
+        },
+        { timeout: 5000 },
+      );
+      expect(frames.length).toBe(4);
+      for (const frame of frames) {
         const snapshot = await call<Snapshot>(client, 'browser_observe', {
           action: 'snapshot',
           tabId,
@@ -378,12 +393,11 @@ test('MCP stdio EOF closes Chrome and releases persistent profile lock', async (
       .trim()
       .split(/\r?\n/);
     child.stdin.end();
-    const [code] = await Promise.race([
+    const [code] = await bounded(
       exited,
-      sleep(30_000).then(() => {
-        throw new Error('Server did not exit after stdin EOF');
-      }),
-    ]);
+      { timeout: 30_000 },
+      'Server did not exit after stdin EOF',
+    );
     expect(code).toBe(0);
     await expect(access(join(profile, '.stealthcdp.lock'))).rejects.toThrow();
     await expect(access(join(profile, 'DevToolsActivePort'))).rejects.toThrow();
@@ -396,8 +410,11 @@ test('MCP stdio EOF closes Chrome and releases persistent profile lock', async (
     );
     expect(endpointAlive).toBe(false);
   } finally {
-    await client.close();
-    if (child.exitCode === null && child.signalCode === null) child.kill();
+    await client.close().catch(() => {});
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill();
+      await bounded(exited, { timeout: 5_000 }, 'Server exit after kill').catch(() => {});
+    }
     await removeTree(profile);
   }
 });

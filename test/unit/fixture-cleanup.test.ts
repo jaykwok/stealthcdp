@@ -26,7 +26,7 @@ async function withFailedSetup(
         '--test-reporter=tap',
         fileURLToPath(new URL(`../${file}`, import.meta.url)),
       ],
-      { timeout: 10_000, windowsHide: true, env },
+      { timeout: 30_000, windowsHide: true, env },
     );
   } catch (error) {
     failure = error as typeof failure;

@@ -105,7 +105,7 @@ test('a passphrase state with excessive KDF costs or no header is refused before
     const length = Buffer.alloc(4);
     length.writeUInt32BE(Buffer.byteLength(header));
     const forged = Buffer.concat([
-      Buffer.from('NDSTATE1', 'latin1'),
+      Buffer.from('SCDPSTA1', 'latin1'),
       length,
       Buffer.from(header),
       Buffer.alloc(32),

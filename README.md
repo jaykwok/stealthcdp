@@ -9,7 +9,7 @@ If you like StealthCDP, please give it a ⭐ on [GitHub](https://github.com/jayk
 - **Quiet CDP.** Never sends `Runtime.enable`, `Runtime.addBinding`, `Console.enable`, `Debugger.enable`, or `DOM.getDocument` on default paths. Resolves main and isolated execution worlds via `DOM.describeNode` + `DOM.resolveNode`, scopes `Target.setAutoAttach` without leaking page-observable inspector agents, and leaves Chrome's sandbox and site isolation on.
 - **Frames and Shadow DOM.** Same-process and out-of-process iframes (OOPIFs) route through dedicated CDP sessions. CSS (including the `>>>` shadow-piercing combinator), XPath, text, and native ARIA `{ role, name }` queries pierce open and closed Shadow DOM.
 - **Trusted, realistic input.** Actions verify visibility, stability, and hit-testing without replaying already-dispatched input. Optional seeded `human` mode drives Mulberry32 reproducible Fitts/minimum-jerk trajectories, micro-tremor, HTML5 & pointer drags, and grapheme-segmented keyboard typing.
-- **Agent-native 6-tool MCP & zero-token CLI.** `stealthcdp` exposes 6 orthogonal MCP tools (`browser_navigate`, `browser_observe`, `browser_act`, `browser_evaluate`, `browser_devtools`, `browser_handoff`), automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 24 shell subcommands (`stealthcdp open|snap|fill|batch|...`) for zero-schema-token CLI workflows.
+- **Agent-native 6-tool MCP & zero-token CLI.** `stealthcdp` exposes 6 orthogonal MCP tools (`browser_navigate`, `browser_observe`, `browser_act`, `browser_evaluate`, `browser_devtools`, `browser_handoff`), automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 25 shell subcommands (`stealthcdp open|snap|fill|batch|...`) plus `daemon` lifecycle controls for zero-schema-token CLI workflows.
 
 ## Architecture
 
@@ -63,7 +63,7 @@ Configure `stealthcdp` for any MCP client (`2026-07-28`, `2025-11-25`, or `2025-
   "mcpServers": {
     "browser": {
       "command": "npx",
-      "args": ["-y", "stealthcdp-mcp"]
+      "args": ["-y", "--package=stealthcdp", "stealthcdp-mcp"]
     }
   }
 }
@@ -122,9 +122,9 @@ All guides are maintained in English and [Simplified Chinese](README.zh-CN.md) w
 | [Environment & Workers](docs/environment.md) ([中文](docs/zh-CN/environment.md)) | Protocol hygiene, HiDPI viewport, Dedicated/Shared/Service Worker alignment, `ProxyForwarder`, `XvfbSession`, diagnostics        |
 | [Raw CDP Sessions](docs/raw-sessions.md) ([中文](docs/zh-CN/raw-sessions.md))    | `stealthcdp/raw`, `attach: 'none'`, `TargetSession`, `IsolatedWorldPool`, closed Shadow DOM, `DOMSnapshot`, `hitTestPoint`       |
 | [MCP & CLI](docs/mcp.md) ([中文](docs/zh-CN/mcp.md))                             | 6-tool MCP surface, automatic dual-era `/mcp` & `stdio` & `socket`, zero-token CLI subcommands, security guards                  |
-| [Benchmarks & Audits](docs/benchmarks.md) ([中文](docs/zh-CN/benchmarks.md))     | `bench:mcp`, `bench:compare`, `bench:audit`, `bench:worker-environment`, `bench:ax-subtree`, `test:soak`                         |
+| [Benchmarks & Audits](docs/benchmarks.md) ([中文](docs/zh-CN/benchmarks.md))     | `bench:mcp`, `bench:audit`, `bench:worker-environment`, `bench:ax-subtree`, `test:soak`                                          |
 
-Release history and migration guides are in [CHANGELOG.md](CHANGELOG.md).
+Release history is recorded in [CHANGELOG.md](CHANGELOG.md).
 
 ## License
 

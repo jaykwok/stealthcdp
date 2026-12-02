@@ -20,25 +20,24 @@
 使用 `Browser.launch(options)` 启动受管 Chrome/Edge 进程，或使用 `Browser.connect(options)` 连接已有 DevTools 端点。两者均支持 `await using`（`Symbol.asyncDispose`）。
 
 ```ts
-import { Browser, findExecutable, acquireProfileLock, updateProfileSettings } from 'stealthcdp';
+import { Browser, findExecutable } from 'stealthcdp';
 
-const executablePath = await findExecutable({ channel: 'stable' });
+const executablePath = await findExecutable({ prefer: ['chrome', 'chromium', 'edge'] });
 await using browser = await Browser.launch({
   executablePath,
   headless: false,
   transport: 'pipe', // 'pipe' | 'websocket'
   preset: 'agent', // 启用 AGENT_ARGS 后台渲染保活参数
-  supervised: true, // 启动系统级守护进程，确保主进程异常退出时回收浏览器与临时目录
 });
 
 const tab = await browser.newTab('https://example.com');
-console.log(await tab.title(), browser.version.product);
+console.log(await tab.evaluate<string>('document.title'), browser.version.product);
 ```
 
 `Browser` 关键能力：
 
 - **`Browser.launch(options)`**：支持一次性临时配置目录（`close()` 时自动清理）或由 `acquireProfileLock`（`.stealthcdp.lock`，支持同机失效 PID 自动回收）保护的持久化 `userDataDir`。启动前可通过 `updateProfileSettings` 修改首选项，启动异常可通过 `getStartupDiagnostics`（`StartupDiagnostics`、`ReleaseUncertainError`）读取诊断信息。
-- **`Browser.connect({ endpoint, headers, attach })`**：连接 `http://127.0.0.1:9222` 或 `ws://...`。释放连接或调用 `disconnect()` 仅断开控制而不终止外部进程；调用 `close()` 会通过 CDP 发送 `Browser.close`。`attach` 支持 `'all'`（默认）、`'pages'` 或 `'none'`（配合 [`stealthcdp/raw`](./raw-sessions.md) 使用）。
+- **`Browser.connect({ endpoint, attach })`**：连接 `http://127.0.0.1:9222` 或 `ws://...`。释放连接或调用 `close()` / `disconnect()` 对外部浏览器仅断开控制而不终止进程。`attach` 支持 `'all'`（默认）、`'created'` 或 `'none'`（配合 [`stealthcdp/raw`](./raw-sessions.md) 使用）。
 - **`browser.release()`**：解除当前进程对持久化浏览器的所有权，使浏览器在 Node.js 退出后继续运行。
 
 ## 上下文、标签页作用域与存储状态
@@ -59,9 +58,9 @@ const tab = await scope.newTab('https://example.com');
 
 const state = await context.storageState({ include: ['indexedDB', 'sessionStorage'] });
 const key = Buffer.alloc(32, 1);
-const sealed = encryptState(state, key);
+const sealed = await encryptState(state, key);
 if (isEncryptedState(sealed)) {
-  const opened = decryptState(sealed, key);
+  const opened = await decryptState(sealed, key);
   await context.restoreStorage(opened, { sessionStorageTab: tab });
 }
 
@@ -80,13 +79,14 @@ await tab.go(-1);
 
 // 隔离世界求值（不污染页面主世界全局变量）与主世界求值
 const title = await tab.evaluate<string>('document.title');
-const isoValue = await tab.mainFrame.evaluate((prefix) => `${prefix}: ${document.location.href}`, {
-  world: 'isolated',
-  args: ['URL'],
-});
+const isoValue = await tab.mainFrame.evaluate(
+  (prefix: string) => `${prefix}: ${document.location.href}`,
+  'URL',
+  { world: 'isolated' },
+);
 
 const bodyHandle = await tab.mainFrame.evaluateHandle('document.body');
-console.log(await bodyHandle.jsonValue());
+console.log(title, isoValue, await bodyHandle.jsonValue());
 await bodyHandle.dispose();
 ```
 
@@ -110,12 +110,12 @@ const button = await tab.waitForSelector(
 await button.click();
 
 const email = tab.locator('form >>> input[name="email"]').filter({ visible: true });
-await email.fill('agent@example.com', { cadence: 'auto' });
+await email.fill('agent@example.com', { cadence: 'chunked' });
 
 const agree = await tab.query('input[type="checkbox"]');
 if (agree) {
   await agree.setChecked(true);
-  console.log(await agree.readControlValue()); // { checked: true }
+  console.log(await agree.readControlValue()); // true
 }
 
 const source = await tab.waitForSelector('#card-1');
@@ -123,14 +123,14 @@ const target = await tab.waitForSelector('#drop-zone');
 await source.dragTo(target, { mode: 'auto' }); // 自动识别 HTML5 draggable 与指针拖拽
 ```
 
-`Element` 提供 `click`、`dblclick`、`hover`、`dragTo`、`fill`、`type`、`press`、`clear`、`select`、`setChecked`、`readControlValue`、`upload`、`scrollIntoView`、`box`、`text`、`html`、`attr`、`property`、`visible`、`enabled`、`screenshot`、`evaluate` 与 `locator`。`Locator` 在每次动作前重新解析最新节点（支持 `first()`、`nth(i)`、`all()`、`count()`、`wait({ state })`）。
+`Element` 提供 `click`、`hover`、`dragTo`、`fill`、`type`、`select`、`setChecked`、`readControlValue`、`upload`、`focus`、`scrollIntoView`、`clickablePoint`、`text`、`html`、`attribute`、`isVisible`、`isEnabled`、`isChecked`、`describe`、`query`、`queryAll`、`screenshot`、`evaluate` 与 `withObject`。`Locator` 在每次动作前重新解析最新节点（支持 `first()`、`nth(i)`、`all()`、`count()`、`waitFor({ state })`）。
 
 ## 网络拦截与下载管理
 
 `tab.network` 提供请求监听与路由改写（仅在注册路由或认证回调时按需启用 `Fetch.enable`）。`context.setDownloadDirectory(dir)` 将下载文件捕获为 `Download` 实例。
 
 ```ts
-const handle = tab.network.route('**/api/items', async (route) => {
+const remove = await tab.network.route(/\/api\/items/, async (route) => {
   if (route.request.request.method === 'POST') {
     await route.fulfill({
       status: 200,
@@ -142,9 +142,8 @@ const handle = tab.network.route('**/api/items', async (route) => {
   }
 });
 
-await handle.installed;
 // 按需移除路由：
-await handle.remove();
+await remove();
 ```
 
 ## 错误体系与离线测试桩（`stealthcdp/testing`）
@@ -152,9 +151,9 @@ await handle.remove();
 所有领域错误均继承自 `StealthCdpError`：
 
 - `ProtocolError`、`DisconnectedError`、`SessionEndedError`、`CommandBlockedError`、`TimeoutError`、`UnsupportedError`
-- `NavigationError`、`EvaluationError`、`FetchCancelledError`、`ContextDestroyedError`、`StaleElementError`
+- `EvaluationError`、`FetchCancelledError`、`StaleElementError`
 - `ActionabilityError`、`InputActionError`、`InputBlockedError`、`ActionBlockedError`
-- `ClearSiteDataError`、`ProfileInUseError`、`PresentationError`、`HandoffActiveError`、`ReleaseUncertainError`
+- `ClearSiteDataError`、`ProfileInUseError`、`HandoffActiveError`、`ReleaseUncertainError`
 
 编写无需真实 Chrome 的离线单测时，可从 `stealthcdp/testing` 导入 `ScriptedChrome`、`NO_REPLY` 与 `createInputReport`：
 
@@ -162,9 +161,9 @@ await handle.remove();
 import { ScriptedChrome } from 'stealthcdp/testing';
 import { Browser } from 'stealthcdp';
 
-const fake = await ScriptedChrome.start();
-fake.setPage({ url: 'https://example.test/', title: 'Fake Page' });
-await using browser = await Browser.connect({ endpoint: fake.wsEndpoint });
+await using fake = await ScriptedChrome.start({
+  pages: [{ url: 'https://example.test/', title: 'Fake Page' }],
+});
+await using browser = await Browser.connect({ endpoint: fake.endpoint });
 console.log(browser.tabs[0]?.url);
-await fake.close();
 ```

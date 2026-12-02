@@ -259,16 +259,16 @@ export function isOpaqueFrameHostTag(tag: string): boolean {
 }
 
 /** @internal Browser-side inspection function for `inspectScrollContext()`. */
-export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
-  const __nd_target = __nd_a[0];
-  const __nd_includeSelf = __nd_a[1] !== false;
-  const __nd_collectAncestorDocs = __nd_a[2] === true;
-  const __nd_start = 3;
+export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
+  const __scdp_target = __scdp_a[0];
+  const __scdp_includeSelf = __scdp_a[1] !== false;
+  const __scdp_collectAncestorDocs = __scdp_a[2] === true;
+  const __scdp_start = 3;
   ${BUILD_CLOSED_SHADOW_LOOKUP_BODY}
-  let el = __nd_target && __nd_target.nodeType === 1 ? __nd_target : null;
-  if (!el && __nd_target) {
+  let el = __scdp_target && __scdp_target.nodeType === 1 ? __scdp_target : null;
+  if (!el && __scdp_target) {
     let firstEl = null;
-    for (let p = __nd_composedParent(__nd_target); p; p = __nd_composedParent(p)) {
+    for (let p = __scdp_composedParent(__scdp_target); p; p = __scdp_composedParent(p)) {
       if (p.nodeType !== 1) continue;
       if (!firstEl) firstEl = p;
       if ((p.tagName || '').toLowerCase() !== 'slot') {
@@ -276,7 +276,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
         break;
       }
     }
-    if (!el) el = firstEl || __nd_target.parentElement || null;
+    if (!el) el = firstEl || __scdp_target.parentElement || null;
   }
   if (!el || !el.isConnected) return null;
 
@@ -326,7 +326,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
         escapingFixed = ownerWin.getComputedStyle(startNode).position === 'fixed';
       } catch {}
     }
-    for (let n = __nd_composedParent(startNode); n; n = __nd_composedParent(n)) {
+    for (let n = __scdp_composedParent(startNode); n; n = __scdp_composedParent(n)) {
       if (n.nodeType !== 1) continue;
       const style = ownerWin.getComputedStyle(n);
       if (escapingFixed) {
@@ -379,11 +379,11 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
   // When includeSelf is true (default), check the target element itself first for scroll
   // container ownership (e.g. a directly hit scrollable <div> or <textarea>); when false, start
   // strictly from the composed parent to find which outer container scrolls the target into view.
-  const scrollWalkStart = __nd_includeSelf
-    ? (__nd_target.nodeType === 1 ? el : __nd_composedParent(__nd_target))
-    : __nd_composedParent(el);
-  let scrollEscapingFixed = !__nd_includeSelf && getComputedStyle(el).position === 'fixed';
-  for (let n = scrollWalkStart; n; n = __nd_composedParent(n)) {
+  const scrollWalkStart = __scdp_includeSelf
+    ? (__scdp_target.nodeType === 1 ? el : __scdp_composedParent(__scdp_target))
+    : __scdp_composedParent(el);
+  let scrollEscapingFixed = !__scdp_includeSelf && getComputedStyle(el).position === 'fixed';
+  for (let n = scrollWalkStart; n; n = __scdp_composedParent(n)) {
     if (n.nodeType !== 1) continue;
     const style = getComputedStyle(n);
     if (scrollEscapingFixed) {
@@ -427,7 +427,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
 
   // Project through accessible same-origin ancestor frames up to window.top, clipping against
   // each frameElement's own box, its clipping composed ancestors in parentWin, and parentWin's viewport.
-  const ancestorDocs = __nd_collectAncestorDocs ? [] : null;
+  const ancestorDocs = __scdp_collectAncestorDocs ? [] : null;
   let reachedTopViewport = true;
   let projectedAncestors = 0;
   let win = window;
@@ -479,7 +479,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
     tag,
     wheelMutable: tag === 'input' && (inputType === 'number' || inputType === 'range'),
     elementRect,
-    containerIsTarget: container === __nd_target,
+    containerIsTarget: container === __scdp_target,
     scrollContainer: {
       isDocument,
       tag: (container.tagName || '').toLowerCase(),
@@ -504,7 +504,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__nd_a) {
   };
   return {
     data: JSON.stringify(payload),
-    container: container === __nd_target ? null : container,
+    container: container === __scdp_target ? null : container,
     ancestorDocs: ancestorDocs && ancestorDocs.length ? ancestorDocs : null,
   };
 }`;

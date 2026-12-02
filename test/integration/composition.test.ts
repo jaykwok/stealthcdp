@@ -573,7 +573,13 @@ test('focus in a cross-origin frame has unknown editability, is composed and is 
     );
   }).listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
-  t.after(() => server.close());
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  );
   const port = (server.address() as { port: number }).port;
   await using browser = await Browser.launch({ headless: true });
   const tab = await browser.newTab(`http://localhost:${port}/`);

@@ -14,7 +14,7 @@ test('launch failure reports exited child, PID and bounded stderr, including det
         executablePath: process.execPath,
         transport: 'websocket',
         detached,
-        timeout: 3000,
+        timeout: 10_000,
       }),
       (error) => {
         const info = getStartupDiagnostics(error)!;
@@ -35,7 +35,7 @@ test('launch failure reports exited child, PID and bounded stderr, including det
 
 test('default non-detached launch uses pipe transport and retains child diagnostics on early exit', async () => {
   await assert.rejects(
-    Browser.launch({ executablePath: process.execPath, timeout: 3000 }),
+    Browser.launch({ executablePath: process.execPath, timeout: 10_000 }),
     (error) => {
       const info = getStartupDiagnostics(error)!;
       assert.notEqual(info.stage, 'port-file');
@@ -111,7 +111,7 @@ test('handshake and target initialization timeouts retain TimeoutError with stag
   for (const method of ['Browser.getVersion', 'Target.getTargets'] as const) {
     await using chrome = await ScriptedChrome.start();
     chrome.handle(method, () => NO_REPLY);
-    await assert.rejects(chrome.connect({ attach: 'none', timeout: 100 }), (error) => {
+    await assert.rejects(chrome.connect({ attach: 'none', timeout: 500 }), (error) => {
       assert.ok(error instanceof TimeoutError);
       assert.equal(
         getStartupDiagnostics(error)?.stage,

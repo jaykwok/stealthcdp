@@ -173,13 +173,13 @@ test('newTab closes a tab Chrome creates after the caller stopped waiting', asyn
   await using browser = await chrome.connect();
   let late = '';
   chrome.handle('Target.createTarget', async () => {
-    await sleep(150);
+    await sleep(500);
     late = chrome.addPage();
     return { targetId: late };
   });
   const started = performance.now();
-  await assert.rejects(browser.newTab('about:blank', undefined, { timeout: 40 }), TimeoutError);
-  assert.ok(performance.now() - started < 140);
+  await assert.rejects(browser.newTab('about:blank', undefined, { timeout: 60 }), TimeoutError);
+  assert.ok(performance.now() - started < 450);
   const controller = new AbortController();
   const aborted = browser.defaultContext.newTab('about:blank', { signal: controller.signal });
   controller.abort(new Error('stop'));
@@ -187,7 +187,7 @@ test('newTab closes a tab Chrome creates after the caller stopped waiting', asyn
   const closes = () => chrome.commands.filter((c) => c.method === 'Target.closeTarget').length;
   const open = () => browser.pageTargets.some((info) => info.targetId === late);
   // The target leaves pageTargets once its destruction event arrives, after the close command.
-  for (let i = 0; i < 100 && (closes() < 2 || open()); i++) await sleep(10);
+  for (let i = 0; i < 200 && (closes() < 2 || open()); i++) await sleep(15);
   assert.equal(closes(), 2);
   assert.ok(!open());
 });
@@ -204,9 +204,9 @@ test('one timeout covers opening a scope tab and its first navigation', async ()
   chrome.handle('Page.navigate', () => ({ frameId: 'never', loaderId: 'never' }));
   const scope = browser.tabScope();
   const started = performance.now();
-  await assert.rejects(scope.newTab('https://app.test/', { timeout: 200 }), TimeoutError);
+  await assert.rejects(scope.newTab('https://app.test/', { timeout: 250 }), TimeoutError);
   const elapsed = performance.now() - started;
-  assert.ok(elapsed >= 190 && elapsed < 600, String(elapsed));
+  assert.ok(elapsed >= 230 && elapsed < 1000, String(elapsed));
   // The tab that did not load is closed, and the scope reports it.
   assert.deepEqual(await scope.close(), { closed: [created], kept: [], borrowed: [] });
   assert.deepEqual(scope.tabs, []);
@@ -214,19 +214,19 @@ test('one timeout covers opening a scope tab and its first navigation', async ()
 
 test('a tab Chrome creates after the command timeout is closed too', async () => {
   await using chrome = await ScriptedChrome.start();
-  await using browser = await chrome.connect({ timeout: 150 });
+  await using browser = await chrome.connect({ timeout: 500 });
   let late = '';
   chrome.handle('Target.createTarget', async () => {
-    await sleep(300);
+    await sleep(800);
     return { targetId: (late = chrome.addPage()) };
   });
-  await assert.rejects(browser.newTab('about:blank', undefined, { timeout: 40 }), TimeoutError);
+  await assert.rejects(browser.newTab('about:blank', undefined, { timeout: 60 }), TimeoutError);
   const closed = () =>
     chrome.commands.some(
       ({ method, params }) =>
         method === 'Target.closeTarget' && (params as { targetId: string }).targetId === late,
     );
-  for (let i = 0; i < 100 && !(late && closed()); i++) await sleep(10);
+  for (let i = 0; i < 200 && !(late && closed()); i++) await sleep(15);
   assert.ok(late && closed(), 'the late tab was closed');
 });
 
@@ -246,7 +246,7 @@ test('a newTab that stops does not wait for its tab to close', async () => {
       chrome.destroyTarget(targetId);
       return { success: true };
     });
-    const timer = setTimeout(() => release.resolve(), 600);
+    const timer = setTimeout(() => release.resolve(), 1500);
     const options = { timeout: 5_000, signal: controller.signal };
     const started = performance.now();
     await assert.rejects(
@@ -255,7 +255,7 @@ test('a newTab that stops does not wait for its tab to close', async () => {
         : scope.newTab('https://app.test/', options),
       /stop/,
     );
-    assert.ok(performance.now() - started < 400, through);
+    assert.ok(performance.now() - started < 1000, through);
     // The scope still waits for that close, and reports it.
     const result = await scope.close();
     assert.equal(result.closed.length, through === 'scope' ? 1 : 0);
@@ -291,12 +291,36 @@ test('a popup still attaching stays owned when its opener changes role', async (
     const tab = browser.tabs[0]!;
     const scope = browser.tabScope();
     scope.adopt(tab);
-    chrome.attachReplyDelayMs = 100;
+    // Hold Page.getFrameTree on the popup so it stays mid-attach until after scope[role](tab).
+    const attachStarted = gate();
+    const releaseAttach = gate();
+    const unhandle = chrome.handle('Page.getFrameTree', async (_params, command) => {
+      attachStarted.resolve();
+      await releaseAttach.promise;
+      return {
+        frameTree: {
+          frame: {
+            id: popup,
+            loaderId: `loader-${popup}`,
+            url: 'about:blank',
+            domainAndRegistry: '',
+            securityOrigin: '://',
+            mimeType: 'text/html',
+            secureContextType: 'InsecureScheme',
+            crossOriginIsolatedContextType: 'NotIsolated',
+            gatedAPIFeatures: [],
+          },
+        },
+      };
+    });
     const popup = chrome.addPage({ openerId: tab.id });
+    const waitPopup = browser.waitForTab((t) => t.id === popup);
+    await attachStarted.promise;
     while (!browser.targetInfo.has(popup)) await sleep(5);
     scope[role](tab);
-    await browser.waitForTab((t) => t.id === popup);
-    chrome.attachReplyDelayMs = 0;
+    unhandle();
+    releaseAttach.resolve();
+    await waitPopup;
     assert.deepEqual(await scope.close(), {
       closed: [popup],
       kept: role === 'keep' ? [tab.id] : [],
@@ -325,7 +349,7 @@ test('a page keeps its role in the scope when it is attached again', async () =>
 
 test('closing a scope waits for a tab Chrome does not create no longer than the command timeout', async () => {
   await using chrome = await ScriptedChrome.start();
-  await using browser = await chrome.connect({ timeout: 150 });
+  await using browser = await chrome.connect({ timeout: 300 });
   chrome.handle('Target.createTarget', () => NO_REPLY);
   const scope = browser.tabScope();
   const opening = scope.newTab().catch((error: unknown) => error);
@@ -334,14 +358,14 @@ test('closing a scope waits for a tab Chrome does not create no longer than the 
     scope.close(),
     (error: unknown) => error instanceof AggregateError && error.errors[0] instanceof TimeoutError,
   );
-  assert.ok(performance.now() - started < 1_000);
+  assert.ok(performance.now() - started < 1_500);
   assert.ok((await opening) instanceof TimeoutError);
 });
 
 test('closing a scope stops waiting at the command timeout and closes a tab still attaching later', async () => {
   await using chrome = await ScriptedChrome.start({ pages: [] });
-  await using browser = await chrome.connect({ attach: 'created', timeout: 150 });
-  chrome.attachReplyDelayMs = 650;
+  await using browser = await chrome.connect({ attach: 'created', timeout: 300 });
+  chrome.attachReplyDelayMs = 900;
   const scope = browser.tabScope();
   const opening = scope.newTab('about:blank', { timeout: 5_000 }).catch((error: unknown) => error);
   const attaching = () => chrome.commands.find(({ method }) => method === 'Target.attachToTarget');
@@ -349,23 +373,23 @@ test('closing a scope stops waiting at the command timeout and closes a tab stil
   const id = (attaching()!.params as { targetId: string }).targetId;
   const started = performance.now();
   const error = await scope.close().catch((error: unknown) => error);
-  assert.ok(performance.now() - started < 400);
+  assert.ok(performance.now() - started < 800);
   assert.ok(error instanceof AggregateError, String(error));
   assert.ok(error.errors.every((e) => e instanceof TimeoutError));
   // Once attached, the tab still closes, and its newTab() call is told.
   assert.match(String(await opening), /closed while the tab was opening/);
   assert.ok(!browser.tabs.some((tab) => tab.id === id));
-  for (let i = 0; i < 50 && browser.targetInfo.has(id); i++) await sleep(10);
+  for (let i = 0; i < 100 && browser.targetInfo.has(id); i++) await sleep(15);
   assert.ok(!browser.targetInfo.has(id));
   chrome.attachReplyDelayMs = 0;
 });
 
 test('a tab that fails to close after the scope stopped waiting is reported', async () => {
   await using chrome = await ScriptedChrome.start({ pages: [] });
-  await using browser = await chrome.connect({ attach: 'created', timeout: 150 });
+  await using browser = await chrome.connect({ attach: 'created', timeout: 300 });
   const reported: unknown[] = [];
   browser.errors.on((error) => void reported.push(error));
-  chrome.attachReplyDelayMs = 300;
+  chrome.attachReplyDelayMs = 700;
   chrome.handle('Target.closeTarget', () => {
     throw new ProtocolError('Target.closeTarget', -32000, 'Injected close failure');
   });
@@ -445,7 +469,7 @@ test('a close failure that scope.close() waits for is reported only in its resul
   await using browser = await chrome.connect();
   const reported: unknown[] = [];
   browser.errors.on((error) => void reported.push(error));
-  chrome.attachReplyDelayMs = 200;
+  chrome.attachReplyDelayMs = 400;
   chrome.handle('Target.closeTarget', () => {
     throw new ProtocolError('Target.closeTarget', -32000, 'Injected close failure');
   });

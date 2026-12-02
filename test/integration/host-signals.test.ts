@@ -46,8 +46,20 @@ async function host(mode: 'default' | 'hosted' | 'exit') {
   const gone = () =>
     poll(async () => owned.every(({ pid }) => !running(pid)) || undefined, { timeout: 15_000 });
   const cleanup = async () => {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-    for (const { pid } of owned) if (running(pid)) process.kill(pid, 'SIGKILL');
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill('SIGKILL');
+      await exited.catch(() => {});
+    }
+    for (const { pid } of owned) {
+      if (running(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {
+          // Process may have exited between running() and kill().
+        }
+      }
+    }
+    await gone().catch(() => {});
     for (const { profile } of owned) await removeTree(profile);
     await removeTree(directory);
   };

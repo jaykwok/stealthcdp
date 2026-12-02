@@ -17,8 +17,9 @@ test(
   {
     skip: process.platform !== 'win32',
   },
-  async () => {
+  async (t) => {
     const profile = await mkdtemp(join(tmpdir(), 'stealthcdp-native-lock-'));
+    t.after(() => removeTree(profile));
     const marker = join(profile, 'owner-marker');
     await writeFile(marker, 'preserve');
     const child = spawn(
@@ -71,19 +72,15 @@ test(
         });
       }
       await exited;
-      // An existence-only check would reject this harmless leftover.
-      try {
-        await writeFile(join(profile, 'lockfile'), '');
-        await using browser = await Browser.launch({
-          headless: true,
-          maskHeadless: false,
-          userDataDir: profile,
-        });
-        assert.equal(await browser.tabs[0]!.evaluate('1 + 1'), 2);
-      } finally {
-        await removeTree(profile);
-      }
     }
+    // An existence-only check would reject this harmless leftover.
+    await writeFile(join(profile, 'lockfile'), '');
+    await using browser = await Browser.launch({
+      headless: true,
+      maskHeadless: false,
+      userDataDir: profile,
+    });
+    assert.equal(await browser.tabs[0]!.evaluate('1 + 1'), 2);
   },
 );
 

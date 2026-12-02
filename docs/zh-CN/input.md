@@ -36,7 +36,7 @@ await using browser = await Browser.launch({
 `tab.mouse`（`Mouse`）按标签页维护光标坐标与按键状态：
 
 - `move(x, y, options)`：`'human'` 模式下生成平滑轨迹，`'instant'` 模式下单步直达。
-- `click(x, y, options)` / `dblclick(x, y)` / `down()` / `up()`：支持 `button`（`'left' | 'right' | 'middle'`）、`clickCount` 与 `modifiers`。
+- `click(x, y, options)` / `down()` / `up()`：支持 `button`（`'left' | 'right' | 'middle'`）与 `clickCount`（传 `clickCount: 2` 执行双击）。
 - `wheel(deltaX, deltaY, options)`：支持 `'trackpad'` 惯性曲线与离散 `'wheel'` 刻度（`onNotch` 回调）。
 - `drag(from, to, steps?, options)`：省略 `steps` 时在 `'human'` 模式下自动按运动规划步数插值。`element.dragTo(target, { mode })` 在检测到 `draggable="true"` 时自动切换 CDP HTML5 拖拽拦截（`Input.setInterceptDrags` + `Input.dispatchDragEvent`），否则执行指针拖拽。
 
@@ -51,22 +51,22 @@ await tab.mouse.drag({ x: 100, y: 100 }, { x: 320, y: 260 });
 
 `tab.keyboard`（`Keyboard`）使用 `Intl.Segmenter` 切分字素簇，准确处理 ASCII 按键、Shift 符号、换行与制表符、中日韩文字及多码点 Emoji：
 
-- `type(text, options)`：在 `'auto'` / `'keys'` 模式下，US-ASCII 字符派发完整 `keyDown`/`keyUp`（其中 `'\n'` 自动映射为 `'Enter'`，`'\t'` 映射为 `'Tab'`），非 ASCII 字素簇使用 `Input.insertText`。支持 `delay`（`[minMs, maxMs]` 或自定义 `KeyDelayFn`）、`'human'` 双键交叠（rollover）及 `onSegment` 检查点。
+- `type(text, options)`：在 `'auto'` / `'keys'` 模式下，US-ASCII 字符派发完整 `keyDown`/`keyUp`（其中 `'\n'` 自动映射为 `'Enter'`，`'\t'` 映射为 `'Tab'`），非 ASCII 字素簇使用 `Input.insertText`。支持 `keyDelay`（`[minMs, maxMs]` 或自定义 `KeyDelayFn`）、`'human'` 双键交叠（rollover）及 `onSegment` 检查点。
 - `press(chord, options)`：支持 `'Control+Shift+K'`、`'Meta+A'` 等组合键（底层辅助函数 `parseChord`、`keyDefinition`、`characterKey`、`requiresShift` 可由 `stealthcdp/raw` 导入）。
-- `compose(steps, options)` 与 `Composition`：在不启用 `Runtime.enable` 的前提下，通过隔离世界校验焦点并驱动完整 IME 预编辑生命周期（`compositionstart` -> `compositionupdate` -> `compositionend` / 取消）。
+- `compose(task, options)` 与 `Composition`：在不启用 `Runtime.enable` 的前提下，通过隔离世界校验焦点并驱动完整 IME 预编辑生命周期（`compositionstart` -> `compositionupdate` -> `compositionend` / 取消）。
 
 ```ts
 await tab.keyboard.press('Control+A');
-await tab.keyboard.type('Hello world\nNext line\tTabbed', { delay: [20, 65] });
-await tab.keyboard.compose([
-  { text: 'ni', selection: { start: 0, end: 2 } },
-  { text: 'nihao', commit: '你好' },
-]);
+await tab.keyboard.type('Hello world\nNext line\tTabbed', { keyDelay: [20, 65] });
+await tab.keyboard.compose(async (composition) => {
+  await composition.update('ni', { selectionStart: 0, selectionEnd: 2 });
+  await composition.commit('你好');
+});
 ```
 
 ## 填充节奏与写入后状态回读
 
-`element.fill(value, options)` 自动聚焦并清空可编辑 `<input>`、`<textarea>` 与 `contenteditable` 控件（`clearStrategy: 'auto' | 'dom' | 'shortcut'`），按 `cadence: 'instant' | 'chunked' | 'auto'` 输入文本；`element.readControlValue()` 通过单次隔离世界调用回读 `{ value, checked, selectedValues, indeterminate }`。
+`element.fill(value, options)` 自动聚焦并清空可编辑 `<input>`、`<textarea>` 与 `contenteditable` 控件（`clearStrategy: 'auto' | 'dom' | 'shortcut'`），单次调用按 `cadence: 'instant' | 'chunked'` 输入文本（`InputPolicy.fillCadence` 支持 `'auto'`）；`element.readControlValue()` 通过单次隔离世界调用回读控件当前值（`string | boolean | string[] | null`）。
 
 ## 中断安全、卡顿恢复与展示租约
 
@@ -74,17 +74,18 @@ await tab.keyboard.compose([
 
 - **导航与 Frame 守卫**：目标 Frame 在动作中途发生导航或销毁时（顶层标签页操作会忽略无关子 `<iframe>` 的导航噪声），立即中止后续步骤并自动释放已按下的修饰键与鼠标键（抛出附带 `InputReport` / `InputCleanupReport` 的 `InputActionError`）。
 - **合成器卡顿恢复**：后台或无头标签页命中测试停滞时，按目标会话合并并发的 `Page.captureScreenshot` 唤醒请求，避免重复截图风暴。
-- **后台防抢焦点与 `PresentationLease`**：设置 `activateTab: 'never'` 可禁止 `Page.bringToFront` 抢占系统窗口焦点。确需临时前台展示、调整窗口尺寸或采集 `Page.startScreencast` 帧流时，使用 `tab.presentationLease(options)`（`PresentationLease`），释放后自动还原窗口状态。
+- **后台防抢焦点与 `PresentationLease`**：设置 `activateTab: 'never'` 可禁止 `Page.bringToFront` 抢占系统窗口焦点。确需在不激活前台标签页的前提下临时采集受限的后台 `Page.startScreencast` 帧流时，使用 `browser.presentationLease(tab.session, options)`（`PresentationLease`），并在 `finally` 中调用 `lease.close()` 关闭。
 
 ```ts
-await using lease = await tab.presentationLease({
-  bringToFront: true,
-  screencast: {
-    format: 'jpeg',
-    quality: 70,
-    onFrame: (frame) => console.log(frame.metadata.timestamp),
-  },
+const lease = browser.presentationLease(tab.session, {
+  screencast: { format: 'jpeg', quality: 70 },
+  deliver: (frame) => console.log(frame.metadata.timestamp),
 });
-await (await tab.waitForSelector('button')).click();
-console.log(lease.report());
+await lease.start();
+try {
+  await (await tab.waitForSelector('button')).click();
+} finally {
+  const report = await lease.close();
+  console.log(report.state, report.frames);
+}
 ```

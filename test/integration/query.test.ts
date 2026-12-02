@@ -4,8 +4,9 @@ import { Browser } from '../../src/index.ts';
 import { recordWire } from '../fixtures/wire.ts';
 
 for (const transport of ['pipe', 'websocket'] as const)
-  test(`${transport}: cached queries observe dynamically added and removed closed shadow roots`, async () => {
+  test(`${transport}: cached queries observe dynamically added and removed closed shadow roots`, async (t) => {
     const audit = recordWire(transport);
+    t.after(() => audit.restore());
     const browser = await Browser.launch({
       transport,
       headless: process.env.STEALTHCDP_HEADFUL !== '1',
@@ -39,6 +40,5 @@ for (const transport of ['pipe', 'websocket'] as const)
       expect(await (await tab.query('#inserted'))?.text()).toBe('inserted');
     } finally {
       await browser.close();
-      audit.restore();
     }
   });

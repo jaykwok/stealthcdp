@@ -7,8 +7,9 @@ import { startBrowserMcpHttpServer } from '../../src/mcp/http.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { poll } from '../../src/utils.ts';
 
-test('a remote handoff shows real frames and clicks the real page', async () => {
+test('a remote handoff shows real frames and clicks the real page', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const http = await startBrowserMcpHttpServer({
     port: 0,
     tokens: { ['z'.repeat(32)]: 'alice' },
@@ -17,6 +18,7 @@ test('a remote handoff shows real frames and clicks the real page', async () => 
       remoteHandoff: { linkInResult: true },
     },
   });
+  t.after(() => http.close());
   const leaseId = http.manager.create('alice').id;
   const server = createBrowserMcpServer(
     {},
@@ -92,7 +94,5 @@ test('a remote handoff shows real frames and clicks the real page', async () => 
   } finally {
     await reader?.cancel().catch(() => {});
     await client.close().catch(() => {});
-    await http.close();
-    await fixture.server.stop();
   }
 });

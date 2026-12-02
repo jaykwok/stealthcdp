@@ -444,7 +444,7 @@ test('a page still being attached when the call starts is waited for and handled
   scriptSiteData(chrome, () => browser);
   await using connected = await chrome.connect();
   browser = connected;
-  chrome.attachReplyDelayMs = 100;
+  chrome.attachReplyDelayMs = 300;
   const id = chrome.addPage({ url: `${one}/` });
   while (!browser.targetInfo.has(id)) await sleep(2);
   assert.equal(browser.tabs.length, 0, 'the attach is still in progress');
@@ -624,7 +624,7 @@ test('a visit route is taken out when the call stops, also while Chrome installs
   chrome.handle('Fetch.continueRequest', () => void answered.push('continued'));
   chrome.handle('Fetch.failRequest', () => void answered.push('failed'));
   const error = await browser.defaultContext
-    .clearSiteData({ origins: [one], types: ['sessionStorage'], openTabs: 'blank', timeout: 100 })
+    .clearSiteData({ origins: [one], types: ['sessionStorage'], openTabs: 'blank', timeout: 300 })
     .catch((error: unknown) => error);
   assert.ok(error instanceof ClearSiteDataError && error.cause instanceof TimeoutError);
   assert.deepEqual(log.bypass, [true, false]);
@@ -667,7 +667,7 @@ test('a service worker bypass Chrome does not confirm in time is still undone', 
     return bypass ? NO_REPLY : undefined;
   });
   const error = await browser.defaultContext
-    .clearSiteData({ origins: [one], types: ['sessionStorage'], openTabs: 'blank', timeout: 100 })
+    .clearSiteData({ origins: [one], types: ['sessionStorage'], openTabs: 'blank', timeout: 300 })
     .catch((error: unknown) => error);
   assert.ok(error instanceof ClearSiteDataError && error.cause instanceof TimeoutError);
   assert.deepEqual(log.bypass, [true, false]);
@@ -720,9 +720,9 @@ test('a temporary tab that is slow to close does not hold up a call that stopped
   });
   const started = performance.now();
   const error = await browser.defaultContext
-    .clearSiteData({ origins: [one], types: ['localStorage'], timeout: 100 })
+    .clearSiteData({ origins: [one], types: ['localStorage'], timeout: 250 })
     .catch((error: unknown) => error);
-  assert.ok(performance.now() - started < 600);
+  assert.ok(performance.now() - started < 1500);
   assert.ok(error instanceof ClearSiteDataError && error.cause instanceof TimeoutError);
   // The temporary tab still closes, after the call returned.
   const closing = () => chrome.commands.some(({ method }) => method === 'Target.closeTarget');

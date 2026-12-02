@@ -6,6 +6,7 @@ import { Browser, EvaluationError, FetchCancelledError } from '../../src/index.t
 
 test('tab.fetch runs in the page with its cookies and aborts the page request on cancel', async (t) => {
   const slow: { aborted?: boolean } = {};
+  let onSlowEntered: (() => void) | undefined;
   const server = createServer(async (request, response) => {
     const url = new URL(request.url!, 'http://x');
     if (url.pathname === '/page') {
@@ -26,6 +27,9 @@ test('tab.fetch runs in the page with its cookies and aborts the page request on
     if (url.pathname === '/big') return response.end('x'.repeat(2000));
     if (url.pathname === '/slow') {
       response.flushHeaders();
+      const notify = onSlowEntered;
+      onSlowEntered = undefined;
+      notify?.();
       request.on('close', () => (slow.aborted = !response.writableEnded));
       return;
     }
@@ -34,7 +38,13 @@ test('tab.fetch runs in the page with its cookies and aborts the page request on
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  t.after(() => server.close());
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  );
   const origin = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
   await using browser = await Browser.launch({ headless: true });
   const tab = await browser.newTab(origin + '/page');
@@ -60,18 +70,26 @@ test('tab.fetch runs in the page with its cookies and aborts the page request on
   assert.equal(slow.aborted, true);
 
   const controller = new AbortController();
+  const slow1 = new Promise<void>((resolve) => {
+    onSlowEntered = resolve;
+  });
   const stopped = tab
     .fetch('/slow', { signal: controller.signal })
     .catch((error: unknown) => error);
-  setTimeout(() => controller.abort(new Error('stop')), 200);
+  await slow1;
+  controller.abort(new Error('stop'));
   const error = await stopped;
   assert.ok(error instanceof FetchCancelledError && error.aborted);
   assert.match(String(error.cause), /stop/);
 
   // An abort reason that is not an Error stops the page request too.
   const reasoned = new AbortController();
+  const slow2 = new Promise<void>((resolve) => {
+    onSlowEntered = resolve;
+  });
   const dropped = tab.fetch('/slow', { signal: reasoned.signal }).catch((error: unknown) => error);
-  setTimeout(() => reasoned.abort('stop'), 200);
+  await slow2;
+  reasoned.abort('stop');
   const dropError = await dropped;
   assert.ok(dropError instanceof FetchCancelledError && dropError.aborted);
   assert.equal(

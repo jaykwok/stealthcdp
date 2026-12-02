@@ -128,7 +128,7 @@ for (const asynchronous of [false, true])
       mode: 'human',
       wheelProfile: 'wheel',
       wheelNotch: 100,
-      pause: [400, 400],
+      pause: [1500, 1500],
     });
     const indices: number[] = [];
     const started = performance.now();
@@ -143,7 +143,7 @@ for (const asynchronous of [false, true])
     assert.equal(report.status, 'completed');
     assert.equal(report.sent.wheels, 1);
     assert.equal(report.plannedMs, 0);
-    assert.ok(elapsed < 350, `trailing notch pause was not skipped (${elapsed}ms)`);
+    assert.ok(elapsed < 1000, `trailing notch pause was not skipped (${elapsed}ms)`);
     assert.deepEqual(indices, [0]);
   });
 

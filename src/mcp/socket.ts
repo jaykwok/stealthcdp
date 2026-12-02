@@ -35,6 +35,8 @@ export interface BrowserMcpSocketOptions {
   handshakeTimeout?: number;
   writeTimeout?: number;
   onError?: (error: Error) => void;
+  /** @internal Authenticated shutdown callback for local CLI daemon control. */
+  onShutdown?: () => void;
 }
 export interface BrowserMcpSocketServer {
   readonly path: string;
@@ -264,18 +266,32 @@ export async function startBrowserMcpSocketServer(
       (async () => {
         try {
           const auth = (await line(socket, handshakeTimeout)) as Record<string, unknown> | null;
+          const isShutdown =
+            auth !== null &&
+            auth.action === 'shutdown' &&
+            auth.leaseId === undefined &&
+            typeof options.onShutdown === 'function';
+          const allowedKeys = isShutdown
+            ? ['type', 'token', 'action']
+            : ['type', 'token', 'leaseId'];
           if (
             !auth ||
             auth.type !== 'stealthcdp-auth' ||
             typeof auth.token !== 'string' ||
-            Object.keys(auth).some((k) => !['type', 'token', 'leaseId'].includes(k)) ||
-            (auth.leaseId !== undefined &&
+            Object.keys(auth).some((k) => !allowedKeys.includes(k)) ||
+            (!isShutdown &&
+              auth.leaseId !== undefined &&
               (typeof auth.leaseId !== 'string' || auth.leaseId.length > 200))
           )
             throw new Error('Socket authentication failed');
           const principal = matchCredential(credentials, auth.token);
           if (!principal || closing || socket.destroyed)
             throw new Error('Socket authentication failed');
+          if (isShutdown) {
+            socket.end(JSON.stringify({ type: 'stealthcdp-auth', shutdown: true }) + '\n');
+            queueMicrotask(() => options.onShutdown?.());
+            return;
+          }
           const id = auth.leaseId as string | undefined;
           // A lease ID reconnects; a lease name is created on first use (see resolve()).
           record.leaseId =

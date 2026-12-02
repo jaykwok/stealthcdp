@@ -449,7 +449,7 @@ interface WorldSlot<E extends WorldEntry = WorldEntry> {
 
 const GUARD_KEY = '__scdp_isolated_world_guard__';
 const STAMP_GUARD_FN =
-  'function(k,t){var d=Object.getOwnPropertyDescriptor(this,k);if(d&&typeof d.value==="string"&&d.value.startsWith("ndg:")&&!d.configurable&&!d.writable)return d.value;Object.defineProperty(this,k,{value:t,enumerable:false,configurable:false,writable:false});return t}';
+  'function(k,t){var d=Object.getOwnPropertyDescriptor(this,k);if(d&&typeof d.value==="string"&&d.value.startsWith("scdp:")&&!d.configurable&&!d.writable)return d.value;Object.defineProperty(this,k,{value:t,enumerable:false,configurable:false,writable:false});return t}';
 
 const FAILED_BEFORE_CALL = Symbol('stealthcdp.failedBeforeCall');
 
@@ -1359,7 +1359,7 @@ export class IsolatedWorld {
             throw worldMismatchError(
               'Isolated world handle does not match the requested worldName',
             );
-          const proposedToken = `ndg:${randomUUID()}`;
+          const proposedToken = `scdp:${randomUUID()}`;
           const stamp = await session.sendWith('Runtime.callFunctionOn', initStep(), {
             objectId: global.objectId,
             functionDeclaration: STAMP_GUARD_FN,
@@ -1373,7 +1373,7 @@ export class IsolatedWorld {
           }
           throwEvaluationException(stamp, session);
           const token = stamp.result.value;
-          if (typeof token !== 'string' || !token.startsWith('ndg:'))
+          if (typeof token !== 'string' || !token.startsWith('scdp:'))
             throw worldMismatchError('Isolated world guard token could not be initialized');
           const entry: GuardWorldEntry = {
             kind: 'guard',
@@ -1570,7 +1570,7 @@ export class IsolatedWorld {
     if (entry.guard) return entry.guard;
     const wait = step();
     if (!entry.guardPending) {
-      const proposedToken = `ndg:${randomUUID()}`;
+      const proposedToken = `scdp:${randomUUID()}`;
       const mismatch = `__scdp_iso_mismatch_${randomUUID()}__`;
       const initStep = this.initWait(disposeSignal, wait.timeout);
       let settled = false;
@@ -1586,7 +1586,7 @@ export class IsolatedWorld {
           });
           throwEvaluationException(res, this.session);
           const token = res.result.value;
-          if (typeof token !== 'string' || !token.startsWith('ndg:'))
+          if (typeof token !== 'string' || !token.startsWith('scdp:'))
             throw worldMismatchError('Isolated world guard token is unavailable');
           const guard: WorldGuard = { key: GUARD_KEY, token, mismatch };
           entry.guard = guard;
@@ -2031,13 +2031,13 @@ export class IsolatedWorld {
             ? `try{if(Object.getOwnPropertyDescriptor(globalThis,${JSON.stringify(GUARD_KEY)})?.value!==${JSON.stringify(acquired.token)})throw 0}catch{throw ${JSON.stringify(mismatch!)}};`
             : '';
         // Evaluate `${fnSource}` as an argument to the outer arrow IIFE in global scope so ZERO
-        // wrapper bindings (not even `__nd_a`, `__nd_fn` or `arguments`) exist in `fn`'s lexical
+        // wrapper bindings (not even `__scdp_a`, `__scdp_fn` or `arguments`) exist in `fn`'s lexical
         // environment, while using no `eval` so V8 `throwOnSideEffect: true` works cleanly.
         // Attach a no-op rejection handler on native Promises before throwing `asyncSentinel` so a
         // rejected Promise returned by a sync callback never leaks an unhandledRejection in V8.
         const functionDeclaration = useClosedShadow
-          ? `((__nd_fn)=>function(...__nd_a){${guardCheck}const __nd_arg=__nd_a[0],__nd_end=2+__nd_a[1],__nd_start=__nd_end;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}const __nd_out=[];for(let __nd_i=2;__nd_i<__nd_end;__nd_i++){const __nd_el=__nd_a[__nd_i];if(!__nd_el${requireConnected ? '||!__nd_el.isConnected' : ''}){__nd_out.push({ok:false,stale:true});continue;}const __nd_v=__nd_fn(__nd_el,__nd_arg,__nd_lookup);if(__nd_v!==null&&(typeof __nd_v==="object"||typeof __nd_v==="function")&&typeof __nd_v.then==="function"){try{Promise.prototype.then.call(__nd_v,undefined,()=>{});}catch{}throw ${JSON.stringify(asyncSentinel)};}__nd_out.push({ok:true,value:__nd_v});}return __nd_out;})(${fnSource})`
-          : `((__nd_fn)=>function(...__nd_a){${guardCheck}const __nd_arg=__nd_a[0],__nd_out=[];for(let __nd_i=1;__nd_i<__nd_a.length;__nd_i++){const __nd_el=__nd_a[__nd_i];if(!__nd_el${requireConnected ? '||!__nd_el.isConnected' : ''}){__nd_out.push({ok:false,stale:true});continue;}const __nd_v=__nd_fn(__nd_el,__nd_arg);if(__nd_v!==null&&(typeof __nd_v==="object"||typeof __nd_v==="function")&&typeof __nd_v.then==="function"){try{Promise.prototype.then.call(__nd_v,undefined,()=>{});}catch{}throw ${JSON.stringify(asyncSentinel)};}__nd_out.push({ok:true,value:__nd_v});}return __nd_out;})(${fnSource})`;
+          ? `((__scdp_fn)=>function(...__scdp_a){${guardCheck}const __scdp_arg=__scdp_a[0],__scdp_end=2+__scdp_a[1],__scdp_start=__scdp_end;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}const __scdp_out=[];for(let __scdp_i=2;__scdp_i<__scdp_end;__scdp_i++){const __scdp_el=__scdp_a[__scdp_i];if(!__scdp_el${requireConnected ? '||!__scdp_el.isConnected' : ''}){__scdp_out.push({ok:false,stale:true});continue;}const __scdp_v=__scdp_fn(__scdp_el,__scdp_arg,__scdp_lookup);if(__scdp_v!==null&&(typeof __scdp_v==="object"||typeof __scdp_v==="function")&&typeof __scdp_v.then==="function"){try{Promise.prototype.then.call(__scdp_v,undefined,()=>{});}catch{}throw ${JSON.stringify(asyncSentinel)};}__scdp_out.push({ok:true,value:__scdp_v});}return __scdp_out;})(${fnSource})`
+          : `((__scdp_fn)=>function(...__scdp_a){${guardCheck}const __scdp_arg=__scdp_a[0],__scdp_out=[];for(let __scdp_i=1;__scdp_i<__scdp_a.length;__scdp_i++){const __scdp_el=__scdp_a[__scdp_i];if(!__scdp_el${requireConnected ? '||!__scdp_el.isConnected' : ''}){__scdp_out.push({ok:false,stale:true});continue;}const __scdp_v=__scdp_fn(__scdp_el,__scdp_arg);if(__scdp_v!==null&&(typeof __scdp_v==="object"||typeof __scdp_v==="function")&&typeof __scdp_v.then==="function"){try{Promise.prototype.then.call(__scdp_v,undefined,()=>{});}catch{}throw ${JSON.stringify(asyncSentinel)};}__scdp_out.push({ok:true,value:__scdp_v});}return __scdp_out;})(${fnSource})`;
 
         const results: Array<NodeCallResult<T>> = [];
         for (let offset = 0; offset < backendNodeIds.length; offset += chunkSize) {
@@ -2723,8 +2723,8 @@ export class IsolatedWorld {
         const nodeCount = nodeBackendIds.length;
         const functionDeclaration =
           nodeCount > 0
-            ? `((__nd_fn)=>function(...__nd_a){${guardCheck}const __nd_arg=__nd_a[0];const __nd_nodes=Object.freeze(__nd_a.slice(1,${1 + nodeCount}));const __nd_start=${1 + nodeCount};${BUILD_CLOSED_SHADOW_LOOKUP_BODY}return __nd_fn(__nd_lookup,__nd_arg,__nd_nodes);})(${fnSource})`
-            : `((__nd_fn)=>function(...__nd_a){${guardCheck}const __nd_arg=__nd_a[0];const __nd_nodes=Object.freeze([]);const __nd_start=1;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}return __nd_fn(__nd_lookup,__nd_arg,__nd_nodes);})(${fnSource})`;
+            ? `((__scdp_fn)=>function(...__scdp_a){${guardCheck}const __scdp_arg=__scdp_a[0];const __scdp_nodes=Object.freeze(__scdp_a.slice(1,${1 + nodeCount}));const __scdp_start=${1 + nodeCount};${BUILD_CLOSED_SHADOW_LOOKUP_BODY}return __scdp_fn(__scdp_lookup,__scdp_arg,__scdp_nodes);})(${fnSource})`
+            : `((__scdp_fn)=>function(...__scdp_a){${guardCheck}const __scdp_arg=__scdp_a[0];const __scdp_nodes=Object.freeze([]);const __scdp_start=1;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}return __scdp_fn(__scdp_lookup,__scdp_arg,__scdp_nodes);})(${fnSource})`;
         const callArguments: Protocol.Runtime.CallArgument[] = [
           encodedArg,
           ...resolvedNodeIds.map((objectId) => (objectId ? { objectId } : { value: null })),

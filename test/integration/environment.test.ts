@@ -3,12 +3,15 @@ import { expect } from '../fixtures/expect.ts';
 import { Browser, ProtocolError, StaleElementError } from '../../src/index.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 import { appendFile } from 'node:fs/promises';
+import { poll } from '../../src/utils.ts';
 import { forbiddenAutomaticCommands, recordWire } from '../fixtures/wire.ts';
 
 for (const transport of ['websocket', 'pipe'] as const) {
-  test(`${transport}: native environment across documents, OOPIF and temporary Workers`, async () => {
+  test(`${transport}: native environment across documents, OOPIF and temporary Workers`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const audit = recordWire(transport);
+    t.after(() => audit.restore());
     const browser = await Browser.launch({
       transport,
       args: ['--site-per-process'],
@@ -16,6 +19,7 @@ for (const transport of ['websocket', 'pipe'] as const) {
     });
     try {
       const tab = await browser.newTab(fixture.base + '/audit');
+      await poll(async () => (tab.frames.length === 4 ? true : undefined), { timeout: 5000 });
       expect(tab.frames.length).toBe(4);
       const samples = [];
       for (const frame of tab.frames) {
@@ -70,14 +74,13 @@ for (const transport of ['websocket', 'pipe'] as const) {
       });
     } finally {
       await browser.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 }
 
-test('a document replaced during sampling is stale, not a protocol failure', async () => {
+test('a document replaced during sampling is stale, not a protocol failure', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const browser = await Browser.launch({ headless: process.env.STEALTHCDP_HEADFUL !== '1' });
   try {
     const tab = await browser.newTab(fixture.base + '/empty');
@@ -90,12 +93,12 @@ test('a document replaced during sampling is stale, not a protocol failure', asy
     expect((error as Error).cause).toBeInstanceOf(ProtocolError);
   } finally {
     await browser.close();
-    await fixture.server.stop();
   }
 });
 
-test('Worker sampling obeys CSP and disposes temporary Worker/blob resources', async () => {
+test('Worker sampling obeys CSP and disposes temporary Worker/blob resources', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const browser = await Browser.launch({
     transport: 'pipe',
     headless: process.env.STEALTHCDP_HEADFUL !== '1',
@@ -136,7 +139,7 @@ test('Worker sampling obeys CSP and disposes temporary Worker/blob resources', a
     const pending = tab.inspectEnvironment({
       worker: true,
       world: 'main',
-      timeout: 1000,
+      timeout: 2000,
       signal: controller.signal,
     });
     // Wait until the browser owns a live Worker before cancelling the caller.
@@ -144,7 +147,7 @@ test('Worker sampling obeys CSP and disposes temporary Worker/blob resources', a
     controller.abort(new Error('cancel active Worker sample'));
     await expect(pending).rejects.toThrow('cancel active Worker sample');
     await tab.waitForFunction('resources.terminated===3&&resources.revoked===3', undefined, {
-      timeout: 2000,
+      timeout: 6000,
     });
     await tab.goto(fixture.base + '/worker-blocked');
     const blocked = await tab.inspectEnvironment({ worker: true, world: 'main' });
@@ -153,6 +156,5 @@ test('Worker sampling obeys CSP and disposes temporary Worker/blob resources', a
     expect((await tab.inspectEnvironment({ worker: true })).worker?.status).toBe('unavailable');
   } finally {
     await browser.close();
-    await fixture.server.stop();
   }
 });

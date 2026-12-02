@@ -4,7 +4,7 @@ import type { SavedStorageState } from './context.ts';
 /** 32 raw key bytes, or a passphrase that scrypt turns into a key. */
 export type StateKey = Uint8Array | string;
 
-const MAGIC = Buffer.from('NDSTATE1', 'latin1');
+const MAGIC = Buffer.from('SCDPSTA1', 'latin1');
 const SCRYPT = { N: 2 ** 17, r: 8, p: 1 };
 /**
  * Bounds a header's work factors, which are read before anything is authenticated: at most four

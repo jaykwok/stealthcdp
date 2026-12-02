@@ -26,17 +26,18 @@ await using browser = await Browser.launch({
 
 const { targetInfos } = await browser.cdp.send('Target.getTargets');
 const pageTarget = targetInfos.find((t) => t.type === 'page')!;
-await using session = await browser.attachSession(pageTarget.targetId);
-
-const frame = await waitForFrame(session, {
-  predicate: (f) => f.url.startsWith('http') || f.url === 'about:blank',
-});
-console.log(frame.frame.id);
-await setWindowState(browser.cdp, pageTarget.targetId, {
-  state: 'normal',
-  width: 1280,
-  height: 800,
-});
+const session = await browser.attachSession(pageTarget.targetId);
+try {
+  const commit = await waitForFrame(session, { frames: 1 });
+  console.log(commit.mode, commit.elapsedMs);
+  await setWindowState(browser.cdp, pageTarget.targetId, {
+    windowState: 'normal',
+    width: 1280,
+    height: 800,
+  });
+} finally {
+  await session.detach();
+}
 ```
 
 ## Transports, Connection Draining, and Command Guards
@@ -44,7 +45,7 @@ await setWindowState(browser.cdp, pageTarget.targetId, {
 `stealthcdp/raw` exports `Connection`, `Session`, `TargetSession`, `PipeTransport`, `PipeDecoder`, and `WebSocketTransport`:
 
 - `connection.drain(options)`: Waits for in-flight CDP requests on a connection or session to settle cleanly (`DrainOptions`).
-- `createCommandGuard({ allowed, blocked, onBlocked })` & `composeBeforeSend(...)`: Enforces protocol-level allowlists or blocklists (`READ_ONLY_BLOCKED_COMMANDS`) before any frame leaves the transport.
+- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` & `composeBeforeSend(...)`: Enforces protocol-level allowlists or blocklists (`READ_ONLY_BLOCKED_COMMANDS`) before any frame leaves the transport.
 
 ## Isolated Worlds and Closed Shadow DOM
 
@@ -58,24 +59,29 @@ import {
   withClosedShadowRootsAcrossFrames,
 } from 'stealthcdp/raw';
 
-await using pool = createIsolatedWorldPool();
-const title = await pool.evaluate(session, frameId, () => document.title);
+const pool = createIsolatedWorldPool(session);
+try {
+  const title = await pool.evaluate(frameId, () => document.title);
 
-// Pierce closed Shadow DOM roots via CDP backendNodeId inspection (zero Element.prototype patching)
-const discovery = await discoverClosedShadowRoots(session, { frameId, pool });
-const text = await withClosedShadowRoots(
-  session,
-  { frameId, pool },
-  (shadow, selector) => {
-    for (const root of shadow?.roots() ?? []) {
-      const match = root.querySelector(selector);
-      if (match) return match.textContent;
-    }
-    return null;
-  },
-  '.secret-label',
-);
-console.log(title, discovery.entries.length, text, typeof withClosedShadowRootsAcrossFrames);
+  // Pierce closed Shadow DOM roots via CDP backendNodeId inspection (zero Element.prototype patching)
+  const world = pool.world(frameId);
+  const discovery = await discoverClosedShadowRoots(world);
+  const text = await withClosedShadowRoots(
+    world,
+    (shadow, selector) => {
+      for (const root of shadow.roots) {
+        const match = root.querySelector(selector);
+        if (match) return match.textContent;
+      }
+      return null;
+    },
+    '.secret-label',
+    { discovered: discovery },
+  );
+  console.log(title, discovery.entries.length, text, typeof withClosedShadowRootsAcrossFrames);
+} finally {
+  pool.dispose();
+}
 ```
 
 ## DOMSnapshot Views, Hit-Testing, and Event Listeners
@@ -98,19 +104,14 @@ const rawSnap = await session.send('DOMSnapshot.captureSnapshot', { computedStyl
 const view = parseDOMSnapshot(rawSnap);
 console.log(view.documents.length);
 
-const hit = await hitTestPoint(session, 200, 160, { frameId });
-if (hit.backendNodeId) {
-  const scrollInfo = await inspectScrollContext(
-    session,
-    { backendNodeId: hit.backendNodeId },
-    { frameId },
-  );
-  const listeners = await getNodeEventListeners(
-    session,
-    { backendNodeId: hit.backendNodeId },
-    { frameId },
-  );
-  console.log(scrollInfo.containers.length, listeners.length);
+const hit = await hitTestPoint(session, 200, 160);
+if (hit) {
+  const scrollInfo = await inspectScrollContext(session, {
+    backendNodeId: hit.backendNodeId,
+    frameId: hit.frameId,
+  });
+  const listeners = await getNodeEventListeners(session, { backendNodeId: hit.backendNodeId });
+  console.log(scrollInfo.scrollContainer.tag, scrollInfo.inViewport, listeners.length);
 }
 ```
 
@@ -121,17 +122,22 @@ Use `createInputScope` (`InputScope`), `Composition`, and `createPresentationLea
 ```ts
 import { createInputScope, createPresentationLease } from 'stealthcdp/raw';
 
-await using input = createInputScope(session, {
-  frameId,
+const input = createInputScope(session, {
   policy: { mode: 'human', seed: 99, activateTab: 'never' },
 });
-await using lease = await createPresentationLease(session, { bringToFront: false });
-
-await input.run(async ({ mouse, keyboard, composition }) => {
-  await mouse.click(120, 80);
-  await keyboard.type('raw session input\n');
-  await composition.update('zhong', { start: 0, end: 5 });
-  await composition.commit('中');
+const lease = createPresentationLease(session, {
+  screencast: { format: 'jpeg', quality: 70 },
 });
-console.log(lease.report().reason);
+await lease.start();
+try {
+  await input.run(async ({ mouse, keyboard, composition }) => {
+    await mouse.click(120, 80);
+    await keyboard.type('raw session input\n');
+    await composition.update('zhong', { selectionStart: 0, selectionEnd: 5 });
+    await composition.commit('中');
+  });
+} finally {
+  const report = await lease.close();
+  console.log(report.reason);
+}
 ```

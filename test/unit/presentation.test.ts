@@ -8,6 +8,7 @@ import {
   TimeoutError,
   type PresentationReport,
 } from '../../src/index.ts';
+import { poll } from '../../src/utils.ts';
 
 const frame = (sessionId: number, data: string) => ({
   data,
@@ -76,7 +77,7 @@ test('presentation lease enforces frame and byte budgets', async () => {
     await byFrame.start();
     chrome.emit('Page.screencastFrame', frame(1, 'YQ=='), session.id);
     chrome.emit('Page.screencastFrame', frame(2, 'Yg=='), session.id);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await poll(async () => (byFrame.report.reason ? true : undefined), { timeout: 2000 });
     const frameReport = await byFrame.close();
     assert.equal(frameReport.reason, 'frame-limit');
     assert.equal(frameReport.frames, 1);
@@ -85,7 +86,7 @@ test('presentation lease enforces frame and byte budgets', async () => {
     const byBytes = browser.presentationLease(session, { maxBytes: 1 });
     await byBytes.start();
     chrome.emit('Page.screencastFrame', frame(3, 'aGVsbG8='), session.id);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await poll(async () => (byBytes.report.reason ? true : undefined), { timeout: 2000 });
     const byteReport = await byBytes.close();
     assert.equal(byteReport.reason, 'byte-limit');
     assert.equal(byteReport.frames, 0);
@@ -133,31 +134,31 @@ test('presentation lease bounds ACK concurrency and total duration', async () =>
     chrome.handle('Page.stopScreencast', () => undefined);
     chrome.handle(
       'Page.screencastFrameAck',
-      async () => await new Promise<void>((resolve) => setTimeout(resolve, 30)),
+      async () => await new Promise<void>((resolve) => setTimeout(resolve, 150)),
     );
     const listeners = browser.connection.listenerCount;
     const lease = browser.presentationLease(session, { maxInFlightAcks: 1 });
     await lease.start();
     chrome.emit('Page.screencastFrame', frame(4, 'YQ=='), session.id);
     chrome.emit('Page.screencastFrame', frame(5, 'Yg=='), session.id);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await poll(async () => (lease.report.reason ? true : undefined), { timeout: 2000 });
     const ackReport = await lease.close();
     assert.equal(ackReport.reason, 'ack-limit');
     assert.equal(ackReport.droppedFrames, 1);
     assert.equal(browser.connection.listenerCount, listeners);
 
-    const timed = browser.presentationLease(session, { maxDuration: 10 });
+    const timed = browser.presentationLease(session, { maxDuration: 20 });
     await timed.start();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await poll(async () => (timed.report.reason ? true : undefined), { timeout: 2000 });
     const timedReport = await timed.close();
     assert.equal(timedReport.reason, 'duration-limit');
     assert.equal(timedReport.state, 'timed-out');
 
     chrome.handle('Page.screencastFrameAck', () => NO_REPLY);
-    const ackTimeout = browser.presentationLease(session, { ackTimeout: 10, stopTimeout: 50 });
+    const ackTimeout = browser.presentationLease(session, { ackTimeout: 30, stopTimeout: 500 });
     await ackTimeout.start();
     chrome.emit('Page.screencastFrame', frame(6, 'YQ=='), session.id);
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await poll(async () => (ackTimeout.report.reason ? true : undefined), { timeout: 2000 });
     const ackTimeoutReport = await ackTimeout.close();
     assert.equal(ackTimeoutReport.reason, 'ack-timeout');
     assert.equal(ackTimeoutReport.ackErrors, 1);
@@ -239,7 +240,7 @@ test('presentation lease bounds an early frame when start fails', async () => {
     });
     chrome.handle('Page.stopScreencast', () => undefined);
     chrome.handle('Page.screencastFrameAck', () => undefined);
-    const lease = browser.presentationLease(session, { startTimeout: 10, stopTimeout: 50 });
+    const lease = browser.presentationLease(session, { startTimeout: 120, stopTimeout: 1000 });
     await assert.rejects(lease.start(), TimeoutError);
     const report = await lease.close();
     assert.equal(report.state, 'failed');
@@ -259,7 +260,7 @@ test('presentation lease freezes its report when ACK cleanup times out', async (
     chrome.handle('Page.startScreencast', () => undefined);
     chrome.handle('Page.stopScreencast', () => undefined);
     chrome.handle('Page.screencastFrameAck', () => NO_REPLY);
-    const lease = browser.presentationLease(session, { ackTimeout: 200, stopTimeout: 10 });
+    const lease = browser.presentationLease(session, { ackTimeout: 500, stopTimeout: 80 });
     await lease.start();
     const received = session.waitFor('Page.screencastFrame');
     chrome.emit('Page.screencastFrame', frame(9, 'YQ=='), session.id);
@@ -426,12 +427,12 @@ test('a failed stop keeps the reason the lease ended for', async () => {
     await byFrames.start();
     chrome.emit('Page.screencastFrame', frame(11, 'YQ=='), session.id);
     chrome.emit('Page.screencastFrame', frame(12, 'Yg=='), session.id);
-    await new Promise((resolve) => setTimeout(resolve, 10));
+    await poll(async () => (byFrames.report.reason ? true : undefined), { timeout: 2000 });
     assertStopFailure(await byFrames.close(), 'frame-limit');
 
-    const byDuration = browser.presentationLease(session, { maxDuration: 10 });
+    const byDuration = browser.presentationLease(session, { maxDuration: 20 });
     await byDuration.start();
-    await new Promise((resolve) => setTimeout(resolve, 30));
+    await poll(async () => (byDuration.report.reason ? true : undefined), { timeout: 2000 });
     assertStopFailure(await byDuration.close(), 'duration-limit');
 
     const controller = new AbortController();

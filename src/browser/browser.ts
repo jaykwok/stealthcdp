@@ -9,7 +9,7 @@ import {
 import { isTargetGone } from '../protocol/errors.ts';
 import { BrowserProcess, type LaunchOptions } from './launcher.ts';
 import { ReleaseUncertainError } from './guardian.ts';
-import { StartupTracker } from './startup.ts';
+import { attachStartupTracker, StartupTracker } from './startup.ts';
 import { BrowserContext, type ContextOptions } from './context.ts';
 import type { TabScope } from './tab-scope.ts';
 import { Tab, type Environment, type TabNavigationEvent } from '../page/tab.ts';
@@ -154,7 +154,9 @@ export class Browser {
           "attach: 'none' does not support maskHeadless; configure raw sessions explicitly",
         );
       const inputPolicy = options.inputPolicy && checkedInputPolicy(options.inputPolicy);
-      const launched = await BrowserProcess.start({ ...options, ...step() }, startup);
+      const startOptions = { ...options, ...step() };
+      attachStartupTracker(startOptions, startup);
+      const launched = await BrowserProcess.start(startOptions);
       startup.process = () => launched.process.diagnostics;
       const connection = new Connection(launched.transport, {
         timeout: options.timeout,

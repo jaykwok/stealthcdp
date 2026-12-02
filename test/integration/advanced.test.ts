@@ -1,6 +1,7 @@
 import { describe, test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/index.ts';
+import { poll } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 describe('environment and interaction boundaries', () => {
   test('viewport, timezone, scoped query, element screenshot and disabled controls', async (t) => {
@@ -55,7 +56,11 @@ describe('environment and interaction boundaries', () => {
       await t.addInitScript('globalThis.initMarker="boot"');
       await t.goto(f.base + '/page?frames=1');
       expect(await t.evaluate('initMarker')).toBe('boot');
-      const cross = t.frames.find((f) => f.url.endsWith('/frame'))!;
+      const cross = await poll(
+        async () => t.frames.find((frame) => frame.url.endsWith('/frame')),
+        { timeout: 5000 },
+        'cross-origin iframe',
+      );
       expect(await cross.evaluate('initMarker')).toBe('boot');
       await t.evaluate(
         'document.querySelector("#cross").style.transform="scale(0.8) rotate(3deg)"',

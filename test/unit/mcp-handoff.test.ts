@@ -224,7 +224,9 @@ test('frames are acknowledged only after the viewer has read them', async (t) =>
   await sleep(10);
   expect(count(f, 'Page.screencastFrameAck')).toBe(0);
   const next = reader.read();
-  await sleep(30);
+  await poll(async () => (count(f, 'Page.screencastFrameAck') === 1 ? true : undefined), {
+    timeout: 2000,
+  });
   expect(count(f, 'Page.screencastFrameAck')).toBe(1);
   await f.post(`/handoff/${handoffId}/done`, cookie);
   expect(new TextDecoder().decode((await next).value)).toContain('"reason":"completed"');
@@ -318,8 +320,16 @@ test('cancel and expiry end a handoff, and the lease stays retained until then',
   });
   expect(cancelled.data).toMatchObject({ state: 'ended', reason: 'cancelled' });
   expect(lease().active).toBe(0);
-  const expiring = await start(f, { resumeCondition: { url: 'https://never/*', timeout: 30 } });
-  await sleep(80);
+  const expiring = await start(f, { resumeCondition: { url: 'https://never/*', timeout: 50 } });
+  expect(
+    (
+      await f.tool('browser_handoff', {
+        action: 'wait',
+        handoffId: expiring.handoffId,
+        timeout: 2000,
+      })
+    ).data,
+  ).toMatchObject({ state: 'ended', reason: 'expired' });
   expect(
     (await f.tool('browser_handoff', { action: 'wait', handoffId: expiring.handoffId, timeout: 1 }))
       .data,

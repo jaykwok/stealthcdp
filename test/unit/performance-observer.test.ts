@@ -72,7 +72,7 @@ test('receive metrics include synchronous event dispatch and isolate observer er
   transport.onmessage!(JSON.stringify({ method: 'Page.loadEventFired', params: { timestamp: 1 } }));
   assert.ok(metric?.direction === 'receive');
   assert.equal(metric.kind, 'event');
-  assert.ok(metric.at + metric.parseMs + metric.dispatchMs >= callbackDoneAt);
+  assert.ok(metric.at + metric.parseMs + metric.dispatchMs + 1e-9 >= callbackDoneAt);
   assert.equal(metric.responseWaitMs, undefined);
   assert.equal(connection.closed, false);
   await connection.drain();

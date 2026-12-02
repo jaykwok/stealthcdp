@@ -1,4 +1,6 @@
-import { readdir, readFile, stat } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { dirname, extname, join, posix, relative, resolve } from 'node:path';
 import { BROWSER_MCP_TOOLS } from '../src/mcp/server.ts';
 import * as rootApi from '../src/index.ts';
@@ -198,7 +200,7 @@ for (const mdFile of publishedMarkdown) {
     }
 
     if (anchor && resolvedPath.endsWith('.md')) {
-      // Only checkanchors in current-era docs (skip historical v1.x entries in CHANGELOG.md if none)
+      // Validate heading anchors in target Markdown files
       const targetDoc = await getParsed(join(ROOT, resolvedPath));
       if (!targetDoc.slugs.has(anchor)) {
         errors.push(
@@ -239,6 +241,109 @@ for (const sym of requiredSymbols) {
   }
 }
 
+// 5. Type-check all fenced TypeScript snippets across README and bilingual guides in one tsc pass
+const snippetFiles = [
+  join(ROOT, 'README.md'),
+  join(ROOT, 'README.zh-CN.md'),
+  ...EXPECTED_GUIDES.map((g) => join(enDir, g)),
+  ...EXPECTED_GUIDES.map((g) => join(zhDir, g)),
+];
+const snippetDir = await mkdtemp(join(tmpdir(), 'stealthcdp-doc-snippets-'));
+let snippetCount = 0;
+try {
+  await writeFile(join(snippetDir, 'package.json'), JSON.stringify({ type: 'module' }));
+  const mapToSource = new Map<string, string>();
+  for (const mdPath of snippetFiles) {
+    const rel = relative(ROOT, mdPath).replace(/\\/g, '/');
+    const lines = (await readFile(mdPath, 'utf8')).split(/\r?\n/);
+    let inTs = false;
+    let startLine = 0;
+    let buf: string[] = [];
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i]!;
+      if (!inTs && /^```(?:ts|typescript)\s*$/.test(line)) {
+        inTs = true;
+        startLine = i + 2;
+        buf = [];
+      } else if (inTs && /^```\s*$/.test(line)) {
+        inTs = false;
+        snippetCount++;
+        const code = buf.join('\n');
+        const prelude = [
+          `import type { Browser as _Browser, Tab as _Tab } from 'stealthcdp';`,
+          `import type { TargetSession as _TargetSession } from 'stealthcdp/raw';`,
+          `declare const browser: _Browser;`,
+          `declare const tab: _Tab;`,
+          `declare const session: _TargetSession;`,
+          `declare const frameId: string;`,
+        ]
+          .filter((l) => {
+            if (l.includes('const browser:') && /\b(?:const|let|using)\s+browser\b/.test(code))
+              return false;
+            if (l.includes('const tab:') && /\b(?:const|let|using)\s+tab\b/.test(code))
+              return false;
+            if (l.includes('const session:') && /\b(?:const|let|using)\s+session\b/.test(code))
+              return false;
+            return true;
+          })
+          .join('\n');
+        const fileName = `snippet_${String(snippetCount).padStart(2, '0')}.ts`;
+        mapToSource.set(fileName, `${rel}:${startLine}`);
+        await writeFile(join(snippetDir, fileName), `${prelude}\n${code}\nexport {};\n`);
+      } else if (inTs) {
+        buf.push(line);
+      }
+    }
+  }
+  const tsconfigPath = join(snippetDir, 'tsconfig.json');
+  await writeFile(
+    tsconfigPath,
+    JSON.stringify({
+      compilerOptions: {
+        target: 'ES2023',
+        module: 'NodeNext',
+        moduleResolution: 'NodeNext',
+        lib: ['ES2023', 'DOM', 'DOM.Iterable', 'ESNext.Disposable'],
+        typeRoots: [join(ROOT, 'node_modules', '@types')],
+        types: ['node'],
+        strict: true,
+        allowImportingTsExtensions: true,
+        noEmit: true,
+        skipLibCheck: true,
+        paths: {
+          stealthcdp: [join(ROOT, 'src', 'index.ts')],
+          'stealthcdp/raw': [join(ROOT, 'src', 'raw', 'index.ts')],
+          'stealthcdp/testing': [join(ROOT, 'src', 'testing', 'index.ts')],
+          'stealthcdp/mcp': [join(ROOT, 'src', 'mcp', 'server.ts')],
+          'stealthcdp/mcp/http': [join(ROOT, 'src', 'mcp', 'http.ts')],
+          'stealthcdp/mcp/socket': [join(ROOT, 'src', 'mcp', 'socket.ts')],
+        },
+      },
+      include: ['snippet_*.ts'],
+    }),
+  );
+  const tscBin = join(ROOT, 'node_modules', 'typescript', 'bin', 'tsc');
+  try {
+    execFileSync(process.execPath, [tscBin, '-p', tsconfigPath], { encoding: 'utf8' });
+  } catch (err) {
+    const out = String(
+      (err as { stdout?: string; stderr?: string }).stdout ||
+        (err as { stderr?: string }).stderr ||
+        err,
+    );
+    for (const line of out.split(/\r?\n/).filter(Boolean)) {
+      const m = /(snippet_\d+\.ts)\((\d+),(\d+)\): (.+)/.exec(line);
+      if (m) {
+        errors.push(`Doc TS snippet ${mapToSource.get(m[1]!) ?? m[1]}: ${m[4]}`);
+      } else {
+        errors.push(`Doc TS snippet check: ${line}`);
+      }
+    }
+  }
+} finally {
+  await rm(snippetDir, { recursive: true, force: true }).catch(() => {});
+}
+
 if (errors.length > 0) {
   console.error(`Documentation check failed (${errors.length} issue(s)):`);
   for (const err of errors) console.error(`  - ${err}`);
@@ -246,5 +351,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `check-docs passed: ${EXPECTED_GUIDES.length} bilingual guide pairs, ${requiredSymbols.size} exported symbols verified, zero broken links or U+FFFD.`,
+  `check-docs passed: ${EXPECTED_GUIDES.length} bilingual guide pairs, ${requiredSymbols.size} exported symbols, ${snippetCount} TS snippets verified, zero broken links or U+FFFD.`,
 );

@@ -1,4 +1,4 @@
-import { removeTree } from '../../src/utils.ts';
+import { poll, removeTree } from '../../src/utils.ts';
 import { describe, test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { access, mkdtemp, readFile, writeFile } from 'node:fs/promises';
@@ -70,16 +70,21 @@ describe('navigation and lifecycle failures', () => {
       await f.server.stop();
     }
   });
-  test('OOPIF moves into parent process and back, preserving correct ownership', async () => {
+  test('OOPIF moves into parent process and back, preserving correct ownership', async (t) => {
     const f = await fixtureServer();
+    t.after(() => f.server.stop());
     const b = await Browser.launch({
       headless: process.env.STEALTHCDP_HEADFUL !== '1',
       timeout: 15_000,
       args: ['--site-per-process'],
     });
     try {
-      const t = await b.newTab(f.base + '/page?frames=1');
-      const cross = t.frames.find((f) => f.url.endsWith('/frame'))!;
+      const tab = await b.newTab(f.base + '/page?frames=1');
+      const cross = await poll(
+        async () => tab.frames.find((frame) => frame.url.endsWith('/frame')),
+        { timeout: 5000 },
+        'cross-origin iframe',
+      );
       const old = await cross.waitForSelector('#frame-button');
       const frameLoaded = (url: string) =>
         b.waitEvent(
@@ -87,23 +92,23 @@ describe('navigation and lifecycle failures', () => {
           (event) =>
             event.method === 'Page.frameStoppedLoading' &&
             (event.params as { frameId: string }).frameId === cross.id &&
-            t.frames.find((frame) => frame.id === cross.id)?.url === url,
+            tab.frames.find((frame) => frame.id === cross.id)?.url === url,
           { timeout: 5000 },
           'migrating frame document load',
         );
       const sameLoaded = frameLoaded(f.base + '/same');
-      await t.evaluate('document.querySelector("#cross").src="/same"');
+      await tab.evaluate('document.querySelector("#cross").src="/same"');
       await sameLoaded;
-      await t.waitForFunction(
+      await tab.waitForFunction(
         'document.querySelector("#cross").contentDocument?.readyState==="complete"',
       );
-      const same = t.frames.find((f) => f.id === cross.id)!;
-      expect(same.session).toBe(t.session);
+      const same = tab.frames.find((frame) => frame.id === cross.id)!;
+      expect(same.session).toBe(tab.session);
       expect(await same.evaluate('frameSecret')).toBe('same-main');
       await expect(old.text()).rejects.toBeInstanceOf(StaleElementError);
       const crossUrl = `http://localhost:${f.server.port}/frame`;
       const crossLoaded = frameLoaded(crossUrl);
-      await t.evaluate((url) => {
+      await tab.evaluate((url) => {
         (document.querySelector('#cross') as HTMLIFrameElement).src = url;
       }, crossUrl);
       await crossLoaded;
@@ -111,12 +116,11 @@ describe('navigation and lifecycle failures', () => {
       // its unique element uses the read-only stale-aware query path, so this
       // assertion does not race a still-changing execution context.
       const button = await same.waitForSelector('#frame-button');
-      expect(same.session).not.toBe(t.session);
+      expect(same.session).not.toBe(tab.session);
       expect(await same.evaluate('frameSecret')).toBe('cross-main');
       await button.click();
     } finally {
       await b.close();
-      await f.server.stop();
     }
   });
   test('navigation timeout/cancel releases listeners; no side effect is replayed', async () => {
@@ -246,7 +250,11 @@ describe('navigation and lifecycle failures', () => {
       for (let i = 0; i < tabs.length; i++)
         expect(await tabs[i]!.mainFrame.storage()).toEqual({ index: String(i) });
       await Promise.all(contexts.map((c) => c.close()));
-      for (let i = 0; i < 100 && b.tabs.length > 1; i++) await pause(20);
+      await poll(
+        async () => (b.tabs.length <= 1 ? true : undefined),
+        { timeout: 10_000 },
+        '20 context tabs closed',
+      );
       expect(b.tabs.length).toBe(1);
       expect(b.connection.pendingCount).toBe(0);
       expect(b.connection.listenerCount).toBe(baseline);

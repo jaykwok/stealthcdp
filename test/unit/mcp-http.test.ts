@@ -70,6 +70,7 @@ test('closing continues past a failed endpoint and closes the manager and the li
     port: 0,
     onError: (error) => errors.push(error),
   });
+  t.after(() => server.close().catch(() => {}));
   const opened = await server.fetch(
     new Request(`${server.url}/mcp`, {
       method: 'POST',

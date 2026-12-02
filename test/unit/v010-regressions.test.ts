@@ -2,7 +2,6 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { setTimeout as sleep } from 'node:timers/promises';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
@@ -14,6 +13,7 @@ import { BrowserSessionManager } from '../../src/mcp/manager.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
+import { poll } from '../../src/utils.ts';
 
 test('acquireProfileLock reclaims stale .stealthcdp.lock.reclaim from dead local PIDs while rejecting live ones', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-reclaim-'));
@@ -65,7 +65,7 @@ test('browser-root worker auto-attach ignores waitingForDebugger:false so manual
       canAccessOpener: false,
     },
   });
-  await sleep(30);
+  await browser.cdp.send('Browser.getVersion');
   expect(detachedSessions).toEqual([]);
 
   // 2. Auto-attached worker paused at startup (waitingForDebugger: true) gets UA override + resume + detach.
@@ -81,7 +81,7 @@ test('browser-root worker auto-attach ignores waitingForDebugger:false so manual
       canAccessOpener: false,
     },
   });
-  await sleep(30);
+  await poll(async () => (detachedSessions.length === 1 ? true : undefined), { timeout: 2000 });
   expect(detachedSessions).toEqual(['auto-worker-2']);
 });
 

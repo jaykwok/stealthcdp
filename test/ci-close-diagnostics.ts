@@ -111,7 +111,19 @@ async function install(directory: string): Promise<void> {
   };
   const watchExit = async (owner: BrowserProcess, entry: Timeline) => {
     const failed = performance.now();
-    const exited = await owner.waitForExit(120_000);
+    // Poll with unref'd timers so background exit observation never keeps the test runner alive for 120s.
+    const exited = await new Promise<boolean>((resolve) => {
+      if (owner.diagnostics.exited) return resolve(true);
+      const deadline = performance.now() + 120_000;
+      const tick = () => {
+        if (owner.diagnostics.exited) return resolve(true);
+        if (performance.now() >= deadline) return resolve(false);
+        const timer = setTimeout(tick, 100);
+        timer.unref();
+      };
+      const timer = setTimeout(tick, 100);
+      timer.unref();
+    });
     entry.exitAfterFailureMs = exited ? Math.round(performance.now() - failed) : null;
     if (!exited) entry.snapshots!.push(await snapshot(entry));
     write(entry);

@@ -174,7 +174,7 @@ export class Mouse {
     session: Session,
     behavior: InputBehavior = standalone(session),
     scope?: InputAction,
-    pointer: PointerState = { x: 0, y: 0, placed: false },
+    pointer: { x: number; y: number; placed: boolean } = { x: 0, y: 0, placed: false },
   ) {
     this.session = session;
     this.behavior = behavior;

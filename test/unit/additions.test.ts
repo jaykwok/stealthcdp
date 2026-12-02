@@ -254,7 +254,7 @@ test('snapshot text renders an indented tree with refs, states and pagination hi
   ]);
 });
 
-test('removeTree retries while another process keeps the directory busy', async () => {
+test('removeTree retries while another process keeps the directory busy', async (t) => {
   const root = await mkdtemp(join(tmpdir(), 'stealthcdp-rm-'));
   const busy = join(root, 'a', 'b');
   await mkdir(busy, { recursive: true });
@@ -264,7 +264,15 @@ test('removeTree retries while another process keeps the directory busy', async 
     cwd: busy,
     stdio: 'ignore',
   });
-  await new Promise((resolve) => child.once('spawn', resolve));
+  t.after(() => {
+    try {
+      child.kill('SIGKILL');
+    } catch {}
+  });
+  await new Promise<void>((resolve, reject) => {
+    child.once('spawn', () => resolve());
+    child.once('error', reject);
+  });
   await removeTree(root, 10_000);
   await expect(access(root)).rejects.toMatchObject({ code: 'ENOENT' });
 });

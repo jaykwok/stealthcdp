@@ -295,7 +295,7 @@ for (const mode of ['ok', 'mismatch', 'header', 'stalled'] as const) {
       );
       return { frameId: pageId, loaderId: 'probe' };
     });
-    const launch = Browser.launch({ attach: 'created', timeout: mode === 'stalled' ? 350 : 3000 });
+    const launch = Browser.launch({ attach: 'created', timeout: mode === 'stalled' ? 800 : 5000 });
     if (mode === 'ok') {
       const browser = await launch;
       assert.ok(!browser.tabs.some((tab) => tab.id === pageId));

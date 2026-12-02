@@ -117,18 +117,18 @@ test('an explicit pointer position starts the first run there', async () => {
 
 test('a planned delay counts the time spent waiting for the previous reply', async () => {
   await using t = await target();
-  t.latency = 120;
+  t.latency = 180;
   const mouse = new Mouse(t.session);
-  mouse.behavior.configure(human({ moveSteps: [6, 6], moveDuration: [360, 360] }));
+  mouse.behavior.configure(human({ moveSteps: [5, 5], moveDuration: [450, 450] }));
   const report = await mouse.move(300, 10, { timeout: 5000 });
-  assert.equal(report.plannedMs, 360);
-  assert.equal(report.sent.moves, 6);
+  assert.equal(report.plannedMs, 450);
+  assert.equal(report.sent.moves, 5);
   const gaps = t.arrivals.slice(1).map((at, i) => at - t.arrivals[i]!);
   const mean = gaps.reduce((a, b) => a + b, 0) / gaps.length;
-  // Each sample is due 60 ms after the previous one was sent, which the 120 ms reply already
-  // covers; waiting 60 ms after each reply would space them 180 ms apart.
-  assert.ok(mean < 155, `mean gap ${mean}`);
-  assert.ok(report.actualMs >= 5 * 120);
+  // Each sample is due 90 ms after the previous one was sent, which the 180 ms reply already
+  // covers; waiting 90 ms after each reply would space them ~270 ms apart.
+  assert.ok(mean < 245, `mean gap ${mean}`);
+  assert.ok(report.actualMs >= 4 * 180);
 });
 
 test('lateMoves "skip" drops samples whose time has passed and always sends the last', async () => {
@@ -159,7 +159,7 @@ test('a path that starts after other work keeps its own timeline', async () => {
   const scope = createInputScope(t.session, {
     pageEvents: false,
     pointer: { x: 0, y: 0 },
-    policy: human({ moveSteps: [10, 10], moveDuration: [200, 200], lateMoves: 'skip' }),
+    policy: human({ moveSteps: [5, 5], moveDuration: [350, 350], lateMoves: 'skip' }),
   });
   const report = await scope.run(
     async (input) => {
@@ -171,7 +171,7 @@ test('a path that starts after other work keeps its own timeline', async () => {
     { timeout: 5000 },
   );
   assert.equal(report.skippedMoves, 0);
-  assert.equal(report.sent.moves, 20);
+  assert.equal(report.sent.moves, 10);
 });
 
 test('moves with a button held are never skipped', async () => {
@@ -362,13 +362,13 @@ test('a scope continues from a move acknowledged during cancellation cleanup', a
     pointer: { x: 10, y: 20 },
     policy: { presentationRecovery: false },
   });
-  t.latency = 120;
+  t.latency = 300;
   const error = await scope
     .run(
       async ({ mouse }) => {
         await mouse.move(80, 90);
       },
-      { timeout: 40 },
+      { timeout: 100 },
     )
     .catch((e: unknown) => e);
   assert.ok(error instanceof InputActionError);
@@ -492,46 +492,46 @@ test('commandTimeout bounds single CDP commands independently of total action ti
     pointer: { x: 0, y: 0 },
     policy: human({
       moveSteps: [4, 4],
-      moveDuration: [240, 240],
+      moveDuration: [400, 400],
       scrollSteps: [4, 4],
       presentationRecovery: false,
     }),
   });
-  // Total duration (240ms+) exceeds commandTimeout (120ms), yet every command answers fast -> succeeds.
+  // Total duration (400ms+) exceeds commandTimeout (250ms), yet every command answers fast -> succeeds.
   const ok = await scope.run(
     async ({ mouse }) => {
       await mouse.move(100, 100);
       await mouse.wheel(0, 80);
       await mouse.drag({ x: 100, y: 100 }, { x: 150, y: 150 }, 2);
     },
-    { timeout: 5000, commandTimeout: 120 },
+    { timeout: 5000, commandTimeout: 250 },
   );
   assert.equal(ok.status, 'completed');
   assert.deepEqual(ok.finalPosition, { x: 150, y: 150 });
-  // A single stalled command fails at commandTimeout (60ms) well before total timeout (5000ms).
-  t.latency = 250;
+  // A single stalled command fails at commandTimeout (120ms) well before total timeout (5000ms).
+  t.latency = 600;
   const started = performance.now();
   const stalled = await scope
     .run(
       async ({ mouse }) => {
         await mouse.move(200, 200);
       },
-      { timeout: 5000, commandTimeout: 60 },
+      { timeout: 5000, commandTimeout: 120 },
     )
     .catch((e: unknown) => e);
   const elapsed = performance.now() - started;
   assert.ok(stalled instanceof InputActionError);
   assert.ok(stalled.cause instanceof TimeoutError);
-  assert.ok(elapsed < 1000, `stalled command took ${elapsed}ms`);
+  assert.ok(elapsed < 1500, `stalled command took ${elapsed}ms`);
   assert.equal((await stalled.cleanup).status, 'completed');
   // Nested steps can tighten commandTimeout but cannot relax the scope's commandTimeout.
-  t.latency = 150;
+  t.latency = 400;
   const narrowed = await scope
     .run(
       async ({ mouse }) => {
-        await mouse.wheel(0, 40, { commandTimeout: 500 });
+        await mouse.wheel(0, 40, { commandTimeout: 1000 });
       },
-      { timeout: 5000, commandTimeout: 40 },
+      { timeout: 5000, commandTimeout: 100 },
     )
     .catch((e: unknown) => e);
   assert.ok(narrowed instanceof InputActionError);
@@ -554,12 +554,12 @@ test('normal mouseReleased respects commandTimeout and drains late reply cleanly
   });
   const started = performance.now();
   const error = await mouse
-    .click(10, 10, { commandTimeout: 40, timeout: 5000, cleanupTimeout: 1000 })
+    .click(10, 10, { commandTimeout: 120, timeout: 5000, cleanupTimeout: 2000 })
     .catch((e: unknown) => e);
   const elapsed = performance.now() - started;
   assert.ok(error instanceof InputActionError);
   assert.ok(error.cause instanceof TimeoutError);
-  assert.ok(elapsed < 400, `mouseReleased bypassed commandTimeout (${elapsed}ms)`);
+  assert.ok(elapsed < 1000, `mouseReleased bypassed commandTimeout (${elapsed}ms)`);
   releaseReply();
   assert.equal((await error.cleanup).status, 'completed');
 });

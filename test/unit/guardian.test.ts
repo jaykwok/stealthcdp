@@ -55,7 +55,9 @@ test('guardian release disconnects host streams while browser stderr continues w
     process.kill(guardian.diagnostics.pid!, 0);
   } finally {
     if (released) {
-      process.kill(guardian.diagnostics.pid!, 'SIGKILL');
+      try {
+        process.kill(guardian.diagnostics.pid!, 'SIGKILL');
+      } catch {}
       await bounded(guardian.stopped, { timeout: 5000 });
     } else await guardian.close();
   }

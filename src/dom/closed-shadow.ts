@@ -168,65 +168,65 @@ export function normalizeDiscoveredShadowRoots(
 
 /**
  * @internal Browser-side snippet that builds a frozen `BrowserClosedShadowLookup` from resolved
- * `ShadowRoot` arguments starting at `startIndex` of `__nd_a`.
+ * `ShadowRoot` arguments starting at `startIndex` of `__scdp_a`.
  */
 export const BUILD_CLOSED_SHADOW_LOOKUP_BODY = `
-const __nd_roots = [];
-const __nd_hosts = new WeakMap();
-const __nd_slots = new WeakMap();
-for (let __nd_i = __nd_start; __nd_i < __nd_a.length; __nd_i++) {
-  const __nd_sr = __nd_a[__nd_i];
-  if (!__nd_sr || __nd_sr.nodeType !== 11) continue;
-  __nd_roots.push(__nd_sr);
-  if (__nd_sr.host) __nd_hosts.set(__nd_sr.host, __nd_sr);
-  if (typeof __nd_sr.querySelectorAll === 'function') {
-    const __nd_slotList = __nd_sr.querySelectorAll('slot');
-    for (let __nd_j = 0; __nd_j < __nd_slotList.length; __nd_j++) {
-      const __nd_slot = __nd_slotList[__nd_j];
-      if (typeof __nd_slot.assignedNodes === 'function') {
-        const __nd_assigned = __nd_slot.assignedNodes();
-        for (let __nd_k = 0; __nd_k < __nd_assigned.length; __nd_k++) {
-          __nd_slots.set(__nd_assigned[__nd_k], __nd_slot);
+const __scdp_roots = [];
+const __scdp_hosts = new WeakMap();
+const __scdp_slots = new WeakMap();
+for (let __scdp_i = __scdp_start; __scdp_i < __scdp_a.length; __scdp_i++) {
+  const __scdp_sr = __scdp_a[__scdp_i];
+  if (!__scdp_sr || __scdp_sr.nodeType !== 11) continue;
+  __scdp_roots.push(__scdp_sr);
+  if (__scdp_sr.host) __scdp_hosts.set(__scdp_sr.host, __scdp_sr);
+  if (typeof __scdp_sr.querySelectorAll === 'function') {
+    const __scdp_slotList = __scdp_sr.querySelectorAll('slot');
+    for (let __scdp_j = 0; __scdp_j < __scdp_slotList.length; __scdp_j++) {
+      const __scdp_slot = __scdp_slotList[__scdp_j];
+      if (typeof __scdp_slot.assignedNodes === 'function') {
+        const __scdp_assigned = __scdp_slot.assignedNodes();
+        for (let __scdp_k = 0; __scdp_k < __scdp_assigned.length; __scdp_k++) {
+          __scdp_slots.set(__scdp_assigned[__scdp_k], __scdp_slot);
         }
       }
     }
   }
 }
-const __nd_shadowRootOf = (el) => (el ? (el.shadowRoot ?? __nd_hosts.get(el) ?? null) : null);
-const __nd_assignedSlotOf = (node) => (node ? (node.assignedSlot ?? __nd_slots.get(node) ?? null) : null);
-const __nd_composedParent = (node) => {
+const __scdp_shadowRootOf = (el) => (el ? (el.shadowRoot ?? __scdp_hosts.get(el) ?? null) : null);
+const __scdp_assignedSlotOf = (node) => (node ? (node.assignedSlot ?? __scdp_slots.get(node) ?? null) : null);
+const __scdp_composedParent = (node) => {
   if (!node) return null;
-  const __nd_slot = __nd_assignedSlotOf(node);
-  if (__nd_slot) return __nd_slot;
-  const __nd_parent = node.parentNode;
-  if (__nd_parent) {
-    if (__nd_parent.nodeType === 1) {
-      if (__nd_shadowRootOf(__nd_parent)) return null;
+  const __scdp_slot = __scdp_assignedSlotOf(node);
+  if (__scdp_slot) return __scdp_slot;
+  const __scdp_parent = node.parentNode;
+  if (__scdp_parent) {
+    if (__scdp_parent.nodeType === 1) {
+      if (__scdp_shadowRootOf(__scdp_parent)) return null;
       if (
-        (__nd_parent.tagName || '').toLowerCase() === 'slot' &&
-        typeof __nd_parent.assignedNodes === 'function' &&
-        __nd_parent.assignedNodes().length > 0
+        (__scdp_parent.tagName || '').toLowerCase() === 'slot' &&
+        typeof __scdp_parent.assignedNodes === 'function' &&
+        __scdp_parent.assignedNodes().length > 0
       )
         return null;
     }
-    return __nd_parent;
+    return __scdp_parent;
   }
   return node.host ?? null;
 };
-const __nd_isInComposedTree = (target, ancestor) => {
+const __scdp_isInComposedTree = (target, ancestor) => {
   if (!target || !ancestor) return false;
-  for (let __nd_n = target; __nd_n; __nd_n = __nd_composedParent(__nd_n)) {
-    if (__nd_n === ancestor) return true;
+  for (let __scdp_n = target; __scdp_n; __scdp_n = __scdp_composedParent(__scdp_n)) {
+    if (__scdp_n === ancestor) return true;
   }
   return false;
 };
-const __nd_lookup = Object.freeze({
-  roots: Object.freeze(__nd_roots),
-  hosts: __nd_hosts,
-  slots: __nd_slots,
-  shadowRootOf: __nd_shadowRootOf,
-  assignedSlotOf: __nd_assignedSlotOf,
-  composedParent: __nd_composedParent,
-  isInComposedTree: __nd_isInComposedTree,
+const __scdp_lookup = Object.freeze({
+  roots: Object.freeze(__scdp_roots),
+  hosts: __scdp_hosts,
+  slots: __scdp_slots,
+  shadowRootOf: __scdp_shadowRootOf,
+  assignedSlotOf: __scdp_assignedSlotOf,
+  composedParent: __scdp_composedParent,
+  isInComposedTree: __scdp_isInComposedTree,
 });
 `;

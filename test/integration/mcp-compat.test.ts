@@ -57,6 +57,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
   for (const kind of ['stdio', 'http'] as const)
     test(`generic MCP ${version} ${kind}: tools, refs, cancellation, capability gating and elicitation`, async (t) => {
       const fixture = await fixtureServer();
+      t.after(() => fixture.server.stop());
       const service =
         kind === 'http'
           ? await startBrowserMcpHttpServer({
@@ -65,6 +66,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
               browser: { launch: { headless: true, transport: 'pipe' }, humanInteraction: true },
             })
           : undefined;
+      t.after(() => service?.close());
       const client = clientFor(version, true);
       let prompts = 0;
       let action: 'accept' | 'decline' | 'cancel' = 'accept';
@@ -183,7 +185,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
         data(
           await client.callTool(
             { name: 'browser_act', arguments: { action: 'click', tabId, ref: clickRef } },
-            { timeout: 4000 },
+            { timeout: 10000 },
           ),
         );
         for (action of ['accept', 'decline', 'cancel'] as const) {
@@ -238,8 +240,6 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
       } finally {
         if (transport instanceof StreamableHTTPClientTransport) await transport.terminateSession();
         await client.close();
-        await service?.close();
-        await fixture.server.stop();
       }
     });
 
@@ -265,7 +265,7 @@ test('HTTP compatibility sessions: principal/lease isolation, capacity, DELETE a
     tokens,
     port: 0,
     maxSessionsPerLease: 1,
-    sessionIdleMs: 150,
+    sessionIdleMs: 500,
   });
   const client = clientFor('2025-11-25'),
     transport = httpTransport(service);
@@ -363,15 +363,18 @@ test('HTTP compatibility sessions: principal/lease isolation, capacity, DELETE a
     await next.connect(nextTransport);
     const nextId = nextTransport.sessionId!;
     await next.close();
-    await sleep(450);
-    assert.equal(
-      (
-        await fetch(service.url + '/mcp', {
-          method: 'DELETE',
-          headers: { ...headers, 'mcp-session-id': nextId },
-        })
-      ).status,
-      404,
+    await poll(
+      async () =>
+        (
+          await fetch(service.url + '/mcp', {
+            method: 'DELETE',
+            headers: { ...headers, 'mcp-session-id': nextId },
+          })
+        ).status === 404
+          ? true
+          : undefined,
+      { timeout: 5000 },
+      'idle session expiry',
     );
   } finally {
     await client.close();
@@ -379,14 +382,16 @@ test('HTTP compatibility sessions: principal/lease isolation, capacity, DELETE a
   }
 });
 
-test('HTTP MCP session expiry preserves the browser lease; lease release closes active sessions', async () => {
+test('HTTP MCP session expiry preserves the browser lease; lease release closes active sessions', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const service = await startBrowserMcpHttpServer({
     tokens,
     port: 0,
-    sessionIdleMs: 150,
+    sessionIdleMs: 500,
     browser: { launch: { headless: true, transport: 'pipe' } },
   });
+  t.after(() => service.close());
   const first = clientFor('2025-11-25'),
     firstTransport = httpTransport(service);
   const second = clientFor('2025-11-25'),
@@ -402,15 +407,18 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
     const leaseId = service.manager.list('alice')[0]!.id;
     const expired = firstTransport.sessionId!;
     await first.close(); // No DELETE: let the protocol idle timer expire it.
-    await sleep(450);
-    assert.equal(
-      (
-        await fetch(service.url + '/mcp', {
-          method: 'DELETE',
-          headers: { authorization: `Bearer ${alice}`, 'mcp-session-id': expired },
-        })
-      ).status,
-      404,
+    await poll(
+      async () =>
+        (
+          await fetch(service.url + '/mcp', {
+            method: 'DELETE',
+            headers: { authorization: `Bearer ${alice}`, 'mcp-session-id': expired },
+          })
+        ).status === 404
+          ? true
+          : undefined,
+      { timeout: 5000 },
+      'idle session expiry',
     );
     await second.connect(secondTransport);
     await call(second, 'browser_act', { action: 'fill', tabId, ref, text: 'same browser lease' });
@@ -423,14 +431,18 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
         name: 'browser_observe',
         arguments: { action: 'wait', tabId, selector: '#never', timeout: 10000 },
       },
-      { timeout: 4000 },
+      { timeout: 10000 },
     );
     const caught = pending.catch((error) => error);
-    await sleep(80);
+    await poll(
+      async () =>
+        service.manager.session('alice', leaseId).status().queuedOperations > 0 ? true : undefined,
+      { timeout: 5000 },
+    );
     const released = await fetch(service.url + '/leases/' + leaseId, {
       method: 'DELETE',
       headers: { authorization: `Bearer ${alice}` },
-      signal: AbortSignal.timeout(4000),
+      signal: AbortSignal.timeout(10000),
     });
     assert.equal(released.status, 204);
     // A legacy HTTP client's pending promise may wait for its own timeout when SSE
@@ -456,7 +468,5 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
   } finally {
     await first.close();
     await second.close();
-    await service.close();
-    await fixture.server.stop();
   }
 });

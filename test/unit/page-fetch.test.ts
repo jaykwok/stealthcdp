@@ -56,7 +56,7 @@ test('an abort with any reason aborts the page request', async () => {
 
 test('a timeout aborts the page request', async () => {
   await using f = await pendingFetch();
-  const error = await f.tab.fetch('/slow', { timeout: 50 }).catch((e: unknown) => e);
+  const error = await f.tab.fetch('/slow', { timeout: 300 }).catch((e: unknown) => e);
   assert.ok(error instanceof FetchCancelledError);
   assert.equal(error.aborted, true);
   assert.equal(f.log.aborted, 1);

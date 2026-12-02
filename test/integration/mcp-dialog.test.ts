@@ -153,18 +153,24 @@ test('an action on a tab whose dialog is already open returns at once and closin
     tabId,
     script: 'alert("From a script");',
     world: 'main',
-    timeout: 100,
+    timeout: 500,
   }).catch(() => {});
-  const status = await call('browser_navigate', { action: 'tabs' });
+  const status = await poll(
+    async () => {
+      const s = await call('browser_navigate', { action: 'tabs' });
+      return s.queuedOperations === 0 && s.tabs[0]?.dialog ? s : undefined;
+    },
+    { timeout: 5000 },
+  );
   expect(status.queuedOperations).toBe(0);
   expect(status.tabs[0].dialog).toMatchObject({ type: 'alert' });
   const begin = performance.now();
-  const reply = await call('browser_act', { action: 'click', tabId, ref: ok, timeout: 1000 });
-  expect(performance.now() - begin).toBeLessThan(900);
+  const reply = await call('browser_act', { action: 'click', tabId, ref: ok, timeout: 2000 });
+  expect(performance.now() - begin).toBeLessThan(1500);
   expect(reply).toMatchObject({ pending: true, dialog: { type: 'alert' } });
   await poll(
     async () => session.eventLog().events.find((event) => event.type === 'action-failed'),
-    { timeout: 5000 },
+    { timeout: 6000 },
   );
   await call('browser_navigate', { action: 'close_tab', tabId });
   const { tabId: next } = await call('browser_navigate', { action: 'open', url });

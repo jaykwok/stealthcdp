@@ -10,15 +10,18 @@ const headless = process.env.STEALTHCDP_HEADFUL !== '1';
 
 async function page(run: (tab: Tab, errors: unknown[]) => Promise<void>) {
   const fixture = await fixtureServer();
-  const browser = await Browser.launch({ headless });
-  const errors: unknown[] = [];
-  browser.errors.on((error) => {
-    errors.push(error);
-  });
   try {
-    await run(await browser.newTab(fixture.base + '/empty'), errors);
+    const browser = await Browser.launch({ headless });
+    const errors: unknown[] = [];
+    browser.errors.on((error) => {
+      errors.push(error);
+    });
+    try {
+      await run(await browser.newTab(fixture.base + '/empty'), errors);
+    } finally {
+      await browser.close();
+    }
   } finally {
-    await browser.close();
     await fixture.server.stop();
   }
 }
@@ -100,7 +103,7 @@ test('unroute releases a paused request; the late answer is not an error', () =>
     expect(errors).toEqual([]);
   }));
 
-test('extra headers reach the wire only once Chrome accepts them', async () => {
+test('extra headers reach the wire only once Chrome accepts them', async (t) => {
   const seen: unknown[] = [];
   const server = createServer((request, response) => {
     // Chrome requests the favicon too, sending non-Latin-1 header text there as '?'.
@@ -109,6 +112,13 @@ test('extra headers reach the wire only once Chrome accepts them', async () => {
     response.end('<!doctype html>');
   });
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
+  );
   const browser = await Browser.launch({ headless });
   try {
     const tab = await browser.newTab(`http://127.0.0.1:${(server.address() as AddressInfo).port}/`);
@@ -129,6 +139,5 @@ test('extra headers reach the wire only once Chrome accepts them', async () => {
     expect(seen.at(-1)).toBe(bytes);
   } finally {
     await browser.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
   }
 });

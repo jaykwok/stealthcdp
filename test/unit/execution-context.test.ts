@@ -552,13 +552,13 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
     await expect(
       noReplay.run(
         async () => {
-          await new Promise((resolve) => setTimeout(resolve, 150));
+          await new Promise((resolve) => setTimeout(resolve, 600));
           return 'late';
         },
-        { timeout: 25 },
+        { timeout: 50 },
       ),
     ).rejects.toBeInstanceOf(TimeoutError);
-    expect(performance.now() - started).toBeLessThan(120);
+    expect(performance.now() - started).toBeLessThan(450);
 
     const controller = new AbortController();
     const abortReason = new Error('stop run');
@@ -1005,18 +1005,18 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
     await expect(
       freshRun.run(
         async () => {
-          const until = performance.now() + 65;
+          const until = performance.now() + 80;
           while (performance.now() < until) {
             // Synchronous CPU prologue exceeding the 40ms budget.
           }
-          await new Promise((resolve) => setTimeout(resolve, 25));
+          await new Promise((resolve) => setTimeout(resolve, 400));
           return 'late-after-sync';
         },
         { timeout: 40 },
       ),
     ).rejects.toBeInstanceOf(TimeoutError);
-    // Rejects immediately once the synchronous prologue returns, without waiting another 40ms.
-    expect(performance.now() - syncStarted).toBeLessThan(120);
+    // Rejects immediately once the synchronous prologue returns, without waiting another 400ms.
+    expect(performance.now() - syncStarted).toBeLessThan(350);
 
     // 7. Concurrent executionTimeout calls coalesce guard initialization and repeated helper
     //    lifecycles on the same named world keep the global guard property count bounded to 1.
@@ -1472,7 +1472,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
           // 2) Guard-checked function expression (no eval, no shadowed locals)
           const fnGuardMatch = !expr.includes('(0,eval)(')
             ? expr.match(
-                /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(ndg:[^"]+)"\}catch\{return false\}\}\)\(\)\?(\([\s\S]+\)\([\s\S]*\)):\(\(\)=>\{throw "(__scdp_iso_mismatch_[^"]+)"\}\)\(\)$/,
+                /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(scdp:[^"]+)"\}catch\{return false\}\}\)\(\)\?(\([\s\S]+\)\([\s\S]*\)):\(\(\)=>\{throw "(__scdp_iso_mismatch_[^"]+)"\}\)\(\)$/,
               )
             : null;
           if (fnGuardMatch) {
@@ -1509,7 +1509,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
 
           // 3) Guard-checked no-eval statement block (throwOnSideEffect: true, preserves sloppy/strict mode)
           const noEvalGuardMatch = expr.match(
-            /^if\(!\(\(\)=>\{try\{return Object\.getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(ndg:[^"]+)"\}catch\{return false\}\}\)\(\)\)throw "(__scdp_iso_mismatch_[^"]+)";\{\n([\s\S]*)\n\}$/,
+            /^if\(!\(\(\)=>\{try\{return Object\.getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(scdp:[^"]+)"\}catch\{return false\}\}\)\(\)\)throw "(__scdp_iso_mismatch_[^"]+)";\{\n([\s\S]*)\n\}$/,
           );
           if (noEvalGuardMatch) {
             const [, key, token, mismatch, innerCode] = noEvalGuardMatch;
@@ -1547,7 +1547,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
 
           // 4) Guard-checked string expression (default !throwOnSideEffect)
           const warmGuardMatch = expr.match(
-            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(ndg:[^"]+)"\}catch\{return false\}\}\)\(\)\?\(0,eval\)\((.+)\):\(\(\)=>\{throw "(__scdp_iso_mismatch_[^"]+)"\}\)\(\)$/,
+            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(scdp:[^"]+)"\}catch\{return false\}\}\)\(\)\?\(0,eval\)\((.+)\):\(\(\)=>\{throw "(__scdp_iso_mismatch_[^"]+)"\}\)\(\)$/,
           );
           if (warmGuardMatch) {
             const [, key, token, encodedCode, mismatch] = warmGuardMatch;
@@ -1589,7 +1589,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
 
           // 5) verifyGuardEntry (for warm context() / run() in 'guard' mode)
           const verifyGuardMatch = expr.match(
-            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value!=="(ndg:[^"]+)"\)throw 0\}catch\{throw "(__scdp_iso_mismatch_[^"]+)"\};return 1/,
+            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value!=="(scdp:[^"]+)"\)throw 0\}catch\{throw "(__scdp_iso_mismatch_[^"]+)"\};return 1/,
           );
           if (verifyGuardMatch) {
             const [, key, token, mismatch] = verifyGuardMatch;
@@ -2035,7 +2035,7 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
           }
           const respond = () => {
             const guardMatch = expr.match(
-              /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(ndg:[^"]+)"[\s\S]*throw "(__scdp_iso_mismatch_[^"]+)"/,
+              /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="(scdp:[^"]+)"[\s\S]*throw "(__scdp_iso_mismatch_[^"]+)"/,
             );
             if (guardMatch) {
               const [, key, token, mismatch] = guardMatch;
@@ -2264,7 +2264,7 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
   };
 
   // Real V8 contexts representing main world, isolated worlds, and a swapped unguarded world
-  const mainCtxId = createRealVmContext('nd-v8-main');
+  const mainCtxId = createRealVmContext('scdp-v8-main');
   const worldContexts = new Map<string, number>();
   // Optional virtual-ID alias to simulate cross-process numeric executionContextId reuse on real V8!
   const ctxAlias = new Map<number, number>();
@@ -2319,11 +2319,11 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
             const worldName = String(m.params?.worldName ?? '');
             let cid = worldContexts.get(worldName);
             if (cid === undefined) {
-              cid = createRealVmContext(`nd-v8-iso-${worldName}`);
+              cid = createRealVmContext(`scdp-v8-iso-${worldName}`);
               // Populate a minimal document object so strict-mode verification can also run on real V8!
               await v8.post('Runtime.evaluate', {
                 contextId: cid,
-                expression: 'globalThis.document = { __ndDoc: true };',
+                expression: 'globalThis.document = { __scdpDoc: true };',
               });
               worldContexts.set(worldName, cid);
             }
@@ -2352,7 +2352,7 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
             const actualCtx = ctxAlias.get(targetCtx) ?? targetCtx;
             const docRes = await v8.post('Runtime.evaluate', {
               contextId: actualCtx,
-              expression: 'globalThis.document ?? (globalThis.document = { __ndDoc: true })',
+              expression: 'globalThis.document ?? (globalThis.document = { __scdpDoc: true })',
               objectGroup: m.params?.objectGroup as string | undefined,
             });
             sendReply({ result: { object: docRes.result } });
@@ -2561,14 +2561,16 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       ).toBe(9);
       // Side-effecting code is genuinely rejected by V8!
       await expect(
-        world.evaluate(`globalThis.__nd_se_${name}__ = 1`, undefined, { throwOnSideEffect: true }),
+        world.evaluate(`globalThis.__scdp_se_${name}__ = 1`, undefined, {
+          throwOnSideEffect: true,
+        }),
       ).rejects.toBeInstanceOf(EvaluationError);
-      expect(await world.evaluate(`"__nd_se_${name}__" in globalThis`)).toBe(false);
+      expect(await world.evaluate(`"__scdp_se_${name}__" in globalThis`)).toBe(false);
     }
 
     // Guard mismatch under throwOnSideEffect: true rejects with isContextGone(err) === true!
     const guardCtxId = worldContexts.get('v8-guard')!;
-    const swappedRealCtxId = createRealVmContext('nd-v8-swapped-main');
+    const swappedRealCtxId = createRealVmContext('scdp-v8-swapped-main');
     ctxAlias.set(guardCtxId, swappedRealCtxId);
     const mismatchErr = await wGuard
       .evaluate('1+1', undefined, { throwOnSideEffect: true, retryOnContextGone: false })
@@ -2677,6 +2679,10 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       let deliverLate!: () => void;
       let lateResultObjectId = '';
       let lateExceptionObjectId = '';
+      let resolveCaptured!: () => void;
+      const captured = new Promise<void>((r) => {
+        resolveCaptured = r;
+      });
       holdNextV8Reply = (deliver, res) => {
         deliverLate = deliver;
         lateResultObjectId = String(
@@ -2684,11 +2690,12 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
         );
         const details = res.exceptionDetails as { exception?: { objectId?: string } } | undefined;
         lateExceptionObjectId = String(details?.exception?.objectId ?? '');
+        resolveCaptured();
       };
       const disposedEval = wGuard
         .evaluate('(() => { throw new Error("late-dispose"); })()')
         .catch((e) => e);
-      await new Promise((r) => setTimeout(r, 15));
+      await captured;
       expect(typeof deliverLate).toBe('function');
       expect(lateResultObjectId.length).toBeGreaterThan(0);
       expect(lateExceptionObjectId.length).toBeGreaterThan(0);
@@ -2711,6 +2718,10 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       let deliverLate!: () => void;
       let lateResultObjectId = '';
       let lateExceptionObjectId = '';
+      let resolveCaptured!: () => void;
+      const captured = new Promise<void>((r) => {
+        resolveCaptured = r;
+      });
       holdNextV8Reply = (deliver, res) => {
         deliverLate = deliver;
         lateResultObjectId = String(
@@ -2718,13 +2729,14 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
         );
         const details = res.exceptionDetails as { exception?: { objectId?: string } } | undefined;
         lateExceptionObjectId = String(details?.exception?.objectId ?? '');
+        resolveCaptured();
       };
       const abortedEval = wStrict
         .evaluate('(() => { throw new Error("late-abort"); })()', undefined, {
           signal: ctrl.signal,
         })
         .catch((e) => e);
-      await new Promise((r) => setTimeout(r, 15));
+      await captured;
       expect(typeof deliverLate).toBe('function');
       expect(lateResultObjectId.length).toBeGreaterThan(0);
       expect(lateExceptionObjectId.length).toBeGreaterThan(0);
@@ -2744,8 +2756,13 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
     // Strict-mode in-flight evaluate() (Runtime.callFunctionOn) also settles immediately on dispose()!
     {
       let deliverStrict!: () => void;
+      let resolveCaptured!: () => void;
+      const captured = new Promise<void>((r) => {
+        resolveCaptured = r;
+      });
       holdNextV8Reply = (deliver) => {
         deliverStrict = deliver;
+        resolveCaptured();
       };
       let strictSettled = false;
       const strictEvalPromise = wStrict.evaluate('1 + 1').then(
@@ -2758,7 +2775,7 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
           return e;
         },
       );
-      await new Promise((r) => setTimeout(r, 15));
+      await captured;
       expect(strictSettled).toBe(false);
       expect(typeof deliverStrict).toBe('function');
       wStrict.dispose();

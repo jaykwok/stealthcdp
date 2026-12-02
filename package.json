@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Agent-native low-trace Chrome/Chromium/Edge automation over CDP without Runtime.enable, with a 6-tool MCP server and zero-token CLI",
   "keywords": [
     "stealthcdp",
@@ -78,10 +78,9 @@
     "test:compat": "node --test --test-concurrency=1 --test-timeout=120000 test/integration/runtime.test.ts test/integration/environment.test.ts test/integration/churn.test.ts",
     "test:signals": "node --test --test-concurrency=1 --test-timeout=60000 test/integration/native-signals.test.ts",
     "test:all": "npm run check && npm test && npm run test:integration && npm run test:dist",
-    "test:dist": "npm run build && node test/node-testing.mjs && node --test test/node-http.mjs && node test/node-smoke.mjs && node test/node-raw-session.mjs",
+    "test:dist": "npm run build && node scripts/check-dist-types.ts && node test/node-testing.mjs && node --test test/node-http.mjs && node test/node-smoke.mjs && node test/node-raw-session.mjs",
     "test:soak": "node benchmarks/soak.ts",
     "bench:mcp": "node benchmarks/mcp.ts",
-    "bench:compare": "node benchmarks/compare.ts",
     "format": "prettier --write src scripts test examples benchmarks \"*.md\" \"docs/*.md\" \"docs/zh-CN/*.md\"",
     "format:check": "prettier --check src scripts test examples benchmarks \"*.md\" \"docs/*.md\" \"docs/zh-CN/*.md\"",
     "prepack": "npm run check && npm run build",
@@ -92,6 +91,7 @@
     "bench:worker-environment": "node benchmarks/worker-environment.ts"
   },
   "dependencies": {
+    "@modelcontextprotocol/client": "2.3.1",
     "@modelcontextprotocol/server": "2.3.1",
     "@types/node": "24.19.2",
     "@types/ws": "8.18.2",
@@ -101,7 +101,6 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
-    "@modelcontextprotocol/client": "2.3.1",
     "expect": "30.5.2",
     "jest-mock": "30.5.2",
     "prettier": "3.9.10",

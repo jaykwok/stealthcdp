@@ -46,8 +46,9 @@ const inspect = `new Promise((resolve, reject) => {
   };
 })`;
 
-test('storage state carries IndexedDB and sessionStorage between contexts', async () => {
+test('storage state carries IndexedDB and sessionStorage between contexts', async (t) => {
   const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
   const browser = await Browser.launch({ headless: process.env.STEALTHCDP_HEADFUL !== '1' });
   try {
     const a = await browser.newContext();
@@ -87,6 +88,5 @@ test('storage state carries IndexedDB and sessionStorage between contexts', asyn
     await b.close();
   } finally {
     await browser.close();
-    await fixture.server.stop();
   }
 });

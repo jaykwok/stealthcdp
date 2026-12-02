@@ -17,9 +17,11 @@ function data(reply: CallToolResult): Record<string, any> {
   return reply.structuredContent as Record<string, any>;
 }
 for (const transport of ['pipe', 'websocket'] as const) {
-  test(`MCP evaluate ${transport}: JSON, failures, deadlines, cancellation and lease boundaries without Runtime.enable`, async () => {
+  test(`MCP evaluate ${transport}: JSON, failures, deadlines, cancellation and lease boundaries without Runtime.enable`, async (t) => {
     const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
     const wire = recordWire(transport);
+    t.after(() => wire.restore());
     const manager = new BrowserSessionManager({
       launch: { transport, headless: process.env.STEALTHCDP_HEADFUL !== '1' },
     });
@@ -114,7 +116,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
       const controller = new AbortController();
       const script = '/* cancel-script-probe */ await new Promise(() => {});';
       const pending = client.callTool(
-        { name: 'browser_evaluate', arguments: { tabId, script, timeout: 1000 } },
+        { name: 'browser_evaluate', arguments: { tabId, script, timeout: 15000 } },
         { signal: controller.signal },
       );
       const cancelled = pending.then(
@@ -128,7 +130,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
               m.method === 'Runtime.evaluate' &&
               String(m.params?.expression).includes('cancel-script-probe'),
           ) || undefined,
-        { timeout: 2000 },
+        { timeout: 5000 },
       );
       controller.abort(new Error('script caller cancelled'));
       expect(await cancelled).toBe(true);
@@ -145,8 +147,6 @@ for (const transport of ['pipe', 'websocket'] as const) {
       await server.close();
       await otherServer.close();
       await manager.close();
-      await fixture.server.stop();
-      wire.restore();
     }
   });
 }

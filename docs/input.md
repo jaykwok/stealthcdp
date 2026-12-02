@@ -2,7 +2,7 @@
 
 [简体中文](./zh-CN/input.md)
 
-`stealthcdp` dispatches trusted browser input over CDP (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.dispatchDragEvent`, `Input.insertText`, `Input.imeSetComposition`) with frame-lifecycle safety,compositor stall recovery, and configurable `instant` or `human` pacing.
+`stealthcdp` dispatches trusted browser input over CDP (`Input.dispatchMouseEvent`, `Input.dispatchKeyEvent`, `Input.dispatchDragEvent`, `Input.insertText`, `Input.imeSetComposition`) with frame-lifecycle safety, compositor stall recovery, and configurable `instant` or `human` pacing.
 
 ## Input Policy (`instant` vs `human`)
 
@@ -36,7 +36,7 @@ In `'human'` mode:
 `tab.mouse` (`Mouse`) tracks cursor position and pressed buttons per tab:
 
 - `move(x, y, options)`: Smooth trajectory in `'human'` mode; single step in `'instant'` mode.
-- `click(x, y, options)` / `dblclick(x, y)` / `down()` / `up()`: Supports `button` (`'left' | 'right' | 'middle'`), `clickCount`, and `modifiers`.
+- `click(x, y, options)` / `down()` / `up()`: Supports `button` (`'left' | 'right' | 'middle'`) and `clickCount` (pass `clickCount: 2` for double-click).
 - `wheel(deltaX, deltaY, options)`: Supports `'trackpad'` momentum curves and discrete `'wheel'` notches (`onNotch` hook).
 - `drag(from, to, steps?, options)`: Uses adaptive motion-plan steps in `'human'` mode when `steps` is omitted. `element.dragTo(target, { mode })` automatically uses CDP HTML5 drag interception (`Input.setInterceptDrags` + `Input.dispatchDragEvent`) when `draggable="true"` is detected, or pointer drag otherwise.
 
@@ -51,22 +51,22 @@ await tab.mouse.drag({ x: 100, y: 100 }, { x: 320, y: 260 });
 
 `tab.keyboard` (`Keyboard`) segments text with `Intl.Segmenter` so ASCII keys, shifted symbols, newlines/tabs, CJK characters, and multi-codepoint emoji clusters are dispatched accurately:
 
-- `type(text, options)`: In `'auto'` / `'keys'` mode, US-ASCII characters dispatch `keyDown`/`keyUp` (`'\n'` maps to `'Enter'` and `'\t'` maps to `'Tab'`), while non-ASCII grapheme clusters use `Input.insertText`. Supports `delay` (`[minMs, maxMs]` or custom `KeyDelayFn`), `rollover` in `'human'` mode, and `onSegment` checkpoints.
+- `type(text, options)`: In `'auto'` / `'keys'` mode, US-ASCII characters dispatch `keyDown`/`keyUp` (`'\n'` maps to `'Enter'` and `'\t'` maps to `'Tab'`), while non-ASCII grapheme clusters use `Input.insertText`. Supports `keyDelay` (`[minMs, maxMs]` or custom `KeyDelayFn`), `rollover` in `'human'` mode, and `onSegment` checkpoints.
 - `press(chord, options)`: Supports chords such as `'Control+Shift+K'` or `'Meta+A'` (`parseChord`, `keyDefinition`, `characterKey`, `requiresShift`).
-- `compose(steps, options)` & `Composition`: Drives full IME preedit lifecycle (`compositionstart` -> `compositionupdate` -> `compositionend` / cancel) while keeping `document.activeElement` verified in an isolated world without `Runtime.enable`.
+- `compose(task, options)` & `Composition`: Drives full IME preedit lifecycle (`compositionstart` -> `compositionupdate` -> `compositionend` / cancel) while keeping `document.activeElement` verified in an isolated world without `Runtime.enable`.
 
 ```ts
 await tab.keyboard.press('Control+A');
-await tab.keyboard.type('Hello world\nNext line\tTabbed', { delay: [20, 65] });
-await tab.keyboard.compose([
-  { text: 'ni', selection: { start: 0, end: 2 } },
-  { text: 'nihao', commit: '你好' },
-]);
+await tab.keyboard.type('Hello world\nNext line\tTabbed', { keyDelay: [20, 65] });
+await tab.keyboard.compose(async (composition) => {
+  await composition.update('ni', { selectionStart: 0, selectionEnd: 2 });
+  await composition.commit('你好');
+});
 ```
 
 ## Fill Cadence and Post-Write Verification
 
-`element.fill(value, options)` prepares editable `<input>`, `<textarea>`, and `contenteditable` controls (`clearStrategy: 'auto' | 'dom' | 'shortcut'`), types or inserts text (`cadence: 'instant' | 'chunked' | 'auto'`), and `element.readControlValue()` reads back `{ value, checked, selectedValues, indeterminate }` in a single isolated-world call.
+`element.fill(value, options)` prepares editable `<input>`, `<textarea>`, and `contenteditable` controls (`clearStrategy: 'auto' | 'dom' | 'shortcut'`), types or inserts text (`cadence: 'instant' | 'chunked'` per call, or `fillCadence: 'auto'` on `InputPolicy`), and `element.readControlValue()` reads back the control's current value (`string | boolean | string[] | null`) in a single isolated-world call.
 
 ## Interruption Safety, Stall Recovery, and Presentation Leases
 
@@ -74,17 +74,18 @@ Every multi-step input action runs under an internal action guard and compositor
 
 - **Navigation & frame guard**: If the target frame navigates or detaches mid-sequence (while ignoring unrelated child `<iframe>` navigations when acting on the top-level tab), pending steps abort immediately and pressed keys/buttons are released cleanly (`InputActionError` with `InputReport` / `InputCleanupReport`).
 - **Compositor stall recovery**: Deduplicates in-flight `Page.captureScreenshot` wakeups per session when backgrounded headless tabs stall hit-testing or scrolling.
-- **Background safety & `PresentationLease`**: Set `activateTab: 'never'` to prevent `Page.bringToFront` from stealing OS window focus. Use `tab.presentationLease(options)` (`PresentationLease`) when a task temporarily requires foreground visibility, window bounds, or `Page.startScreencast` frames, restoring prior state on `release()`.
+- **Background safety & `PresentationLease`**: Set `activateTab: 'never'` to prevent `Page.bringToFront` from stealing OS window focus. Use `browser.presentationLease(tab.session, options)` (`PresentationLease`) when a task temporarily requires bounded background `Page.startScreencast` frames without activating the tab, closing the lease via `lease.close()`.
 
 ```ts
-await using lease = await tab.presentationLease({
-  bringToFront: true,
-  screencast: {
-    format: 'jpeg',
-    quality: 70,
-    onFrame: (frame) => console.log(frame.metadata.timestamp),
-  },
+const lease = browser.presentationLease(tab.session, {
+  screencast: { format: 'jpeg', quality: 70 },
+  deliver: (frame) => console.log(frame.metadata.timestamp),
 });
-await (await tab.waitForSelector('button')).click();
-console.log(lease.report());
+await lease.start();
+try {
+  await (await tab.waitForSelector('button')).click();
+} finally {
+  const report = await lease.close();
+  console.log(report.state, report.frames);
+}
 ```

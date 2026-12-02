@@ -1,6 +1,6 @@
 import { serve } from '../fixtures/serve.ts';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { removeTree } from '../../src/utils.ts';
+import { poll, removeTree } from '../../src/utils.ts';
 import { after, before, describe, test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { mkdtemp, readFile, writeFile, access } from 'node:fs/promises';
@@ -262,7 +262,7 @@ describe('browser and page', () => {
       async fetch(request) {
         const { pathname } = new URL(request.url);
         if (pathname === '/slow.js') {
-          await sleep(5000);
+          await sleep(5000, undefined, { signal: request.signal }).catch(() => {});
           return new Response('', { headers: { 'content-type': 'text/javascript' } });
         }
         if (pathname === '/login')
@@ -305,11 +305,12 @@ describe('browser and page', () => {
     try {
       const tab = await context.newTab(origin + '/page');
       await tab.mainFrame.setStorage({ top: '1' });
-      const frame = (url: string) => tab.frames.find((f) => f.url === url)!;
+      const frame = (url: string) =>
+        poll(async () => tab.frames.find((f) => f.url === url), { timeout: 5000 }, `frame ${url}`);
       // Same-site (port differs): the iframe sees its origin's first-party storage.
-      await frame(same + '/frame').setStorage({ child: '1' });
+      await (await frame(same + '/frame')).setStorage({ child: '1' });
       // Cross-site: Chrome partitions this under the top-level site.
-      await frame(cross + '/frame').setStorage({ partitioned: '1' });
+      await (await frame(cross + '/frame')).setStorage({ partitioned: '1' });
       const expected = [
         { origin, localStorage: { top: '1' } },
         { origin: same, localStorage: { child: '1' } },

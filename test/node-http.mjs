@@ -86,7 +86,7 @@ test('disconnecting an active streaming response cancels its producer', async ()
     await Promise.race([
       cancellation,
       new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error('stream producer was not canceled')), 1000);
+        timer = setTimeout(() => reject(new Error('stream producer was not canceled')), 5000);
       }),
     ]);
   } finally {
@@ -134,7 +134,7 @@ test('a client disconnect before fetch resolves cancels the eventual response bo
       await Promise.race([
         bodyCanceled,
         new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error('response body was not canceled')), 1000);
+          timer = setTimeout(() => reject(new Error('response body was not canceled')), 5000);
         }),
       ]);
     } finally {

@@ -28,12 +28,13 @@ test('socket rejects bad credentials, oversized/slow preambles and excess connec
   const server = await startBrowserMcpSocketServer({
     tokens: { [token]: 'alice' },
     maxConnections: 1,
-    handshakeTimeout: 150,
+    handshakeTimeout: 400,
   });
   try {
     const bad = new BrowserMcpSocketClientTransport({ path: server.path, token: 'wrong' });
     await expect(bad.start()).rejects.toThrow();
     const raw = createConnection(server.path);
+    raw.on('error', () => {});
     await once(raw, 'connect');
     const closed = once(raw, 'close');
     const excess = createConnection(server.path);
@@ -41,6 +42,7 @@ test('socket rejects bad credentials, oversized/slow preambles and excess connec
     await once(excess, 'close');
     await closed;
     const oversized = createConnection(server.path);
+    oversized.on('error', () => {});
     await once(oversized, 'connect');
     const rejected = once(oversized, 'close');
     oversized.write('x'.repeat(4097));
@@ -135,7 +137,7 @@ test('socket authentication tolerates fragmentation and pipelined MCP bytes', as
     socket.write(opening.subarray(0, 13));
     await sleep(5);
     for (let at = 13; at < opening.length; at += 7) socket.write(opening.subarray(at, at + 7));
-    for (let i = 0; i < 200 && !Buffer.concat(received).toString().includes('protocolVersion'); i++)
+    for (let i = 0; i < 400 && Buffer.concat(received).toString('utf8').split('\n').length < 3; i++)
       await sleep(5);
     const messages = Buffer.concat(received)
       .toString('utf8')
@@ -197,7 +199,7 @@ test('a client handshake keeps the socket error as its cause', async (t) => {
   await once(silent, 'listening');
   t.after(async () => {
     for (const socket of sockets) socket.destroy();
-    silent.close();
+    await new Promise<void>((r) => silent.close(() => r()));
     if (directory) await rm(directory, { recursive: true, force: true });
   });
   const client = new BrowserMcpSocketClientTransport({ path, token, handshakeTimeout: 30 });
@@ -272,7 +274,8 @@ test('a socket server that fails to start leaves no manager or temporary directo
   const root = await mkdtemp(join(await realpath('/tmp'), 'stealthcdp-tmp-'));
   const previous = process.env.TMPDIR;
   t.after(async () => {
-    process.env.TMPDIR = previous;
+    if (previous === undefined) delete process.env.TMPDIR;
+    else process.env.TMPDIR = previous;
     await rm(root, { recursive: true, force: true });
   });
   process.env.TMPDIR = root;

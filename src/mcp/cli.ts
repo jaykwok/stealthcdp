@@ -1,5 +1,7 @@
 #!/usr/bin/env node
-import { pathToFileURL } from 'node:url';
+import { realpathSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { RemoteHandoffOptions } from './handoff.ts';
 import { serveBrowserMcpStdio, type BrowserMcpOptions } from './server.ts';
 import { startBrowserMcpHttpServer } from './http.ts';
@@ -197,7 +199,7 @@ Server mode (when invoked without a subcommand):
 CLI thin-client subcommands (talks to local socket daemon, zero tool-schema tokens):
   stealthcdp open [url] [--snap]    open a tab (auto-starts local daemon if needed)
   stealthcdp goto <url> [--snap]    navigate active or --tab <t1> tab
-  stealthcdp back | forward | reload | tabs | close [tabId|browser]
+  stealthcdp back | forward | reload | tabs | close [tabId|browser|--all]
   stealthcdp snap [--full|--viewport|--diff] [--root e12] [--frame f2]
   stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--all-frames]
   stealthcdp wait [css] [--text <t>] [--text-gone <t>] [--url <pat>]
@@ -210,16 +212,21 @@ CLI thin-client subcommands (talks to local socket daemon, zero tool-schema toke
   stealthcdp daemon start|stop|status`;
 
 export async function main(args: string[]): Promise<void> {
-  if (args.includes('--help') || args.includes('-h')) {
+  const first = args[0];
+  const isSubcommand = first !== undefined && CLI_SUBCOMMANDS.has(first);
+  if (
+    (!isSubcommand && (args.includes('--help') || args.includes('-h'))) ||
+    (isSubcommand && args.length === 2 && (args[1] === '--help' || args[1] === '-h'))
+  ) {
     console.error(HELP);
     return;
   }
-  if (args.includes('--version') || args.includes('-v')) {
+  if (!isSubcommand && (args.includes('--version') || args.includes('-v'))) {
     console.log(PACKAGE.version);
     return;
   }
 
-  if (args[0] && CLI_SUBCOMMANDS.has(args[0])) {
+  if (isSubcommand) {
     const out = await runCliSubcommand(args);
     if (out.stdout) console.log(out.stdout);
     if (out.stderr) console.error(out.stderr);
@@ -235,13 +242,23 @@ export async function main(args: string[]): Promise<void> {
       `Set ${options.tokenEnv} to a local bearer secret of at least 32 characters`,
     );
   const onError = (error: Error) => console.error('[stealthcdp]', error.message);
-  let handle: { close(): Promise<void> };
+  let handle: { close(): Promise<void> } | undefined;
+  let closing = false;
+  const close = () => {
+    if (closing || !handle) return;
+    closing = true;
+    void handle.close().catch((error: unknown) => {
+      console.error('[stealthcdp]', error);
+      process.exitCode = 1;
+    });
+  };
   if (options.transport === 'socket') {
     const server = await startBrowserMcpSocketServer({
       tokens: { [token!]: 'local-operator' },
       browser: options.browser,
       path: options.socketPath,
       onError,
+      onShutdown: close,
     });
     console.error(
       `[stealthcdp] Local socket listening at ${server.path} (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}`,
@@ -261,20 +278,28 @@ export async function main(args: string[]): Promise<void> {
   } else {
     handle = serveBrowserMcpStdio(options.browser, undefined, onError);
   }
-  const close = () => {
-    void handle.close().catch((error: unknown) => {
-      console.error('[stealthcdp]', error);
-      process.exitCode = 1;
-    });
-  };
   process.once('SIGINT', close);
   process.once('SIGTERM', close);
 }
 
-const invokedDirectly =
-  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+function isInvokedDirectly(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  const selfPath = fileURLToPath(import.meta.url);
+  let resolvedSelf = selfPath;
+  let resolvedEntry = resolve(entry);
+  try {
+    resolvedSelf = realpathSync(selfPath);
+  } catch {}
+  try {
+    resolvedEntry = realpathSync(entry);
+  } catch {}
+  return process.platform === 'win32'
+    ? resolvedSelf.toLowerCase() === resolvedEntry.toLowerCase()
+    : resolvedSelf === resolvedEntry;
+}
 
-if (invokedDirectly) {
+if (isInvokedDirectly()) {
   await main(process.argv.slice(2)).catch((error: unknown) => {
     console.error(error instanceof Error ? error.message : String(error));
     process.exitCode = 1;

@@ -1,20 +1,24 @@
 import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/index.ts';
+import { poll } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 import { recordWire, forbiddenAutomaticCommands } from '../fixtures/wire.ts';
 for (const transport of ['pipe', 'websocket'] as const) {
-  test(`${transport}: structured diagnostics separate native, explicit, resolver, site and missing observations`, async () => {
-    const fixture = await fixtureServer(),
-      audit = recordWire(transport),
-      browser = await Browser.launch({
-        transport,
-        headless: process.env.STEALTHCDP_HEADFUL !== '1',
-        args: ['--site-per-process'],
-        maskHeadless: false,
-      });
+  test(`${transport}: structured diagnostics separate native, explicit, resolver, site and missing observations`, async (t) => {
+    const fixture = await fixtureServer();
+    t.after(() => fixture.server.stop());
+    const audit = recordWire(transport);
+    t.after(() => audit.restore());
+    const browser = await Browser.launch({
+      transport,
+      headless: process.env.STEALTHCDP_HEADFUL !== '1',
+      args: ['--site-per-process'],
+      maskHeadless: false,
+    });
     try {
       const tab = await browser.newTab(fixture.base + '/signals');
+      await poll(async () => (tab.frames.length === 4 ? true : undefined), { timeout: 5000 });
       const native = await tab.diagnoseEnvironment({
         worker: true,
         webgl: true,
@@ -128,14 +132,13 @@ for (const transport of ['pipe', 'websocket'] as const) {
       );
     } finally {
       await browser.close();
-      await fixture.server.stop();
-      audit.restore();
     }
   });
 }
-test('alignment compares what Chrome reports for aliases, case and language weights', async () => {
-  const fixture = await fixtureServer(),
-    browser = await Browser.launch({ headless: process.env.STEALTHCDP_HEADFUL !== '1' });
+test('alignment compares what Chrome reports for aliases, case and language weights', async (t) => {
+  const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
+  const browser = await Browser.launch({ headless: process.env.STEALTHCDP_HEADFUL !== '1' });
   try {
     const tab = await browser.newTab(fixture.base + '/signals');
     const aligned = await tab.alignEnvironment({
@@ -166,15 +169,15 @@ test('alignment compares what Chrome reports for aliases, case and language weig
     );
   } finally {
     await browser.close();
-    await fixture.server.stop();
   }
 });
-test('explicit WebRTC routing policy is observable and does not become the default', async () => {
-  const fixture = await fixtureServer(),
-    browser = await Browser.launch({
-      headless: true,
-      webRtcIPHandlingPolicy: 'disable_non_proxied_udp',
-    });
+test('explicit WebRTC routing policy is observable and does not become the default', async (t) => {
+  const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
+  const browser = await Browser.launch({
+    headless: true,
+    webRtcIPHandlingPolicy: 'disable_non_proxied_udp',
+  });
   try {
     const tab = await browser.newTab(fixture.base + '/signals'),
       report = await tab.diagnoseEnvironment({ stunServers: [] });
@@ -183,12 +186,12 @@ test('explicit WebRTC routing policy is observable and does not become the defau
     expect(report.webrtc.value!.candidates.filter((c) => c.protocol === 'udp')).toEqual([]);
   } finally {
     await browser.close();
-    await fixture.server.stop();
   }
 });
-test('geolocation alignment reports permission gaps and verifies only already-granted location', async () => {
-  const fixture = await fixtureServer(),
-    browser = await Browser.launch({ headless: true });
+test('geolocation alignment reports permission gaps and verifies only already-granted location', async (t) => {
+  const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
+  const browser = await Browser.launch({ headless: true });
   try {
     const tab = await browser.newTab(fixture.base + '/mcp');
     const denied = await tab.diagnoseEnvironment({ geolocation: true });
@@ -202,6 +205,5 @@ test('geolocation alignment reports permission gaps and verifies only already-gr
     expect(applied.verification.find((v) => v.field === 'geolocation')!.status).toBe('match');
   } finally {
     await browser.close();
-    await fixture.server.stop();
   }
 });

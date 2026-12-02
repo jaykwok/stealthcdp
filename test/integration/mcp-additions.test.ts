@@ -4,11 +4,12 @@ import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
-import { access, mkdtemp, rm } from 'node:fs/promises';
+import { access, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { poll, removeTree } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 
 for (const transport of ['pipe', 'websocket'] as const)
@@ -109,12 +110,18 @@ for (const transport of ['pipe', 'websocket'] as const)
       await evaluate('if (globalThis.clicks !== 1) throw new Error("action replayed");');
       await call('browser_devtools', { action: 'network', subAction: 'start', tabId });
       await evaluate('await fetch("/signals/ip");');
-      const network = await call('browser_devtools', {
-        action: 'network',
-        subAction: 'read',
-        tabId,
-        filter: '/signals/ip',
-      });
+      const network = await poll(
+        async () => {
+          const result = await call('browser_devtools', {
+            action: 'network',
+            subAction: 'read',
+            tabId,
+            filter: '/signals/ip',
+          });
+          return result.entries.length >= 1 ? result : undefined;
+        },
+        { timeout: 5000 },
+      );
       expect(network.entries).toHaveLength(1);
       expect(network.entries[0].status).toBe(200);
       const image = await tool('browser_observe', {
@@ -147,7 +154,7 @@ for (const transport of ['pipe', 'websocket'] as const)
       await client.close();
       await server.close();
       await fixture.server.stop();
-      await rm(directory, { recursive: true, force: true });
+      await removeTree(directory);
     }
   });
 
@@ -276,12 +283,20 @@ test('MCP storage state names belong to the authenticated principal', async () =
     for (const client of clients) await client.close();
     await manager.close();
     await fixture.server.stop();
-    await rm(directory, { recursive: true, force: true });
+    await removeTree(directory);
   }
 });
 
 test('MCP download wait runs beside the triggering click, before or after it', async () => {
   const attachment = { 'content-disposition': 'attachment; filename=f.txt' };
+  let slowArrived!: () => void;
+  const slowStarted = new Promise<void>((resolve) => {
+    slowArrived = resolve;
+  });
+  let releaseSlow!: () => void;
+  const slowGate = new Promise<void>((resolve) => {
+    releaseSlow = resolve;
+  });
   const files = await serve({
     hostname: '127.0.0.1',
     port: 0,
@@ -292,10 +307,10 @@ test('MCP download wait runs beside the triggering click, before or after it', a
         return new Response(
           new ReadableStream({
             async start(controller) {
-              for (let i = 0; i < 8; i++) {
-                controller.enqueue(new Uint8Array(1024));
-                await sleep(150);
-              }
+              slowArrived();
+              controller.enqueue(new Uint8Array(1024));
+              await slowGate;
+              controller.enqueue(new Uint8Array(1024));
               controller.close();
             },
           }),
@@ -366,14 +381,16 @@ test('MCP download wait runs beside the triggering click, before or after it', a
 
     // A slow download reports a timeout, and the next wait resumes the same download.
     await click('#slow');
+    await slowStarted;
     const early = await tool('browser_devtools', {
       action: 'downloads',
       subAction: 'wait',
       tabId,
-      timeout: 200,
+      timeout: 300,
     });
     expect(early.isError).toBe(true);
     expect(JSON.stringify(early.content)).toContain('still in progress');
+    releaseSlow();
     expect(
       (
         await call('browser_devtools', {
@@ -418,10 +435,11 @@ test('MCP download wait runs beside the triggering click, before or after it', a
       (await call('browser_devtools', { action: 'downloads', subAction: 'list' })).latestSequence,
     ).toBe(3);
   } finally {
+    releaseSlow();
     await client.close();
     await server.close();
     await files.stop();
-    await rm(directory, { recursive: true, force: true });
+    await removeTree(directory);
   }
 });
 
@@ -655,14 +673,19 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
         await new Promise(resolve => { frame.onload = resolve; frame.src = arg; });
       `,
       });
-      const inner = (
-        await call('browser_observe', {
-          action: 'find',
-          tabId,
-          allFrames: true,
-          selector: '#inner-scroll',
-        })
-      ).elements[0];
+      const inner = await poll(
+        async () =>
+          (
+            await call('browser_observe', {
+              action: 'find',
+              tabId,
+              allFrames: true,
+              selector: '#inner-scroll',
+            })
+          ).elements[0],
+        { timeout: 5000 },
+        `scroll child ${host}`,
+      );
       expect(inner).toBeDefined();
       const blockedWheel = await tool('browser_act', {
         action: 'scroll',
@@ -691,13 +714,19 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
       tabId,
       script: 'await fetch("/missing-endpoint").catch(() => {});',
     });
-    const errs = await call('browser_devtools', {
-      action: 'network',
-      subAction: 'read',
-      tabId,
-      onlyErrors: true,
-      resourceTypes: ['Fetch'],
-    });
+    const errs = await poll(
+      async () => {
+        const result = await call('browser_devtools', {
+          action: 'network',
+          subAction: 'read',
+          tabId,
+          onlyErrors: true,
+          resourceTypes: ['Fetch'],
+        });
+        return result.entries.length >= 1 ? result : undefined;
+      },
+      { timeout: 5000 },
+    );
     expect(errs.entries.length).toBeGreaterThanOrEqual(1);
     expect(errs.entries[0].requestId).toEqual(expect.any(String));
     const bodyDenied = await tool('browser_devtools', {

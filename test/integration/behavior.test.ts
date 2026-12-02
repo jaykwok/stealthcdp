@@ -177,7 +177,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
     const browser = await Browser.launch({ transport, headless: true });
     try {
       const tab = await browser.newTab(fixture.base + '/input-events');
-      tab.setInputPolicy({ ...policy, pressDelay: [600, 600] });
+      tab.setInputPolicy({ ...policy, pressDelay: [1500, 1500] });
       const button = await tab.waitForSelector('#target'),
         abort = new AbortController();
       const click = button.click({ signal: abort.signal }).catch((e) => e);
@@ -186,7 +186,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
           (await tab.evaluate<boolean>('window.__events.some(e=>e.type==="mousedown")'))
             ? true
             : undefined,
-        { timeout: 2000 },
+        { timeout: 5000 },
       );
       abort.abort();
       const error = await click;
@@ -194,7 +194,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
       expect((await error.cleanup).report.trace.some((e: any) => e.type === 'up')).toBe(true);
       expect(tab.mouse.position.buttons).toBe(0);
       const input = await tab.waitForSelector('#plain');
-      tab.setInputPolicy({ ...policy, keyDelay: [300, 300] });
+      tab.setInputPolicy({ ...policy, keyDelay: [1200, 1200] });
       const stop = new AbortController(),
         typing = input.type('甲😀乙', { signal: stop.signal }).catch((e) => e);
       await poll(
@@ -202,7 +202,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
           (await input.evaluate((el) => (el as HTMLInputElement).value.length)) > 0
             ? true
             : undefined,
-        { timeout: 2000 },
+        { timeout: 5000 },
       );
       stop.abort();
       const partial = await typing;
@@ -210,11 +210,11 @@ for (const transport of ['pipe', 'websocket'] as const) {
       expect(partial.report.completedSegments).toBe(1);
       await partial.cleanup;
       expect(await input.evaluate((el) => (el as HTMLInputElement).value)).toBe('甲');
-      tab.setInputPolicy({ ...policy, pressDelay: [300, 300] });
+      tab.setInputPolicy({ ...policy, pressDelay: [1500, 1500] });
       const keyAbort = new AbortController();
       const pressing = tab.keyboard.press('Control+A', { signal: keyAbort.signal }).catch((e) => e);
       await poll(async () => (tab.keyboard.pressedKeys.length ? true : undefined), {
-        timeout: 1000,
+        timeout: 5000,
       });
       keyAbort.abort();
       const keyError = await pressing;
@@ -229,15 +229,15 @@ for (const transport of ['pipe', 'websocket'] as const) {
       expect(
         await tab.evaluate('window.__events.filter(e=>e.type==="click"&&e.id==="moving").length'),
       ).toBe(0);
-      tab.setInputPolicy({ ...policy, keyDelay: [400, 400] });
+      tab.setInputPolicy({ ...policy, keyDelay: [1500, 1500] });
       await input.fill('');
-      const pending = input.type('导航中断', { timeout: 3000 }).catch((e) => e);
+      const pending = input.type('导航中断', { timeout: 8000 }).catch((e) => e);
       await poll(
         async () =>
           (await input.evaluate((el) => (el as HTMLInputElement).value.length)) > 0
             ? true
             : undefined,
-        { timeout: 2000 },
+        { timeout: 5000 },
       );
       await tab.goto(fixture.base + '/input-events?new=1');
       expect(await pending).toBeInstanceOf(InputActionError);

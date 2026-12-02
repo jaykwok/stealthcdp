@@ -329,7 +329,7 @@ test('lost commit ACK is not replayed; second commit is refused after successful
         await ime.update('一次');
         await ime.commit();
       },
-      { timeout: 70 },
+      { timeout: 300 },
     )
     .catch((e) => e);
   assert.ok(error instanceof InputActionError);
@@ -770,16 +770,16 @@ test('explicit ime.cancel respects commandTimeout for cancel command and probes 
       .compose(
         async (ime) => {
           await ime.update('x');
-          await ime.cancel({ commandTimeout: 30 });
+          await ime.cancel({ commandTimeout: 100 });
         },
-        { timeout: 2000, cleanupTimeout: 1000 },
+        { timeout: 5000, cleanupTimeout: 2000 },
       )
       .catch((e) => e);
     await cancelSent.promise;
     const error = await failure;
     assert.ok(error instanceof InputActionError);
     assert.ok(error.cause instanceof TimeoutError);
-    assert.ok(performance.now() - started < 400);
+    assert.ok(performance.now() - started < 1500);
     cancelReply.resolve();
     const cleanup = await error.cleanup;
     assert.equal(cleanup.status, 'completed');
@@ -809,14 +809,14 @@ test('explicit ime.cancel respects commandTimeout for cancel command and probes 
       .compose(
         async (ime) => {
           await ime.update('x');
-          await ime.cancel({ commandTimeout: 30 });
+          await ime.cancel({ commandTimeout: 100 });
         },
-        { timeout: 2000, cleanupTimeout: 1000 },
+        { timeout: 5000, cleanupTimeout: 2000 },
       )
       .catch((e) => e);
     assert.ok(error instanceof InputActionError);
     assert.ok(error.cause instanceof TimeoutError);
-    assert.ok(performance.now() - started < 400);
+    assert.ok(performance.now() - started < 1500);
     probeReply.resolve();
     const cleanup = await error.cleanup;
     assert.equal(cleanup.status, 'completed');

@@ -1,6 +1,7 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { chmod, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, open, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { createConnection } from 'node:net';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -80,19 +81,158 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-async function readDaemonRecord(): Promise<DaemonRecord | undefined> {
+async function readRawDaemonRecord(): Promise<DaemonRecord | undefined> {
   try {
     const raw = JSON.parse(await readFile(daemonStatePath(), 'utf8')) as Partial<DaemonRecord>;
     if (
       typeof raw.pid === 'number' &&
+      Number.isInteger(raw.pid) &&
+      raw.pid > 0 &&
       typeof raw.path === 'string' &&
-      typeof raw.token === 'string' &&
-      isPidAlive(raw.pid)
+      typeof raw.token === 'string'
     ) {
-      return raw as DaemonRecord;
+      return {
+        pid: raw.pid,
+        path: raw.path,
+        token: raw.token,
+        startedAt: typeof raw.startedAt === 'number' ? raw.startedAt : 0,
+      };
     }
   } catch {}
   return undefined;
+}
+
+async function readDaemonRecord(): Promise<DaemonRecord | undefined> {
+  const raw = await readRawDaemonRecord();
+  return raw && isPidAlive(raw.pid) ? raw : undefined;
+}
+
+async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!isPidAlive(pid)) return true;
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  return !isPidAlive(pid);
+}
+
+async function withDaemonLock<T>(task: () => Promise<T>): Promise<T> {
+  const statePath = daemonStatePath();
+  const stateDir = dirname(statePath);
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') await chmod(stateDir, 0o700).catch(() => {});
+  const lockPath = `${statePath}.lock`;
+  const lockToken = `${process.pid}\n${Date.now()}\n${randomUUID()}\n`;
+  const deadline = Date.now() + 10_000;
+  while (true) {
+    try {
+      const handle = await open(lockPath, 'wx', 0o600);
+      try {
+        await handle.writeFile(lockToken, 'utf8');
+      } finally {
+        await handle.close();
+      }
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+      try {
+        const content = await readFile(lockPath, 'utf8');
+        const [pidLine, tsLine] = content.split(/\r?\n/);
+        const ownerPid = Number(pidLine);
+        const createdAt = Number(tsLine);
+        const stalePid = !Number.isInteger(ownerPid) || ownerPid <= 0 || !isPidAlive(ownerPid);
+        const expired = !Number.isFinite(createdAt) || Date.now() - createdAt > 30_000;
+        if (stalePid || expired) {
+          const reclaimPath = `${lockPath}.reclaim`;
+          try {
+            const reclaimHandle = await open(reclaimPath, 'wx', 0o600);
+            try {
+              const latest = await readFile(lockPath, 'utf8').catch(() => undefined);
+              if (latest === content) await rm(lockPath, { force: true }).catch(() => {});
+            } finally {
+              await reclaimHandle.close();
+              await rm(reclaimPath, { force: true }).catch(() => {});
+            }
+          } catch (reclaimErr) {
+            if ((reclaimErr as NodeJS.ErrnoException).code === 'EEXIST') {
+              await rm(reclaimPath, { force: true }).catch(() => {});
+            }
+          }
+          continue;
+        }
+      } catch {
+        // Lock disappeared or could not be read; retry immediately.
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error('Timed out waiting for stealthcdp daemon lock');
+      }
+      await new Promise((r) => setTimeout(r, 40));
+    }
+  }
+  try {
+    return await task();
+  } finally {
+    const current = await readFile(lockPath, 'utf8').catch(() => undefined);
+    if (current === lockToken) await rm(lockPath, { force: true }).catch(() => {});
+  }
+}
+
+async function writeDaemonStateAtomically(record: DaemonRecord): Promise<void> {
+  const statePath = daemonStatePath();
+  const stateDir = dirname(statePath);
+  await mkdir(stateDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== 'win32') await chmod(stateDir, 0o700).catch(() => {});
+  const tmpPath = `${statePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(record), { mode: 0o600 });
+  if (process.platform !== 'win32') await chmod(tmpPath, 0o600).catch(() => {});
+  try {
+    await rename(tmpPath, statePath);
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
+  if (process.platform !== 'win32') await chmod(statePath, 0o600).catch(() => {});
+}
+
+async function requestDaemonShutdown(
+  conn: Pick<CliConnectionOverride, 'path' | 'token'>,
+  timeoutMs = 2000,
+): Promise<boolean> {
+  return new Promise<boolean>((done) => {
+    let settled = false;
+    let buffer = '';
+    const socket = createConnection(conn.path);
+    const finish = (ok: boolean) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      done(ok);
+    };
+    const timer = setTimeout(() => finish(false), timeoutMs);
+    socket.on('error', () => finish(false));
+    socket.on('close', () => finish(false));
+    socket.once('connect', () => {
+      socket.write(
+        JSON.stringify({ type: 'stealthcdp-auth', token: conn.token, action: 'shutdown' }) + '\n',
+      );
+    });
+    socket.on('data', (chunk: Buffer) => {
+      buffer += chunk.toString('utf8');
+      const nl = buffer.indexOf('\n');
+      if (nl < 0) {
+        if (buffer.length > 4096) finish(false);
+        return;
+      }
+      try {
+        const reply = JSON.parse(buffer.slice(0, nl)) as Record<string, unknown>;
+        finish(reply.type === 'stealthcdp-auth' && reply.shutdown === true);
+      } catch {
+        finish(false);
+      }
+    });
+  });
 }
 
 async function probeSocketConnection(conn: CliConnectionOverride): Promise<boolean> {
@@ -118,50 +258,71 @@ async function ensureDaemon(launchFlags: string[] = []): Promise<DaemonRecord> {
   if (existing && (await probeSocketConnection({ path: existing.path, token: existing.token }))) {
     return existing;
   }
-  const dir = daemonDir();
-  await mkdir(dir, { recursive: true, mode: 0o700 });
-  if (process.platform !== 'win32') await chmod(dir, 0o700).catch(() => {});
-  const sockPath =
-    process.platform === 'win32'
-      ? `\\\\.\\pipe\\stealthcdp-cli-${randomUUID().slice(0, 12)}`
-      : join(dir, 'cli.sock');
-  if (process.platform !== 'win32') await rm(sockPath, { force: true }).catch(() => {});
-  const token = randomBytes(32).toString('base64url');
-  const cliEntry = fileURLToPath(
-    new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url),
-  );
-  const child = spawn(
-    process.execPath,
-    [cliEntry, '--mcp-transport', 'socket', '--socket-path', sockPath, ...launchFlags],
-    {
-      detached: true,
-      windowsHide: true,
-      stdio: 'ignore',
-      env: { ...process.env, STEALTHCDP_MCP_TOKEN: token },
-    },
-  );
-  child.unref();
-  if (!child.pid) throw new Error('Failed to start stealthcdp daemon');
-  const record: DaemonRecord = {
-    pid: child.pid,
-    path: sockPath,
-    token,
-    startedAt: Date.now(),
-  };
-  const deadline = Date.now() + 8000;
-  while (Date.now() < deadline) {
-    if (await probeSocketConnection({ path: sockPath, token })) {
-      await writeFile(daemonStatePath(), JSON.stringify(record), { mode: 0o600 });
-      if (process.platform !== 'win32') await chmod(daemonStatePath(), 0o600).catch(() => {});
-      return record;
+  return withDaemonLock(async () => {
+    const lockedExisting = await readDaemonRecord();
+    if (
+      lockedExisting &&
+      (await probeSocketConnection({ path: lockedExisting.path, token: lockedExisting.token }))
+    ) {
+      return lockedExisting;
     }
-    if (!isPidAlive(child.pid)) break;
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  try {
-    process.kill(child.pid);
-  } catch {}
-  throw new Error('Timed out waiting for stealthcdp background daemon to listen');
+    const dir = daemonDir();
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    if (process.platform !== 'win32') await chmod(dir, 0o700).catch(() => {});
+    const resolvedDir = process.platform === 'win32' ? dir : await realpath(dir);
+    let sockPath: string;
+    if (process.platform === 'win32') {
+      sockPath = `\\\\.\\pipe\\stealthcdp-cli-${randomUUID().slice(0, 12)}`;
+    } else {
+      const preferredUnixDir = process.env.STEALTHCDP_CLI_STATE
+        ? await realpath(dirname(daemonStatePath()))
+        : resolvedDir;
+      const candidateUnixSock = join(preferredUnixDir, 'cli.sock');
+      sockPath =
+        Buffer.byteLength(candidateUnixSock) <= 100
+          ? candidateUnixSock
+          : join(resolvedDir, `cli-${randomUUID().slice(0, 12)}.sock`);
+    }
+    if (process.platform !== 'win32') await rm(sockPath, { force: true }).catch(() => {});
+    const token = randomBytes(32).toString('base64url');
+    const cliEntry = fileURLToPath(
+      new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url),
+    );
+    const child = spawn(
+      process.execPath,
+      [cliEntry, '--mcp-transport', 'socket', '--socket-path', sockPath, ...launchFlags],
+      {
+        detached: true,
+        windowsHide: true,
+        stdio: 'ignore',
+        env: { ...process.env, STEALTHCDP_MCP_TOKEN: token },
+      },
+    );
+    child.unref();
+    if (!child.pid) throw new Error('Failed to start stealthcdp daemon');
+    const record: DaemonRecord = {
+      pid: child.pid,
+      path: sockPath,
+      token,
+      startedAt: Date.now(),
+    };
+    const deadline = Date.now() + 8000;
+    while (Date.now() < deadline) {
+      if (await probeSocketConnection({ path: sockPath, token })) {
+        await writeDaemonStateAtomically(record);
+        return record;
+      }
+      if (!isPidAlive(child.pid)) break;
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const acked = await requestDaemonShutdown({ path: sockPath, token }, 1000);
+    if (!acked || !(await waitForPidExit(child.pid, 2000))) {
+      try {
+        process.kill(child.pid);
+      } catch {}
+    }
+    throw new Error('Timed out waiting for stealthcdp background daemon to listen');
+  });
 }
 
 function parseEndpointArg(raw: string): { ref: string } | { x: number; y: number } {
@@ -192,14 +353,73 @@ export async function runCliSubcommand(
       return { exitCode: 0, stdout: JSON.stringify(info), data: info };
     }
     if (sub === 'stop') {
-      const rec = await readDaemonRecord();
-      if (rec) {
+      return withDaemonLock(async () => {
+        const raw = await readRawDaemonRecord();
+        if (!raw) {
+          await rm(daemonStatePath(), { force: true }).catch(() => {});
+          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
+        }
+        if (!isPidAlive(raw.pid)) {
+          await rm(daemonStatePath(), { force: true }).catch(() => {});
+          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
+        }
+        // Prefer authenticated socket shutdown so we never signal a recycled PID and Windows
+        // daemons run their graceful BrowserSessionManager.close() path.
+        const acked = await requestDaemonShutdown({ path: raw.path, token: raw.token });
+        if (acked) {
+          if (await waitForPidExit(raw.pid, 5000)) {
+            await rm(daemonStatePath(), { force: true }).catch(() => {});
+            return { exitCode: 0, stdout: JSON.stringify({ stopped: true }) };
+          }
+          try {
+            process.kill(raw.pid);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+              return {
+                exitCode: 1,
+                stdout: '',
+                stderr: `Failed to terminate stealthcdp daemon (pid ${raw.pid}): ${error instanceof Error ? error.message : String(error)}`,
+              };
+            }
+          }
+          if (await waitForPidExit(raw.pid, 2000)) {
+            await rm(daemonStatePath(), { force: true }).catch(() => {});
+            return { exitCode: 0, stdout: JSON.stringify({ stopped: true }) };
+          }
+          return {
+            exitCode: 1,
+            stdout: '',
+            stderr: `stealthcdp daemon (pid ${raw.pid}) did not exit after shutdown`,
+          };
+        }
+        // Socket shutdown failed: verify this PID still hosts our authenticated daemon before
+        // sending any OS signal. If not, the PID may have been recycled by another process.
+        const verified = await probeSocketConnection({ path: raw.path, token: raw.token });
+        if (!verified) {
+          await rm(daemonStatePath(), { force: true }).catch(() => {});
+          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
+        }
         try {
-          process.kill(rec.pid);
-        } catch {}
-      }
-      await rm(daemonStatePath(), { force: true }).catch(() => {});
-      return { exitCode: 0, stdout: JSON.stringify({ stopped: Boolean(rec) }) };
+          process.kill(raw.pid);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ESRCH') {
+            return {
+              exitCode: 1,
+              stdout: '',
+              stderr: `Failed to stop stealthcdp daemon (pid ${raw.pid}): ${error instanceof Error ? error.message : String(error)}`,
+            };
+          }
+        }
+        if (await waitForPidExit(raw.pid, 3000)) {
+          await rm(daemonStatePath(), { force: true }).catch(() => {});
+          return { exitCode: 0, stdout: JSON.stringify({ stopped: true }) };
+        }
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: `stealthcdp daemon (pid ${raw.pid}) did not exit after signal`,
+        };
+      });
     }
     if (sub === 'start') {
       const rec = await ensureDaemon(rest.slice(1));
@@ -222,6 +442,7 @@ export async function runCliSubcommand(
   const boolFlags = new Set([
     '--json',
     '--snap',
+    '--all',
     '--full',
     '--viewport',
     '--diff',
@@ -239,12 +460,41 @@ export async function runCliSubcommand(
     '--runtime',
   ]);
 
+  const valueFlags = new Set([
+    '--tab',
+    '--lease',
+    '--timeout',
+    '--socket-path',
+    '--token-env',
+    '--root',
+    '--frame',
+    '--limit',
+    '--role',
+    '--name',
+    '--xpath',
+    '--text',
+    '--css',
+    '--text-gone',
+    '--url',
+    '--ref',
+    '--load-state',
+    '--state',
+    '--marks',
+    '--format',
+    '--mode',
+    '--amount',
+    '--arg',
+    '--filter',
+    '--request-id',
+  ]);
+
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
     if (arg === '--json') jsonOut = true;
     else if (arg === '--snap') snapAfter = true;
     else if (boolFlags.has(arg)) flags.set(arg, true);
     else if (arg.startsWith('--')) {
+      if (!valueFlags.has(arg)) throw new TypeError(`Unknown option: ${arg}`);
       const val = rest[++i];
       if (val === undefined) throw new TypeError(`Missing value for ${arg}`);
       if (arg === '--tab') tabId = val;
@@ -304,12 +554,19 @@ export async function runCliSubcommand(
       break;
     case 'close':
       toolName = 'browser_navigate';
-      if (!positionals[0] || positionals[0] === 'browser') {
+      if (flags.get('--all') || positionals[0] === 'browser') {
+        if (tabId !== undefined)
+          throw new TypeError('Cannot combine --tab with browser/--all in close');
         toolArgs.action = 'close_browser';
         delete toolArgs.tabId;
-      } else {
+      } else if (positionals[0] || tabId !== undefined) {
+        if (positionals[0] && tabId !== undefined && positionals[0] !== tabId)
+          throw new TypeError('Pass either a positional tabId or --tab <id>, not both');
         toolArgs.action = 'close_tab';
-        toolArgs.tabId = positionals[0];
+        toolArgs.tabId = positionals[0] ?? tabId;
+      } else {
+        toolArgs.action = 'close_browser';
+        delete toolArgs.tabId;
       }
       break;
     case 'snap':

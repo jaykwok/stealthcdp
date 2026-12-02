@@ -33,6 +33,7 @@ import { serveFetch } from '../../src/mcp/serve.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { readState } from '../../src/mcp/state.ts';
 import { ScriptedChrome, type RecordedCommand } from '../../src/testing/index.ts';
+import { poll } from '../../src/utils.ts';
 
 const execFileAsync = promisify(execFile);
 const cliPath = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
@@ -146,8 +147,8 @@ test('W3C flat-tree composedParent excludes unslotted light-DOM children and pop
   closedAssigned = [closedSlotted];
 
   const makeLookup = Function(
-    '...__nd_a',
-    `const __nd_start = 0; ${BUILD_CLOSED_SHADOW_LOOKUP_BODY}; return __nd_lookup;`,
+    '...__scdp_a',
+    `const __scdp_start = 0; ${BUILD_CLOSED_SHADOW_LOOKUP_BODY}; return __scdp_lookup;`,
   );
   const lookup = makeLookup(closedRoot) as {
     isInComposedTree: (node: unknown, ancestor: unknown) => boolean;
@@ -444,6 +445,7 @@ test('Element.setChecked supports ARIA checkables and Element.select supports la
       e.message.includes('us'),
   );
 
+  await browser.drain({ timeout: 1000 });
   const beforeQueue = chrome.commands.length;
   let unlock!: () => void;
   const barrier = new Promise<void>((resolve) => {
@@ -1367,7 +1369,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
       openerId: tab.id,
     },
   });
-  await sleep(10);
+  await f.browser.cdp.send('Browser.getVersion');
   const tabsReply = reported(await f.tool('browser_navigate', { action: 'tabs' }));
   const popupEntry = tabsReply.tabs.find((x: any) => x.tabId === popupTabId);
   assert.equal(popupEntry?.openerTabId, tabId);
@@ -1435,7 +1437,11 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     },
     tab.session.id,
   );
-  await sleep(15);
+  await poll(
+    async () =>
+      releasedIds.includes('arg-obj-1') && releasedIds.includes('ex-obj-2') ? true : undefined,
+    { timeout: 2000 },
+  );
   assert.ok(releasedIds.includes('arg-obj-1'));
   assert.ok(releasedIds.includes('ex-obj-2'));
   const readCon = await f.tool('browser_devtools', { action: 'console', subAction: 'read', tabId });
@@ -1451,7 +1457,13 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   tab.framesManager.frames.set(oopifFrame.id, oopifFrame);
   tab.framesManager.track(oopifSession);
   tab.framesManager.changes.emit({ frame: oopifFrame, sameDocument: false });
-  await sleep(15);
+  await poll(
+    async () =>
+      f.chrome.commands.some((c) => c.method === 'Log.enable' && c.sessionId === 'oopif-con-1')
+        ? true
+        : undefined,
+    { timeout: 2000 },
+  );
   assert.ok(
     f.chrome.commands.some((c) => c.method === 'Log.enable' && c.sessionId === 'oopif-con-1'),
   );

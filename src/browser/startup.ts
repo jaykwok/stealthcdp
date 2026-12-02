@@ -34,6 +34,20 @@ export function getStartupDiagnostics(error: unknown): Readonly<StartupDiagnosti
     : undefined;
 }
 
+const boundTrackers = new WeakMap<object, StartupTracker>();
+
+/** @internal Attach a startup tracker to a launch options object without exposing it in public signatures. */
+export function attachStartupTracker(options: object, tracker: StartupTracker): void {
+  boundTrackers.set(options, tracker);
+}
+
+/** @internal Read and detach any startup tracker associated with `options`. */
+export function consumeStartupTracker(options: object): StartupTracker | undefined {
+  const tracker = boundTrackers.get(options);
+  if (tracker) boundTrackers.delete(options);
+  return tracker;
+}
+
 /** @internal One tracker spans process creation through the complete browser handshake. */
 export class StartupTracker {
   private readonly recorded = new WeakSet<object>();
