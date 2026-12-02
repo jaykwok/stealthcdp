@@ -44,6 +44,7 @@ export class BrowserSessionManager {
   private names = new Map<string, string>();
   private pool: BrowserPool;
   private stopping = false;
+  private closed = false;
   private closing?: Promise<void>;
   private timer: ReturnType<typeof setInterval>;
   private sweeping?: Promise<void>;
@@ -204,14 +205,33 @@ export class BrowserSessionManager {
     return { leases: this.leases.size, ...this.pool.stats() };
   }
   close(): Promise<void> {
-    return (this.closing ??= (async () => {
-      this.stopping = true;
-      clearInterval(this.timer);
-      const closed = await Promise.allSettled([...this.leases.values()].map((l) => this.retire(l)));
-      closed.push(...(await Promise.allSettled([this.pool.close()])));
-      this.retired.clear();
-      const failed = closed.find((result) => result.status === 'rejected');
-      if (failed) throw failed.reason;
-    })());
+    if (this.closed) return Promise.resolve();
+    if (this.closing) return this.closing;
+    this.stopping = true;
+    clearInterval(this.timer);
+    let task!: Promise<void>;
+    task = (async () => {
+      let retryable = false;
+      try {
+        const leaseResults = await Promise.allSettled(
+          [...this.leases.values()].map((l) => this.retire(l)),
+        );
+        const [poolResult] = await Promise.allSettled([this.pool.close()]);
+        this.retired.clear();
+        const failedLease = leaseResults.find((result) => result.status === 'rejected');
+        if (poolResult?.status === 'rejected') {
+          retryable = true;
+          throw failedLease ? failedLease.reason : poolResult.reason;
+        }
+        if (failedLease) throw failedLease.reason;
+        this.closed = true;
+      } finally {
+        if (retryable && this.closing === task) {
+          this.closing = undefined;
+        }
+      }
+    })();
+    this.closing = task;
+    return task;
   }
 }

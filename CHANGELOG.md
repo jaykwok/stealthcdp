@@ -2,6 +2,25 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.1.2 — 2026-12-02
+
+### Fixed
+
+- **Proxy `<textarea>` receipts & grapheme-safe chunked fill**:
+  - Separated virtualized proxy-buffer detection from shortcut-clearing heuristics in `prepareEditableElement` and `readElementControlValue`, adding axis-matched collapsed `overflow: hidden|clip` ancestor detection (capped at 6 levels).
+  - Read back wrapper-resolved edits by exact DOM child path (`childTarget`) rather than guessing `activeElement`, so sibling focus shifts never misreport another control's value, while true proxy `<textarea>` buffers return `null` and annotate MCP `browser_act` `fill`/`type` receipts with `valueOmitted: 'proxy-textarea'` only on a clean same-document read.
+  - Updated `splitFillChunks` to segment by Unicode grapheme clusters (`Intl.Segmenter`), avoiding cuts after opening brackets/quotes, across ZWJ emoji or `\r\n` pairs, or leaving 1-grapheme tail chunks when `chunkSize` minimum is `>= 2`.
+- **CLI daemon permissions, lockfile safety & authenticated shutdown**:
+  - Preserved caller-owned existing directory permissions on Unix when `STEALTHCDP_CLI_STATE` points outside the default private directory, isolated Unix socket paths per state file with `lstat().isSocket()` checks before cleanup, and kept non-socket files untouched.
+  - Hardened daemon lock acquisition against newly-created empty lock races, concurrent `.reclaim` deletion, and non-file/unreadable lock paths (failing fast instead of spinning past the 10s deadline).
+  - Included authenticated server `pid` in local socket auth/shutdown replies, refused unverified `process.kill` signals during `daemon stop`, and preserved state files for retry when an active endpoint times out instead of returning `ENOENT`/`ECONNREFUSED`.
+- **Retryable close paths & long-lived MCP session memory bounds**:
+  - Made `BrowserContext.close()`, `BrowserPool.close()`/`reap()`, and `BrowserSessionManager.close()` retain failed-close resources for retry (including owned `Browser` processes whose CDP connection disconnected before process teardown failed).
+  - Pruned closed tab aliases from `McpRegistry` while preserving aliases pinned by live popup openers or bounded download records, exposed `retainedTabAliases` on `SessionStatus` and `benchmarks/soak.ts`, and prevented `tab-closed`/summary events from re-minting closed aliases.
+- **State encryption diagnostics & documentation clarity**:
+  - Improved `decryptState()` and MCP `readState()` error messages for unrecognized non-JSON state headers to clearly reference `SCDPSTA1` and re-exporting states created before `0.1.1`.
+  - Clarified `createCommandGuard` default-deny allowlist usage (`{ blocked: ['*'], allow: [...] }`) and MCP `steps` sequential fail-fast (non-rollback) / post-write sampling semantics across English and Simplified Chinese docs and tool schemas.
+
 ## 0.1.1 — 2026-12-02
 
 ### Fixed
@@ -18,7 +37,7 @@ All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The proj
 - **Documentation & cleanup**:
   - Fixed all failing TypeScript code examples and API descriptions across English and Simplified Chinese guides and added automated TS snippet type-checking to `scripts/check-docs.ts`.
   - Updated `npx` examples in README and MCP guides to `npx -y --package=stealthcdp stealthcdp-mcp` and corrected the CLI subcommand count (25 browser subcommands plus `daemon`).
-  - Removed the legacy comparison benchmark (`benchmarks/compare`), renamed internal wrapper/guard prefixes (`__nd_*` -> `__scdp_*`, `ndg:` -> `scdp:`), and switched encrypted storage state files to the new `SCDPSTA1` magic header (breaking change from pre-StealthCDP state files).
+  - Removed the legacy comparison benchmark (`benchmarks/compare`), renamed internal wrapper/guard prefixes (`__nd_*` -> `__scdp_*`, `ndg:` -> `scdp:`), and switched encrypted storage state files to the new `SCDPSTA1` magic header (breaking change from 0.1.0 and earlier state files).
 - **Test suite & CI determinism**:
   - Guarded `Element.select()` against running after its input-queue acquisition timeout/abort has already rejected due to timer jitter.
   - Audited and hardened unit/integration tests and Windows close diagnostics against timing races, event-delivery barriers, OOPIF readiness windows, background idle-sweep interference, and resource cleanup leaks.

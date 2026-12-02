@@ -22,6 +22,7 @@ const unusable = ({ browser }: Entry) => browser.closed || !!browser.input.block
 
 export class BrowserPool {
   private entries = new Set<Entry>();
+  private pendingClose = new Set<Browser>();
   private gate = new OperationQueue(128);
   private closed = false;
   readonly exclusive: boolean;
@@ -62,13 +63,32 @@ export class BrowserPool {
     const parsed = new URL(proxy);
     return parsed.username || parsed.password ? { proxy } : { proxyServer: proxy };
   }
+  private needsBrowserClose(browser: Browser): boolean {
+    if ('needsClose' in browser && typeof browser.needsClose === 'boolean') {
+      return browser.needsClose;
+    }
+    return !browser.closed;
+  }
+  private async closeBrowser(browser: Browser): Promise<void> {
+    try {
+      await browser.close();
+      this.pendingClose.delete(browser);
+    } catch (error) {
+      if (this.needsBrowserClose(browser)) this.pendingClose.add(browser);
+      else this.pendingClose.delete(browser);
+      throw error;
+    }
+  }
+  private async closeEntry(entry: Entry): Promise<void> {
+    this.entries.delete(entry);
+    await this.closeBrowser(entry.browser);
+  }
   async acquire(signal: AbortSignal): Promise<BrowserAllocation> {
     return this.gate.run(signal, async () => {
       if (this.closed) throw new Error('Browser pool closed');
-      for (const entry of this.entries)
+      for (const entry of [...this.entries])
         if (unusable(entry) && !entry.users) {
-          this.entries.delete(entry);
-          await entry.browser.close();
+          await this.closeEntry(entry);
         }
       let entry = [...this.entries].find(
         (e) => !unusable(e) && e.users < (this.exclusive ? 1 : this.contextsPerBrowser),
@@ -117,8 +137,7 @@ export class BrowserPool {
               selected.browser.closed ||
               (unusable(selected) && !selected.users)
             ) {
-              this.entries.delete(selected);
-              await selected.browser.close();
+              await this.closeEntry(selected);
             }
           }
         },
@@ -127,11 +146,23 @@ export class BrowserPool {
   }
   async reap(idleMs: number): Promise<void> {
     await this.gate.run(new AbortController().signal, async () => {
-      for (const entry of this.entries)
+      let firstError: unknown;
+      for (const entry of [...this.entries])
         if (!entry.users && Date.now() - entry.lastUsed >= idleMs) {
-          this.entries.delete(entry);
-          await entry.browser.close();
+          try {
+            await this.closeEntry(entry);
+          } catch (error) {
+            firstError ??= error;
+          }
         }
+      for (const browser of [...this.pendingClose]) {
+        try {
+          await this.closeBrowser(browser);
+        } catch (error) {
+          firstError ??= error;
+        }
+      }
+      if (firstError !== undefined) throw firstError;
     });
   }
   stats() {
@@ -144,9 +175,10 @@ export class BrowserPool {
   async close(): Promise<void> {
     this.closed = true;
     await this.gate.run(new AbortController().signal, async () => {
-      const entries = [...this.entries];
+      const browsers = new Set<Browser>(this.pendingClose);
+      for (const entry of this.entries) browsers.add(entry.browser);
       this.entries.clear();
-      const closed = await Promise.allSettled(entries.map((e) => e.browser.close()));
+      const closed = await Promise.allSettled([...browsers].map((b) => this.closeBrowser(b)));
       const failed = closed.find((result) => result.status === 'rejected');
       if (failed) throw failed.reason;
     });

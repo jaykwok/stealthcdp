@@ -59,7 +59,10 @@ export async function encryptState(state: SavedStorageState, key: StateKey): Pro
 
 export async function decryptState(bytes: Uint8Array, key: StateKey): Promise<SavedStorageState> {
   const data = Buffer.from(bytes);
-  if (!isEncryptedState(data)) throw new TypeError('Not an encrypted state');
+  if (!isEncryptedState(data))
+    throw new TypeError(
+      'Not an encrypted state (expected SCDPSTA1 header; re-export with the current StealthCDP version if created before 0.1.1)',
+    );
   const start = MAGIC.length + 4;
   if (data.length < start + 16) throw new Error(FAILED);
   const end = start + data.readUInt32BE(MAGIC.length);

@@ -116,12 +116,21 @@ export function inspectCheckableElement(el: HTMLElement): CheckableInspection {
   return { ok: false };
 }
 
+export interface EditableChildTarget {
+  readonly path: readonly number[];
+  readonly tag: string;
+  readonly id?: string;
+  readonly name?: string;
+}
+
 export type EditablePrepOutcome =
   | {
       readonly ok: true;
       readonly mode: 'none' | 'dom' | 'shortcut';
       readonly hadSelection: boolean;
       readonly resolvedToChild: boolean;
+      readonly childTarget?: EditableChildTarget;
+      readonly proxyTextarea?: boolean;
     }
   | { readonly ok: false; readonly error: string };
 
@@ -186,17 +195,15 @@ export function prepareEditableElement(
     }
     return false;
   };
-  const isProxyTextarea = (node: HTMLElement): boolean => {
+  // Strict W3C/CSS geometry/ARIA predicate for virtualized-editor proxy <textarea> buffers whose
+  // `.value` only mirrors a local cursor window (matches readElementControlValue).
+  const isProxyBufferTextarea = (node: HTMLElement): boolean => {
     if (!(node instanceof HTMLTextAreaElement)) return false;
-    if (
-      node.getAttribute('role') === 'code' ||
-      Boolean(node.closest?.('[role="code"], [role="application"]'))
-    )
+    if (node.getAttribute('role') === 'code' || Boolean(node.closest?.('[role="code"]')))
       return true;
-    if (typeof node.getBoundingClientRect === 'function') {
-      const rect = node.getBoundingClientRect();
-      if (rect.width <= 12 || rect.height <= 12 || rect.right <= 0 || rect.bottom <= 0) return true;
-    }
+    const rect =
+      typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+    if (rect && (rect.width <= 12 || rect.height <= 12)) return true;
     if (typeof getComputedStyle === 'function') {
       const style = getComputedStyle(node);
       const opacity = Number.parseFloat(style.opacity);
@@ -207,6 +214,48 @@ export function prepareEditableElement(
         style.clipPath === 'inset(100%)'
       )
         return true;
+      if (
+        rect &&
+        (style.position === 'absolute' || style.position === 'fixed') &&
+        (rect.right <= -100 || rect.bottom <= -100)
+      )
+        return true;
+      const body = typeof document !== 'undefined' ? document.body : null;
+      for (
+        let cur = node.parentElement, depth = 0;
+        cur && cur !== body && depth < 6;
+        cur = cur.parentElement, depth++
+      ) {
+        const ps = getComputedStyle(cur);
+        const oxHidden =
+          ps.overflowX === 'hidden' ||
+          ps.overflowX === 'clip' ||
+          ps.overflow === 'hidden' ||
+          ps.overflow === 'clip';
+        const oyHidden =
+          ps.overflowY === 'hidden' ||
+          ps.overflowY === 'clip' ||
+          ps.overflow === 'hidden' ||
+          ps.overflow === 'clip';
+        if ((oxHidden || oyHidden) && typeof cur.getBoundingClientRect === 'function') {
+          const pr = cur.getBoundingClientRect();
+          if ((oxHidden && pr.width <= 12) || (oyHidden && pr.height <= 12)) {
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  };
+  // Broader heuristic for clearing with Select-All + Backspace instead of DOM `.select()`:
+  // includes contenteditable, proxy buffers, offscreen textareas, and [role="application"] hosts.
+  const usesShortcutClear = (node: HTMLElement): boolean => {
+    if (node.isContentEditable || isProxyBufferTextarea(node)) return true;
+    if (!(node instanceof HTMLTextAreaElement)) return false;
+    if (node.closest?.('[role="application"]')) return true;
+    if (typeof node.getBoundingClientRect === 'function') {
+      const rect = node.getBoundingClientRect();
+      if (rect.right <= 0 || rect.bottom <= 0) return true;
     }
     return false;
   };
@@ -250,7 +299,7 @@ export function prepareEditableElement(
       };
       const nonAux = candidates.filter((c) => !isAuxiliary(c));
       const pool = nonAux.length > 0 ? nonAux : candidates;
-      const proxies = pool.filter((c) => isProxyTextarea(c));
+      const proxies = pool.filter((c) => isProxyBufferTextarea(c));
       const editables = pool.filter((c) => c.isContentEditable);
       const ariaControls = pool.filter(
         (c) =>
@@ -281,15 +330,59 @@ export function prepareEditableElement(
     }
   }
   if (!target) return { ok: false, error: missingMsg };
+  const proxyTextarea = isProxyBufferTextarea(target);
+  let childTarget: EditableChildTarget | undefined;
+  if (resolvedToChild) {
+    const path: number[] = [];
+    let cur: HTMLElement | null = target;
+    while (cur && cur !== el) {
+      const parent: HTMLElement | null = cur.parentElement;
+      if (!parent || !parent.children) {
+        path.length = 0;
+        break;
+      }
+      const idx = Array.prototype.indexOf.call(parent.children, cur);
+      if (idx < 0) {
+        path.length = 0;
+        break;
+      }
+      path.push(idx);
+      cur = parent;
+    }
+    if (cur === el && path.length > 0) {
+      path.reverse();
+      const targetId = target.id || undefined;
+      const targetName = target.getAttribute?.('name') || undefined;
+      childTarget = {
+        path,
+        tag: (target.tagName || '').toUpperCase(),
+        ...(targetId ? { id: targetId } : {}),
+        ...(targetName ? { name: targetName } : {}),
+      };
+    }
+  }
+  const childMeta = childTarget ? { childTarget } : {};
   target.focus();
   if (!selectContent) {
-    return { ok: true, mode: 'none', hadSelection: false, resolvedToChild };
+    return {
+      ok: true,
+      mode: 'none',
+      hadSelection: false,
+      resolvedToChild,
+      ...childMeta,
+      proxyTextarea,
+    };
   }
-  const useShortcut =
-    strategy === 'shortcut' ||
-    (strategy === 'auto' && (target.isContentEditable || isProxyTextarea(target)));
+  const useShortcut = strategy === 'shortcut' || (strategy === 'auto' && usesShortcutClear(target));
   if (useShortcut) {
-    return { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild };
+    return {
+      ok: true,
+      mode: 'shortcut',
+      hadSelection: true,
+      resolvedToChild,
+      ...childMeta,
+      proxyTextarea,
+    };
   }
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
     target.select();
@@ -298,6 +391,8 @@ export function prepareEditableElement(
       mode: 'dom',
       hadSelection: (target.value ?? '').length > 0,
       resolvedToChild,
+      ...childMeta,
+      proxyTextarea,
     };
   }
   if (target.isContentEditable) {
@@ -308,26 +403,107 @@ export function prepareEditableElement(
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    return { ok: true, mode: 'dom', hadSelection: !range.collapsed, resolvedToChild };
+    return {
+      ok: true,
+      mode: 'dom',
+      hadSelection: !range.collapsed,
+      resolvedToChild,
+      ...childMeta,
+      proxyTextarea,
+    };
   }
   return { ok: false, error: missingMsg };
 }
 
-export function readElementControlValue(el: HTMLElement): string | boolean | string[] | null {
+export function readElementControlValue(
+  el: HTMLElement,
+  childTarget?: EditableChildTarget | null,
+): string | boolean | string[] | null {
   if (!el || (el.nodeType !== undefined && el.nodeType !== 1)) return null;
-  if (el instanceof HTMLInputElement) {
-    const t = (el.type || 'text').toLowerCase();
-    if (t === 'password') return el.value ? '••••' : '';
-    if (t === 'checkbox' || t === 'radio') return el.checked;
-    return el.value;
+  let target: HTMLElement = el;
+  if (childTarget && Array.isArray(childTarget.path) && childTarget.path.length > 0) {
+    let cur: HTMLElement | undefined = el;
+    for (let i = 0; i < childTarget.path.length; i++) {
+      const idx = childTarget.path[i]!;
+      const kids = cur?.children;
+      if (!kids || idx < 0 || idx >= kids.length) return null;
+      cur = kids[idx] as HTMLElement | undefined;
+    }
+    if (!cur || (cur.nodeType !== undefined && cur.nodeType !== 1)) return null;
+    if ((cur.tagName || '').toUpperCase() !== childTarget.tag) return null;
+    if (childTarget.id !== undefined && (cur.id || '') !== childTarget.id) return null;
+    if (childTarget.name !== undefined && (cur.getAttribute?.('name') || '') !== childTarget.name) {
+      return null;
+    }
+    target = cur;
   }
-  if (el instanceof HTMLTextAreaElement) return el.value;
-  if (el instanceof HTMLSelectElement) {
-    return el.multiple ? Array.from(el.selectedOptions, (o) => o.value) : el.value;
+  if (target instanceof HTMLTextAreaElement) {
+    // Virtualized editors mirror only a cursor-window buffer in hidden/collapsed proxy <textarea>s.
+    // Omit value rather than returning misleading partial text, while preserving scrolled-off or
+    // application-hosted ordinary visible <textarea>s.
+    if (target.getAttribute?.('role') === 'code' || Boolean(target.closest?.('[role="code"]'))) {
+      return null;
+    }
+    const rect =
+      typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
+    if (rect && (rect.width <= 12 || rect.height <= 12)) return null;
+    if (typeof getComputedStyle === 'function') {
+      const style = getComputedStyle(target);
+      const opacity = Number.parseFloat(style.opacity);
+      if (Number.isFinite(opacity) && opacity <= 0.05) return null;
+      if (
+        style.clip === 'rect(0px, 0px, 0px, 0px)' ||
+        style.clipPath === 'inset(50%)' ||
+        style.clipPath === 'inset(100%)'
+      ) {
+        return null;
+      }
+      if (
+        rect &&
+        (style.position === 'absolute' || style.position === 'fixed') &&
+        (rect.right <= -100 || rect.bottom <= -100)
+      ) {
+        return null;
+      }
+      const body = typeof document !== 'undefined' ? document.body : null;
+      for (
+        let cur = target.parentElement, depth = 0;
+        cur && cur !== body && depth < 6;
+        cur = cur.parentElement, depth++
+      ) {
+        const ps = getComputedStyle(cur);
+        const oxHidden =
+          ps.overflowX === 'hidden' ||
+          ps.overflowX === 'clip' ||
+          ps.overflow === 'hidden' ||
+          ps.overflow === 'clip';
+        const oyHidden =
+          ps.overflowY === 'hidden' ||
+          ps.overflowY === 'clip' ||
+          ps.overflow === 'hidden' ||
+          ps.overflow === 'clip';
+        if ((oxHidden || oyHidden) && typeof cur.getBoundingClientRect === 'function') {
+          const pr = cur.getBoundingClientRect();
+          if ((oxHidden && pr.width <= 12) || (oyHidden && pr.height <= 12)) {
+            return null;
+          }
+        }
+      }
+    }
+    return target.value;
   }
-  const ariaChecked = el.getAttribute?.('aria-checked');
+  if (target instanceof HTMLInputElement) {
+    const t = (target.type || 'text').toLowerCase();
+    if (t === 'password') return target.value ? '••••' : '';
+    if (t === 'checkbox' || t === 'radio') return target.checked;
+    return target.value;
+  }
+  if (target instanceof HTMLSelectElement) {
+    return target.multiple ? Array.from(target.selectedOptions, (o) => o.value) : target.value;
+  }
+  const ariaChecked = target.getAttribute?.('aria-checked');
   if (ariaChecked !== null && ariaChecked !== undefined) return ariaChecked === 'true';
-  if (el.isContentEditable) return (el.textContent ?? '').slice(0, 500);
+  if (target.isContentEditable) return (target.textContent ?? '').slice(0, 500);
   return null;
 }
 

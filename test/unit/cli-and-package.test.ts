@@ -1,6 +1,18 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { mkdtemp, readdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import {
+  chmod,
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  symlink,
+  utimes,
+  writeFile,
+} from 'node:fs/promises';
+import { createServer, type Socket } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -10,6 +22,7 @@ import { Browser } from '../../src/browser/browser.ts';
 import { isEncryptedState, decryptState } from '../../src/browser/state-crypto.ts';
 import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
+import { readState } from '../../src/mcp/state.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { removeTree } from '../../src/utils.ts';
 import { PACKAGE } from '../../src/version.ts';
@@ -179,8 +192,171 @@ test('CLI daemon start serializes concurrent launches and daemon stop uses authe
   assert.deepEqual(JSON.parse(staleStop.stdout), { stopped: false });
 });
 
-test('encrypted state uses SCDPSTA1 magic header and rejects unknown headers', async () => {
+test('encrypted state uses SCDPSTA1 magic header and rejects unknown headers with upgrade hint', async (t) => {
   const unknownMagic = Buffer.concat([Buffer.from('LEGACY01', 'latin1'), Buffer.alloc(64)]);
   assert.equal(isEncryptedState(unknownMagic), false);
-  await assert.rejects(decryptState(unknownMagic, new Uint8Array(32)), TypeError);
+  await assert.rejects(decryptState(unknownMagic, new Uint8Array(32)), (error: unknown) => {
+    assert.ok(error instanceof TypeError);
+    assert.match(error.message, /SCDPSTA1/);
+    return true;
+  });
+
+  // MCP readState() also surfaces the unified SCDPSTA1 upgrade hint for non-JSON unknown headers,
+  // while still distinguishing plain JSON state files as "not encrypted".
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-state-magic-'));
+  t.after(() => removeTree(dir));
+  const aliceDir = join(dir, 'alice');
+  await mkdir(aliceDir, { mode: 0o700 });
+  await writeFile(join(aliceDir, 'legacy.json'), unknownMagic, { mode: 0o600 });
+  await writeFile(join(aliceDir, 'plain.json'), '{"cookies":[],"origins":[]}', { mode: 0o600 });
+  await assert.rejects(readState(dir, 'alice', 'legacy', new Uint8Array(32)), /SCDPSTA1/);
+  await assert.rejects(readState(dir, 'alice', 'plain', new Uint8Array(32)), /not encrypted/);
+});
+
+test('CLI daemon stop refuses to signal an unverified PID and preserves lock/directory invariants', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-cli-hardening-'));
+  const prevState = process.env.STEALTHCDP_CLI_STATE;
+  t.after(async () => {
+    if (prevState === undefined) delete process.env.STEALTHCDP_CLI_STATE;
+    else process.env.STEALTHCDP_CLI_STATE = prevState;
+    await removeTree(dir);
+  });
+
+  // 1. Existing caller-owned directory permissions (0755 on Unix) must not be modified by stop.
+  const sharedDir = join(dir, 'shared');
+  await mkdir(sharedDir, { mode: 0o755 });
+  if (process.platform !== 'win32') await chmod(sharedDir, 0o755);
+  const stateA = join(sharedDir, 'a.json');
+  process.env.STEALTHCDP_CLI_STATE = stateA;
+  const noopStop = await runCliSubcommand(['daemon', 'stop']);
+  assert.equal(noopStop.exitCode, 0);
+  assert.deepEqual(JSON.parse(noopStop.stdout), { stopped: false });
+  if (process.platform !== 'win32') {
+    const modeAfter = (await lstat(sharedDir)).mode & 0o777;
+    assert.equal(modeAfter, 0o755);
+  }
+
+  // 2. Live authenticated socket WITHOUT onShutdown: daemon stop must fail diagnostically and
+  // NEVER send an OS kill signal to the cached PID (our own process.pid!).
+  const token = 'h'.repeat(40);
+  const sockServer = await startBrowserMcpSocketServer({ tokens: { [token]: 'cli' } });
+  t.after(async () => {
+    await sockServer.close();
+  });
+  await writeFile(
+    stateA,
+    JSON.stringify({
+      pid: process.pid,
+      path: sockServer.path,
+      token,
+      startedAt: Date.now(),
+    }),
+  );
+  const refusedStop = await runCliSubcommand(['daemon', 'stop']);
+  assert.equal(refusedStop.exitCode, 1);
+  assert.match(refusedStop.stderr ?? '', /did not accept authenticated shutdown/i);
+
+  // 3. Newly-created empty lock file must NOT be deleted immediately as stale, and a live
+  // .reclaim lock owned by an active PID must NOT be removed by another competitor.
+  const lockState = join(dir, 'lock-state.json');
+  process.env.STEALTHCDP_CLI_STATE = lockState;
+  const lockFile = `${lockState}.lock`;
+  const reclaimFile = `${lockFile}.reclaim`;
+  await writeFile(lockFile, '');
+  const releaseEmptyTimer = setTimeout(async () => {
+    await writeFile(lockFile, '999999\n0\nexpired-token\n');
+    await utimes(lockFile, new Date(0), new Date(0));
+  }, 250);
+  const t0 = Date.now();
+  const afterEmpty = await runCliSubcommand(['daemon', 'stop']);
+  clearTimeout(releaseEmptyTimer);
+  assert.equal(afterEmpty.exitCode, 0);
+  assert.ok(
+    Date.now() - t0 >= 200,
+    'freshly created empty lock file must be respected until written or grace expires',
+  );
+
+  // Live reclaim lock blocks stale-lock deletion until the reclaim owner finishes.
+  await writeFile(lockFile, '999999\n0\nexpired-token\n');
+  const liveReclaimToken = `${process.pid}\n${Date.now()}\nkeep-me\n`;
+  await writeFile(reclaimFile, liveReclaimToken);
+  const releaseReclaimTimer = setTimeout(async () => {
+    const stillThere = await readFile(reclaimFile, 'utf8').catch(() => '');
+    assert.equal(stillThere, liveReclaimToken);
+    await removeTree(reclaimFile);
+  }, 250);
+  const t1 = Date.now();
+  const afterReclaim = await runCliSubcommand(['daemon', 'stop']);
+  clearTimeout(releaseReclaimTimer);
+  assert.equal(afterReclaim.exitCode, 0);
+  assert.ok(Date.now() - t1 >= 200, 'live .reclaim lock must not be deleted by a competitor');
+
+  // 4. Directory in place of .lock file must fail fast instead of looping past the 10s deadline.
+  const dirLockState = join(dir, 'dir-lock-state.json');
+  process.env.STEALTHCDP_CLI_STATE = dirLockState;
+  await mkdir(`${dirLockState}.lock`);
+  const tDirLock = Date.now();
+  await assert.rejects(runCliSubcommand(['daemon', 'stop']), /expected regular file/i);
+  assert.ok(Date.now() - tDirLock < 2000, 'non-file lock path must fail immediately');
+
+  // 5. Unresponsive live endpoint (accepts connection, never replies): daemon stop must preserve
+  // the state file for retry and return exitCode 1 instead of deleting credentials.
+  const silentSockets = new Set<Socket>();
+  const silentServer = createServer((sock) => {
+    silentSockets.add(sock);
+    sock.on('close', () => silentSockets.delete(sock));
+  });
+  const silentPath =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\stealthcdp-silent-${randomUUID().slice(0, 8)}`
+      : join(dir, 'silent.sock');
+  await new Promise<void>((done, fail) => {
+    silentServer.once('error', fail);
+    silentServer.listen(silentPath, () => done());
+  });
+  t.after(async () => {
+    for (const s of silentSockets) s.destroy();
+    await new Promise<void>((done) => silentServer.close(() => done()));
+  });
+  const silentState = join(dir, 'silent-state.json');
+  process.env.STEALTHCDP_CLI_STATE = silentState;
+  const silentPayload = JSON.stringify({
+    pid: process.pid,
+    path: silentPath,
+    token: 's'.repeat(40),
+    startedAt: Date.now(),
+  });
+  await writeFile(silentState, silentPayload);
+  const timedOutStop = await runCliSubcommand(['daemon', 'stop']);
+  assert.equal(timedOutStop.exitCode, 1);
+  assert.match(timedOutStop.stderr ?? '', /did not respond before timeout/i);
+  assert.equal(await readFile(silentState, 'utf8'), silentPayload);
+
+  // 6. Two custom state files in the same directory on Unix get distinct sockets and do not touch
+  // existing regular files or weaken/tighten shared directory permissions.
+  if (process.platform !== 'win32') {
+    const decoySock = join(sharedDir, 'cli.sock');
+    await writeFile(decoySock, 'user-owned-regular-file');
+    const stateB = join(sharedDir, 'b.json');
+    process.env.STEALTHCDP_CLI_STATE = stateA;
+    await removeTree(stateA);
+    const s1 = await runCliSubcommand(['daemon', 'start']);
+    assert.equal(s1.exitCode, 0, s1.stderr);
+    const info1 = JSON.parse(s1.stdout) as { pid: number; path: string };
+    process.env.STEALTHCDP_CLI_STATE = stateB;
+    const s2 = await runCliSubcommand(['daemon', 'start']);
+    assert.equal(s2.exitCode, 0, s2.stderr);
+    const info2 = JSON.parse(s2.stdout) as { pid: number; path: string };
+    try {
+      assert.notEqual(info1.path, info2.path);
+      assert.notEqual(info1.pid, info2.pid);
+      assert.equal(await readFile(decoySock, 'utf8'), 'user-owned-regular-file');
+      assert.equal((await lstat(sharedDir)).mode & 0o777, 0o755);
+    } finally {
+      process.env.STEALTHCDP_CLI_STATE = stateA;
+      await runCliSubcommand(['daemon', 'stop']);
+      process.env.STEALTHCDP_CLI_STATE = stateB;
+      await runCliSubcommand(['daemon', 'stop']);
+    }
+  }
 });

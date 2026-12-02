@@ -7,7 +7,13 @@ import type { Session } from '../protocol/connection.ts';
 import type { Frame } from '../page/frames.ts';
 import type { NavigationOptions } from '../page/navigation.ts';
 import { ProxyForwarder } from '../optional/proxy.ts';
-import { ClearSiteDataError, StealthCdpError } from '../errors.ts';
+import {
+  ClearSiteDataError,
+  DisconnectedError,
+  ProtocolError,
+  SessionEndedError,
+  StealthCdpError,
+} from '../errors.ts';
 import { isTargetGone } from '../protocol/errors.ts';
 import { bounded, budget, httpOrigin, positiveInt, within, type WaitOptions } from '../utils.ts';
 import { TabScope } from './tab-scope.ts';
@@ -761,17 +767,45 @@ export class BrowserContext {
           'The default context cannot be disposed; close individual tabs or the owned browser',
         ),
       );
+    if (this.disposed) return Promise.resolve();
+    if (this.closing) return this.closing;
     const id = this.id;
-    return (this.closing ??= (async () => {
+    let task!: Promise<void>;
+    task = (async () => {
+      let gone = this.browser.closed;
       try {
-        if (!this.browser.closed)
+        if (!gone) {
           await this.browser.cdp.send('Target.disposeBrowserContext', { browserContextId: id });
+          gone = true;
+        }
+      } catch (error) {
+        if (
+          error instanceof ProtocolError &&
+          /Failed to find context with id|No browser context/i.test(error.protocolMessage)
+        ) {
+          gone = true;
+        } else if (
+          this.browser.closed ||
+          error instanceof DisconnectedError ||
+          error instanceof SessionEndedError
+        ) {
+          gone = true;
+          throw error;
+        } else {
+          throw error;
+        }
       } finally {
-        this.disposed = true;
-        this.browser.contextMap.delete(this.id!);
-        await this.proxy?.close();
+        if (gone) {
+          this.disposed = true;
+          this.browser.contextMap.delete(id);
+          await this.proxy?.close();
+        } else if (this.closing === task) {
+          this.closing = undefined;
+        }
       }
-    })());
+    })();
+    this.closing = task;
+    return task;
   }
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();

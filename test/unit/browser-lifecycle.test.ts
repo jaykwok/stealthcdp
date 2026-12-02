@@ -159,3 +159,30 @@ test('a lost connection stops the forwarders of the contexts Chrome disposes wit
   await browser.disconnect();
   await poll(async () => !(await reachable()) || undefined, { timeout: 2000 }, 'forwarder close');
 });
+
+test('a failed BrowserContext.close() keeps the context registered and can be retried', async () => {
+  await using chrome = await ScriptedChrome.start();
+  let disposeCalls = 0;
+  chrome.replyOnce('Target.disposeBrowserContext', () => {
+    disposeCalls++;
+    throw new ProtocolError('Target.disposeBrowserContext', -32000, 'Transient dispose failure');
+  });
+  chrome.handle('Target.disposeBrowserContext', () => {
+    disposeCalls++;
+  });
+  await using browser = await chrome.connect();
+  const context = await browser.newContext();
+  await assert.rejects(context.close(), /Transient dispose failure/);
+  assert.equal(disposeCalls, 1);
+  assert.equal(context.closed, false);
+  assert.equal(browser.contexts.includes(context), true);
+
+  await context.close();
+  assert.equal(disposeCalls, 2);
+  assert.equal(context.closed, true);
+  assert.equal(browser.contexts.includes(context), false);
+
+  // Subsequent close is idempotent and sends no extra CDP command.
+  await context.close();
+  assert.equal(disposeCalls, 2);
+});

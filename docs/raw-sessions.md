@@ -45,7 +45,7 @@ try {
 `stealthcdp/raw` exports `Connection`, `Session`, `TargetSession`, `PipeTransport`, `PipeDecoder`, and `WebSocketTransport`:
 
 - `connection.drain(options)`: Waits for in-flight CDP requests on a connection or session to settle cleanly (`DrainOptions`).
-- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` & `composeBeforeSend(...)`: Enforces protocol-level allowlists or blocklists (`READ_ONLY_BLOCKED_COMMANDS`) before any frame leaves the transport.
+- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` & `composeBeforeSend(...)`: Blocks matching CDP commands before any frame leaves the transport (`blocked` defaults to `READ_ONLY_BLOCKED_COMMANDS`; `allow` exempts commands from `blocked`/`extraBlocked`—for a default-deny allowlist, pass `{ blocked: ['*'], allow: ['Browser.getVersion'] }`).
 
 ## Isolated Worlds and Closed Shadow DOM
 

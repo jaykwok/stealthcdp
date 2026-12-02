@@ -38,6 +38,7 @@ import {
   isInComposedTree,
   prepareEditableElement,
   readElementControlValue,
+  type EditableChildTarget,
 } from './browser-runtime.ts';
 import { query, type QueryOptions, type Selector } from './query.ts';
 import {
@@ -154,7 +155,11 @@ function normalizeFillCadence(cadence: FillCadence | undefined): NormalizedChunk
     explicitLinePause: cadence.linePauseMs !== undefined,
   };
 }
-const INTRA_LINE_BREAK_RE = /[ \t,;)}\].]/;
+const INTRA_LINE_BREAK_RE = /^[ \t,;)}\].]$/;
+const OPEN_DELIMITER_RE = /^[({["'`]$/;
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+const isLineBreakCluster = (cluster: string): boolean =>
+  cluster === '\n' || cluster === '\r' || cluster === '\r\n';
 const DEFAULT_MAX_AUTO_CHUNKS = 45;
 function splitFillChunks(
   text: string,
@@ -163,7 +168,7 @@ function splitFillChunks(
   autoChunkSize = false,
   maxAutoChunks = DEFAULT_MAX_AUTO_CHUNKS,
 ): string[] {
-  const cps = Array.from(text);
+  const cps = Array.from(GRAPHEME_SEGMENTER.segment(text), (s) => s.segment);
   const n = cps.length;
   if (n === 0) return [];
   let [minSize, maxSize] = chunkSize;
@@ -173,27 +178,30 @@ function splitFillChunks(
     maxSize = Math.max(maxSize, Math.round(target * 1.3));
   }
   // Precompute leading-indentation positions and last non-whitespace index in O(N) so we never cut
-  // adjacent to a newline or inside leading line indentation (which would trigger editor auto-indent
-  // stacking when the next chunk begins with source-code indentation).
+  // adjacent to a newline, inside leading line indentation (auto-indent stacking), immediately
+  // after an opening bracket/quote (auto-close pairing), or leaving a 1-grapheme tail chunk.
   const inLeadingIndent = new Uint8Array(n);
   let leading = true;
   let lastNonWs = -1;
   for (let i = 0; i < n; i++) {
     const ch = cps[i]!;
     inLeadingIndent[i] = leading ? 1 : 0;
-    if (ch === '\n' || ch === '\r') {
+    if (isLineBreakCluster(ch)) {
       leading = true;
     } else if (ch !== ' ' && ch !== '\t') {
       leading = false;
       lastNonWs = i;
     }
   }
+  const avoidSingleCharChunk = minSize >= 2;
   const isForbiddenCut = (cut: number): boolean => {
     if (cut <= 0 || cut >= n || cut > lastNonWs) return true;
+    if (avoidSingleCharChunk && cut >= n - 1) return true;
     const prev = cps[cut - 1]!;
     const next = cps[cut]!;
-    if (prev === '\n' || prev === '\r' || next === '\n' || next === '\r') return true;
+    if (isLineBreakCluster(prev) || isLineBreakCluster(next)) return true;
     if (inLeadingIndent[cut]) return true;
+    if (OPEN_DELIMITER_RE.test(prev)) return true;
     return false;
   };
   const chunks: string[] = [];
@@ -205,7 +213,7 @@ function splitFillChunks(
       break;
     }
     const target = offset + span;
-    const minBreak = offset + Math.max(1, Math.floor(span * 0.6));
+    const minBreak = offset + Math.max(avoidSingleCharChunk ? 2 : 1, Math.floor(span * 0.6));
     const maxBreak = Math.min(n - 1, offset + Math.ceil(span * 1.25));
     let cut = -1;
     // 1. Prefer an intra-line word/punctuation boundary near target.
@@ -494,6 +502,10 @@ export class Element {
   readonly backendNodeId: Protocol.DOM.BackendNodeId;
   readonly generation: number;
   readonly session: Session;
+  /** @internal True when the most recent `fill()` / `type()` targeted a virtualized proxy `<textarea>`. */
+  lastEditableWasProxy = false;
+  /** @internal Exact DOM path to the child control when the most recent `fill()` / `type()` resolved a wrapper. */
+  lastEditableChildTarget?: EditableChildTarget;
   constructor(
     frame: Frame,
     backendNodeId: Protocol.DOM.BackendNodeId,
@@ -703,6 +715,14 @@ export class Element {
   async readControlValue(options: WaitOptions = {}): Promise<string | boolean | string[] | null> {
     return this.read('readControlValue', options, () =>
       this.evaluateIsolated(readElementControlValue),
+    );
+  }
+  /** @internal Reads the edited control's value, following the exact child path when fill/type resolved a wrapper. */
+  async readPostEditControlValue(
+    options: WaitOptions = {},
+  ): Promise<string | boolean | string[] | null> {
+    return this.read('readControlValue', options, () =>
+      this.evaluateIsolated(readElementControlValue, this.lastEditableChildTarget),
     );
   }
   async describe(options: WaitOptions = {}): Promise<Protocol.DOM.Node> {
@@ -2032,6 +2052,8 @@ export class Element {
     );
     const chunkCadence = normalizeFillCadence(effectiveCadence);
     await this.input('fill', input, async () => {
+      this.lastEditableWasProxy = false;
+      this.lastEditableChildTarget = undefined;
       if (input.signal?.aborted) throw abortReason(input.signal);
       const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
         op: 'fill',
@@ -2055,6 +2077,11 @@ export class Element {
           ? parsed.mode
           : 'dom';
       const resolvedToChild = parsed?.resolvedToChild === true;
+      this.lastEditableChildTarget =
+        resolvedToChild && parsed?.childTarget && typeof parsed.childTarget === 'object'
+          ? (parsed.childTarget as EditableChildTarget)
+          : undefined;
+      this.lastEditableWasProxy = parsed?.proxyTextarea === true;
       const hadSelection =
         typeof parsed?.hadSelection === 'boolean' ? parsed.hadSelection : Boolean(rawOutcome);
       const checkFocus = async () => {
@@ -2245,6 +2272,8 @@ export class Element {
     if (!['auto', 'dom', 'shortcut'].includes(clearStrategy))
       throw new TypeError('Invalid clearStrategy');
     return this.input('type', input, async () => {
+      this.lastEditableWasProxy = false;
+      this.lastEditableChildTarget = undefined;
       if (input.signal?.aborted) throw abortReason(input.signal);
       this.assertValid();
       const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
@@ -2275,6 +2304,11 @@ export class Element {
             ? parsed.selected
             : rawOutcome === true && replace === true;
       const resolvedToChild = parsed?.resolvedToChild === true;
+      this.lastEditableChildTarget =
+        resolvedToChild && parsed?.childTarget && typeof parsed.childTarget === 'object'
+          ? (parsed.childTarget as EditableChildTarget)
+          : undefined;
+      this.lastEditableWasProxy = parsed?.proxyTextarea === true;
       const guarded = {
         ...input,
         guard: async (checkpoint: InputCheckpoint) => {

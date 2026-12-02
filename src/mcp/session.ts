@@ -201,6 +201,7 @@ export type SessionStatus = {
   contextId: string | null;
   queuedOperations: number;
   retainedRefs: number;
+  retainedTabAliases: number;
   tabs: TabInfo[];
 };
 export type SessionActivityStatus = Omit<SessionStatus, 'tabs'> & {
@@ -379,8 +380,7 @@ export class BrowserMcpSession {
     return task;
   }
 
-  changed(type: string, tabId?: string, error?: string): void {
-    const displayTabId = tabId === undefined ? undefined : this.tabAlias(this.resolveTabId(tabId));
+  private recordEvent(type: string, displayTabId?: string, error?: string): void {
     this.events.push({
       sequence: ++this.sequence,
       type,
@@ -390,6 +390,16 @@ export class BrowserMcpSession {
     });
     if (this.events.length > 64) this.events.shift();
     this.changes.emit();
+  }
+
+  changed(type: string, tabId?: string, error?: string): void {
+    const raw = tabId === undefined ? undefined : this.resolveTabId(tabId);
+    const displayTabId =
+      raw === undefined
+        ? undefined
+        : (this.registry.peekTabAlias(raw) ??
+          (this.tabs().some((t) => t.id === raw) ? this.tabAlias(raw) : raw));
+    this.recordEvent(type, displayTabId, error);
   }
 
   eventLog() {
@@ -489,14 +499,19 @@ export class BrowserMcpSession {
           this.changed('dialog-closed', tab.id);
         });
         tab.session.disconnected.on(() => {
+          const closedAlias = this.registry.peekTabAlias(tab.id);
           this.dialogs.delete(tab.id);
           if (this.lastActiveTabId === tab.id) this.lastActiveTabId = undefined;
+          if (!this.downloads.some((d) => d.tabId === tab.id)) {
+            this.downloadCursors.delete(tab.id);
+          }
           this.registry.onTabClosed(
             tab.id,
             this.tabs().filter((t) => t.id !== tab.id),
+            this.downloads.map((d) => d.tabId),
           );
           this.devtools.onTabClosed(tab.id);
-          this.changed('tab-closed', tab.id);
+          this.recordEvent('tab-closed', closedAlias);
         });
         tab.downloads.on((download) => {
           const entry: DownloadEntry = {
@@ -550,6 +565,7 @@ export class BrowserMcpSession {
       contextId: this.allocation?.context?.id ?? null,
       queuedOperations: this.queue.size,
       retainedRefs: this.registry.retainedRefs,
+      retainedTabAliases: this.registry.retainedTabAliases,
       tabs: this.tabs().map((t) => this.tabInfo(t, 'full')),
     };
   }
@@ -1438,7 +1454,14 @@ export class BrowserMcpSession {
     result?: T;
     summary: ReturnType<BrowserMcpSession['summary']> & { pending?: boolean };
   }> {
+    const openerBeforeRaw =
+      this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
     const before = {
+      tabAlias: this.tabAlias(tab.id),
+      openerTabId:
+        openerBeforeRaw && this.registry.hasTabAlias(openerBeforeRaw)
+          ? this.tabAlias(openerBeforeRaw)
+          : undefined,
       url: tab.url,
       generation: tab.mainFrame.generation,
       frame: tab.mainFrame,
@@ -1605,16 +1628,17 @@ export class BrowserMcpSession {
   }
 
   private settleInBackground(tabId: string, running: Promise<unknown>): void {
+    const displayTabId = this.registry.peekTabAlias(tabId) ?? this.tabAlias(tabId);
     const settled = this.track(
       running.then(
         () => {
-          if (!this.closing) this.changed('action-completed', tabId);
+          if (!this.closing) this.recordEvent('action-completed', displayTabId);
         },
         (error: unknown) => {
           if (!this.closing)
-            this.changed(
+            this.recordEvent(
               'action-failed',
-              tabId,
+              displayTabId,
               (error instanceof Error ? error.message : String(error)).slice(0, 2000),
             );
         },
@@ -1627,6 +1651,8 @@ export class BrowserMcpSession {
   private summary(
     tab: Tab,
     before: {
+      tabAlias: string;
+      openerTabId?: string;
       url: string;
       generation: number;
       frame: Frame;
@@ -1639,12 +1665,14 @@ export class BrowserMcpSession {
     const openerRaw =
       this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
     const openerTabId =
-      openerRaw && this.registry.hasTabAlias(openerRaw) ? this.tabAlias(openerRaw) : undefined;
+      (openerRaw && this.registry.hasTabAlias(openerRaw) ? this.tabAlias(openerRaw) : undefined) ??
+      before.openerTabId;
+    const displayTabId = closed ? before.tabAlias : this.tabAlias(tab.id);
     const newDownloads = this.downloads
       .filter((d) => d.sequence > before.downloadSeq && d.tabId === tab.id)
-      .map((d) => ({ ...d, tabId: this.tabAlias(d.tabId) }));
+      .map((d) => ({ ...d, tabId: d.tabId === tab.id ? displayTabId : this.tabAlias(d.tabId) }));
     return {
-      tabId: this.tabAlias(tab.id),
+      tabId: displayTabId,
       ...(openerTabId ? { openerTabId } : {}),
       url: closed ? null : tab.url,
       navigated:

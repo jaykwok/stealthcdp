@@ -45,7 +45,7 @@ try {
 `stealthcdp/raw` 导出 `Connection`、`Session`、`TargetSession`、`PipeTransport`、`PipeDecoder` 与 `WebSocketTransport`：
 
 - `connection.drain(options)`：等待连接或会话上所有在途 CDP 请求安全排空（`DrainOptions`）。
-- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` 与 `composeBeforeSend(...)`：在消息进入传输层前执行协议白名单或黑名单拦截（如 `READ_ONLY_BLOCKED_COMMANDS`）。
+- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` 与 `composeBeforeSend(...)`：在消息进入传输层前拦截命中的 CDP 命令（`blocked` 默认为 `READ_ONLY_BLOCKED_COMMANDS`；`allow` 仅作为已命中阻止规则时的例外——如需默认拒绝的白名单模式，请显式传入 `{ blocked: ['*'], allow: ['Browser.getVersion'] }`）。
 
 ## 隔离世界池与闭合 Shadow DOM 穿透
 

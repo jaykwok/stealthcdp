@@ -883,14 +883,27 @@ export async function executeInteractionStep(options: {
           ...(step.cadence ? { cadence: step.cadence } : {}),
           ...wait,
         });
-        const stillSameDoc =
+        const isSameDoc = () =>
           !tab.closed &&
           !session.dialog(tab.id) &&
           element.frame.generation === frameGenBefore &&
           tab.mainFrame.generation === mainGenBefore;
-        const value = stillSameDoc
-          ? await element.readControlValue({ timeout: 1000, signal }).catch(() => null)
+        const stillSameDocBeforeRead = isSameDoc();
+        let valueReadOk = false;
+        const value = stillSameDocBeforeRead
+          ? await element
+              .readPostEditControlValue({ timeout: 1000, signal })
+              .then((v) => {
+                valueReadOk = true;
+                return v;
+              })
+              .catch(() => null)
           : null;
+        const stillSameDoc = stillSameDocBeforeRead && isSameDoc();
+        const valueOmitted =
+          stillSameDoc && valueReadOk && value === null && element.lastEditableWasProxy
+            ? 'proxy-textarea'
+            : undefined;
         if (step.submit && stillSameDoc) {
           await tab.keyboard.press('Enter', wait);
         }
@@ -899,7 +912,7 @@ export async function executeInteractionStep(options: {
             action: 'fill',
             filled: step.submit && !stillSameDoc ? true : step.ref,
             ref: step.ref,
-            ...(value !== null ? { value } : {}),
+            ...(stillSameDoc && value !== null ? { value } : valueOmitted ? { valueOmitted } : {}),
             ...(step.submit
               ? stillSameDoc
                 ? { submitted: true }
@@ -940,14 +953,27 @@ export async function executeInteractionStep(options: {
             ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
             ...wait,
           });
-          const stillSameDoc =
+          const isSameDoc = () =>
             !tab.closed &&
             !session.dialog(tab.id) &&
             resolved.element.frame.generation === frameGenBefore &&
             tab.mainFrame.generation === mainGenBefore;
-          const value = stillSameDoc
-            ? await resolved.element.readControlValue({ timeout: 1000, signal }).catch(() => null)
+          const stillSameDocBeforeRead = isSameDoc();
+          let valueReadOk = false;
+          const value = stillSameDocBeforeRead
+            ? await resolved.element
+                .readPostEditControlValue({ timeout: 1000, signal })
+                .then((v) => {
+                  valueReadOk = true;
+                  return v;
+                })
+                .catch(() => null)
             : null;
+          const stillSameDoc = stillSameDocBeforeRead && isSameDoc();
+          const valueOmitted =
+            stillSameDoc && valueReadOk && value === null && resolved.element.lastEditableWasProxy
+              ? 'proxy-textarea'
+              : undefined;
           if (step.submit && stillSameDoc) await tab.keyboard.press('Enter', wait);
           return {
             receipt: {
@@ -955,7 +981,11 @@ export async function executeInteractionStep(options: {
               typed: true,
               ref: step.ref,
               input,
-              ...(value !== null ? { value } : {}),
+              ...(stillSameDoc && value !== null
+                ? { value }
+                : valueOmitted
+                  ? { valueOmitted }
+                  : {}),
               ...(step.submit
                 ? stillSameDoc
                   ? { submitted: true }

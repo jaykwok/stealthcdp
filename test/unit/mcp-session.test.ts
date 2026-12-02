@@ -7,12 +7,17 @@ import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
+import { BrowserProcess } from '../../src/browser/launcher.ts';
 import { Element } from '../../src/dom/element.ts';
 import { TimeoutError } from '../../src/errors.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
+import { BrowserPool } from '../../src/mcp/pool.ts';
 import { OperationQueue } from '../../src/mcp/queue.ts';
+import { McpRegistry } from '../../src/mcp/registry.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { ScriptedChrome } from '../../src/testing/index.ts';
+import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import { EventHub, poll } from '../../src/utils.ts';
 
 const free = new AbortController().signal;
@@ -782,4 +787,135 @@ test('a manager failure during transport close reaches the server error callback
   await poll(async () => (errors.length ? true : undefined), { timeout: 2000 });
   expect(errors).toEqual([failure]);
   await expect(server.close()).rejects.toBe(failure);
+});
+
+test('BrowserPool retains entries whose close() failed so subsequent close() retries them', async (t) => {
+  let closeCalls = 0;
+  let closed = false;
+  const fakeBrowser: any = {
+    get closed() {
+      return closed;
+    },
+    input: { blocked: false },
+    async newContext() {
+      return { id: 'ctx-1', async close() {} };
+    },
+    async close() {
+      closeCalls++;
+      if (closeCalls === 1) throw new Error('Transient browser close failure');
+      closed = true;
+    },
+  };
+  t.mock.method(Browser, 'launch', async () => fakeBrowser);
+
+  const pool = new BrowserPool({}, 2, 4, 16);
+  const alloc = await pool.acquire(free);
+  await alloc.release();
+  expect(pool.stats().browsers).toBe(1);
+
+  // First close fails while browser is still open: pool frees the active slot yet retains the
+  // browser in pendingClose so subsequent close() retries instead of losing the live process.
+  await expect(pool.close()).rejects.toThrow('Transient browser close failure');
+  expect(closeCalls).toBe(1);
+  expect(pool.stats().browsers).toBe(0);
+
+  // Second close retries the failed browser and cleans it up once closed.
+  await pool.close();
+  expect(closeCalls).toBe(2);
+  expect(pool.stats().browsers).toBe(0);
+
+  // Third close is a clean no-op once the browser has actually closed.
+  await pool.close();
+  expect(closeCalls).toBe(2);
+});
+
+test('BrowserSessionManager.close() retries real owned Browser process teardown after CDP disconnect', async (t) => {
+  await using chrome = await ScriptedChrome.start();
+  chrome.handle('Browser.close', () => {});
+  let processCloseAttempts = 0;
+  const diagnostics = { exited: false };
+  t.mock.method(BrowserProcess, 'start', async () => ({
+    endpoint: chrome.endpoint,
+    transport: await WebSocketTransport.connect(chrome.endpoint),
+    process: {
+      released: false,
+      diagnostics,
+      captureDiagnostics: async () => {},
+      waitForExit: async () => false,
+      close: async () => {
+        processCloseAttempts++;
+        if (processCloseAttempts === 1) throw new Error('Owned Chrome process still running');
+        diagnostics.exited = true;
+      },
+    },
+  }));
+
+  const manager = new BrowserSessionManager({ launch: { headless: true } });
+  const { id } = manager.create('alice');
+  await manager.run('alice', id, () => manager.session('alice', id).newTab(free));
+
+  // First close disconnects CDP (browser.closed === true) but fails killing the OS process.
+  await expect(manager.close()).rejects.toThrow('Owned Chrome process still running');
+  expect(processCloseAttempts).toBe(1);
+  expect(diagnostics.exited).toBe(false);
+  // Manager stays stopped against new leases while close is retried.
+  expect(() => manager.create('alice')).toThrow(/stopping/i);
+
+  // Second close reaches the pool and retries closing the owned process until exited.
+  await manager.close();
+  expect(processCloseAttempts).toBe(2);
+  expect(diagnostics.exited).toBe(true);
+
+  // Subsequent close is an idempotent no-op.
+  await manager.close();
+  expect(processCloseAttempts).toBe(2);
+});
+
+test('McpRegistry prunes closed tab aliases while preserving pinned opener and download references', async () => {
+  const registry = new McpRegistry();
+  for (let i = 0; i < 10_000; i++) {
+    const rawId = `target-${i}`;
+    const alias = registry.tabAlias(rawId);
+    expect(registry.resolveTabAlias(alias)).toBe(rawId);
+    registry.onTabClosed(rawId, []);
+  }
+  expect(registry.retainedTabAliases).toBe(0);
+  expect(registry.hasTabAlias('target-0')).toBe(false);
+  expect(registry.hasTabAlias('target-9999')).toBe(false);
+
+  // Pinned opener (live popup) and pinned download retain closed tab aliases until no longer needed.
+  const openerAlias = registry.tabAlias('opener-raw');
+  const popupAlias = registry.tabAlias('popup-raw');
+  const downloadTabAlias = registry.tabAlias('dl-raw');
+  registry.openers.set('popup-raw', 'opener-raw');
+  const livePopup = { id: 'popup-raw', frames: [] } as any;
+
+  registry.onTabClosed('opener-raw', [livePopup], ['dl-raw']);
+  expect(registry.hasTabAlias('opener-raw')).toBe(true);
+  expect(registry.resolveTabAlias(openerAlias)).toBe('opener-raw');
+  expect(registry.hasTabAlias('dl-raw')).toBe(true);
+  expect(registry.resolveTabAlias(downloadTabAlias)).toBe('dl-raw');
+  expect(registry.hasTabAlias('popup-raw')).toBe(true);
+  expect(registry.resolveTabAlias(popupAlias)).toBe('popup-raw');
+
+  // Once the popup closes and no downloads pin old tabs, all closed aliases are reclaimed.
+  registry.onTabClosed('popup-raw', []);
+  expect(registry.retainedTabAliases).toBe(0);
+
+  // Session act() summary keeps the original tab alias when an action closes the tab, without
+  // re-minting a stale alias in the registry.
+  const { session, tab } = await opened();
+  const originalAlias = session.tabAlias(tab.id);
+  const { summary } = await session.act(
+    tab,
+    { waitFor: 'none', timeout: 1000, signal: free },
+    async () => {
+      tab.closed = true;
+      tab.session.disconnected.emit(undefined);
+    },
+  );
+  expect(summary.tabClosed).toBe(true);
+  expect(summary.tabId).toBe(originalAlias);
+  expect(session.status().retainedTabAliases).toBe(0);
+  await session.dispose();
 });

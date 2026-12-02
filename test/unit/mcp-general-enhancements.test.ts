@@ -1,12 +1,18 @@
 import { test, type TestContext } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import vm from 'node:vm';
 import type { Protocol } from 'devtools-protocol';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
 import { Element } from '../../src/dom/element.ts';
-import { isElementEnabled, isElementVisible } from '../../src/dom/browser-runtime.ts';
+import {
+  isElementEnabled,
+  isElementVisible,
+  prepareEditableElement,
+  readElementControlValue,
+} from '../../src/dom/browser-runtime.ts';
 import { ActionBlockedError, ActionabilityError } from '../../src/errors.ts';
 import { InputActionError, InputBehavior } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
@@ -2294,4 +2300,490 @@ test('FillChunkOptions maxDurationMs and charsPerSecond tune pacing while honori
   await expect(
     el.fill('abc', { cadence: { mode: 'chunked', maxDurationMs: -10 } }),
   ).rejects.toThrow(RangeError);
+});
+
+test('proxy <textarea> omits misleading value in readElementControlValue and annotates fill/type receipts with valueOmitted', async (t) => {
+  // 1. Direct browser-runtime verification in an isolated browser-like VM context.
+  type MockStyle = {
+    display?: string;
+    visibility?: string;
+    opacity?: string;
+    clip?: string;
+    clipPath?: string;
+    position?: string;
+    overflow?: string;
+    overflowX?: string;
+    overflowY?: string;
+  };
+  type MockRect = {
+    left: number;
+    top: number;
+    right: number;
+    bottom: number;
+    width: number;
+    height: number;
+  };
+  class MockBaseEl {
+    nodeType = 1;
+    tagName = 'DIV';
+    id = '';
+    isContentEditable = false;
+    readOnly = false;
+    parentElement: MockBaseEl | null = null;
+    children: MockBaseEl[] = [];
+    attrs: Record<string, string> = {};
+    styleObj: MockStyle = {};
+    rectObj: MockRect = { left: 0, top: 0, right: 300, bottom: 120, width: 300, height: 120 };
+    matches(_selector?: string) {
+      return false;
+    }
+    getAttribute(name: string) {
+      return this.attrs[name] ?? null;
+    }
+    hasAttribute(name: string) {
+      return Object.hasOwn(this.attrs, name);
+    }
+    closest(selector: string): MockBaseEl | null {
+      const roles = Array.from(selector.matchAll(/\[role="([^"]+)"\]/g), (m) => m[1]!);
+      for (let cur: MockBaseEl | null = this; cur; cur = cur.parentElement) {
+        if (roles.includes(cur.attrs.role ?? '')) return cur;
+      }
+      return null;
+    }
+    contains(other: MockBaseEl | null): boolean {
+      for (let cur = other; cur; cur = cur.parentElement) {
+        if (cur === this) return true;
+      }
+      return false;
+    }
+    getRootNode(): { activeElement: MockBaseEl | null } {
+      return rootDoc;
+    }
+    querySelectorAll(): MockBaseEl[] {
+      return [];
+    }
+    getBoundingClientRect() {
+      return this.rectObj;
+    }
+    focus() {
+      rootDoc.activeElement = this;
+    }
+    select() {}
+  }
+  const rootDoc: { activeElement: MockBaseEl | null } = { activeElement: null };
+  class MockInput extends MockBaseEl {
+    override tagName = 'INPUT';
+    type = 'text';
+    value = '';
+    checked = false;
+  }
+  class MockTextArea extends MockBaseEl {
+    override tagName = 'TEXTAREA';
+    value = '';
+  }
+  class MockSelect extends MockBaseEl {
+    override tagName = 'SELECT';
+    multiple = false;
+    value = '';
+    selectedOptions: Array<{ value: string }> = [];
+  }
+  const body = new MockBaseEl();
+  body.tagName = 'BODY';
+  const ctx = vm.createContext({
+    HTMLInputElement: MockInput,
+    HTMLTextAreaElement: MockTextArea,
+    HTMLSelectElement: MockSelect,
+    document: { body },
+    getComputedStyle: (el: MockBaseEl) => ({
+      display: 'block',
+      visibility: 'visible',
+      opacity: '1',
+      clip: 'auto',
+      clipPath: 'none',
+      position: 'static',
+      overflow: el.styleObj.overflow ?? 'visible',
+      overflowX: el.styleObj.overflowX ?? el.styleObj.overflow ?? 'visible',
+      overflowY: el.styleObj.overflowY ?? el.styleObj.overflow ?? 'visible',
+      ...el.styleObj,
+    }),
+    getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
+  });
+  const runRead = vm.runInContext(`(${readElementControlValue.toString()})`, ctx) as (
+    el: MockBaseEl,
+    childTarget?: { path: number[]; tag: string; id?: string; name?: string } | null,
+  ) => unknown;
+  const runPrep = vm.runInContext(`(${prepareEditableElement.toString()})`, ctx) as (
+    el: MockBaseEl,
+    opts: { op: 'fill' | 'type'; selectContent: boolean; strategy: 'auto' | 'dom' | 'shortcut' },
+  ) => Record<string, unknown>;
+
+  const makeTextarea = (
+    value: string,
+    opts: {
+      rect?: Partial<MockRect>;
+      style?: MockStyle;
+      attrs?: Record<string, string>;
+      parent?: MockBaseEl;
+    } = {},
+  ) => {
+    const ta = new MockTextArea();
+    ta.value = value;
+    ta.parentElement = opts.parent ?? body;
+    if (opts.rect) ta.rectObj = { ...ta.rectObj, ...opts.rect };
+    if (opts.style) ta.styleObj = opts.style;
+    if (opts.attrs) ta.attrs = opts.attrs;
+    return ta;
+  };
+
+  // Ordinary visible <textarea>, scrolled-off-top <textarea>, and visible <textarea> under role="application"
+  // must all preserve their exact value.
+  const normalTa = makeTextarea('real form value');
+  expect(runRead(normalTa)).toBe('real form value');
+  expect(runPrep(normalTa, { op: 'fill', selectContent: true, strategy: 'auto' })).toMatchObject({
+    ok: true,
+    mode: 'dom',
+    proxyTextarea: false,
+  });
+
+  const scrolledOffTa = makeTextarea('scrolled value', {
+    rect: { top: -240, bottom: -120, width: 300, height: 120 },
+  });
+  expect(runRead(scrolledOffTa)).toBe('scrolled value');
+  expect(
+    runPrep(scrolledOffTa, { op: 'fill', selectContent: true, strategy: 'auto' }),
+  ).toMatchObject({ ok: true, mode: 'shortcut', proxyTextarea: false });
+
+  const appShell = new MockBaseEl();
+  appShell.parentElement = body;
+  appShell.attrs = { role: 'application' };
+  const visibleInAppTa = makeTextarea('visible inside app shell', { parent: appShell });
+  expect(runRead(visibleInAppTa)).toBe('visible inside app shell');
+  expect(
+    runPrep(visibleInAppTa, { op: 'fill', selectContent: true, strategy: 'auto' }),
+  ).toMatchObject({ ok: true, mode: 'shortcut', proxyTextarea: false });
+
+  // Wrapper container around a normal visible <textarea> (even inside role="application") must
+  // read the exact target child via childTarget (never a sibling when focus shifts) and never
+  // report proxyTextarea=true.
+  const normalWrapper = new MockBaseEl();
+  normalWrapper.parentElement = appShell;
+  normalWrapper.attrs = { role: 'textbox' };
+  normalWrapper.matches = (selector?: string) => Boolean(selector?.includes('[role="textbox"]'));
+  const wrappedNormalTa = makeTextarea('wrapped form text', { parent: normalWrapper });
+  wrappedNormalTa.id = 'field-a';
+  const siblingInput = new MockInput();
+  siblingInput.parentElement = normalWrapper;
+  siblingInput.id = 'field-b';
+  siblingInput.value = 'sibling secret';
+  normalWrapper.children = [wrappedNormalTa, siblingInput];
+  normalWrapper.querySelectorAll = () => [wrappedNormalTa];
+  const normalPrep = runPrep(normalWrapper, {
+    op: 'fill',
+    selectContent: true,
+    strategy: 'auto',
+  });
+  expect(normalPrep).toMatchObject({
+    ok: true,
+    mode: 'shortcut',
+    resolvedToChild: true,
+    proxyTextarea: false,
+    childTarget: { path: [0], tag: 'TEXTAREA', id: 'field-a' },
+  });
+  const normalChildTarget = normalPrep.childTarget as {
+    path: number[];
+    tag: string;
+    id?: string;
+  };
+  expect(runRead(normalWrapper)).toBeNull();
+  // Synchronous focus shift to sibling B inside the same container must STILL read A, never B!
+  siblingInput.focus();
+  expect(runRead(normalWrapper, normalChildTarget)).toBe('wrapped form text');
+  // If A is removed and sibling B shifts into index 0, tag/id mismatch must return null, never B!
+  normalWrapper.children = [siblingInput];
+  expect(runRead(normalWrapper, normalChildTarget)).toBeNull();
+
+  // Wrapper container around a true collapsed proxy <textarea> returns null even via childTarget
+  // and reports proxyTextarea=true.
+  const proxyWrapper = new MockBaseEl();
+  proxyWrapper.parentElement = body;
+  const wrappedProxyTa = makeTextarea('   ', {
+    parent: proxyWrapper,
+    rect: { width: 1, height: 1, right: 1, bottom: 1 },
+  });
+  proxyWrapper.children = [wrappedProxyTa];
+  proxyWrapper.querySelectorAll = () => [wrappedProxyTa];
+  const proxyPrep = runPrep(proxyWrapper, { op: 'fill', selectContent: true, strategy: 'auto' });
+  expect(proxyPrep).toMatchObject({
+    ok: true,
+    mode: 'shortcut',
+    resolvedToChild: true,
+    proxyTextarea: true,
+    childTarget: { path: [0], tag: 'TEXTAREA' },
+  });
+  expect(
+    runRead(proxyWrapper, proxyPrep.childTarget as { path: number[]; tag: string }),
+  ).toBeNull();
+
+  // Axis mismatch (overflow-x: hidden with wide width and short height) and distant ancestor (> 6 levels)
+  // must not trigger false-positive proxy detection.
+  const axisMismatchParent = new MockBaseEl();
+  axisMismatchParent.parentElement = body;
+  axisMismatchParent.styleObj = { overflowX: 'hidden', overflowY: 'visible' };
+  axisMismatchParent.rectObj = { left: 0, top: 0, right: 300, bottom: 8, width: 300, height: 8 };
+  const axisMismatchTa = makeTextarea('axis mismatch visible', { parent: axisMismatchParent });
+  expect(runRead(axisMismatchTa)).toBe('axis mismatch visible');
+  expect(
+    runPrep(axisMismatchTa, { op: 'fill', selectContent: true, strategy: 'auto' }),
+  ).toMatchObject({ ok: true, mode: 'dom', proxyTextarea: false });
+
+  const distantCollapsed = new MockBaseEl();
+  distantCollapsed.parentElement = body;
+  distantCollapsed.styleObj = { overflow: 'hidden' };
+  distantCollapsed.rectObj = { left: 0, top: 0, right: 2, bottom: 2, width: 2, height: 2 };
+  let chain: MockBaseEl = distantCollapsed;
+  for (let i = 0; i < 6; i++) {
+    const hop = new MockBaseEl();
+    hop.parentElement = chain;
+    chain = hop;
+  }
+  const distantTa = makeTextarea('distant ancestor visible', { parent: chain });
+  expect(runRead(distantTa)).toBe('distant ancestor visible');
+  expect(runPrep(distantTa, { op: 'fill', selectContent: true, strategy: 'auto' })).toMatchObject({
+    ok: true,
+    mode: 'dom',
+    proxyTextarea: false,
+  });
+
+  // Proxy <textarea> patterns must return null from readElementControlValue and flag proxyTextarea: true.
+  const codeHost = new MockBaseEl();
+  codeHost.parentElement = body;
+  codeHost.attrs = { role: 'code' };
+
+  const cmWrapper = new MockBaseEl();
+  cmWrapper.parentElement = body;
+  cmWrapper.styleObj = { overflow: 'hidden', position: 'relative' };
+  cmWrapper.rectObj = { left: 10, top: 10, right: 13, bottom: 10, width: 3, height: 0 };
+
+  const proxyCases = [
+    makeTextarea('    ', { rect: { width: 1, height: 1, right: 1, bottom: 1 } }),
+    makeTextarea('    ', { style: { opacity: '0' } }),
+    makeTextarea('    ', { style: { clip: 'rect(0px, 0px, 0px, 0px)' } }),
+    makeTextarea('    ', { style: { clipPath: 'inset(50%)' } }),
+    makeTextarea('    ', { attrs: { role: 'code' } }),
+    makeTextarea('    ', { parent: codeHost }),
+    makeTextarea('    ', {
+      style: { position: 'absolute' },
+      rect: { left: -9999, right: -9699, top: 0, bottom: 20, width: 300, height: 20 },
+    }),
+    makeTextarea('    ', {
+      parent: cmWrapper,
+      style: { position: 'absolute' },
+      rect: { left: 10, top: 0, right: 1010, bottom: 16, width: 1000, height: 16 },
+    }),
+  ];
+  for (const proxyTa of proxyCases) {
+    expect(runRead(proxyTa)).toBeNull();
+    expect(runPrep(proxyTa, { op: 'fill', selectContent: true, strategy: 'auto' })).toMatchObject({
+      ok: true,
+      mode: 'shortcut',
+      proxyTextarea: true,
+    });
+  }
+
+  // 2. End-to-end MCP browser_act(fill) and browser_act(type) receipts omit value and report valueOmitted.
+  const f = await scriptedMcp(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const tab = f.session.tab(tabId);
+  let targetIsProxy = true;
+  let targetResolvedToChild = false;
+  let lastChildTargetArg: unknown;
+  let readThrows = false;
+  let navigateDuringRead = false;
+  f.chrome.handle('DOM.resolveNode', () => ({
+    object: { type: 'object', objectId: 'ta-obj' },
+  }));
+  f.chrome.handle('Runtime.callFunctionOn', (p) => {
+    const fn = String(p.functionDeclaration ?? '');
+    if (fn === 'function(){return this.isConnected}')
+      return { result: { type: 'boolean', value: true } };
+    if (fn.includes('function readElementControlValue(')) {
+      lastChildTargetArg = p.arguments?.[0]?.value;
+      if (navigateDuringRead) {
+        f.chrome.commitNavigation(tab.session.id!, 'https://navigated.test/');
+        return { result: { type: 'object', subtype: 'null', value: null } };
+      }
+      if (readThrows) {
+        return {
+          exceptionDetails: {
+            exceptionId: 1,
+            text: 'Cannot find context with specified id',
+            lineNumber: 0,
+            columnNumber: 0,
+          },
+          result: { type: 'object', subtype: 'error', description: 'context gone' },
+        };
+      }
+      return targetIsProxy
+        ? { result: { type: 'object', subtype: 'null', value: null } }
+        : { result: { type: 'string', value: 'hello world' } };
+    }
+    if (fn.includes('activeElement')) return { result: { type: 'boolean', value: true } };
+    return {
+      result: {
+        type: 'object',
+        value: {
+          ok: true,
+          mode: targetIsProxy ? 'shortcut' : 'dom',
+          hadSelection: true,
+          resolvedToChild: targetResolvedToChild,
+          ...(targetResolvedToChild
+            ? { childTarget: { path: [0], tag: 'TEXTAREA', id: 'field-a' } }
+            : {}),
+          proxyTextarea: targetIsProxy,
+        },
+      },
+    };
+  });
+
+  const el = new Element(tab.mainFrame, 80, tab.mainFrame.generation, tab.session);
+  const ref = f.session.addRef(el);
+
+  const proxyFill = reported(
+    await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'int main() {}' }),
+  );
+  expect('value' in proxyFill).toBe(false);
+  expect(proxyFill.valueOmitted).toBe('proxy-textarea');
+
+  const proxyType = reported(
+    await f.tool('browser_act', { action: 'type', tabId, ref, text: 'x' }),
+  );
+  expect('value' in proxyType).toBe(false);
+  expect(proxyType.valueOmitted).toBe('proxy-textarea');
+
+  targetIsProxy = false;
+  targetResolvedToChild = true;
+  const normalFill = reported(
+    await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'hello world' }),
+  );
+  expect(normalFill.value).toBe('hello world');
+  expect('valueOmitted' in normalFill).toBe(false);
+  expect(lastChildTargetArg).toEqual({ path: [0], tag: 'TEXTAREA', id: 'field-a' });
+  targetResolvedToChild = false;
+
+  // If readControlValue fails mid-read on a proxy textarea, do not falsely tag valueOmitted.
+  targetIsProxy = true;
+  readThrows = true;
+  const failedReadFill = reported(
+    await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'retry' }),
+  );
+  expect('value' in failedReadFill).toBe(false);
+  expect('valueOmitted' in failedReadFill).toBe(false);
+  readThrows = false;
+
+  // If navigation commits after fill (!stillSameDoc), do not falsely tag valueOmitted: 'proxy-textarea'.
+  navigateDuringRead = true;
+  const navFillReply = await f.tool('browser_act', {
+    action: 'fill',
+    tabId,
+    ref,
+    text: 'go',
+    submit: true,
+  });
+  expect(navFillReply.isError).toBeFalsy();
+  const navFill = reported(navFillReply);
+  expect(navFill.interruptedBy).toBe('navigated');
+  expect('value' in navFill).toBe(false);
+  expect('valueOmitted' in navFill).toBe(false);
+  navigateDuringRead = false;
+});
+
+test('chunked fill avoids splitting after opening brackets/quotes and avoids 1-char tail chunks', async (t) => {
+  const f = await scriptedMcp(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const tab = f.session.tab(tabId);
+  const chunks: string[] = [];
+  f.chrome.handle('Input.insertText', (p) => {
+    chunks.push(String(p.text ?? ''));
+  });
+  f.chrome.handle('DOM.resolveNode', () => ({
+    object: { type: 'object', objectId: 'delim-el' },
+  }));
+  f.chrome.handle('Runtime.callFunctionOn', (p) => {
+    const fn = String(p.functionDeclaration ?? '');
+    if (fn === 'function(){return this.isConnected}')
+      return { result: { type: 'boolean', value: true } };
+    if (fn.includes('activeElement')) return { result: { type: 'boolean', value: true } };
+    return {
+      result: {
+        type: 'object',
+        value: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+      },
+    };
+  });
+
+  const el = new Element(tab.mainFrame, 81, tab.mainFrame.generation, tab.session);
+  const samples = [
+    'const cfg = {a:[1,2],b:"hello",c:\'world\',d:`tpl`};',
+    'fn(alpha("one"),beta([\'two\',`three`]),{key:"val"})',
+    'abcdefg}',
+    'foobar("x")',
+  ];
+  for (const seed of [1, 7, 19, 42, 99]) {
+    tab.setInputPolicy({ mode: 'human', seed });
+    for (const sample of samples) {
+      chunks.length = 0;
+      await el.fill(sample, {
+        cadence: { mode: 'chunked', chunkSize: [4, 7], delayMs: [0, 0], linePauseMs: [0, 0] },
+      });
+      expect(chunks.join('')).toBe(sample);
+      for (let i = 0; i < chunks.length - 1; i++) {
+        expect(/[({["'`]$/.test(chunks[i]!)).toBe(false);
+      }
+      for (const piece of chunks) {
+        expect(Array.from(piece).length).toBeGreaterThanOrEqual(2);
+      }
+    }
+  }
+
+  // Pure opening-delimiter string must never loop forever or drop characters.
+  chunks.length = 0;
+  const allOpen = '((((([[[[{{{{""""\'\'\'\'````';
+  await el.fill(allOpen, {
+    cadence: { mode: 'chunked', chunkSize: [3, 5], delayMs: [0, 0], linePauseMs: [0, 0] },
+  });
+  expect(chunks).toEqual([allOpen]);
+
+  // Explicit chunkSize: [1, 1] still honors single-character chunks.
+  chunks.length = 0;
+  await el.fill('abcde', {
+    cadence: { mode: 'chunked', chunkSize: [1, 1], delayMs: [0, 0], linePauseMs: [0, 0] },
+  });
+  expect(chunks.join('')).toBe('abcde');
+  expect(chunks.length).toBe(5);
+
+  // Grapheme-safe chunking never splits ZWJ emoji sequences or CRLF pairs across chunks.
+  const graphemeSample = 'x👩‍💻yz';
+  chunks.length = 0;
+  await el.fill(graphemeSample, {
+    cadence: { mode: 'chunked', chunkSize: [2, 2], delayMs: [0, 0], linePauseMs: [0, 0] },
+  });
+  expect(chunks.join('')).toBe(graphemeSample);
+  expect(chunks.some((piece) => piece.includes('👩‍💻'))).toBe(true);
+  for (const piece of chunks) {
+    expect(piece.startsWith('\u200d')).toBe(false);
+    expect(piece.endsWith('\u200d')).toBe(false);
+  }
+
+  const crlfSample = 'alpha\r\n  beta\r\n    gamma';
+  chunks.length = 0;
+  await el.fill(crlfSample, {
+    cadence: { mode: 'chunked', chunkSize: [4, 6], delayMs: [0, 0], linePauseMs: [0, 0] },
+  });
+  expect(chunks.join('')).toBe(crlfSample);
+  for (let i = 0; i < chunks.length - 1; i++) {
+    expect(chunks[i]!.endsWith('\r')).toBe(false);
+    expect(chunks[i]!.endsWith('\n')).toBe(false);
+    expect(chunks[i + 1]!.startsWith('\n')).toBe(false);
+    expect(chunks[i + 1]!.startsWith('\r')).toBe(false);
+  }
 });

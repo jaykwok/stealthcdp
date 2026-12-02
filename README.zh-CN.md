@@ -87,7 +87,7 @@ stealthcdp daemon stop
 
 1. **`browser_navigate`**：`open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close_tab`、`close_browser`（支持 `snapshot: true` 单次往返取回页面快照）。
 2. **`browser_observe`**：`snapshot`（`interactive`、`diff`、`viewport`、`full`）、`find`（CSS/`>>>`/XPath/文本/ARIA `role`）、`wait`（选择器/引用/闭合 Shadow 文本/URL/加载状态）、`screenshot`（含 `marks: 'interactive' | 'all'` 视觉标注）。
-3. **`browser_act`**：单步动作（`click`、`click_at`、`hover`、`drag`、`fill`、`type`、`press_key`、`select`、`check`、`scroll`、`upload`、`dialog`）或 `steps: [...]` 原子批处理，自动校验并返回写入后的控件值。
+3. **`browser_act`**：单步动作（`click`、`click_at`、`hover`、`drag`、`fill`、`type`、`press_key`、`select`、`check`、`scroll`、`upload`、`dialog`）或顺序遇错即停的 `steps: [...]` 批处理（遇错/导航/弹窗即停、不回滚已完成步骤），并返回写入后的控件回读值。
 4. **`browser_evaluate`**：默认在 `world: 'isolated'` 隔离世界执行异步 JS（读取页面全局变量时显式传 `world: 'main'`），支持将 `ref` 绑定为 `el`。
 5. **`browser_devtools`**：`network`、`console`、`input_policy`、`environment`、`downloads` 与 `storage_state`。
 6. **`browser_handoff`**：`request`、`wait`、`cancel`（支持本地可见窗口 `elicit` 或私有远程视图 `remote`，仅在开启人工接管通道时注册）。

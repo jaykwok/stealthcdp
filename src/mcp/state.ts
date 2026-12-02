@@ -59,9 +59,15 @@ export async function readState(
       const bytes = await file.readFile();
       if (key === undefined && isEncryptedState(bytes))
         throw new TypeError('This state is encrypted; the host must configure stateKey');
-      // With a key, a plain file is refused: replacing a file must not downgrade its protection.
-      if (key !== undefined && !isEncryptedState(bytes))
-        throw new TypeError('This state is not encrypted, and stateKey requires encrypted states');
+      // With a key, a plain JSON file is refused: replacing a file must not downgrade protection.
+      // Non-JSON / non-SCDPSTA1 files fall through to decryptState() for unified format diagnostics.
+      if (key !== undefined && !isEncryptedState(bytes)) {
+        const leading = bytes.toString('utf8', 0, Math.min(bytes.length, 32)).trimStart();
+        if (leading.startsWith('{'))
+          throw new TypeError(
+            'This state is not encrypted, and stateKey requires encrypted states',
+          );
+      }
       if (key !== undefined) return await decryptState(bytes, key);
       return JSON.parse(bytes.toString('utf8')) as SavedStorageState;
     } finally {

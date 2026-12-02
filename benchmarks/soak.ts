@@ -298,6 +298,7 @@ async function round(r: Runtime) {
   await call(r.client, 'browser_navigate', { action: 'close_tab', tabId: churnTabId });
   const mainSession = r.manager.session('soak', r.leaseId);
   assert.ok(mainSession.status().retainedRefs <= 2000);
+  assert.ok(mainSession.status().retainedTabAliases <= 128);
   assert.ok(mainSession.eventLog().events.length <= 64);
   const aux = r.manager.create('soak'),
     session = r.manager.session('soak', aux.id);

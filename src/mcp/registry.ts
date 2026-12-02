@@ -40,8 +40,16 @@ export class McpRegistry {
     return this.refs.size;
   }
 
+  get retainedTabAliases(): number {
+    return this.tabAliases.size;
+  }
+
   hasTabAlias(rawId: string): boolean {
     return this.tabAliases.has(rawId);
+  }
+
+  peekTabAlias(rawId: string): string | undefined {
+    return this.tabAliases.get(rawId);
   }
 
   tabAlias(rawId: string): string {
@@ -158,7 +166,7 @@ export class McpRegistry {
     }
   }
 
-  onTabClosed(tabId: string, remainingTabs: readonly Tab[]): void {
+  onTabClosed(tabId: string, remainingTabs: readonly Tab[], pinnedTabIds?: Iterable<string>): void {
     this.titles.delete(tabId);
     this.openers.delete(tabId);
     for (const [ref, { element, key }] of this.refs) {
@@ -169,6 +177,24 @@ export class McpRegistry {
     }
     for (const key of this.lastSnapshots.keys()) {
       if (key.startsWith(`${tabId}|`)) this.lastSnapshots.delete(key);
+    }
+    const keepTabs = new Set<string>();
+    for (const tab of remainingTabs) keepTabs.add(tab.id);
+    for (const [childId, openerId] of this.openers) {
+      if (!keepTabs.has(childId)) {
+        this.openers.delete(childId);
+      } else {
+        keepTabs.add(openerId);
+      }
+    }
+    if (pinnedTabIds) {
+      for (const id of pinnedTabIds) keepTabs.add(id);
+    }
+    for (const [rawId, alias] of this.tabAliases) {
+      if (!keepTabs.has(rawId)) {
+        this.tabAliases.delete(rawId);
+        this.tabByAlias.delete(alias);
+      }
     }
     this.pruneFrameAliases(remainingTabs);
   }

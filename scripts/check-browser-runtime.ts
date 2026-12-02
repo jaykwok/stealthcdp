@@ -170,6 +170,13 @@ for (const [name, fn] of exportedEntries) {
     assert.equal(compiled(mockEl), 'hello');
     const pw = Object.assign(new MockHTMLInputElement(), { type: 'password', value: 'secret' });
     assert.equal(compiled(pw), '••••');
+    const visibleTextarea = Object.assign(new MockHTMLTextAreaElement(), { value: 'plain text' });
+    assert.equal(compiled(visibleTextarea), 'plain text');
+    const proxyTextarea = Object.assign(new MockHTMLTextAreaElement(), {
+      value: '   ',
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 }),
+    });
+    assert.equal(compiled(proxyTextarea), null);
   } else if (name === 'hasVisibleTextInTree') {
     assert.equal(compiled(null, 'Visible sample'), true);
     assert.equal(compiled(null, 'Missing needle'), false);

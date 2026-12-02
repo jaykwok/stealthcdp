@@ -87,7 +87,7 @@ The 6 orthogonal MCP tools (`BROWSER_MCP_TOOLS`):
 
 1. **`browser_navigate`**: `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close_tab`, `close_browser` (with optional `snapshot: true`).
 2. **`browser_observe`**: `snapshot` (`interactive`, `diff`, `viewport`, `full`), `find` (CSS/`>>>`/XPath/text/ARIA `role`), `wait` (selector/ref/closed-shadow text/URL/loadState), `screenshot` (including `marks: 'interactive' | 'all'`).
-3. **`browser_act`**: Single action (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`) or atomic `steps: [...]` batch with post-write control value verification.
+3. **`browser_act`**: Single action (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`) or sequential fail-fast `steps: [...]` batch (stops on error/navigation/dialog without rollback) with post-write control value readback.
 4. **`browser_evaluate`**: Runs async JS in `world: 'isolated'` by default (pass `world: 'main'` explicitly for page globals), with optional `ref` bound as `el`.
 5. **`browser_devtools`**: `network`, `console`, `input_policy`, `environment`, `downloads`, and `storage_state`.
 6. **`browser_handoff`**: `request`, `wait`, `cancel` (`elicit` visible window or `remote` viewer link; registered only when handoff is enabled).

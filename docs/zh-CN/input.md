@@ -66,7 +66,7 @@ await tab.keyboard.compose(async (composition) => {
 
 ## 填充节奏与写入后状态回读
 
-`element.fill(value, options)` 自动聚焦并清空可编辑 `<input>`、`<textarea>` 与 `contenteditable` 控件（`clearStrategy: 'auto' | 'dom' | 'shortcut'`），单次调用按 `cadence: 'instant' | 'chunked'` 输入文本（`InputPolicy.fillCadence` 支持 `'auto'`）；`element.readControlValue()` 通过单次隔离世界调用回读控件当前值（`string | boolean | string[] | null`）。
+`element.fill(value, options)` 自动聚焦并清空可编辑 `<input>`、`<textarea>` 与 `contenteditable` 控件（`clearStrategy: 'auto' | 'dom' | 'shortcut'`），单次调用按 `cadence: 'instant' | 'chunked'` 输入文本（`InputPolicy.fillCadence` 支持 `'auto'`）；`element.readControlValue()` 通过单次隔离世界调用回读控件当前值（`string | boolean | string[] | null`）。分块输入会避开换行符前后、行首缩进、开括号/引号（`` { ( [ " ' ` ``）后切分，并在 `chunkSize` 下限 `>= 2` 时避免产生单字符尾块；针对虚拟化编辑器的隐藏/坍缩/裁剪代理 `<textarea>`，`readControlValue()` 返回 `null`，MCP `browser_act` 的 `fill`/`type` 回执也会省略易误导的局部 `value` 并标注 `valueOmitted: 'proxy-textarea'`。
 
 ## 中断安全、卡顿恢复与展示租约
 

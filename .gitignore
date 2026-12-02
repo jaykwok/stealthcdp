@@ -1,13 +1,22 @@
-# Local development plans and notes
+# Local development plans, agent guides, and notes
+AGENTS.md
 /docs/dev/
 /dev/
 node_modules/
 dist/
 coverage/
 *.log
+*.tgz
+*.tsbuildinfo
+.env
+.env.*
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
 test-results/
 .tmp/
-.claude/scheduled_tasks.lock
+.claude/
 
 # Downloaded client compatibility fixtures
 /tmp/

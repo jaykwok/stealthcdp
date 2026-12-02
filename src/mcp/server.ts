@@ -1610,7 +1610,7 @@ function createBrowserMcpServerInternal(
         .max(20)
         .optional()
         .describe(
-          'Atomic multi-step sequence (halts automatically on navigation, dialog, or error)',
+          'Sequential fail-fast multi-step batch (halts automatically on navigation, dialog, tab close, or error without rolling back completed steps)',
         ),
       action: z
         .enum([
@@ -1668,7 +1668,7 @@ function createBrowserMcpServerInternal(
       'browser_act',
       {
         description:
-          'Perform trusted browser input: pass either a single action (click, click_at, hover, drag, fill, type, press_key, select, check, scroll, upload, dialog) OR steps:[...] for an atomic multi-step sequence (e.g. fill email -> fill password -> click submit) in one round-trip. fill/type/select/check verify and return post-write control values; submit:true presses Enter after fill/type; drag supports HTML5 and pointer drags. action="dialog" answers pending JS alerts/confirms/prompts even while an earlier click is waiting. Pass snapshot:true to return the resulting page.',
+          'Perform trusted browser input: pass either a single action (click, click_at, hover, drag, fill, type, press_key, select, check, scroll, upload, dialog) OR steps:[...] for a sequential fail-fast multi-step batch (e.g. fill email -> fill password -> click submit; stops on error/navigation/dialog without rollback) in one round-trip. fill/type/select/check return post-write sampled control values when readable (omitting value on read failure or proxy textareas); submit:true presses Enter after fill/type; drag supports HTML5 and pointer drags. action="dialog" answers pending JS alerts/confirms/prompts even while an earlier click is waiting. Pass snapshot:true to return the resulting page.',
         inputSchema: actSchema,
         annotations: write,
       },

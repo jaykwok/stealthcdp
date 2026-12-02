@@ -48,6 +48,8 @@ export interface BrowserMcpSocketClientOptions {
   token: string;
   /** Omit to create a lease. Keep the returned leaseId to reconnect. */
   leaseId?: string;
+  /** @internal Authenticated server PID reported during socket handshake, when available. */
+  serverPid?: number;
   handshakeTimeout?: number;
 }
 function localPath(path: string) {
@@ -288,7 +290,9 @@ export async function startBrowserMcpSocketServer(
           if (!principal || closing || socket.destroyed)
             throw new Error('Socket authentication failed');
           if (isShutdown) {
-            socket.end(JSON.stringify({ type: 'stealthcdp-auth', shutdown: true }) + '\n');
+            socket.end(
+              JSON.stringify({ type: 'stealthcdp-auth', shutdown: true, pid: process.pid }) + '\n',
+            );
             queueMicrotask(() => options.onShutdown?.());
             return;
           }
@@ -297,7 +301,13 @@ export async function startBrowserMcpSocketServer(
           record.leaseId =
             id !== undefined ? manager.resolve(principal, id).id : manager.create(principal).id;
           record.release = manager.retain(principal, record.leaseId);
-          socket.write(JSON.stringify({ type: 'stealthcdp-auth', leaseId: record.leaseId }) + '\n');
+          socket.write(
+            JSON.stringify({
+              type: 'stealthcdp-auth',
+              leaseId: record.leaseId,
+              pid: process.pid,
+            }) + '\n',
+          );
           const transport = new SocketTransport(socket, limits);
           record.handle = serveStdio(
             (ctx) =>
@@ -388,6 +398,8 @@ export class BrowserMcpSocketClientTransport implements Transport {
   onerror?: (error: Error) => void;
   onmessage?: (message: JSONRPCMessage) => void;
   leaseId?: string;
+  /** @internal Authenticated server PID reported during socket handshake, when available. */
+  serverPid?: number;
   private wire?: SocketTransport;
   private socket?: Socket;
   private started = false;
@@ -427,6 +439,10 @@ export class BrowserMcpSocketClientTransport implements Transport {
       )
         throw new Error('Socket authentication failed');
       this.leaseId = auth.leaseId;
+      this.serverPid =
+        typeof auth.pid === 'number' && Number.isInteger(auth.pid) && auth.pid > 0
+          ? auth.pid
+          : undefined;
       this.wire = new SocketTransport(socket, {
         messages: 8 * 1024 * 1024,
         output: 256 * 1024,
