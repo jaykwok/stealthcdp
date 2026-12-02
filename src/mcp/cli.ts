@@ -1,0 +1,282 @@
+#!/usr/bin/env node
+import { pathToFileURL } from 'node:url';
+import type { RemoteHandoffOptions } from './handoff.ts';
+import { serveBrowserMcpStdio, type BrowserMcpOptions } from './server.ts';
+import { startBrowserMcpHttpServer } from './http.ts';
+import { startBrowserMcpSocketServer } from './socket.ts';
+import type { BrowserSessionManagerOptions } from './manager.ts';
+import type { LaunchOptions } from '../browser/launcher.ts';
+import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS } from './protocol.ts';
+import { PACKAGE } from '../version.ts';
+import { defaultMcpLaunchOptions, ENV_NAME_RE } from './auth.ts';
+import { isProxyProtocol } from '../optional/proxy.ts';
+import { CLI_SUBCOMMANDS, runCliSubcommand } from './cli-client.ts';
+
+export interface ParsedServerCliOptions {
+  browser: BrowserSessionManagerOptions;
+  transport: 'stdio' | 'http' | 'socket';
+  socketPath?: string;
+  port: number;
+  tokenEnv: string;
+}
+
+const LAUNCH_ONLY = [
+  '--virtual-display',
+  '--transport',
+  '--browser-transport',
+  '--headful',
+  '--headless',
+  '--executable',
+  '--user-data-dir',
+  '--user-agent',
+  '--lang',
+  '--window-size',
+  '--preset',
+  '--proxy',
+];
+
+const LIMITS: Record<string, keyof BrowserSessionManagerOptions> = {
+  '--max-browsers': 'maxBrowsers',
+  '--contexts-per-browser': 'contextsPerBrowser',
+  '--max-leases': 'maxLeases',
+  '--lease-idle-ms': 'leaseIdleMs',
+  '--queue-limit': 'queueLimit',
+  '--operation-timeout': 'operationTimeout',
+};
+
+const FLAGS = [
+  '--http',
+  '--remote-handoff',
+  '--remote-handoff-link-in-result',
+  '--virtual-display',
+  '--headful',
+  '--headless',
+  '--read-only',
+  '--expose-existing-tabs',
+  '--allow-handoff',
+  '--allow-network-body',
+  '--allow-console-runtime',
+];
+
+export function parseServerArgs(args: string[]): ParsedServerCliOptions {
+  const launch: LaunchOptions = defaultMcpLaunchOptions();
+  const options: BrowserMcpOptions = { launch };
+  const disabled: string[] = [];
+  let endpoint: string | undefined;
+  let transport: ParsedServerCliOptions['transport'] = 'stdio',
+    port = 3100,
+    tokenEnv = 'STEALTHCDP_MCP_TOKEN';
+  let socketPath: string | undefined;
+  const limits: Partial<BrowserSessionManagerOptions> = {};
+  for (let i = 0; i < args.length; i++) {
+    const option = args[i]!;
+    if (FLAGS.includes(option)) {
+      if (option === '--http') transport = 'http';
+      else if (option === '--virtual-display') launch.virtualDisplay = true;
+      else if (option === '--remote-handoff' || option === '--remote-handoff-link-in-result') {
+        options.remoteHandoff = {
+          ...(options.remoteHandoff as RemoteHandoffOptions | undefined),
+          audit: (entry) => console.error(`[stealthcdp] handoff ${JSON.stringify(entry)}`),
+          ...(option === '--remote-handoff' ? {} : { linkInResult: true }),
+        };
+      } else if (option === '--headful' || option === '--headless') {
+        const headless = option === '--headless';
+        if (launch.headless !== undefined && launch.headless !== headless)
+          throw new TypeError('Choose --headful or --headless, not both');
+        launch.headless = headless;
+      } else if (option === '--read-only') options.readOnly = true;
+      else if (option === '--expose-existing-tabs') options.exposeExistingTabs = true;
+      else if (option === '--allow-network-body') options.allowNetworkBody = true;
+      else if (option === '--allow-console-runtime') options.allowConsoleRuntime = true;
+      else if (option === '--allow-handoff') options.humanInteraction = true;
+      continue;
+    }
+    const value = args[++i];
+    if (!value || value.startsWith('--')) throw new TypeError(`Missing value for ${option}`);
+    if (
+      (option === '--transport' || option === '--browser-transport') &&
+      ['pipe', 'websocket'].includes(value)
+    )
+      launch.transport = value as 'pipe' | 'websocket';
+    else if (option === '--executable') launch.executablePath = value;
+    else if (option === '--user-data-dir') launch.userDataDir = value;
+    else if (option === '--user-agent') launch.userAgent = value;
+    else if (option === '--lang') launch.lang = value;
+    else if (option === '--window-size' && /^\d{1,5}[x,]\d{1,5}$/.test(value)) {
+      const [width, height] = value.split(/[x,]/).map(Number) as [number, number];
+      if (width < 1 || width > 16384 || height < 1 || height > 16384)
+        throw new RangeError('Invalid windowSize');
+      launch.windowSize = { width, height };
+    } else if (option === '--preset' && ['agent', 'default'].includes(value))
+      launch.preset = value as 'agent' | 'default';
+    else if (
+      option === '--proxy' &&
+      URL.canParse(value) &&
+      isProxyProtocol(new URL(value).protocol)
+    )
+      options.proxy = value;
+    else if (
+      (option === '--input-policy' || option === '--input-mode') &&
+      ['instant', 'human'].includes(value)
+    )
+      options.inputPolicy = { mode: value as 'instant' | 'human' };
+    else if (option === '--disable-tool')
+      disabled.push(
+        ...value
+          .split(',')
+          .map((name) => name.trim())
+          .filter(Boolean),
+      );
+    else if (option === '--upload-dir') options.uploadDir = value;
+    else if (option === '--download-dir') options.downloadDir = value;
+    else if (option === '--state-dir') options.stateDir = value;
+    else if (option === '--state-key-env' && ENV_NAME_RE.test(value)) {
+      const key = process.env[value];
+      if (!key) throw new TypeError(`Set ${value} to the passphrase of the state directory`);
+      options.stateKey = key;
+    } else if (option === '--endpoint') endpoint = value;
+    else if (option === '--mcp-transport' && ['stdio', 'http', 'socket'].includes(value))
+      transport = value as ParsedServerCliOptions['transport'];
+    else if (option === '--socket-path') socketPath = value;
+    else if (option === '--port' && /^\d+$/.test(value) && Number(value) <= 65535)
+      port = Number(value);
+    else if (option === '--token-env' && ENV_NAME_RE.test(value)) tokenEnv = value;
+    else if (Object.hasOwn(LIMITS, option) && /^\d+$/.test(value))
+      Object.assign(limits, { [LIMITS[option]!]: Number(value) });
+    else throw new TypeError(`Unknown option or invalid value: ${option}`);
+  }
+  if (launch.virtualDisplay && launch.headless === true)
+    throw new TypeError('--virtual-display requires headful mode; do not combine with --headless');
+  if (disabled.length) options.disabledTools = disabled;
+  if (endpoint) {
+    if (args.some((v) => LAUNCH_ONLY.includes(v)))
+      throw new TypeError('--endpoint cannot be combined with launch options');
+    delete options.launch;
+    options.connect = { endpoint };
+  }
+  if (args.includes('--port') && transport !== 'http')
+    throw new TypeError('--port requires --mcp-transport http');
+  if (args.includes('--socket-path') && transport !== 'socket')
+    throw new TypeError('--socket-path requires --mcp-transport socket');
+  if (options.remoteHandoff && transport !== 'http')
+    throw new TypeError('--remote-handoff requires --mcp-transport http');
+  return {
+    browser: { ...options, ...limits },
+    transport,
+    socketPath,
+    port,
+    tokenEnv,
+  };
+}
+
+const HELP = `stealthcdp ${PACKAGE.version} — MCP browser server (${MCP_SUPPORTED_VERSIONS.join(', ')}) & CLI
+
+Server mode (when invoked without a subcommand):
+  --mcp-transport stdio|http|socket   stdio (default), http (/mcp), or socket (local IPC)
+  --port N                            HTTP port (default 3100)
+  --socket-path PATH                  socket path (default: per-user location)
+  --token-env NAME                    env var holding a >=32 character token (http/socket)
+  --headful | --headless              default headful
+  --virtual-display                   run headful Chrome on its own Xvfb server (Linux)
+  --browser-transport pipe|websocket  CDP transport (default pipe)
+  --executable PATH                   Chrome/Chromium/Edge binary
+  --user-data-dir PATH                persistent profile
+  --endpoint URL                      connect to a running browser instead of launching
+  --expose-existing-tabs              with --endpoint, also expose pre-existing tabs
+  --proxy URL                         upstream proxy
+  --user-agent UA | --lang LOCALE | --window-size WxH | --preset agent|default
+  --input-policy instant|human        default per-tab input policy
+  --read-only                         observation, navigation and read-only devtools only
+  --disable-tool NAME[,NAME]          omit specific tools
+  --upload-dir DIR | --download-dir DIR | --state-dir DIR | --state-key-env NAME
+  --remote-handoff | --remote-handoff-link-in-result | --allow-handoff
+  --allow-network-body | --allow-console-runtime
+  --max-browsers N --contexts-per-browser N --max-leases N --lease-idle-ms N
+  --queue-limit N --operation-timeout MS
+
+CLI thin-client subcommands (talks to local socket daemon, zero tool-schema tokens):
+  stealthcdp open [url] [--snap]    open a tab (auto-starts local daemon if needed)
+  stealthcdp goto <url> [--snap]    navigate active or --tab <t1> tab
+  stealthcdp back | forward | reload | tabs | close [tabId|browser]
+  stealthcdp snap [--full|--viewport|--diff] [--root e12] [--frame f2]
+  stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--all-frames]
+  stealthcdp wait [css] [--text <t>] [--text-gone <t>] [--url <pat>]
+  stealthcdp shot [file.png] [--ref e12] [--full-page] [--marks interactive|all]
+  stealthcdp click <ref|x,y> | fill <ref> <text> [--submit] | type [ref] <text>
+  stealthcdp press <key> | select <ref> <val...> | check <ref> [--uncheck]
+  stealthcdp hover <ref|x,y> | drag <from> <to> | scroll [up|down|top|bottom]
+  stealthcdp dialog <accept|dismiss> [prompt] | batch '<jsonSteps>' | eval '<js>'
+  stealthcdp net [start|stop|read|clear|body] | console [start|stop|read|clear]
+  stealthcdp daemon start|stop|status`;
+
+export async function main(args: string[]): Promise<void> {
+  if (args.includes('--help') || args.includes('-h')) {
+    console.error(HELP);
+    return;
+  }
+  if (args.includes('--version') || args.includes('-v')) {
+    console.log(PACKAGE.version);
+    return;
+  }
+
+  if (args[0] && CLI_SUBCOMMANDS.has(args[0])) {
+    const out = await runCliSubcommand(args);
+    if (out.stdout) console.log(out.stdout);
+    if (out.stderr) console.error(out.stderr);
+    if (out.exitCode !== 0) process.exitCode = out.exitCode;
+    return;
+  }
+
+  const serverArgs = args[0] === 'mcp' || args[0] === 'serve' ? args.slice(1) : args;
+  const options = parseServerArgs(serverArgs);
+  const token = process.env[options.tokenEnv];
+  if (options.transport !== 'stdio' && (!token || token.length < 32))
+    throw new TypeError(
+      `Set ${options.tokenEnv} to a local bearer secret of at least 32 characters`,
+    );
+  const onError = (error: Error) => console.error('[stealthcdp]', error.message);
+  let handle: { close(): Promise<void> };
+  if (options.transport === 'socket') {
+    const server = await startBrowserMcpSocketServer({
+      tokens: { [token!]: 'local-operator' },
+      browser: options.browser,
+      path: options.socketPath,
+      onError,
+    });
+    console.error(
+      `[stealthcdp] Local socket listening at ${server.path} (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}`,
+    );
+    handle = server;
+  } else if (options.transport === 'http') {
+    const server = await startBrowserMcpHttpServer({
+      tokens: { [token!]: 'local-operator' },
+      browser: options.browser,
+      port: options.port,
+      onError,
+    });
+    console.error(
+      `[stealthcdp] Local HTTP listening at ${server.url}/mcp (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}`,
+    );
+    handle = server;
+  } else {
+    handle = serveBrowserMcpStdio(options.browser, undefined, onError);
+  }
+  const close = () => {
+    void handle.close().catch((error: unknown) => {
+      console.error('[stealthcdp]', error);
+      process.exitCode = 1;
+    });
+  };
+  process.once('SIGINT', close);
+  process.once('SIGTERM', close);
+}
+
+const invokedDirectly =
+  process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href;
+
+if (invokedDirectly) {
+  await main(process.argv.slice(2)).catch((error: unknown) => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

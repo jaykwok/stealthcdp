@@ -1,0 +1,98 @@
+# Agent-Native 6-Tool MCP Server & Zero-Token CLI (`stealthcdp`)
+
+[简体中文](./zh-CN/mcp.md)
+
+`stealthcdp` includes a modular, low-context-overhead Model Context Protocol (MCP) server and a zero-token thin-client CLI (`stealthcdp`).
+
+## 6-Tool MCP Surface (`BROWSER_MCP_TOOLS`)
+
+Instead of bloating the LLM context window with ~30 granular tools, `createBrowserMcpServer` registers **6 orthogonal tools** (3 in `readOnly` mode; `browser_handoff` is registered only when a local or remote handoff channel is enabled):
+
+| Tool               | Actions / Capabilities                                                                                                                                                                                                                                                                                                                                               |
+| ------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_navigate` | `action: 'open' \| 'goto' \| 'back' \| 'forward' \| 'reload' \| 'tabs' \| 'close_tab' \| 'close_browser'`. Supports `snapshot: true` (`snapshotMode: 'interactive' \| 'diff' \| 'viewport' \| 'full'`) to navigate and observe in one round-trip.                                                                                                                    |
+| `browser_observe`  | `action: 'snapshot' \| 'find' \| 'wait' \| 'screenshot'`. Reads compact AX+DOM snapshots with short refs (`[e12]`), inline `[frame=f2]` tags, `invalid`/`placeholder`/`offscreen` flags, incremental `diff` mode, `>>>` shadow-piercing CSS & ARIA `role` queries, closed-Shadow-DOM text waits, and Set-of-Marks (`marks: 'interactive' \| 'all'`) screenshots.     |
+| `browser_act`      | Single `action` (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`) **or** atomic `steps: [...]` batch execution. Returns verified post-write control values (`value`, `checked`, `selectedValues`), `submit: true` Enter chaining, `obscuredBy` diagnostics, and `staleCandidates` recovery hints. |
+| `browser_evaluate` | Runs async JavaScript function bodies in **`world: 'isolated'` by default** (zero `window` global pollution; pass `world: 'main'` explicitly when inspecting page globals). Supports `arg` JSON input and optional `ref` bound as `el`.                                                                                                                              |
+| `browser_devtools` | `action: 'network' \| 'console' \| 'input_policy' \| 'environment' \| 'downloads' \| 'storage_state'`. Captures network/console logs on demand, tunes `InputPolicy` or `Environment`, waits for downloads, and saves/restores encrypted storage state.                                                                                                               |
+| `browser_handoff`  | `action: 'request' \| 'wait' \| 'cancel'` (`mode: 'elicit' \| 'remote'`). Hands off manual authentication or verification to a person via a visible window or a one-time token-authenticated remote browser viewer without exposing credentials to the model.                                                                                                        |
+
+## Automatic Dual-Era Protocol Negotiation
+
+Every transport (`stdio`, Streamable HTTP `/mcp`, and local `socket`) negotiates **both** MCP `2026-07-28` and `2025-11-25` / `2025-06-18` (`MCP_SUPPORTED_VERSIONS`) automatically on the single endpoint—no `--mcp-compat` flag or `/mcp/compat` URL is required.
+
+```bash
+# Default stdio MCP server (lazy browser launch on first open)
+npx stealthcdp-mcp
+
+# Headed browser with human input pacing and remote handoff enabled over HTTP
+STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
+  npx stealthcdp-mcp --http --port 3100 --headful --input-mode human --remote-handoff
+```
+
+## Multi-Tenant Transports (`stdio`, `http`, `socket`)
+
+Embed or host the MCP server programmatically via `stealthcdp/mcp`, `stealthcdp/mcp/http`, or `stealthcdp/mcp/socket`:
+
+```ts
+import { startBrowserMcpHttpServer } from 'stealthcdp/mcp/http';
+import {
+  startBrowserMcpSocketServer,
+  BrowserMcpSocketClientTransport,
+} from 'stealthcdp/mcp/socket';
+import {
+  BrowserSessionManager,
+  createBrowserMcpServer,
+  serveBrowserMcpStdio,
+} from 'stealthcdp/mcp';
+
+const manager = new BrowserSessionManager({ maxBrowsers: 2, contextsPerBrowser: 4 });
+const httpService = await startBrowserMcpHttpServer({
+  manager,
+  tokens: { [process.env.STEALTHCDP_MCP_TOKEN!]: 'agent-worker' },
+  port: 0,
+});
+const socketService = await startBrowserMcpSocketServer({
+  manager,
+  tokens: { [process.env.STEALTHCDP_MCP_TOKEN!]: 'local-cli' },
+});
+console.log(
+  httpService.url,
+  socketService.path,
+  typeof createBrowserMcpServer,
+  typeof serveBrowserMcpStdio,
+  typeof BrowserMcpSocketClientTransport,
+);
+await socketService.close();
+await httpService.close();
+```
+
+## Zero-Token CLI Subcommands (`stealthcdp <cmd>`)
+
+Agents with Bash/terminal access can skip MCP tool schemas entirely and drive a persistent local daemon via concise shell subcommands:
+
+```bash
+# Start background daemon once (writes restricted 0600 state file)
+stealthcdp daemon start --input-mode human
+
+# Navigate, inspect interactive snapshot, batch-fill & submit, and read console/network
+stealthcdp open https://example.com --snap
+stealthcdp snap --diff
+stealthcdp fill e3 "agent@example.com" --submit --snap
+stealthcdp batch '[{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]' --snap
+stealthcdp shot --marks interactive
+stealthcdp eval "return document.title"
+stealthcdp net read --errors
+stealthcdp console read --errors
+
+# Stop daemon and clean up browser session
+stealthcdp daemon stop
+```
+
+Supported CLI subcommands: `daemon` (`start|stop|status`), `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close`, `snap`, `find`, `wait`, `shot`, `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `dialog`, `batch`, `eval`, `net`, and `console` (add `--json` for structured JSON output).
+
+## Security Boundaries and `beforeAction` Guard
+
+- **Read-only mode (`--read-only` / `readOnly: true`)**: Exposes only `browser_navigate`, `browser_observe`, and read-only `browser_devtools` actions (`ActionBlockedError` + CDP command guard).
+- **Sandboxed file paths**: Uploads (`uploadDir`), downloads/screenshots (`downloadDir`), and encrypted session state (`stateDir` + 32-byte `stateKey`) enforce strict directory containment.
+- **`beforeAction` policy hook**: Host applications can inspect every `BrowserActionContext` (`open`, `goto`, `click`, `fill`, `evaluate`, `storage_state`, etc.) and throw `ActionBlockedError` to deny disallowed origins or mutations.

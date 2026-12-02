@@ -1,0 +1,597 @@
+import type { Protocol } from 'devtools-protocol';
+import type { Tab } from '../page/tab.ts';
+import type { Session } from '../protocol/connection.ts';
+import { ProtocolError } from '../errors.ts';
+import { releaseRemoteObjects } from '../page/runtime.ts';
+import type { WaitOptions } from '../utils.ts';
+
+export interface NetworkEntry {
+  requestId: string;
+  time: number;
+  method?: string;
+  url: string;
+  status: number;
+  type: string;
+  mimeType: string;
+  fromCache: boolean;
+  failed?: boolean;
+  errorText?: string;
+  canceled?: boolean;
+}
+
+export interface NetworkReadOptions {
+  filter?: string;
+  onlyErrors?: boolean;
+  resourceTypes?: readonly string[];
+  limit: number;
+}
+
+export type NetworkBodyResult =
+  | {
+      requestId: string;
+      available: true;
+      mimeType: string;
+      body: string;
+      truncated: boolean;
+      totalBytes: number;
+    }
+  | {
+      requestId: string;
+      available: false;
+      reason: 'request-failed' | 'binary-content' | 'evicted';
+      mimeType?: string;
+      errorText?: string;
+    };
+
+export type ConsoleLevel = 'verbose' | 'info' | 'warning' | 'error';
+
+export interface ConsoleEntry {
+  time: number;
+  source: 'log' | 'console' | 'exception';
+  level: ConsoleLevel;
+  text: string;
+  url?: string;
+  lineNumber?: number;
+  origin?: string;
+}
+
+export interface ConsoleReadOptions {
+  levels?: readonly ConsoleLevel[];
+  onlyErrors?: boolean;
+  filter?: string;
+  limit: number;
+}
+
+interface ConsoleSubscription {
+  ready: Promise<unknown>;
+  off: () => void;
+}
+
+interface ConsoleCapture {
+  entries: ConsoleEntry[];
+  runtimeEnabled: boolean;
+  offFrames?: () => void;
+  logs: Map<Session, ConsoleSubscription>;
+  runtimes: Map<Session, ConsoleSubscription>;
+}
+
+const DEFAULT_NETWORK_BODY_MAX_BYTES = 32 * 1024;
+const HARD_NETWORK_BODY_MAX_BYTES = 128 * 1024;
+
+function isTextMimeType(mimeType: string): boolean {
+  const base = mimeType.split(';')[0]!.trim().toLowerCase();
+  if (!base) return true;
+  if (base.startsWith('text/')) return true;
+  if (base.endsWith('+json') || base.endsWith('+xml')) return true;
+  return (
+    base === 'application/json' ||
+    base === 'application/javascript' ||
+    base === 'application/x-javascript' ||
+    base === 'application/ecmascript' ||
+    base === 'application/xml' ||
+    base === 'application/xhtml+xml' ||
+    base === 'application/x-www-form-urlencoded' ||
+    base === 'application/graphql'
+  );
+}
+
+function isBodyEvictedError(error: unknown): boolean {
+  return (
+    error instanceof ProtocolError &&
+    /No resource with given identifier|No data found for resource|Evicted|not found/i.test(
+      error.protocolMessage,
+    )
+  );
+}
+
+function sliceUtf8(buffer: Buffer, maxBytes: number): { text: string; truncated: boolean } {
+  if (buffer.length <= maxBytes) return { text: buffer.toString('utf8'), truncated: false };
+  let end = maxBytes;
+  while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--;
+  if (end > 0) {
+    const lead = buffer[end - 1]!;
+    const seqLen =
+      (lead & 0x80) === 0
+        ? 1
+        : (lead & 0xe0) === 0xc0
+          ? 2
+          : (lead & 0xf0) === 0xe0
+            ? 3
+            : (lead & 0xf8) === 0xf0
+              ? 4
+              : 1;
+    if (end - 1 + seqLen > maxBytes) end--;
+  }
+  return { text: buffer.subarray(0, end).toString('utf8'), truncated: true };
+}
+
+function mapLogLevel(level: string | undefined): ConsoleLevel {
+  if (level === 'error' || level === 'assert') return 'error';
+  if (level === 'warning' || level === 'warn') return 'warning';
+  if (level === 'verbose' || level === 'debug' || level === 'trace') return 'verbose';
+  return 'info';
+}
+
+function formatRemoteArg(arg: Protocol.Runtime.RemoteObject): string {
+  if (arg.unserializableValue !== undefined) return arg.unserializableValue;
+  if (arg.type === 'string') return String(arg.value ?? '');
+  if (arg.type === 'undefined') return 'undefined';
+  if (arg.value !== undefined) {
+    try {
+      return typeof arg.value === 'object' ? JSON.stringify(arg.value) : String(arg.value);
+    } catch {
+      return String(arg.value);
+    }
+  }
+  return arg.description ?? arg.className ?? arg.type;
+}
+
+async function stopConsoleCapture(state: ConsoleCapture, wait: WaitOptions = {}) {
+  state.offFrames?.();
+  const logs = [...state.logs.keys()];
+  for (const map of [state.logs, state.runtimes]) {
+    for (const sub of map.values()) sub.off();
+    map.clear();
+  }
+  await Promise.allSettled(
+    logs
+      .filter((s) => !s.closed)
+      .map((s) => s.sendWith('Log.disable', { timeout: Math.min(1000, wait.timeout ?? 1000) })),
+  );
+}
+
+/** Manages per-tab Network and Console/Log ring buffers for an MCP session. */
+export class DevtoolsCaptureManager {
+  private captures = new Map<
+    string,
+    {
+      entries: NetworkEntry[];
+      byRequestId: Map<string, { entry: NetworkEntry; session?: Session }>;
+      offs: Array<() => void>;
+    }
+  >();
+  private consoles = new Map<string, ConsoleCapture>();
+  private runtimeEnabledTabs = new Set<string>();
+  private readonly options: {
+    readOnly?: boolean;
+    allowNetworkBody?: boolean | { maxBytes?: number };
+    allowConsoleRuntime?: boolean;
+  };
+
+  constructor(options: {
+    readOnly?: boolean;
+    allowNetworkBody?: boolean | { maxBytes?: number };
+    allowConsoleRuntime?: boolean;
+  }) {
+    this.options = options;
+  }
+
+  onTabClosed(tabId: string): void {
+    this.runtimeEnabledTabs.delete(tabId);
+    for (const off of this.captures.get(tabId)?.offs ?? []) off();
+    this.captures.delete(tabId);
+    const capture = this.consoles.get(tabId);
+    if (capture) void stopConsoleCapture(capture);
+    this.consoles.delete(tabId);
+  }
+
+  async captureNetwork(tab: Tab, action: 'start' | 'stop' | 'clear'): Promise<boolean> {
+    const rawTabId = tab.id;
+    const existing = this.captures.get(rawTabId);
+    if (action === 'clear') {
+      if (existing) {
+        existing.entries.length = 0;
+        existing.byRequestId.clear();
+      }
+      return !!existing;
+    }
+    if (action === 'stop') {
+      for (const off of existing?.offs ?? []) off();
+      this.captures.delete(rawTabId);
+      return false;
+    }
+    if (existing) return true;
+    const entries: NetworkEntry[] = [];
+    const byRequestId = new Map<string, { entry: NetworkEntry; session?: Session }>();
+    const pushEntry = (entry: NetworkEntry, session?: Session) => {
+      entries.push(entry);
+      if (entry.requestId) byRequestId.set(entry.requestId, { entry, session });
+      if (entries.length > 500) {
+        const dropped = entries.shift();
+        if (dropped?.requestId && byRequestId.get(dropped.requestId)?.entry === dropped)
+          byRequestId.delete(dropped.requestId);
+      }
+    };
+    const offs: Array<() => void> = [];
+    offs.push(
+      tab.network.responses.on(({ event, method, session }) => {
+        pushEntry(
+          {
+            requestId: event.requestId ?? '',
+            time: Date.now(),
+            ...(method ? { method } : {}),
+            url: event.response.url.slice(0, 2000),
+            status: event.response.status,
+            type: event.type,
+            mimeType: event.response.mimeType.slice(0, 200),
+            fromCache: !!(event.response.fromDiskCache || event.response.fromServiceWorker),
+          },
+          session ?? tab.session,
+        );
+      }),
+    );
+    if (tab.network.failures?.on) {
+      offs.push(
+        tab.network.failures.on(({ event, url, method, session }) => {
+          pushEntry(
+            {
+              requestId: event.requestId ?? '',
+              time: Date.now(),
+              ...(method ? { method } : {}),
+              url: (url ?? '').slice(0, 2000),
+              status: 0,
+              type: event.type,
+              mimeType: '',
+              fromCache: false,
+              failed: true,
+              errorText: (event.errorText ?? 'Failed').slice(0, 500),
+              ...(event.canceled ? { canceled: true } : {}),
+            },
+            session,
+          );
+        }),
+      );
+    }
+    this.captures.set(rawTabId, { entries, byRequestId, offs });
+    try {
+      await tab.network.enable();
+    } catch (error) {
+      for (const off of offs) off();
+      this.captures.delete(rawTabId);
+      throw error;
+    }
+    return true;
+  }
+
+  readNetwork(tab: Tab, filterOrOptions: string | NetworkReadOptions | undefined, limit = 50) {
+    const capture = this.captures.get(tab.id);
+    if (!capture)
+      throw new Error(
+        'Network capture is off; call browser_devtools({ action: "network", subAction: "start" })',
+      );
+    const options: NetworkReadOptions =
+      typeof filterOrOptions === 'object' && filterOrOptions !== null
+        ? filterOrOptions
+        : { filter: filterOrOptions, limit };
+    const types = options.resourceTypes?.length
+      ? new Set(options.resourceTypes.map((t) => t.toLowerCase()))
+      : undefined;
+    let entries = capture.entries;
+    if (options.filter) entries = entries.filter((e) => e.url.includes(options.filter!));
+    if (options.onlyErrors) entries = entries.filter((e) => e.failed === true || e.status >= 400);
+    if (types) entries = entries.filter((e) => types.has(e.type.toLowerCase()));
+    return { capturing: true, total: entries.length, entries: entries.slice(-options.limit) };
+  }
+
+  async networkBody(
+    tab: Tab,
+    requestId: string,
+    maxBytes?: number,
+    wait: WaitOptions = {},
+  ): Promise<NetworkBodyResult> {
+    if (this.options.readOnly)
+      throw new Error('Reading network response bodies is disabled in read-only mode');
+    const cfg = this.options.allowNetworkBody;
+    if (!cfg)
+      throw new Error(
+        'Reading network response bodies is disabled; the host must enable allowNetworkBody',
+      );
+    const capture = this.captures.get(tab.id);
+    if (!capture)
+      throw new Error(
+        'Network capture is off; call browser_devtools({ action: "network", subAction: "start" })',
+      );
+    const record = capture.byRequestId.get(requestId);
+    if (!record) return { requestId, available: false, reason: 'evicted' };
+    if (record.entry.failed)
+      return {
+        requestId,
+        available: false,
+        reason: 'request-failed',
+        errorText: record.entry.errorText,
+      };
+    if (!isTextMimeType(record.entry.mimeType))
+      return {
+        requestId,
+        available: false,
+        reason: 'binary-content',
+        mimeType: record.entry.mimeType,
+      };
+    const hostCap =
+      typeof cfg === 'object' && cfg.maxBytes !== undefined
+        ? Math.min(HARD_NETWORK_BODY_MAX_BYTES, cfg.maxBytes)
+        : DEFAULT_NETWORK_BODY_MAX_BYTES;
+    if (maxBytes !== undefined && (!Number.isSafeInteger(maxBytes) || maxBytes < 0))
+      throw new RangeError('maxBytes must be a non-negative safe integer');
+    const limitBytes = maxBytes !== undefined ? Math.min(hostCap, maxBytes) : hostCap;
+    const targetSession = record.session ?? tab.session;
+    let raw: Protocol.Network.GetResponseBodyResponse;
+    try {
+      raw = await targetSession.sendWith('Network.getResponseBody', wait, { requestId });
+    } catch (error) {
+      if (isBodyEvictedError(error))
+        return {
+          requestId,
+          available: false,
+          reason: 'evicted',
+          mimeType: record.entry.mimeType,
+        };
+      throw error;
+    }
+    let totalBytes: number;
+    let sliceBuf: Buffer;
+    if (raw.base64Encoded) {
+      const trimmed = raw.body.trim();
+      const pad = trimmed.endsWith('==') ? 2 : trimmed.endsWith('=') ? 1 : 0;
+      totalBytes = Math.max(0, Math.floor((trimmed.length * 3) / 4) - pad);
+      const maxBase64Chars = Math.min(
+        trimmed.length,
+        Math.ceil(Math.max(limitBytes + 16, 65_536) / 3) * 4,
+      );
+      sliceBuf = Buffer.from(trimmed.slice(0, maxBase64Chars), 'base64');
+      if (sliceBuf.includes(0))
+        return {
+          requestId,
+          available: false,
+          reason: 'binary-content',
+          mimeType: record.entry.mimeType,
+        };
+    } else {
+      if (raw.body.slice(0, 65_536).includes('\0'))
+        return {
+          requestId,
+          available: false,
+          reason: 'binary-content',
+          mimeType: record.entry.mimeType,
+        };
+      totalBytes = Buffer.byteLength(raw.body, 'utf8');
+      const prefix =
+        raw.body.length > limitBytes + 4 ? raw.body.slice(0, limitBytes + 4) : raw.body;
+      sliceBuf = Buffer.from(prefix, 'utf8');
+    }
+    const { text } = sliceUtf8(sliceBuf, limitBytes);
+    const truncated = totalBytes > Buffer.byteLength(text, 'utf8');
+    return {
+      requestId,
+      available: true,
+      mimeType: record.entry.mimeType,
+      body: text,
+      truncated,
+      totalBytes,
+    };
+  }
+
+  async consoleCapture(
+    tab: Tab,
+    action: 'start' | 'stop' | 'clear',
+    options: { includeRuntime?: boolean } = {},
+    wait: WaitOptions = {},
+  ): Promise<{ capturing: boolean; runtimeEnabled: boolean }> {
+    const rawTabId = tab.id;
+    const existing = this.consoles.get(rawTabId);
+    if (action === 'clear') {
+      if (existing) existing.entries.length = 0;
+      return { capturing: !!existing, runtimeEnabled: existing?.runtimeEnabled ?? false };
+    }
+    if (action === 'stop') {
+      this.consoles.delete(rawTabId);
+      if (existing) await stopConsoleCapture(existing, wait);
+      return { capturing: false, runtimeEnabled: false };
+    }
+    const wantRuntime = options.includeRuntime === true;
+    if (wantRuntime) {
+      if (this.options.readOnly)
+        throw new Error('JS console capture via Runtime.enable is disabled in read-only mode');
+      if (!this.options.allowConsoleRuntime)
+        throw new Error(
+          'JS console.* capture requires Runtime.enable (irreversible for the tab lifetime); the host must enable allowConsoleRuntime',
+        );
+    }
+    const stickyRuntime =
+      this.runtimeEnabledTabs.has(rawTabId) &&
+      !this.options.readOnly &&
+      Boolean(this.options.allowConsoleRuntime);
+    const enableRuntime = wantRuntime || stickyRuntime;
+    const state: ConsoleCapture = existing ?? {
+      entries: [],
+      runtimeEnabled: stickyRuntime,
+      logs: new Map(),
+      runtimes: new Map(),
+    };
+    this.consoles.set(rawTabId, state);
+    const push = (entry: ConsoleEntry) => {
+      state.entries.push(entry);
+      if (state.entries.length > 500) state.entries.shift();
+    };
+    const subscribe = (
+      s: Session,
+      domain: 'Log.enable' | 'Runtime.enable',
+      sessionWait: WaitOptions,
+      listen: () => () => void,
+    ) => {
+      const map = domain === 'Log.enable' ? state.logs : state.runtimes;
+      const current = map.get(s);
+      if (current) return current.ready;
+      const removeListeners = listen();
+      const offDisconnect = s.disconnected.on(() => {
+        sub.off();
+        map.delete(s);
+      });
+      const sub: ConsoleSubscription = {
+        off: () => {
+          removeListeners();
+          offDisconnect();
+        },
+        ready: s.sendWith(domain, sessionWait).catch((error) => {
+          if (map.get(s) === sub) {
+            sub.off();
+            map.delete(s);
+            if (domain === 'Log.enable' && !s.closed && !(error instanceof ProtocolError))
+              void s.sendWith('Log.disable', { timeout: 1000 }).catch(() => {});
+          }
+          throw error;
+        }),
+      };
+      map.set(s, sub);
+      return sub.ready;
+    };
+    const attachSession = async (s: Session, sessionWait: WaitOptions) => {
+      if (s.closed || this.consoles.get(rawTabId) !== state) return;
+      await subscribe(s, 'Log.enable', sessionWait, () => {
+        const offLog = s.on('Log.entryAdded', ({ entry }) => {
+          releaseRemoteObjects(s, entry.args?.map((arg) => arg.objectId) ?? []);
+          push({
+            time: Math.round(entry.timestamp || Date.now()),
+            source: 'log',
+            level: mapLogLevel(entry.level),
+            text: (entry.text ?? '').slice(0, 2000),
+            ...(entry.url ? { url: entry.url.slice(0, 2000) } : {}),
+            ...(entry.lineNumber !== undefined ? { lineNumber: entry.lineNumber } : {}),
+            ...(entry.source ? { origin: entry.source } : {}),
+          });
+        });
+        return offLog;
+      });
+      if (
+        s.closed ||
+        this.consoles.get(rawTabId) !== state ||
+        !(enableRuntime || state.runtimeEnabled)
+      )
+        return;
+      await subscribe(s, 'Runtime.enable', sessionWait, () => {
+        const offConsole = s.on('Runtime.consoleAPICalled', (event) => {
+          const text = event.args.map(formatRemoteArg).join(' ').slice(0, 2000);
+          releaseRemoteObjects(
+            s,
+            event.args.map((a) => a.objectId),
+          );
+          const topFrame = event.stackTrace?.callFrames?.[0];
+          push({
+            time: Math.round(event.timestamp || Date.now()),
+            source: 'console',
+            level: mapLogLevel(event.type),
+            text,
+            ...(topFrame?.url ? { url: topFrame.url.slice(0, 2000) } : {}),
+            ...(topFrame?.lineNumber !== undefined ? { lineNumber: topFrame.lineNumber } : {}),
+            origin: event.type,
+          });
+        });
+        const offException = s.on('Runtime.exceptionThrown', ({ timestamp, exceptionDetails }) => {
+          const ex = exceptionDetails.exception;
+          releaseRemoteObjects(s, [ex?.objectId]);
+          const text = (
+            ex?.description ??
+            (ex?.value !== undefined
+              ? `${exceptionDetails.text ? `${exceptionDetails.text}: ` : ''}${String(ex.value)}`
+              : exceptionDetails.text) ??
+            'Uncaught exception'
+          ).slice(0, 2000);
+          push({
+            time: Math.round(timestamp || Date.now()),
+            source: 'exception',
+            level: 'error',
+            text,
+            ...(exceptionDetails.url ? { url: exceptionDetails.url.slice(0, 2000) } : {}),
+            ...(exceptionDetails.lineNumber !== undefined
+              ? { lineNumber: exceptionDetails.lineNumber }
+              : {}),
+            origin: 'exception',
+          });
+        });
+        return () => {
+          offConsole();
+          offException();
+        };
+      });
+      if (this.consoles.get(rawTabId) === state) {
+        state.runtimeEnabled = true;
+        this.runtimeEnabledTabs.add(rawTabId);
+      }
+    };
+    if (!existing && tab.framesManager?.changes) {
+      state.offFrames = tab.framesManager.changes.on(({ frame }) => {
+        if (!frame.detached) void attachSession(frame.session, { timeout: 2000 }).catch(() => {});
+      });
+    }
+    try {
+      const sessions = tab.framesManager?.sessions?.size
+        ? tab.framesManager.sessions
+        : [tab.session];
+      for (const s of sessions) await attachSession(s, wait);
+      return {
+        capturing: this.consoles.get(rawTabId) === state,
+        runtimeEnabled: state.runtimeEnabled,
+      };
+    } catch (error) {
+      if (!existing && this.consoles.get(rawTabId) === state) {
+        this.consoles.delete(rawTabId);
+        await stopConsoleCapture(state);
+      }
+      throw error;
+    }
+  }
+
+  consoleRead(tab: Tab, options: ConsoleReadOptions) {
+    const state = this.consoles.get(tab.id);
+    if (!state)
+      throw new Error(
+        'Console capture is off; call browser_devtools({ action: "console", subAction: "start" })',
+      );
+    const levelSet = options.levels?.length ? new Set(options.levels) : undefined;
+    const needle = options.filter?.toLowerCase();
+    let entries = state.entries;
+    if (options.onlyErrors) entries = entries.filter((e) => e.level === 'error');
+    if (levelSet) entries = entries.filter((e) => levelSet.has(e.level));
+    if (needle)
+      entries = entries.filter(
+        (e) =>
+          e.text.toLowerCase().includes(needle) ||
+          (e.url ? e.url.toLowerCase().includes(needle) : false),
+      );
+    return {
+      capturing: true,
+      runtimeEnabled: state.runtimeEnabled,
+      total: entries.length,
+      entries: entries.slice(-options.limit),
+    };
+  }
+
+  async clear(): Promise<void> {
+    this.runtimeEnabledTabs.clear();
+    for (const capture of this.captures.values()) for (const off of capture.offs) off();
+    this.captures.clear();
+    const captures = [...this.consoles.values()];
+    this.consoles.clear();
+    await Promise.all(captures.map((state) => stopConsoleCapture(state)));
+  }
+}

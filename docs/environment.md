@@ -1,0 +1,73 @@
+# Protocol Hygiene, Environment Consistency, and Workers (`stealthcdp`)
+
+[简体中文](./zh-CN/environment.md)
+
+`stealthcdp` minimizes unnecessary DevTools side effects through clean protocol discipline and keeps document, HTTP Client Hints, and Worker environments internally consistent when emulation is explicitly configured.
+
+## Protocol Discipline
+
+On default automation paths, `stealthcdp` avoids enabling leaky or noisy CDP domains:
+
+- **Zero `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**: Main-world and isolated-world evaluations run via `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld`.
+- **Zero `DOM.getDocument`**: CSS, `>>>` shadow-piercing, XPath, text, and ARIA role queries resolve nodes via `DOM.describeNode` and `Accessibility.queryAXTree`, avoiding Chrome's whole-document node tracking and mutation events.
+- **Scoped `Target.setAutoAttach`**: Frame sessions exclude `browser`, `tab`, `page`, `shared_worker`, and `service_worker` targets while tracking OOPIFs and Dedicated Workers cleanly; browser-root Shared/Service Worker auto-attach remains lazy until `maskHeadless` or `setEnvironment` is configured.
+- **Clean launch flags**: Launch adds `--disable-blink-features=AutomationControlled`. When `preset: 'agent'` is selected, `AGENT_ARGS` adds `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`, and `--disable-renderer-backgrounding` so background agent tabs do not stall `requestAnimationFrame` or timers.
+
+## Per-Tab Environment Emulation and Worker Consistency
+
+`tab.setEnvironment(env)` applies CDP emulation overrides (`Emulation.setDeviceMetricsOverride`, `Emulation.setUserAgentOverride`, `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`, `Emulation.setGeolocationOverride`) across the main frame, child OOPIFs, and Worker targets:
+
+- **HiDPI preservation**: When `viewport.deviceScaleFactor` is omitted, `stealthcdp` passes `0` to `Emulation.setDeviceMetricsOverride` so Chrome preserves the host display's native `window.devicePixelRatio` instead of forcing `1`.
+- **Unified Dedicated, Shared, and Service Worker alignment**: Enabling `maskHeadless: true` on `Browser.launch()` or calling `tab.setEnvironment(...)` automatically enables browser-root and page-level Worker auto-attach (`waitingForDebugger: true`), applying matching `Network.setUserAgentOverride` (with structured `UserAgentMetadata` Client Hints), `Emulation.setTimezoneOverride`, and `Emulation.setLocaleOverride` before Worker script evaluation begins. Manual `browser.attachSession(workerTargetId)` calls (`waitingForDebugger: false`) are never disturbed.
+
+```ts
+import { Browser } from 'stealthcdp';
+
+await using browser = await Browser.launch({ headless: true, maskHeadless: true });
+const tab = await browser.newTab();
+await tab.setEnvironment({
+  viewport: { width: 1440, height: 900 }, // preserves native DPR when deviceScaleFactor is omitted
+  timezone: 'America/New_York',
+  locale: 'en-US',
+  acceptLanguage: 'en-US,en;q=0.9',
+});
+await tab.goto('https://example.com');
+```
+
+## Proxy Alignment, Native Environment, and Xvfb
+
+When routing traffic through an upstream HTTP/SOCKS proxy, `ProxyForwarder` handles authenticated upstream forwarding, and `resolveProxyEnvironment` / `tab.alignEnvironment` aligns timezone, locale, and geolocation with the egress IP using a caller-supplied `GeoIPResolver`:
+
+```ts
+import { Browser, resolveProxyEnvironment, XvfbSession } from 'stealthcdp';
+
+// Optional virtual X11 display on Linux servers for headed rendering without physical monitors
+await using xvfb =
+  process.platform === 'linux' ? await XvfbSession.start({ width: 1920, height: 1080 }) : undefined;
+
+const nativeEnv = await resolveProxyEnvironment({
+  proxy: 'http://127.0.0.1:8080',
+  resolver: async () => ({ timezone: 'Europe/London', locale: 'en-GB' }),
+});
+
+await using browser = await Browser.launch({
+  headless: !xvfb,
+  env: xvfb
+    ? { ...process.env, ...xvfb.env, ...nativeEnv.env }
+    : { ...process.env, ...nativeEnv.env },
+});
+```
+
+## Environment Inspection and Diagnostics
+
+Use `tab.inspectEnvironment`, `tab.diagnoseEnvironment`, and `tab.alignEnvironment` explicitly when auditing an environment (normal operations never run Worker or WebGL probes automatically):
+
+```ts
+const report = await tab.inspectEnvironment({ worker: true, webgl: true });
+const diagnostics = await tab.diagnoseEnvironment({ worker: true, webgl: true });
+console.log(report.document.timezone, diagnostics.consistent, diagnostics.mismatches);
+```
+
+- `inspectEnvironment`: Captures `EnvironmentReport` (`NavigatorSnapshot`, `DocumentEnvironment`, screen/viewport metrics, optional Dedicated Worker snapshot, and optional WebGL renderer info).
+- `diagnoseEnvironment`: Cross-checks main document vs Worker UA/languages/timezone, Client Hints brands, viewport/DPR invariants, and optional `fontSelectors` metrics (`EnvironmentDiagnostics`).
+- `alignEnvironment`: Applies `Environment` overrides (and optional `GeoIPResolver` lookup) and returns `EnvironmentVerification` confirming all requested fields took effect.
