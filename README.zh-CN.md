@@ -14,15 +14,15 @@
 ## 架构概览
 
 ```mermaid
-flowchart LR
+flowchart TD
   app["业务代码"] --> api["stealthcdp<br/>Browser · Context · Tab · Element · Locator"]
-  rawApp["底层协议代码"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
-  agent["AI 智能体"] -->|"6 工具 MCP 或 CLI"| mcp["stealthcdp"]
+  agent["AI 智能体"] -->|"6 工具 MCP 或 CLI"| mcp["stealthcdp / stealthcdp-mcp"]
   mcp --> api
+  rawApp["底层协议代码"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
   api --> input["输入层<br/>队列 · 校验 · 状态回收"]
-  raw --> conn["CDP 连接层<br/>会话路由 · 超时 · 排空"]
-  api --> conn
+  api --> conn["CDP 连接层<br/>会话路由 · 超时 · 排空"]
   input --> conn
+  raw --> conn
   conn -->|"Pipe 或 WebSocket"| chrome["Chrome · Chromium · Edge"]
   chrome --- pages["页面、OOPIF、Dedicated/Shared/Service Worker"]
 ```

@@ -14,15 +14,15 @@ If you like StealthCDP, please give it a ⭐ on [GitHub](https://github.com/jayk
 ## Architecture
 
 ```mermaid
-flowchart LR
+flowchart TD
   app["Your code"] --> api["stealthcdp<br/>Browser · Context · Tab · Element · Locator"]
-  rawApp["Protocol code"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
-  agent["AI agent"] -->|"6-tool MCP or CLI"| mcp["stealthcdp"]
+  agent["AI agent"] -->|"6-tool MCP or CLI"| mcp["stealthcdp / stealthcdp-mcp"]
   mcp --> api
+  rawApp["Protocol code"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
   api --> input["Input layer<br/>queue · checks · cleanup"]
-  raw --> conn["CDP connection<br/>sessions · deadlines · drain"]
-  api --> conn
+  api --> conn["CDP connection<br/>sessions · deadlines · drain"]
   input --> conn
+  raw --> conn
   conn -->|"Pipe or WebSocket"| chrome["Chrome · Chromium · Edge"]
   chrome --- pages["Pages, OOPIFs, Dedicated/Shared/Service Workers"]
 ```
