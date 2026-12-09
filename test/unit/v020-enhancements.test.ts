@@ -129,26 +129,28 @@ test('evaluateScript(world="main", element) uses Runtime.callFunctionOn with zer
   }
 });
 
-test('FrameManager leaves waitForDebuggerOnStart false until scripts, environment, or network hooks are configured', async () => {
+test('FrameManager excludes Dedicated Workers from Target.setAutoAttach until worker environment overrides are configured', async () => {
   const chrome = await ScriptedChrome.start();
   try {
-    chrome.handle('Page.addScriptToEvaluateOnNewDocument', () => ({ identifier: 's1' }));
-    chrome.handle('Page.removeScriptToEvaluateOnNewDocument', () => {});
-    chrome.handle('Network.enable', () => {});
+    chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 5 }));
+    chrome.handle('Runtime.evaluate', () => ({ result: { type: 'object', value: {} } }));
+    chrome.handle('Runtime.callFunctionOn', () => ({
+      result: { type: 'object', value: { width: 1280, height: 720, deviceScaleFactor: 1 } },
+    }));
+    chrome.handle('Emulation.setTimezoneOverride', () => {});
     const browser = await chrome.connect();
     try {
       const tab = browser.tabs[0]!;
-      const lastPause = () => {
-        const last = chrome.commands.filter((c) => c.method === 'Target.setAutoAttach').at(-1);
-        return (last?.params as Protocol.Target.SetAutoAttachRequest | undefined)
-          ?.waitForDebuggerOnStart;
-      };
-      assert.equal(lastPause(), false);
-      const remove = await tab.addInitScript('window.__x = 1;');
-      assert.equal(lastPause(), true);
-      await remove();
-      await tab.network.enable();
-      assert.equal(lastPause(), true);
+      const lastAutoAttach = () =>
+        chrome.commands
+          .filter((c) => c.method === 'Target.setAutoAttach' && c.sessionId === tab.session.id)
+          .at(-1)?.params as Protocol.Target.SetAutoAttachRequest | undefined;
+      const excludesWorker = (req: Protocol.Target.SetAutoAttachRequest | undefined) =>
+        req?.filter?.some((f) => f.type === 'worker' && f.exclude === true) === true;
+      assert.equal(lastAutoAttach()?.waitForDebuggerOnStart, true);
+      assert.equal(excludesWorker(lastAutoAttach()), true);
+      await tab.setEnvironment({ timezone: 'UTC' });
+      assert.equal(excludesWorker(lastAutoAttach()), false);
     } finally {
       await browser.close();
     }

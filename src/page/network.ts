@@ -240,10 +240,6 @@ export class Network {
   get networkEnabled(): boolean {
     return this.wanted;
   }
-  /** @internal Whether new child frame sessions need Network or Fetch enabled before navigation. */
-  get hasActiveConfiguration(): boolean {
-    return this.wanted || this.routes.length > 0 || Boolean(this.credentials);
-  }
   /** Enables the Network domain on every tab session, now and for later OOPIFs. */
   async enable(): Promise<void> {
     await this.enableEach();
@@ -265,7 +261,6 @@ export class Network {
   private async enableEach(step?: (session: Session) => Promise<unknown>): Promise<void> {
     const first = !this.wanted;
     this.wanted = true;
-    if (this.tab.framesManager) await this.tab.framesManager.syncAutoAttach();
     try {
       await this.eachSession(async (session) => {
         await this.enableSession(session);
@@ -321,7 +316,6 @@ export class Network {
   }
   /** Applies a Fetch state change to each session; a refused change is undone on all of them. */
   private async applyFetch(undo: () => void): Promise<void> {
-    if (this.tab.framesManager) await this.tab.framesManager.syncAutoAttach();
     try {
       await this.eachSession((s) => this.updateFetch(s));
     } catch (error) {

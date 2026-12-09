@@ -325,12 +325,12 @@ try {
             browsers.add(browser);
             instrument(browser);
           }
-          const find = async (selector: string) =>
+          const find = async (css: string) =>
             (
               result(
                 await client.callTool({
                   name: 'browser_observe',
-                  arguments: { action: 'find', tabId, selector },
+                  arguments: { action: 'find', tabId, css },
                 }),
               ).elements as { ref: string }[]
             )[0]!.ref;
@@ -362,13 +362,19 @@ try {
                   result(
                     await r.client.callTool({
                       name: 'browser_act',
-                      arguments: { action: 'fill', tabId: r.tabId, ref: r.input, text },
+                      arguments: {
+                        tabId: r.tabId,
+                        steps: [{ action: 'fill', ref: r.input, text }],
+                      },
                     }),
                   );
                   result(
                     await r.client.callTool({
                       name: 'browser_act',
-                      arguments: { action: 'click', tabId: r.tabId, ref: r.button },
+                      arguments: {
+                        tabId: r.tabId,
+                        steps: [{ action: 'click', ref: r.button }],
+                      },
                     }),
                   );
                 }

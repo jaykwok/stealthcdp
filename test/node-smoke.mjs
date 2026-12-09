@@ -58,7 +58,7 @@ try {
     const ref = /button "Go" \[(e\d+)\]/.exec(snapshot.content[0].text)[1];
     const clicked = await client.callTool({
       name: 'browser_act',
-      arguments: { action: 'click', tabId, ref },
+      arguments: { tabId, steps: [{ action: 'click', ref }] },
     });
     assert.ok(!clicked.isError, JSON.stringify(clicked.content));
     await client.callTool({

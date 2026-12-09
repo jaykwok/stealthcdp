@@ -94,14 +94,12 @@ try {
           world: 'main',
           script: `document.body.innerHTML='<button id="go">Go</button><input id="text">'; globalThis.clicks=0; document.querySelector('#go').onclick=()=>globalThis.clicks++;`,
         });
-        const find = async (selector) =>
-          (await call('browser_observe', { action: 'find', tabId, selector })).elements[0].ref;
+        const find = async (css) =>
+          (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref;
         const stale = await find('#go');
         await call('browser_act', {
-          action: 'fill',
           tabId,
-          ref: await find('#text'),
-          text: 'Pi 中文😀',
+          steps: [{ action: 'fill', ref: await find('#text'), text: 'Pi 中文😀' }],
         });
         assert.match(
           JSON.stringify(await call('browser_observe', { action: 'snapshot', tabId })),
@@ -110,7 +108,7 @@ try {
         const abort = new AbortController();
         const waiting = invoke(
           'browser_observe',
-          { action: 'wait', tabId, selector: '#never', timeout: 10000 },
+          { action: 'wait', tabId, css: '#never', timeout: 10000 },
           { signal: abort.signal },
         );
         const rejected = assert.rejects(waiting);
@@ -119,7 +117,11 @@ try {
         await rejected;
         assert.ok(
           !(
-            await invoke('browser_act', { action: 'click', tabId, ref: stale }, { timeoutMs: 4000 })
+            await invoke(
+              'browser_act',
+              { tabId, steps: [{ action: 'click', ref: stale }] },
+              { timeoutMs: 4000 },
+            )
           ).isError,
         );
         assert.equal(
@@ -134,7 +136,8 @@ try {
         assert.equal(image.type, 'image');
         await call('browser_navigate', { action: 'goto', tabId, url: 'about:blank' });
         assert.equal(
-          (await invoke('browser_act', { action: 'click', tabId, ref: stale })).isError,
+          (await invoke('browser_act', { tabId, steps: [{ action: 'click', ref: stale }] }))
+            .isError,
           true,
         );
         await call('browser_navigate', { action: 'close_browser' });

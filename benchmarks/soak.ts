@@ -176,9 +176,9 @@ function data(reply: CallToolResult) {
 async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
   return data(await client.callTool({ name, arguments: args }));
 }
-async function find(client: Client, tabId: string, selector: string) {
+async function find(client: Client, tabId: string, css: string) {
   return (
-    (await call(client, 'browser_observe', { action: 'find', tabId, selector })).elements as {
+    (await call(client, 'browser_observe', { action: 'find', tabId, css })).elements as {
       ref: string;
     }[]
   )[0]!.ref;
@@ -271,15 +271,12 @@ async function round(r: Runtime) {
   const text = `cycle-${cycle}-${r.mode}`;
   const tabAlias = r.manager.session('soak', r.leaseId).tabAlias(r.tab.id);
   await call(r.client, 'browser_act', {
-    action: 'fill',
     tabId: tabAlias,
-    ref: await find(r.client, tabAlias, '#input'),
-    text,
+    steps: [{ action: 'fill', ref: await find(r.client, tabAlias, '#input'), text }],
   });
   await call(r.client, 'browser_act', {
-    action: 'click',
     tabId: tabAlias,
-    ref: await find(r.client, tabAlias, '#button'),
+    steps: [{ action: 'click', ref: await find(r.client, tabAlias, '#button') }],
   });
   r.clicks++;
   // The owned fixture exposes a counter; observing it is read-only and verifies

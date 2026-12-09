@@ -586,30 +586,32 @@ export class FrameManager {
       }
     }
   }
-  private readonly autoAttachPaused = new WeakMap<Session, boolean>();
+  private readonly autoAttachWorkers = new WeakMap<Session, boolean>();
   private async applyAutoAttach(session: Session): Promise<void> {
-    const waitForDebuggerOnStart = this.tab.needsSubtargetPause;
+    const attachWorkers = this.tab.hasWorkerEnvironmentOverrides;
     await session.send('Target.setAutoAttach', {
       autoAttach: true,
-      waitForDebuggerOnStart,
+      // Keep iframes paused until Page.enable / Page.getFrameTree / nested auto-attach finish so
+      // fast OOPIFs cannot miss initial navigation or grandchild discovery; omit Dedicated Workers
+      // entirely until worker-visible environment overrides are configured.
+      waitForDebuggerOnStart: true,
       flatten: true,
-      // Chromium can pause child Dedicated Workers when waitForDebuggerOnStart is true;
-      // SharedWorkers and ServiceWorkers are handled on the browser root session.
       filter: [
         { type: 'browser', exclude: true },
         { type: 'tab', exclude: true },
         { type: 'page', exclude: true },
         { type: 'shared_worker', exclude: true },
         { type: 'service_worker', exclude: true },
+        ...(attachWorkers ? [] : [{ type: 'worker', exclude: true }]),
         {},
       ],
     });
-    this.autoAttachPaused.set(session, waitForDebuggerOnStart);
+    this.autoAttachWorkers.set(session, attachWorkers);
   }
   async syncAutoAttach(): Promise<void> {
-    const desired = this.tab.needsSubtargetPause;
+    const desired = this.tab.hasWorkerEnvironmentOverrides;
     for (const s of [...this.sessions]) {
-      if (!s.closed && this.autoAttachPaused.has(s) && this.autoAttachPaused.get(s) !== desired) {
+      if (!s.closed && this.autoAttachWorkers.has(s) && this.autoAttachWorkers.get(s) !== desired) {
         await this.applyAutoAttach(s).catch((error: unknown) => {
           if (!s.closed) this.tab.reportError(error);
         });
