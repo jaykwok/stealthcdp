@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { homedir } from 'node:os';
+import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { RemoteHandoffOptions } from './handoff.ts';
 import { serveBrowserMcpStdio, type BrowserMcpOptions } from './server.ts';
@@ -20,6 +21,8 @@ export interface ParsedServerCliOptions {
   socketPath?: string;
   port: number;
   tokenEnv: string;
+  maxSessionsPerLease?: number;
+  sessionIdleMs?: number;
 }
 
 const LAUNCH_ONLY = [
@@ -54,6 +57,7 @@ const FLAGS = [
   '--headful',
   '--headless',
   '--read-only',
+  '--no-download-dir',
   '--expose-existing-tabs',
   '--allow-handoff',
   '--allow-network-body',
@@ -69,6 +73,9 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
     port = 3100,
     tokenEnv = 'STEALTHCDP_MCP_TOKEN';
   let socketPath: string | undefined;
+  let noDownloadDir = false;
+  let maxSessionsPerLease: number | undefined;
+  let sessionIdleMs: number | undefined;
   const limits: Partial<BrowserSessionManagerOptions> = {};
   for (let i = 0; i < args.length; i++) {
     const option = args[i]!;
@@ -87,6 +94,7 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
           throw new TypeError('Choose --headful or --headless, not both');
         launch.headless = headless;
       } else if (option === '--read-only') options.readOnly = true;
+      else if (option === '--no-download-dir') noDownloadDir = true;
       else if (option === '--expose-existing-tabs') options.exposeExistingTabs = true;
       else if (option === '--allow-network-body') options.allowNetworkBody = true;
       else if (option === '--allow-console-runtime') options.allowConsoleRuntime = true;
@@ -142,6 +150,10 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
     else if (option === '--socket-path') socketPath = value;
     else if (option === '--port' && /^\d+$/.test(value) && Number(value) <= 65535)
       port = Number(value);
+    else if (option === '--max-sessions-per-lease' && /^[1-9]\d*$/.test(value))
+      maxSessionsPerLease = Number(value);
+    else if (option === '--session-idle-ms' && /^[1-9]\d*$/.test(value))
+      sessionIdleMs = Number(value);
     else if (option === '--token-env' && ENV_NAME_RE.test(value)) tokenEnv = value;
     else if (Object.hasOwn(LIMITS, option) && /^\d+$/.test(value))
       Object.assign(limits, { [LIMITS[option]!]: Number(value) });
@@ -156,8 +168,16 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
     delete options.launch;
     options.connect = { endpoint };
   }
+  if (noDownloadDir && options.downloadDir !== undefined)
+    throw new TypeError('--no-download-dir cannot be combined with --download-dir');
+  if (!noDownloadDir && !options.readOnly && !options.connect && options.downloadDir === undefined)
+    options.downloadDir = join(homedir(), 'Downloads', 'stealthcdp');
   if (args.includes('--port') && transport !== 'http')
     throw new TypeError('--port requires --mcp-transport http');
+  if (maxSessionsPerLease !== undefined && transport !== 'http')
+    throw new TypeError('--max-sessions-per-lease requires --mcp-transport http');
+  if (sessionIdleMs !== undefined && transport !== 'http')
+    throw new TypeError('--session-idle-ms requires --mcp-transport http');
   if (args.includes('--socket-path') && transport !== 'socket')
     throw new TypeError('--socket-path requires --mcp-transport socket');
   if (options.remoteHandoff && transport !== 'http')
@@ -168,6 +188,8 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
     socketPath,
     port,
     tokenEnv,
+    ...(maxSessionsPerLease !== undefined ? { maxSessionsPerLease } : {}),
+    ...(sessionIdleMs !== undefined ? { sessionIdleMs } : {}),
   };
 }
 
@@ -176,6 +198,8 @@ const HELP = `stealthcdp ${PACKAGE.version} — MCP browser server (${MCP_SUPPOR
 Server mode (when invoked without a subcommand):
   --mcp-transport stdio|http|socket   stdio (default), http (/mcp), or socket (local IPC)
   --port N                            HTTP port (default 3100)
+  --max-sessions-per-lease N          max 2025-era HTTP MCP sessions per lease (default 16)
+  --session-idle-ms MS                idle timeout for 2025-era HTTP MCP sessions (default 300000)
   --socket-path PATH                  socket path (default: per-user location)
   --token-env NAME                    env var holding a >=32 character token (http/socket)
   --headful | --headless              default headful
@@ -190,7 +214,8 @@ Server mode (when invoked without a subcommand):
   --input-policy instant|human        default per-tab input policy
   --read-only                         observation, navigation and read-only devtools only
   --disable-tool NAME[,NAME]          omit specific tools
-  --upload-dir DIR | --download-dir DIR | --state-dir DIR | --state-key-env NAME
+  --upload-dir DIR | --download-dir DIR (default ~/Downloads/stealthcdp for launched browsers) | --no-download-dir
+  --state-dir DIR | --state-key-env NAME
   --remote-handoff | --remote-handoff-link-in-result | --allow-handoff
   --allow-network-body | --allow-console-runtime
   --max-browsers N --contexts-per-browser N --max-leases N --lease-idle-ms N
@@ -260,8 +285,11 @@ export async function main(args: string[]): Promise<void> {
       onError,
       onShutdown: close,
     });
+    const downloadNote = options.browser.downloadDir
+      ? `; downloads -> ${options.browser.downloadDir}`
+      : '';
     console.error(
-      `[stealthcdp] Local socket listening at ${server.path} (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}`,
+      `[stealthcdp] Local socket listening at ${server.path} (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}${downloadNote}`,
     );
     handle = server;
   } else if (options.transport === 'http') {
@@ -269,10 +297,17 @@ export async function main(args: string[]): Promise<void> {
       tokens: { [token!]: 'local-operator' },
       browser: options.browser,
       port: options.port,
+      ...(options.maxSessionsPerLease !== undefined
+        ? { maxSessionsPerLease: options.maxSessionsPerLease }
+        : {}),
+      ...(options.sessionIdleMs !== undefined ? { sessionIdleMs: options.sessionIdleMs } : {}),
       onError,
     });
+    const downloadNote = options.browser.downloadDir
+      ? `; downloads -> ${options.browser.downloadDir}`
+      : '';
     console.error(
-      `[stealthcdp] Local HTTP listening at ${server.url}/mcp (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}`,
+      `[stealthcdp] Local HTTP listening at ${server.url}/mcp (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}${downloadNote}`,
     );
     handle = server;
   } else {

@@ -919,3 +919,143 @@ test('McpRegistry prunes closed tab aliases while preserving pinned opener and d
   expect(session.status().retainedTabAliases).toBe(0);
   await session.dispose();
 });
+
+test('BrowserMcpSession configures downloadDir on pre-existing tabs and updates entry.file after rename', async (t) => {
+  await using chrome = await ScriptedChrome.start();
+  const existingId = chrome.addPage({ url: 'https://example.test/' });
+  const downloadCalls: unknown[] = [];
+  chrome.handle('Browser.setDownloadBehavior', (params) => {
+    downloadCalls.push(params);
+  });
+  const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-existing-dl-'));
+  t.after(() => rm(dlDir, { recursive: true, force: true }));
+
+  const browser = await chrome.connect({ attach: 'all' });
+  t.after(() => browser.disconnect());
+  const session = new BrowserMcpSession({
+    downloadDir: dlDir,
+    exposeExistingTabs: true,
+    acquire: async () => ({
+      browser,
+      queue: new OperationQueue(16),
+      release: async () => {},
+    }),
+  });
+  t.after(() => session.dispose());
+
+  // Connecting without calling newTab() must still configure Browser.setDownloadBehavior once.
+  await session.getBrowser(free);
+  expect(downloadCalls).toHaveLength(1);
+  expect(downloadCalls[0]).toMatchObject({
+    behavior: 'allowAndName',
+    downloadPath: dlDir,
+    eventsEnabled: true,
+  });
+
+  // Resolving the existing tab reuses the already-prepared context without duplicate CDP calls.
+  const tab = await session.resolveTab(undefined, free);
+  expect(tab.id).toBe(existingId);
+  expect(downloadCalls).toHaveLength(1);
+
+  // Completed download renames <guid> to sanitized original filename before downloadList/wait settle.
+  await writeFile(join(dlDir, 'dl-guid-1'), 'pdf-bytes');
+  const waiting = session.waitForDownload(session.tabAlias(tab.id), undefined, { timeout: 2000 });
+  chrome.emit('Browser.downloadWillBegin', {
+    frameId: tab.mainFrame.id,
+    guid: 'dl-guid-1',
+    url: 'https://example.test/invoice.pdf',
+    suggestedFilename: '../invoice.pdf',
+  });
+  chrome.emit('Browser.downloadProgress', {
+    guid: 'dl-guid-1',
+    totalBytes: 9,
+    receivedBytes: 9,
+    state: 'completed',
+  });
+  const entry = await waiting;
+  expect(entry).toMatchObject({
+    guid: 'dl-guid-1',
+    suggestedFilename: '../invoice.pdf',
+    state: 'completed',
+    file: 'invoice.pdf',
+  });
+  expect(
+    await import('node:fs/promises').then((fs) => fs.readFile(join(dlDir, 'invoice.pdf'), 'utf8')),
+  ).toBe('pdf-bytes');
+});
+
+test('concurrent getBrowser() waits for prepareContext() and shares failure rollback', async (t) => {
+  const gate = deferred();
+  let releases = 0;
+  let downloadCalls = 0;
+  const context = {
+    setDownloadDirectory: () => {
+      downloadCalls++;
+      return gate.promise;
+    },
+  };
+  const browser = {
+    closed: false,
+    tabs: [],
+    defaultContext: context,
+    tabCreated: new EventHub(),
+    close: async () => {},
+  };
+  const session = new BrowserMcpSession({
+    downloadDir: '/tmp/stealthcdp-dl',
+    acquire: async () => ({
+      browser: browser as unknown as Browser,
+      context: context as unknown as Browser['defaultContext'],
+      queue: new OperationQueue(16),
+      release: async () => {
+        releases++;
+      },
+    }),
+  });
+  t.after(() => session.dispose());
+
+  let secondResolved = false;
+  const first = session.getBrowser(free);
+  await tick();
+  const second = session.getBrowser(free).then((value) => {
+    secondResolved = true;
+    return value;
+  });
+  await tick();
+  expect(downloadCalls).toBe(1);
+  expect(secondResolved).toBe(false);
+
+  gate.reject(new Error('download setup failed'));
+  const results = await Promise.allSettled([first, second]);
+  expect(results[0]?.status).toBe('rejected');
+  expect(results[1]?.status).toBe('rejected');
+  expect(secondResolved).toBe(false);
+  expect(releases).toBe(1);
+});
+
+test('BrowserMcpSession does not eagerly configure defaultContext when no existing tabs are attached', async (t) => {
+  let downloadCalls = 0;
+  const browser = {
+    closed: false,
+    tabs: [],
+    defaultContext: {
+      setDownloadDirectory: async () => {
+        downloadCalls++;
+      },
+    },
+    tabCreated: new EventHub(),
+    close: async () => {},
+  };
+  const session = new BrowserMcpSession({
+    downloadDir: '/tmp/stealthcdp-dl',
+    acquire: async () => ({
+      browser: browser as unknown as Browser,
+      queue: new OperationQueue(16),
+      release: async () => {},
+    }),
+  });
+  t.after(() => session.dispose());
+
+  await session.getBrowser(free);
+  expect(downloadCalls).toBe(0);
+});

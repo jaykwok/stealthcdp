@@ -2,6 +2,18 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.1.3 — 2026-12-09
+
+### Changed
+
+- **CLI default download directory**: Non-`--read-only` CLI-launched browsers (including `--user-data-dir`) now default `downloadDir` to `~/Downloads/stealthcdp` (override with `--download-dir`, disable with `--no-download-dir`, and logged in socket/HTTP startup output). Programmatic APIs and `--endpoint` connections to external browsers remain strictly opt-in.
+- **2025-era HTTP MCP session capacity**: Raised the default `maxSessionsPerLease` from `4` to `16` (matching `maxRequestsPerLease`), exposed `--max-sessions-per-lease` and `--session-idle-ms` on the CLI (requiring `--mcp-transport http`), and synchronously sweep expired idle sessions right before returning HTTP `429` without altering the active capacity contract for non-expired sessions.
+
+### Fixed
+
+- **Sanitized original filenames for completed downloads**: Kept CDP `allowAndName` silent downloads and atomically materialize completed files under sanitized `suggestedFilename` values (`sanitizeDownloadFilename()` / `Download.filename`) with incremental collision suffixes (`name (1).ext`, ...) before emitting completion updates. Uses `link()` + `unlink()` on hardlink-capable filesystems and falls back to `copyFile(..., COPYFILE_EXCL)` + `unlink()` otherwise, sanitizes traversal/illegal characters and Windows reserved device names (including multi-extension stems and superscript digits, checked after UTF-8 byte clamping with byte budget reserved), and updates MCP `DownloadEntry.file` to the final sanitized basename.
+- **MCP download initialization & concurrent `getBrowser()` safety**: Configured `Browser.setDownloadBehavior` on already-attached tab contexts during `getBrowser()` and `resolveTab()` (with concurrent deduplication and retry on failure) without eagerly modifying `browser.defaultContext` when no tabs are attached. Unified browser launch/acquisition, abort checks, download context preparation, watcher registration, and rollback cleanup inside the shared `opening` Promise so concurrent callers and `dispose()` observe the same settled outcome.
+
 ## 0.1.2 — 2026-12-02
 
 ### Fixed

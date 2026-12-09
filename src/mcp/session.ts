@@ -134,7 +134,7 @@ export interface BrowserMcpOptions {
   geoIPResolver?: GeoIPResolver;
   /** Files upload steps may send; tools pass names relative to this directory. */
   uploadDir?: string;
-  /** Enables downloads in browser_devtools; downloads are saved here under their GUID. */
+  /** Enables downloads in browser_devtools; completed files are saved under sanitized original filenames. */
   downloadDir?: string;
   /** Enables storage_state in browser_devtools. Named JSON files live in a subdirectory per principal. */
   stateDir?: string;
@@ -322,7 +322,7 @@ export class BrowserMcpSession {
   private downloads: DownloadEntry[] = [];
   private downloadSequence = 0;
   private downloadCursors = new Map<string, number>();
-  private downloadContexts = new WeakSet<BrowserContext>();
+  private downloadContexts = new WeakMap<BrowserContext, Promise<void>>();
   readonly options: SessionOptions;
 
   constructor(options: SessionOptions) {
@@ -450,112 +450,135 @@ export class BrowserMcpSession {
     const signals = [signal, this.lifetime.signal];
     if (options?.signal) signals.push(options.signal);
     const combined = AbortSignal.any(signals);
-    const opening = this.options.acquire
-      ? this.options.acquire(combined).then((allocation) => {
-          this.allocation = allocation;
-          return allocation.browser;
-        })
-      : Browser.launch({ ...defaultMcpLaunchOptions(this.options.launch), signal: combined });
-    this.opening = opening;
-    try {
-      const browser = await opening;
-      this.browser = browser;
-      if (combined.aborted) {
-        if (this.allocation) await this.allocation.release();
-        else await browser.close();
-        this.allocation = undefined;
-        this.browser = undefined;
-        throw abortReason(combined);
-      }
-      const watch = (tab: Tab) => {
-        if (this.allocation?.context && tab.context !== this.allocation.context) return;
-        this.tabAlias(tab.id);
-        const info = browser.targetInfo?.get(tab.id);
-        const knownTitle = info?.title?.trim();
-        if (knownTitle) this.registry.titles.set(tab.id, knownTitle.slice(0, 500));
-        if (info?.openerId && this.registry.hasTabAlias(info.openerId)) {
-          this.registry.openers.set(tab.id, info.openerId);
-        }
-        tab.framesManager.retired?.on((frame) => {
-          this.registry.clearFrameSnapshots(tab.id, frame.id);
-        });
-        tab.framesManager.changes.on((event) => {
-          if (event && !event.sameDocument && event.frame === tab.mainFrame)
-            this.registry.titles.delete(tab.id);
-          if (event && !event.sameDocument)
-            this.registry.clearFrameSnapshots(tab.id, event.frame.id);
-          this.changed('navigation', tab.id);
-        });
-        tab.session.on('Page.javascriptDialogOpening', (event) => {
-          this.dialogs.set(tab.id, {
-            type: event.type,
-            message: event.message.slice(0, 2000),
-            defaultPrompt: event.defaultPrompt ?? '',
+    let opening!: Promise<Browser>;
+    opening = (async () => {
+      let allocation: BrowserAllocation | undefined;
+      let browser: Browser | undefined;
+      try {
+        if (this.options.acquire) {
+          allocation = await this.options.acquire(combined);
+          browser = allocation.browser;
+        } else {
+          browser = await Browser.launch({
+            ...defaultMcpLaunchOptions(this.options.launch),
+            signal: combined,
           });
-          this.changed('dialog', tab.id);
-        });
-        tab.session.on('Page.javascriptDialogClosed', () => {
-          this.dialogs.delete(tab.id);
-          this.changed('dialog-closed', tab.id);
-        });
-        tab.session.disconnected.on(() => {
-          const closedAlias = this.registry.peekTabAlias(tab.id);
-          this.dialogs.delete(tab.id);
-          if (this.lastActiveTabId === tab.id) this.lastActiveTabId = undefined;
-          if (!this.downloads.some((d) => d.tabId === tab.id)) {
-            this.downloadCursors.delete(tab.id);
+        }
+        if (combined.aborted) throw abortReason(combined);
+        if (this.options.downloadDir) {
+          const contexts = new Set<BrowserContext>();
+          if (allocation?.context) {
+            contexts.add(allocation.context);
+          } else {
+            for (const tab of browser.tabs) if (tab.context) contexts.add(tab.context);
           }
-          this.registry.onTabClosed(
-            tab.id,
-            this.tabs().filter((t) => t.id !== tab.id),
-            this.downloads.map((d) => d.tabId),
-          );
-          this.devtools.onTabClosed(tab.id);
-          this.recordEvent('tab-closed', closedAlias);
-        });
-        tab.downloads.on((download) => {
-          const entry: DownloadEntry = {
-            guid: download.guid,
-            sequence: ++this.downloadSequence,
-            tabId: tab.id,
-            url: download.url.slice(0, 2000),
-            suggestedFilename: download.suggestedFilename.slice(0, 500),
-            state: 'inProgress',
-            file: download.guid,
-          };
-          this.downloads.push(entry);
-          if (this.downloads.length > 100) this.downloads.shift();
-          const off = download.updates.on(() => {
-            if (download.status === 'inProgress') return;
-            off();
-            entry.state = download.status;
+          for (const context of contexts) await this.prepareContext(context);
+          if (combined.aborted) throw abortReason(combined);
+        }
+        const opened = browser;
+        this.allocation = allocation;
+        this.browser = opened;
+        const watch = (tab: Tab) => {
+          if (this.allocation?.context && tab.context !== this.allocation.context) return;
+          this.tabAlias(tab.id);
+          const info = opened.targetInfo?.get(tab.id);
+          const knownTitle = info?.title?.trim();
+          if (knownTitle) this.registry.titles.set(tab.id, knownTitle.slice(0, 500));
+          if (info?.openerId && this.registry.hasTabAlias(info.openerId)) {
+            this.registry.openers.set(tab.id, info.openerId);
+          }
+          tab.framesManager.retired?.on((frame) => {
+            this.registry.clearFrameSnapshots(tab.id, frame.id);
+          });
+          tab.framesManager.changes.on((event) => {
+            if (event && !event.sameDocument && event.frame === tab.mainFrame)
+              this.registry.titles.delete(tab.id);
+            if (event && !event.sameDocument)
+              this.registry.clearFrameSnapshots(tab.id, event.frame.id);
+            this.changed('navigation', tab.id);
+          });
+          tab.session.on('Page.javascriptDialogOpening', (event) => {
+            this.dialogs.set(tab.id, {
+              type: event.type,
+              message: event.message.slice(0, 2000),
+              defaultPrompt: event.defaultPrompt ?? '',
+            });
+            this.changed('dialog', tab.id);
+          });
+          tab.session.on('Page.javascriptDialogClosed', () => {
+            this.dialogs.delete(tab.id);
+            this.changed('dialog-closed', tab.id);
+          });
+          tab.session.disconnected.on(() => {
+            const closedAlias = this.registry.peekTabAlias(tab.id);
+            this.dialogs.delete(tab.id);
+            if (this.lastActiveTabId === tab.id) this.lastActiveTabId = undefined;
+            if (!this.downloads.some((d) => d.tabId === tab.id)) {
+              this.downloadCursors.delete(tab.id);
+            }
+            this.registry.onTabClosed(
+              tab.id,
+              this.tabs().filter((t) => t.id !== tab.id),
+              this.downloads.map((d) => d.tabId),
+            );
+            this.devtools.onTabClosed(tab.id);
+            this.recordEvent('tab-closed', closedAlias);
+          });
+          tab.downloads.on((download) => {
+            const entry: DownloadEntry = {
+              guid: download.guid,
+              sequence: ++this.downloadSequence,
+              tabId: tab.id,
+              url: download.url.slice(0, 2000),
+              suggestedFilename: download.suggestedFilename.slice(0, 500),
+              state: 'inProgress',
+              file: download.filename,
+            };
+            this.downloads.push(entry);
+            if (this.downloads.length > 100) this.downloads.shift();
+            const off = download.updates.on(() => {
+              if (download.status === 'inProgress') return;
+              off();
+              entry.state = download.status;
+              entry.file = download.filename;
+              this.changed('download', tab.id);
+            });
             this.changed('download', tab.id);
           });
-          this.changed('download', tab.id);
+          if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
+          this.changed('tab-opened', tab.id);
+        };
+        for (const tab of browser.tabs) watch(tab);
+        const offCreated = browser.tabCreated.on(watch);
+        const offTargetInfo = browser.cdp?.on?.('Target.targetInfoChanged', ({ targetInfo }) => {
+          if (targetInfo.type !== 'page') return;
+          // Strict ownership check: never track unowned tabs on a connected shared browser.
+          if (!this.registry.hasTabAlias(targetInfo.targetId)) return;
+          const title = targetInfo.title.trim();
+          if (title) this.registry.titles.set(targetInfo.targetId, title.slice(0, 500));
+          else this.registry.titles.delete(targetInfo.targetId);
+          if (targetInfo.openerId && this.registry.hasTabAlias(targetInfo.openerId))
+            this.registry.openers.set(targetInfo.targetId, targetInfo.openerId);
         });
-        if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
-        this.changed('tab-opened', tab.id);
-      };
-      for (const tab of browser.tabs) watch(tab);
-      const offCreated = browser.tabCreated.on(watch);
-      const offTargetInfo = browser.cdp?.on?.('Target.targetInfoChanged', ({ targetInfo }) => {
-        if (targetInfo.type !== 'page') return;
-        // Strict ownership check: never track unowned tabs on a connected shared browser.
-        if (!this.registry.hasTabAlias(targetInfo.targetId)) return;
-        const title = targetInfo.title.trim();
-        if (title) this.registry.titles.set(targetInfo.targetId, title.slice(0, 500));
-        else this.registry.titles.delete(targetInfo.targetId);
-        if (targetInfo.openerId && this.registry.hasTabAlias(targetInfo.openerId))
-          this.registry.openers.set(targetInfo.targetId, targetInfo.openerId);
-      });
-      this.unwatch = () => {
-        offCreated();
-        offTargetInfo?.();
-      };
-      return browser;
-    } finally {
-      if (this.opening === opening) this.opening = undefined;
-    }
+        this.unwatch = () => {
+          offCreated();
+          offTargetInfo?.();
+        };
+        return browser;
+      } catch (error) {
+        this.unwatch?.();
+        this.unwatch = undefined;
+        if (allocation) await allocation.release().catch(() => {});
+        else await browser?.close().catch(() => {});
+        this.allocation = undefined;
+        this.browser = undefined;
+        throw error;
+      } finally {
+        if (this.opening === opening) this.opening = undefined;
+      }
+    })();
+    this.opening = opening;
+    return opening;
   }
 
   status(): SessionStatus {
@@ -652,10 +675,12 @@ export class BrowserMcpSession {
   }
 
   async resolveTab(tabId: string | undefined, signal?: AbortSignal): Promise<Tab> {
-    if (tabId === undefined || tabId === '' || tabId === 'active') {
-      return this.resolveActiveTab(signal);
-    }
-    return this.tab(tabId);
+    const tab =
+      tabId === undefined || tabId === '' || tabId === 'active'
+        ? await this.resolveActiveTab(signal)
+        : this.tab(tabId);
+    if (tab.context) await this.prepareContext(tab.context);
+    return tab;
   }
 
   async resolveDialogTab(tabId: string | undefined, signal?: AbortSignal): Promise<Tab> {
@@ -721,10 +746,17 @@ export class BrowserMcpSession {
     );
   }
 
-  private async prepareContext(context: BrowserContext): Promise<void> {
-    if (!this.options.downloadDir || this.downloadContexts.has(context)) return;
-    await context.setDownloadDirectory(this.options.downloadDir);
-    this.downloadContexts.add(context);
+  private prepareContext(context: BrowserContext): Promise<void> {
+    const dir = this.options.downloadDir;
+    if (!dir) return Promise.resolve();
+    const existing = this.downloadContexts.get(context);
+    if (existing) return existing;
+    const task = context.setDownloadDirectory(dir).catch((error) => {
+      if (this.downloadContexts.get(context) === task) this.downloadContexts.delete(context);
+      throw error;
+    });
+    this.downloadContexts.set(context, task);
+    return task;
   }
 
   async newTab(

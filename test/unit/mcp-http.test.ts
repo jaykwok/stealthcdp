@@ -170,3 +170,33 @@ test('a legacy initialize that fails frees its session slot on unified /mcp', as
   await tick();
   expect((await service.fetch(post('/mcp', initialize(5)))).status).toBe(429);
 });
+
+test('legacy HTTP session pool defaults to 16 per lease and sweeps expired idle sessions before returning 429', async (t) => {
+  const defaultService = createBrowserMcpHttpService({ tokens });
+  t.after(() => defaultService.close());
+  for (let id = 1; id <= 16; id++) {
+    const res = await defaultService.fetch(post('/mcp', initialize(id)));
+    expect(res.status).toBe(200);
+    await res.text();
+  }
+  expect((await defaultService.fetch(post('/mcp', initialize(17)))).status).toBe(429);
+
+  // Advance Date.now() without firing the periodic 1000ms sweep timer so this specifically tests
+  // synchronous reclamation right before rejecting with 429.
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+  const shortIdle = createBrowserMcpHttpService({
+    tokens,
+    maxSessionsPerLease: 1,
+    sessionIdleMs: 5_000,
+  });
+  t.after(() => shortIdle.close());
+  const first = await shortIdle.fetch(post('/mcp', initialize(1)));
+  expect(first.status).toBe(200);
+  await first.text();
+  expect((await shortIdle.fetch(post('/mcp', initialize(2)))).status).toBe(429);
+  now += 6_000;
+  const third = await shortIdle.fetch(post('/mcp', initialize(3)));
+  expect(third.status).toBe(200);
+  await third.text();
+});

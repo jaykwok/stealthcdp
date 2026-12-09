@@ -13,13 +13,15 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createServer, type Socket } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
+import { Download, sanitizeDownloadFilename } from '../../src/browser/download.ts';
 import { isEncryptedState, decryptState } from '../../src/browser/state-crypto.ts';
+import { parseServerArgs } from '../../src/mcp/cli.ts';
 import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { readState } from '../../src/mcp/state.ts';
@@ -359,4 +361,115 @@ test('CLI daemon stop refuses to signal an unverified PID and preserves lock/dir
       await runCliSubcommand(['daemon', 'stop']);
     }
   }
+});
+
+test('parseServerArgs defaults CLI downloadDir to ~/Downloads/stealthcdp and forwards HTTP session flags', () => {
+  const defaultStdio = parseServerArgs([]);
+  assert.equal(defaultStdio.browser.downloadDir, join(homedir(), 'Downloads', 'stealthcdp'));
+  assert.equal(defaultStdio.maxSessionsPerLease, undefined);
+  assert.equal(defaultStdio.sessionIdleMs, undefined);
+
+  const withProfile = parseServerArgs(['--user-data-dir', '/custom/profile']);
+  assert.equal(withProfile.browser.downloadDir, join(homedir(), 'Downloads', 'stealthcdp'));
+
+  const attached = parseServerArgs(['--endpoint', 'http://127.0.0.1:9222']);
+  assert.equal(attached.browser.downloadDir, undefined);
+
+  const attachedExplicit = parseServerArgs([
+    '--endpoint',
+    'http://127.0.0.1:9222',
+    '--download-dir',
+    '/custom/downloads',
+  ]);
+  assert.equal(attachedExplicit.browser.downloadDir, '/custom/downloads');
+
+  const readOnly = parseServerArgs(['--read-only']);
+  assert.equal(readOnly.browser.downloadDir, undefined);
+
+  const disabled = parseServerArgs(['--no-download-dir']);
+  assert.equal(disabled.browser.downloadDir, undefined);
+
+  const customDir = parseServerArgs(['--download-dir', '/custom/downloads']);
+  assert.equal(customDir.browser.downloadDir, '/custom/downloads');
+
+  assert.throws(
+    () => parseServerArgs(['--download-dir', '/custom/downloads', '--no-download-dir']),
+    /cannot be combined/,
+  );
+
+  const httpParsed = parseServerArgs([
+    '--http',
+    '--max-sessions-per-lease',
+    '24',
+    '--session-idle-ms',
+    '120000',
+  ]);
+  assert.equal(httpParsed.transport, 'http');
+  assert.equal(httpParsed.maxSessionsPerLease, 24);
+  assert.equal(httpParsed.sessionIdleMs, 120000);
+
+  assert.throws(
+    () => parseServerArgs(['--max-sessions-per-lease', '24']),
+    /--max-sessions-per-lease requires --mcp-transport http/,
+  );
+  assert.throws(
+    () => parseServerArgs(['--session-idle-ms', '120000']),
+    /--session-idle-ms requires --mcp-transport http/,
+  );
+  assert.throws(() => parseServerArgs(['--http', '--max-sessions-per-lease', '0']), TypeError);
+  assert.throws(() => parseServerArgs(['--http', '--session-idle-ms', '0']), TypeError);
+});
+
+test('Download sanitizes suggestedFilename and deduplicates completed files without overwriting', async (t) => {
+  assert.equal(sanitizeDownloadFilename('../../etc/passwd', 'g1'), 'passwd');
+  assert.equal(sanitizeDownloadFilename('C:\\Users\\victim\\evil.exe', 'g2'), 'evil.exe');
+  assert.equal(sanitizeDownloadFilename('report:2026*final?.pdf ', 'g3'), 'report_2026_final_.pdf');
+  assert.equal(sanitizeDownloadFilename('CON.txt', 'g4'), '_CON.txt');
+  assert.equal(sanitizeDownloadFilename('CON.tar.gz', 'g4b'), '_CON.tar.gz');
+  assert.equal(sanitizeDownloadFilename('LPT¹.txt', 'g4c'), '_LPT¹.txt');
+  assert.equal(sanitizeDownloadFilename(`CON${' '.repeat(215)}sample.txt`, 'g4d'), '_CON.txt');
+  assert.equal(sanitizeDownloadFilename('...', 'g5'), 'g5');
+  assert.equal(sanitizeDownloadFilename('', 'g6'), 'g6');
+  const longCjk = sanitizeDownloadFilename(`${'测'.repeat(100)}.pdf`, 'g7');
+  assert.ok(longCjk.endsWith('.pdf'));
+  assert.ok(Buffer.byteLength(longCjk, 'utf8') <= 220);
+
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-dl-name-'));
+  t.after(() => removeTree(dir));
+  const waitEvent = (hub: { on(fn: () => void): () => void }, done: () => boolean) =>
+    new Promise<void>((res) => {
+      if (done()) return res();
+      const off = hub.on(() => {
+        if (done()) {
+          off();
+          res();
+        }
+      });
+    });
+  const fakeContext = {
+    browser: { reportError: () => {}, waitEvent },
+  } as any;
+
+  await writeFile(join(dir, 'guid-1'), 'first');
+  await writeFile(join(dir, 'guid-2'), 'second');
+  const d1 = new Download(fakeContext, 'guid-1', 'https://a.test/r.pdf', '../报告.pdf', dir);
+  const d2 = new Download(fakeContext, 'guid-2', 'https://a.test/r.pdf', '报告.pdf', dir);
+  const p1Promise = d1.path();
+  const p2Promise = d2.path();
+  d1.progress('completed');
+  d2.progress('completed');
+  const [p1, p2] = await Promise.all([p1Promise, p2Promise]);
+  assert.deepEqual([d1.filename, d2.filename].sort(), ['报告 (1).pdf', '报告.pdf']);
+  assert.deepEqual([await readFile(p1, 'utf8'), await readFile(p2, 'utf8')].sort(), [
+    'first',
+    'second',
+  ]);
+  assert.deepEqual((await readdir(dir)).sort(), ['报告 (1).pdf', '报告.pdf']);
+
+  // Missing source file (e.g. offline mocked CDP download) cleanly keeps the GUID.
+  const d3 = new Download(fakeContext, 'guid-missing', 'https://a.test/x.bin', 'x.bin', dir);
+  const p3Promise = d3.path();
+  d3.progress('completed');
+  assert.equal(await p3Promise, join(dir, 'guid-missing'));
+  assert.equal(d3.filename, 'guid-missing');
 });

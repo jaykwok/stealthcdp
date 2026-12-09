@@ -127,7 +127,7 @@ await source.dragTo(target, { mode: 'auto' }); // 自动识别 HTML5 draggable �
 
 ## 网络拦截与下载管理
 
-`tab.network` 提供请求监听与路由改写（仅在注册路由或认证回调时按需启用 `Fetch.enable`）。`context.setDownloadDirectory(dir)` 将下载文件捕获为 `Download` 实例。
+`tab.network` 提供请求监听与路由改写（仅在注册路由或认证回调时按需启用 `Fetch.enable`）。`context.setDownloadDirectory(dir)` 通过 CDP `allowAndName` 启用静默下载，并在完成后于 `dir` 内按清洗后的原始文件名落盘（重名时自动追加 ` (1)`、` (2)` 等后缀），通过 `Download`（`filename`、`path()`、`saveAs()`）访问。
 
 ```ts
 const remove = await tab.network.route(/\/api\/items/, async (route) => {

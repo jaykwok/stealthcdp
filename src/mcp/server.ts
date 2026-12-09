@@ -2214,7 +2214,7 @@ function createBrowserMcpServerInternal(
       'browser_devtools',
       {
         description:
-          'Inspect network/console telemetry, tune input or environment settings, track downloads, or save/restore storage state. action="network" (subAction: start|stop|read|clear|body), action="console" (subAction: start|stop|read|clear), action="input_policy" (subAction: get|set), action="environment" (subAction: inspect|diagnose|set|align), action="downloads" (subAction: list|wait, when downloadDir is configured), action="storage_state" (subAction: save|restore|clear_site_data, when stateDir is configured).',
+          'Inspect network/console telemetry, tune input or environment settings, track downloads, or save/restore storage state. action="network" (subAction: start|stop|read|clear|body), action="console" (subAction: start|stop|read|clear), action="input_policy" (subAction: get|set), action="environment" (subAction: inspect|diagnose|set|align), action="downloads" (subAction: list|wait, when downloadDir is configured; defaults to ~/Downloads/stealthcdp for launched CLI browsers and saves sanitized original filenames), action="storage_state" (subAction: save|restore|clear_site_data, when stateDir is configured).',
         inputSchema: devtoolsSchema,
         annotations: config.readOnly ? read : write,
       },

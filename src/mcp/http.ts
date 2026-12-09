@@ -37,7 +37,7 @@ export interface BrowserMcpHttpOptions {
   allowedOrigins?: string[];
   maxRequestBodySize?: number;
   maxRequestsPerLease?: number;
-  /** Max concurrent stateful 2025-era MCP sessions per lease on `/mcp`; defaults to `4`. */
+  /** Max concurrent stateful 2025-era MCP sessions per lease on `/mcp`; defaults to `16`. */
   maxSessionsPerLease?: number;
   /** Idle timeout in ms for stateful 2025-era MCP sessions; defaults to `300_000` (5 minutes). */
   sessionIdleMs?: number;
@@ -85,14 +85,13 @@ function createLegacySessionPool(
   const records = new Set<LegacySession>();
   const closing = new Set<Promise<void>>();
   let closed = false;
-  const timer = setInterval(
-    () => {
-      for (const record of records)
-        if (!record.active && Date.now() - record.lastUsed >= options.idleMs)
-          void closeRecord(record).catch(options.onerror);
-    },
-    Math.min(options.idleMs, 1000),
-  );
+  const sweepExpired = () => {
+    const now = Date.now();
+    for (const record of records)
+      if (!record.active && now - record.lastUsed >= options.idleMs)
+        void closeRecord(record).catch(options.onerror);
+  };
+  const timer = setInterval(sweepExpired, Math.min(options.idleMs, 1000));
   timer.unref();
 
   async function closeRecord(record: LegacySession): Promise<void> {
@@ -185,6 +184,7 @@ function createLegacySessionPool(
             { status: 400 },
           );
         }
+        if (records.size >= options.maxSessions) sweepExpired();
         if (records.size >= options.maxSessions) return jsonError(429, 'MCP session limit reached');
         const transport = new WebStandardStreamableHTTPServerTransport({
           sessionIdGenerator: randomUUID,
@@ -266,7 +266,7 @@ function httpService(options: BrowserMcpHttpOptions): {
   if (options.manager && options.browser) throw new TypeError('Choose manager or browser options');
   const maxBody = positiveInt(options.maxRequestBodySize ?? 256 * 1024, 'body size');
   const maxRequests = positiveInt(options.maxRequestsPerLease ?? 16, 'requests per lease');
-  const maxSessions = positiveInt(options.maxSessionsPerLease ?? 4, 'sessions per lease');
+  const maxSessions = positiveInt(options.maxSessionsPerLease ?? 16, 'sessions per lease');
   const sessionIdleMs = positiveMs(options.sessionIdleMs ?? 300_000, 'session idle time');
   if (options.requestTimeout !== undefined) positiveMs(options.requestTimeout, 'request timeout');
   if (options.streamTimeout !== undefined) positiveMs(options.streamTimeout, 'stream timeout');
