@@ -42,6 +42,7 @@ function stdio() {
       process.env.STEALTHCDP_HEADFUL === '1' ? '--headful' : '--headless',
       '--mcp-transport',
       'stdio',
+      '--no-download-dir',
     ],
     env: Object.fromEntries(
       Object.entries(process.env).filter((p): p is [string, string] => p[1] !== undefined),
