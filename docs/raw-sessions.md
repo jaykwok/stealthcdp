@@ -111,7 +111,7 @@ if (hit) {
 
 ## Scoped Raw Input and IME Composition
 
-Use `createInputScope` (`InputScope`), `Composition`, and `PresentationLease` to drive `Mouse`, `Keyboard`, and IME composition directly against a raw `Session` or `TargetSession` without constructing a `Tab`:
+Use `createInputScope` (`InputScope`), `Composition`, and `PresentationLease` to drive `Mouse`, `Keyboard`, and IME composition directly against a raw `Session` or `TargetSession` without constructing a `Tab` (an unconfirmed `Composition` cancellation escalates to connection-wide `InputBlockedError`):
 
 ```ts
 import { createInputScope, PresentationLease } from 'stealthcdp/raw';

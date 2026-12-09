@@ -79,16 +79,16 @@ stealthcdp --http --port 3100 --input-mode human --remote-handoff
 # Zero-token local CLI workflow backed by an authenticated local socket daemon
 stealthcdp daemon start --input-mode human
 stealthcdp open https://example.com --snap
-stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click","ref":"e5"}]' --snap
+stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click","ref":"e5"}]' --diff
 stealthcdp daemon stop
 ```
 
 The 6 orthogonal MCP tools (`BROWSER_MCP_TOOLS`):
 
 1. **`browser_navigate`**: `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close_tab`, `close_browser` (with optional `snapshot: true`).
-2. **`browser_observe`**: `snapshot` (`interactive`, `diff`, `viewport`, `full`), `find` (CSS/`>>>`/XPath/text/ARIA `role`), `wait` (selector/ref/closed-shadow text/URL/loadState), `screenshot` (including `marks: 'interactive' | 'all'`).
-3. **`browser_act`**: Sequential fail-fast `steps: [...]` execution (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`, `wait`; stops on error/navigation/dialog without rollback) with post-write control value readback.
-4. **`browser_evaluate`**: Runs async JS in `world: 'isolated'` by default (pass `world: 'main'` explicitly for page globals), with optional `ref` bound as `el`.
+2. **`browser_observe`**: `snapshot` (`interactive`, `diff`, `viewport`, `full`, with `activeDialog` anchoring and lossless tail pinning on truncated first pages), `find` (CSS/`>>>`/XPath/text/ARIA `role`), `wait` (selector/ref/closed-shadow text/URL/loadState), `screenshot` (including `marks: 'interactive' | 'all'`).
+3. **`browser_act`**: Sequential fail-fast `steps: [...]` execution (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`, `wait`; stops on error/navigation/dialog without rollback) with `observedChange` on clicks, `noMoveReason` on unmoved scrolls, `pendingSteps`, and post-write control value readback.
+4. **`browser_evaluate`**: Runs async JS in `world: 'isolated'` by default (pass `world: 'main'` explicitly for page globals), with optional `ref` bound as `el` (`Runtime.callFunctionOn` directly in `world: 'main'`, zero `globalThis` writes).
 5. **`browser_devtools`**: `network`, `console`, `input_policy`, `environment`, `downloads`, and `storage_state`.
 6. **`browser_handoff`**: `request`, `wait`, `cancel` (`elicit` visible window or `remote` viewer link; registered only when handoff is enabled).
 

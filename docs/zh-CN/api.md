@@ -6,14 +6,14 @@
 
 ## 包入口一览
 
-| 子路径                  | 用途                                                                                                                                                                                                                                      |
-| ----------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stealthcdp`            | 高层 `Browser`、`BrowserContext`、`Tab`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download`、状态加密与错误类型                                                                                                                |
-| `stealthcdp/raw`        | 原始 CDP `Connection`、`Session`、`TargetSession`、`IsolatedWorld`、`IsolatedWorldPool`、`InputScope`、`Composition`、`parseDOMSnapshot`、`hitTestPoint`、`getNodeEventListeners`、`waitForFrame`、`setWindowState`、`createCommandGuard` |
-| `stealthcdp/testing`    | 无需启动真实浏览器的确定性离线测试桩 `ScriptedChrome`                                                                                                                                                                                     |
-| `stealthcdp/mcp`        | `createBrowserMcpServer`、`BrowserSessionManager`、`BrowserMcpSession`、`serveBrowserMcpStdio`                                                                                                                                            |
-| `stealthcdp/mcp/http`   | `startBrowserMcpHttpServer`（带鉴权的多租约 Streamable HTTP 与远程人工接管服务）                                                                                                                                                          |
-| `stealthcdp/mcp/socket` | `startBrowserMcpSocketServer` 与 `BrowserMcpSocketClientTransport`（本地 UNIX 套接字 / Windows 命名管道）                                                                                                                                 |
+| 子路径                  | 用途                                                                                                                                                                                                                                                                               |
+| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stealthcdp`            | 高层 `Browser`、`BrowserContext`、`Tab`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download`、状态加密与错误类型                                                                                                                                                         |
+| `stealthcdp/raw`        | 原始 CDP `Connection`、`Session`、`TargetSession`、`ObjectGroupScope`、`IsolatedWorld`、`IsolatedWorldPool`、`InputScope`、`Composition`、`PresentationLease`、`parseDOMSnapshot`、`hitTestPoint`、`getNodeEventListeners`、`waitForFrame`、`setWindowState`、`createCommandGuard` |
+| `stealthcdp/testing`    | 无需启动真实浏览器的确定性离线测试桩 `ScriptedChrome`                                                                                                                                                                                                                              |
+| `stealthcdp/mcp`        | `createBrowserMcpServer`、`BrowserSessionManager`、`BrowserMcpSession`、`serveBrowserMcpStdio`                                                                                                                                                                                     |
+| `stealthcdp/mcp/http`   | `startBrowserMcpHttpServer`（带鉴权的多租约 Streamable HTTP 与远程人工接管服务）                                                                                                                                                                                                   |
+| `stealthcdp/mcp/socket` | `startBrowserMcpSocketServer` 与 `BrowserMcpSocketClientTransport`（本地 UNIX 套接字 / Windows 命名管道）                                                                                                                                                                          |
 
 ## 浏览器生命周期
 
@@ -36,13 +36,13 @@ console.log(await tab.evaluate<string>('document.title'), browser.version.produc
 
 `Browser` 关键能力：
 
-- **`Browser.launch(options)`**：支持一次性临时配置目录（`close()` 时自动清理）或由 `acquireProfileLock`（`.stealthcdp.lock`，支持同机失效 PID 自动回收）保护的持久化 `userDataDir`。启动前可通过 `updateProfileSettings` 修改首选项，启动异常可通过 `getStartupDiagnostics`（`StartupDiagnostics`、`ReleaseUncertainError`）读取诊断信息。
+- **`Browser.launch(options)`**：支持一次性临时配置目录（`close()` 时自动清理）或由 `acquireProfileLock`（`.stealthcdp.lock`，支持同机失效 PID 自动回收）保护的持久化 `userDataDir`。启动前可通过 `updateProfileSettings`（需在无浏览器占用且单调用方串行下调用）修改首选项，启动异常可通过 `getStartupDiagnostics`（`StartupDiagnostics`、`ReleaseUncertainError`）读取诊断信息。
 - **`Browser.connect({ endpoint, attach })`**：连接 `http://127.0.0.1:9222` 或 `ws://...`。释放连接或调用 `close()` / `disconnect()` 对外部浏览器仅断开控制而不终止进程。`attach` 支持 `'all'`（默认）、`'created'` 或 `'none'`（配合 [`stealthcdp/raw`](./raw-sessions.md) 使用）。
 - **`browser.release()`**：解除当前进程对持久化浏览器的所有权，使浏览器在 Node.js 退出后继续运行。
 
 ## 上下文、标签页作用域与存储状态
 
-`BrowserContext` 隔离 Cookie、缓存、Web Storage、代理及下载目录。`TabScope` 用于限定单次 Agent 任务打开的标签页集合，并在退出作用域时统一关闭。
+`BrowserContext` 隔离 Cookie、缓存、Web Storage（`storageState({ path })` 以 `0o600` 权限原子替换写入）、代理及下载目录。`TabScope` 用于限定单次 Agent 任务打开的标签页集合，并在退出作用域时统一关闭。
 
 ```ts
 import { Browser, encryptState, decryptState, isEncryptedState } from 'stealthcdp';

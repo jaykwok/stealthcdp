@@ -8,9 +8,9 @@
 
 在默认自动化路径上，`stealthcdp` 不启用会产生页面可观测副作用或高频事件推送的 CDP 域：
 
-- **零 `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**：主世界与隔离世界求值统一通过 `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld` 完成。
+- **零 `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**：主世界与隔离世界求值统一通过 `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld` 完成（MCP `browser_evaluate` 组合 `world: 'main'` 与 `ref` 时直接经 `Runtime.callFunctionOn` 绑定 `el`，零 `globalThis` 写入）。
 - **零 `DOM.getDocument`**：CSS、`>>>` Shadow 穿透、XPath、文本与 ARIA 角色查询均基于 `DOM.describeNode` 与 `Accessibility.queryAXTree` 解析节点，不触发渲染器全文档节点追踪与变更推送。
-- **收窄的 `Target.setAutoAttach`**：Frame 会话在精准跟踪跨域 OOPIF 与 Dedicated Worker 的同时显式排除 `browser`、`tab`、`page`、`shared_worker` 与 `service_worker`；浏览器根级 Shared/Service Worker 自动附着仅在配置 `maskHeadless` 或 `setEnvironment` 时按需启用。
+- **收窄的 `Target.setAutoAttach`**：Frame 会话在精准跟踪跨域 OOPIF 与 Dedicated Worker 的同时显式排除 `browser`、`tab`、`page`、`shared_worker` 与 `service_worker`（`waitForDebuggerOnStart: true` 下保留 Dedicated Worker 附着以确保 Chromium 发出事件并及时放行）；浏览器根级 Shared/Service Worker 自动附着仅在配置 `maskHeadless` 或 `setEnvironment` 时按需启用。
 - **干净的启动参数**：启动默认添加 `--disable-blink-features=AutomationControlled`。选用 `preset: 'agent'` 时，`AGENT_ARGS` 启用 `--disable-background-timer-throttling`、`--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，防止后台标签页冻结 `requestAnimationFrame` 或定时器。
 
 ## 标签页环境模拟与三类 Worker 统一对齐

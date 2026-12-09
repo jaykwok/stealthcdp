@@ -6,14 +6,14 @@
 
 ## Entry Points
 
-| Subpath                 | Purpose                                                                                                                                                                                                                                  |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stealthcdp`            | High-level `Browser`, `BrowserContext`, `Tab`, `Frame`, `Element`, `Locator`, `Network`, `Route`, `Download`, storage encryption, and errors                                                                                             |
-| `stealthcdp/raw`        | Raw CDP `Connection`, `Session`, `TargetSession`, `IsolatedWorld`, `IsolatedWorldPool`, `InputScope`, `Composition`, `parseDOMSnapshot`, `hitTestPoint`, `getNodeEventListeners`, `waitForFrame`, `setWindowState`, `createCommandGuard` |
-| `stealthcdp/testing`    | Deterministic offline `ScriptedChrome` harness for unit testing without launching a real browser                                                                                                                                         |
-| `stealthcdp/mcp`        | `createBrowserMcpServer`, `BrowserSessionManager`, `BrowserMcpSession`, `serveBrowserMcpStdio`                                                                                                                                           |
-| `stealthcdp/mcp/http`   | `startBrowserMcpHttpServer` (authenticated multi-lease Streamable HTTP + remote handoff service)                                                                                                                                         |
-| `stealthcdp/mcp/socket` | `startBrowserMcpSocketServer` and `BrowserMcpSocketClientTransport` (local UNIX socket / Windows named pipe)                                                                                                                             |
+| Subpath                 | Purpose                                                                                                                                                                                                                                                                           |
+| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stealthcdp`            | High-level `Browser`, `BrowserContext`, `Tab`, `Frame`, `Element`, `Locator`, `Network`, `Route`, `Download`, storage encryption, and errors                                                                                                                                      |
+| `stealthcdp/raw`        | Raw CDP `Connection`, `Session`, `TargetSession`, `ObjectGroupScope`, `IsolatedWorld`, `IsolatedWorldPool`, `InputScope`, `Composition`, `PresentationLease`, `parseDOMSnapshot`, `hitTestPoint`, `getNodeEventListeners`, `waitForFrame`, `setWindowState`, `createCommandGuard` |
+| `stealthcdp/testing`    | Deterministic offline `ScriptedChrome` harness for unit testing without launching a real browser                                                                                                                                                                                  |
+| `stealthcdp/mcp`        | `createBrowserMcpServer`, `BrowserSessionManager`, `BrowserMcpSession`, `serveBrowserMcpStdio`                                                                                                                                                                                    |
+| `stealthcdp/mcp/http`   | `startBrowserMcpHttpServer` (authenticated multi-lease Streamable HTTP + remote handoff service)                                                                                                                                                                                  |
+| `stealthcdp/mcp/socket` | `startBrowserMcpSocketServer` and `BrowserMcpSocketClientTransport` (local UNIX socket / Windows named pipe)                                                                                                                                                                      |
 
 ## Browser Lifecycle
 
@@ -36,13 +36,13 @@ console.log(await tab.evaluate<string>('document.title'), browser.version.produc
 
 Key `Browser` capabilities:
 
-- **`Browser.launch(options)`**: Launches Chrome with an ephemeral temporary profile (deleted on `close()`) or a persistent `userDataDir` protected by `acquireProfileLock` (`.stealthcdp.lock`, with automatic dead-PID recovery on the same host). Use `updateProfileSettings` to configure Chrome preferences before launch and `getStartupDiagnostics` to inspect startup failures (`StartupDiagnostics`, `ReleaseUncertainError`).
+- **`Browser.launch(options)`**: Launches Chrome with an ephemeral temporary profile (deleted on `close()`) or a persistent `userDataDir` protected by `acquireProfileLock` (`.stealthcdp.lock`, with automatic dead-PID recovery on the same host). Use `updateProfileSettings` (serially, while no browser is using the profile) to configure Chrome preferences before launch and `getStartupDiagnostics` to inspect startup failures (`StartupDiagnostics`, `ReleaseUncertainError`).
 - **`Browser.connect({ endpoint, attach })`**: Connects to `http://127.0.0.1:9222` or `ws://...`. Disposing or calling `close()` / `disconnect()` on an external browser detaches without killing the Chrome process. `attach` accepts `'all'` (default), `'created'`, or `'none'` (for [`stealthcdp/raw`](./raw-sessions.md)).
 - **`browser.release()`**: Releases ownership of a launched persistent browser so it remains open after Node.js exits.
 
 ## Contexts, Tab Scopes, and Storage State
 
-`BrowserContext` isolates cookies, cache, storage, proxy settings, and download directories. `TabScope` bounds the tabs opened by a single agent task and closes them cleanly on disposal.
+`BrowserContext` isolates cookies, cache, storage (with `storageState({ path })` written atomically at mode `0o600`), proxy settings, and download directories. `TabScope` bounds the tabs opened by a single agent task and closes them cleanly on disposal.
 
 ```ts
 import { Browser, encryptState, decryptState, isEncryptedState } from 'stealthcdp';

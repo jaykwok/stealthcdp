@@ -851,7 +851,18 @@ export async function executeInteractionStep(options: {
       element && stillSameDoc && valueReadOk && value === null && element.lastEditableWasProxy
         ? 'proxy-textarea'
         : undefined;
-    if (submit && stillSameDoc) await tab.keyboard.press('Enter', wait);
+    if (submit && stillSameDoc) {
+      try {
+        await tab.keyboard.press('Enter', wait);
+      } catch (error) {
+        throw new EnrichedStepError(error, {
+          retryable: false,
+          textWritten: true,
+          submitted: false,
+          ...(element ? (value !== null ? { value } : valueOmitted ? { valueOmitted } : {}) : {}),
+        });
+      }
+    }
     return {
       receipt: {
         ...baseReceipt,

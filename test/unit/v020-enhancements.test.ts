@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
-import { ScriptedChrome } from '../../src/testing/index.ts';
+import { ScriptedChrome, createInputReport } from '../../src/testing/index.ts';
 import { Element } from '../../src/dom/element.ts';
-import { StaleElementError } from '../../src/errors.ts';
+import { InputActionError } from '../../src/input/behavior.ts';
+import { Keyboard } from '../../src/input/input.ts';
+import { ActionabilityError, StaleElementError } from '../../src/errors.ts';
 import { evaluateScript } from '../../src/mcp/evaluate.ts';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
@@ -579,6 +581,7 @@ test('browser_act excludes pending dialog-blocked step from completedSteps and p
       failedStepAction: string;
       completedSteps: number;
       retryable: boolean;
+      hint?: string;
       stepResults: unknown[];
     };
     assert.equal(errData.failedStepIndex, 1);
@@ -586,6 +589,7 @@ test('browser_act excludes pending dialog-blocked step from completedSteps and p
     assert.equal(errData.completedSteps, 1);
     assert.equal(errData.stepResults.length, 1);
     assert.equal(errData.retryable, false);
+    assert.match(errData.hint ?? '', /Earlier input or steps already ran/);
 
     // Dialog interrupting step 0 while in flight reports completedSteps:0 and pendingSteps:1.
     const pendingAct = client.callTool({
@@ -622,6 +626,116 @@ test('browser_act excludes pending dialog-blocked step from completedSteps and p
     assert.equal(blocked.pendingSteps, 1);
     assert.equal(blocked.remainingSteps, 1);
     assert.equal(blocked.stopReason, 'dialog');
+  } finally {
+    await client.close();
+    await server.close();
+    await manager.close();
+    await chrome.close();
+  }
+});
+
+test('browser_act marks post-write submit:true Enter failures non-retryable with aligned hint and aggregates batch newTabs/downloads', async () => {
+  const chrome = await ScriptedChrome.start();
+  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const lease = manager.create('audit');
+  const server = createBrowserMcpServer({}, { manager, principal: 'audit', leaseId: lease.id });
+  const client = new Client(
+    { name: 'audit-test', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  try {
+    chrome.handle('Page.bringToFront', () => {});
+    chrome.handle('Input.dispatchKeyEvent', () => {});
+    chrome.handle('Input.insertText', () => {});
+    const opened = (await client.callTool({
+      name: 'browser_navigate',
+      arguments: { action: 'open' },
+    })) as CallToolResult;
+    const tabId = (opened.structuredContent as { tabId: string }).tabId;
+
+    const origPress = Keyboard.prototype.press;
+    Keyboard.prototype.press = async function (key, opts) {
+      if (key === 'Enter') {
+        throw new InputActionError(
+          createInputReport({ action: 'press', status: 'interrupted', dispatched: 0 }),
+          new ActionabilityError('Enter blocked before dispatch'),
+        );
+      }
+      return origPress.call(this, key, opts);
+    };
+    let submitFailed: CallToolResult;
+    try {
+      submitFailed = (await client.callTool({
+        name: 'browser_act',
+        arguments: {
+          tabId,
+          steps: [{ action: 'type', text: 'hello', submit: true }],
+        },
+      })) as CallToolResult;
+    } finally {
+      Keyboard.prototype.press = origPress;
+    }
+    assert.equal(submitFailed.isError, true);
+    const submitData = submitFailed.structuredContent as {
+      retryable: boolean;
+      textWritten?: boolean;
+      submitted?: boolean;
+      hint?: string;
+    };
+    assert.equal(submitData.retryable, false);
+    assert.equal(submitData.textWritten, true);
+    assert.equal(submitData.submitted, false);
+    assert.match(submitData.hint ?? '', /Earlier input or steps already ran/);
+
+    const origAct = BrowserMcpSession.prototype.act;
+    let callIdx = 0;
+    BrowserMcpSession.prototype.act = async function (
+      this: BrowserMcpSession,
+      ...actArgs: Parameters<typeof origAct>
+    ) {
+      const res = await origAct.apply(this, actArgs);
+      if (++callIdx === 1) {
+        res.summary.newTabs = [{ tabId: 't2', url: 'https://example.test/popup' }];
+        res.summary.downloads = [
+          {
+            guid: 'g1',
+            sequence: 1,
+            tabId: 't1',
+            url: 'https://example.test/a.pdf',
+            suggestedFilename: 'a.pdf',
+            state: 'completed',
+            file: 'a.pdf',
+          },
+        ];
+      }
+      return res;
+    } as typeof origAct;
+    let batched: CallToolResult;
+    try {
+      batched = (await client.callTool({
+        name: 'browser_act',
+        arguments: {
+          tabId,
+          steps: [
+            { action: 'wait', ms: 1 },
+            { action: 'wait', ms: 1 },
+          ],
+        },
+      })) as CallToolResult;
+    } finally {
+      BrowserMcpSession.prototype.act = origAct;
+    }
+    assert.equal(batched.isError, undefined);
+    const batchData = batched.structuredContent as {
+      newTabs: Array<{ tabId: string; url: string }>;
+      downloads?: Array<{ sequence: number; file: string }>;
+    };
+    assert.deepEqual(batchData.newTabs, [{ tabId: 't2', url: 'https://example.test/popup' }]);
+    assert.equal(batchData.downloads?.length, 1);
+    assert.equal(batchData.downloads?.[0]?.file, 'a.pdf');
   } finally {
     await client.close();
     await server.close();

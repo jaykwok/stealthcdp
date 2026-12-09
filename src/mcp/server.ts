@@ -378,6 +378,10 @@ export function toolError(
     retryable = true;
     hint = 'Wait for the remote handoff to end with browser_handoff({ action: "wait" }).';
   }
+  const effectiveHint =
+    extra?.retryable === false && retryable && typeof extra.hint !== 'string'
+      ? 'Earlier input or steps already ran; inspect page state before acting again.'
+      : hint;
   const data: Record<string, unknown> = {
     error: name,
     message,
@@ -398,7 +402,7 @@ export function toolError(
         }
       : {}),
     ...(error instanceof InputActionError ? { partialInput: error.report } : {}),
-    ...(hint ? { hint } : {}),
+    ...(effectiveHint ? { hint: effectiveHint } : {}),
     ...extra,
   };
   return { ...result(data), isError: true };
@@ -1509,6 +1513,8 @@ function createBrowserMcpServerInternal(
                 : 'auto';
 
             const stepResults: Array<Record<string, unknown>> = [];
+            const batchNewTabs = new Map<string, { tabId: string; url: string }>();
+            const batchDownloads = new Map<number, Record<string, unknown>>();
             let stopReason: 'navigated' | 'dialog' | 'tabClosed' | undefined;
             let partialStopped = false;
             let finalSummary: Record<string, unknown> = {};
@@ -1556,6 +1562,11 @@ function createBrowserMcpServerInternal(
                   },
                 );
                 finalSummary = summary;
+                for (const openedTab of summary.newTabs)
+                  batchNewTabs.set(openedTab.tabId, openedTab);
+                if (summary.downloads) {
+                  for (const dl of summary.downloads) batchDownloads.set(dl.sequence, dl);
+                }
                 const partialStop = (
                   stepReceipt as
                     { interruptedBy?: 'navigated' | 'dialog' | 'tabClosed' } | undefined
@@ -1602,6 +1613,8 @@ function createBrowserMcpServerInternal(
                   failedStepAction: stepItem.action,
                   completedSteps: stepResults.filter((r) => !r.pending).length,
                   stepResults,
+                  ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
+                  ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
                   ...(i > 0 ? { retryable: false } : {}),
                 });
               }
@@ -1626,6 +1639,8 @@ function createBrowserMcpServerInternal(
                 : {}),
               stepResults,
               ...finalSummary,
+              ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
+              ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
             };
             if (finalSummary.dialog) return result(payload);
             if (finalSummary.tabClosed) {

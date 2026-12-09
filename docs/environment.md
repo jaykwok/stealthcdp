@@ -8,9 +8,9 @@
 
 On default automation paths, `stealthcdp` avoids enabling leaky or noisy CDP domains:
 
-- **Zero `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**: Main-world and isolated-world evaluations run via `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld`.
+- **Zero `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**: Main-world and isolated-world evaluations run via `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld` (MCP `browser_evaluate` with `world: 'main'` and `ref` binds `el` directly through `Runtime.callFunctionOn` with zero `globalThis` writes).
 - **Zero `DOM.getDocument`**: CSS, `>>>` shadow-piercing, XPath, text, and ARIA role queries resolve nodes via `DOM.describeNode` and `Accessibility.queryAXTree`, avoiding Chrome's whole-document node tracking and mutation events.
-- **Scoped `Target.setAutoAttach`**: Frame sessions exclude `browser`, `tab`, `page`, `shared_worker`, and `service_worker` targets while tracking OOPIFs and Dedicated Workers cleanly; browser-root Shared/Service Worker auto-attach remains lazy until `maskHeadless` or `setEnvironment` is configured.
+- **Scoped `Target.setAutoAttach`**: Frame sessions exclude `browser`, `tab`, `page`, `shared_worker`, and `service_worker` targets while tracking OOPIFs and Dedicated Workers cleanly (Dedicated Workers remain included under `waitForDebuggerOnStart: true` so Chromium always emits `Target.attachedToTarget` for immediate resumption); browser-root Shared/Service Worker auto-attach remains lazy until `maskHeadless` or `setEnvironment` is configured.
 - **Clean launch flags**: Launch adds `--disable-blink-features=AutomationControlled`. When `preset: 'agent'` is selected, `AGENT_ARGS` adds `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`, and `--disable-renderer-backgrounding` so background agent tabs do not stall `requestAnimationFrame` or timers.
 
 ## Per-Tab Environment Emulation and Worker Consistency

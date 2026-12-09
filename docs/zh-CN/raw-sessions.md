@@ -111,7 +111,7 @@ if (hit) {
 
 ## 作用域化原始输入与输入法合成
 
-使用 `createInputScope`（`InputScope`）、`Composition` 与 `PresentationLease` 无需实例化 `Tab`，即可在原始 `Session` 或 `TargetSession` 上安全驱动 `Mouse`、`Keyboard` 与输入法预编辑：
+使用 `createInputScope`（`InputScope`）、`Composition` 与 `PresentationLease` 无需实例化 `Tab`，即可在原始 `Session` 或 `TargetSession` 上安全驱动 `Mouse`、`Keyboard` 与输入法预编辑（未确认的 `Composition` 取消会升级为连接级 `InputBlockedError`）：
 
 ```ts
 import { createInputScope, PresentationLease } from 'stealthcdp/raw';
