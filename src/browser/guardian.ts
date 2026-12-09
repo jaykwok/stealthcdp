@@ -101,7 +101,7 @@ async function resolveCachedWindowsGuardian(
       }
     })();
     compiledWindowsHelpers.set(hash, inflight);
-    void inflight.catch(() => {
+    void inflight.finally(() => {
       if (compiledWindowsHelpers.get(hash) === inflight) compiledWindowsHelpers.delete(hash);
     });
   }

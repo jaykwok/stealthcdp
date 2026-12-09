@@ -1,6 +1,7 @@
 import type { Protocol } from 'devtools-protocol';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
+import { writeFileAtomic } from '../fs-utils.ts';
 import type { Browser } from './browser.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
@@ -681,7 +682,7 @@ export class BrowserContext {
     const text = JSON.stringify(state, null, 2);
     if (Buffer.byteLength(text) > maxBytes)
       throw new RangeError(`Storage state exceeds maxBytes (${maxBytes})`);
-    if (options.path) await writeFile(options.path, text);
+    if (options.path) await writeFileAtomic(options.path, text);
     return state;
   }
   /**

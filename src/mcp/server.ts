@@ -1119,12 +1119,11 @@ function createBrowserMcpServerInternal(
 
           if (args.action === 'snapshot') {
             const useDiff = args.diff === true || args.mode === 'diff';
-            const effectiveInteractive =
-              args.interactiveOnly ?? (args.mode === 'interactive' ? true : false);
-            const effectiveViewport =
-              args.viewportOnly ?? (args.mode === 'viewport' ? true : false);
+            const interactiveDefault = args.mode === 'interactive' || args.mode === 'diff';
+            const effectiveInteractive = args.interactiveOnly ?? interactiveDefault;
+            const effectiveViewport = args.viewportOnly ?? args.mode === 'viewport';
             const effectiveBoxes =
-              args.includeBoxes ?? (args.mode === 'interactive' ? false : defaultIncludeBoxes);
+              args.includeBoxes ?? (interactiveDefault ? false : defaultIncludeBoxes);
             const snapOpts: SnapshotOptions = {
               frameId: args.frameId,
               root: args.root,
@@ -1511,21 +1510,22 @@ function createBrowserMcpServerInternal(
 
             const stepResults: Array<Record<string, unknown>> = [];
             let stopReason: 'navigated' | 'dialog' | 'tabClosed' | undefined;
+            let partialStopped = false;
             let finalSummary: Record<string, unknown> = {};
             const initialGen = tab.mainFrame.generation;
 
             for (let i = 0; i < stepsToRun.length; i++) {
               const stepItem = stepsToRun[i]!;
               const isLast = i === stepsToRun.length - 1;
-              const stepWait = waitStep();
-              const innerTimeout =
-                stepsToRun.length === 1 &&
-                stepItem.action === 'upload' &&
-                args.timeout === undefined &&
-                effectiveTimeout >= limit
-                  ? undefined
-                  : stepWait.timeout;
               try {
+                const stepWait = waitStep();
+                const innerTimeout =
+                  stepsToRun.length === 1 &&
+                  stepItem.action === 'upload' &&
+                  args.timeout === undefined &&
+                  effectiveTimeout >= limit
+                    ? undefined
+                    : stepWait.timeout;
                 let finalizeStep:
                   ((ctx: import('./session.ts').ActFinalizeContext) => Promise<void>) | undefined;
                 const { result: stepReceipt, summary } = await session.act(
@@ -1569,6 +1569,7 @@ function createBrowserMcpServerInternal(
                 const stepTabClosed = Boolean(summary.tabClosed) || tab.closed;
                 if (partialStop) {
                   stopReason = partialStop;
+                  partialStopped = true;
                   const { interruptedBy: _, ...restReceipt } = stepReceipt as Record<
                     string,
                     unknown
@@ -1599,21 +1600,28 @@ function createBrowserMcpServerInternal(
                 return toolError(stepError, {
                   failedStepIndex: i,
                   failedStepAction: stepItem.action,
-                  completedSteps: stepResults.length,
+                  completedSteps: stepResults.filter((r) => !r.pending).length,
                   stepResults,
                   ...(i > 0 ? { retryable: false } : {}),
                 });
               }
             }
 
+            const completedSteps = stepResults.filter((r) => !r.pending).length;
+            const pendingSteps = stepResults.length - completedSteps;
             const payload: Record<string, unknown> = {
-              completedSteps: stepResults.length,
+              completedSteps,
+              ...(pendingSteps > 0 ? { pendingSteps } : {}),
               totalSteps: stepsToRun.length,
               ...(stopReason
                 ? {
                     stoppedEarly: true,
                     stopReason,
-                    remainingSteps: stepsToRun.length - stepResults.length,
+                    remainingSteps: Math.max(
+                      0,
+                      stepsToRun.length -
+                        (partialStopped ? stepResults.length + 1 : stepResults.length),
+                    ),
                   }
                 : {}),
               stepResults,

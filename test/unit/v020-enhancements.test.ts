@@ -6,7 +6,11 @@ import { ScriptedChrome } from '../../src/testing/index.ts';
 import { Element } from '../../src/dom/element.ts';
 import { StaleElementError } from '../../src/errors.ts';
 import { evaluateScript } from '../../src/mcp/evaluate.ts';
-import { BrowserSessionManager } from '../../src/mcp/server.ts';
+import { Client, type CallToolResult } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
+import { BrowserSessionManager, createBrowserMcpServer } from '../../src/mcp/server.ts';
+import { BrowserMcpSession, type ActFinalizeContext } from '../../src/mcp/session.ts';
+import { poll } from '../../src/utils.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import {
   diffSnapshots,
@@ -19,7 +23,6 @@ import {
 } from '../../src/mcp/snapshot.ts';
 import { classifyClickObservedChange, scrollReceipt } from '../../src/mcp/step-executor.ts';
 import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
-import type { ActFinalizeContext } from '../../src/mcp/session.ts';
 
 function makeNode(index: number, overrides: Partial<SnapshotNode> = {}): SnapshotNode {
   return {
@@ -265,7 +268,7 @@ test('renderSnapshot and renderSnapshotDiff surface activeDialog, gap marker, an
   );
   assert.match(
     rendered,
-    /\[\.\.\.40 nodes omitted; pinned dialog\/footer below — continue with offset=1\]/,
+    /\[\.\.\.40 total omitted nodes; pinned dialog\/footer below — continue with offset=1\]/,
   );
 
   const next: Snapshot = {
@@ -274,9 +277,21 @@ test('renderSnapshot and renderSnapshotDiff surface activeDialog, gap marker, an
   };
   const diff = diffSnapshots(base, next);
   assert.deepEqual(diff.activeDialog, activeDialog);
+  assert.equal(diff.totalNodes, 42);
+  assert.equal(diff.truncated, true);
+  assert.equal(diff.nextOffset, 1);
+  assert.equal(diff.reordered, undefined);
   const diffText = renderSnapshotDiff(diff);
   assert.match(diffText, /Scroll y=360\/1440 \(50%\)/);
   assert.match(diffText, /Active dialog: dialog "Confirm approval" \[e55\]/);
+  assert.match(diffText, /\[3 of 42 nodes; continue with offset=1\]/);
+
+  const reordered = diffSnapshots(
+    { ...base, nodes: [makeNode(1), makeNode(2)] },
+    { ...base, nodes: [makeNode(2), makeNode(1)] },
+  );
+  assert.equal(reordered.reordered, true);
+  assert.match(renderSnapshotDiff(reordered), /, reordered/);
 });
 
 test('classifyClickObservedChange separates focus-only and none from stronger signals', () => {
@@ -379,6 +394,19 @@ test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) wi
     () => runCliSubcommand(['batch', '--stdin'], dummy, '{"notSteps":1}'),
     /Expected a JSON array/,
   );
+  await assert.rejects(
+    () =>
+      runCliSubcommand(
+        ['batch', '--stdin'],
+        dummy,
+        '{"tabId":"t2","timeout":500,"steps":[{"action":"wait","ms":1}]}',
+      ),
+    /Unsupported top-level batch key\(s\): tabId, timeout/,
+  );
+  await assert.rejects(
+    () => runCliSubcommand(['dialog', 'dismis'], dummy),
+    /Usage: stealthcdp dialog <accept\|dismiss>/,
+  );
 
   const chrome = await ScriptedChrome.start();
   const token = randomBytes(24).toString('hex');
@@ -389,6 +417,8 @@ test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) wi
   });
   try {
     chrome.handle('Accessibility.getFullAXTree', () => ({ nodes: [] }));
+    chrome.handle('Page.bringToFront', () => {});
+    chrome.handle('Input.dispatchMouseEvent', () => {});
     chrome.handle('DOMSnapshot.captureSnapshot', () => ({ documents: [], strings: [] }));
     chrome.handle(
       'Page.getLayoutMetrics',
@@ -422,9 +452,253 @@ test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) wi
     };
     assert.equal(parsed.completedSteps, 1);
     assert.ok(parsed.snapshotDiff, 'expected incremental snapshotDiff when --diff follows --snap');
+    const hovered = await runCliSubcommand(['hover', '10,10', '--diff', '--json'], conn);
+    assert.equal(hovered.exitCode, 0, hovered.stderr);
   } finally {
     await server.close();
     await manager.close();
+    await chrome.close();
+  }
+});
+
+test('browser_observe interactive -> mode="diff" reuses cached baseline and prefers focused modal activeDialog', async () => {
+  const chrome = await ScriptedChrome.start();
+  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const lease = manager.create('audit');
+  const server = createBrowserMcpServer({}, { manager, principal: 'audit', leaseId: lease.id });
+  const client = new Client(
+    { name: 'audit-test', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  try {
+    chrome.handle('Accessibility.getFullAXTree', () => ({
+      nodes: [
+        {
+          nodeId: '1',
+          ignored: false,
+          role: { type: 'role', value: 'RootWebArea' },
+          childIds: ['2', '4'],
+        },
+        {
+          nodeId: '2',
+          ignored: false,
+          parentId: '1',
+          backendDOMNodeId: 20,
+          role: { type: 'role', value: 'dialog' },
+          name: { type: 'computedString', value: 'Approve payment' },
+          properties: [{ name: 'modal', value: { type: 'boolean', value: true } }],
+          childIds: ['3'],
+        },
+        {
+          nodeId: '3',
+          ignored: false,
+          parentId: '2',
+          backendDOMNodeId: 21,
+          role: { type: 'role', value: 'button' },
+          name: { type: 'computedString', value: 'Confirm' },
+          properties: [{ name: 'focused', value: { type: 'boolean', value: true } }],
+        },
+        {
+          nodeId: '4',
+          ignored: false,
+          parentId: '1',
+          backendDOMNodeId: 22,
+          role: { type: 'role', value: 'dialog' },
+          name: { type: 'computedString', value: 'Background drawer' },
+          properties: [],
+        },
+      ],
+    }));
+    chrome.handle('DOMSnapshot.captureSnapshot', () => ({ documents: [], strings: [] }));
+    chrome.handle(
+      'Page.getLayoutMetrics',
+      () =>
+        ({
+          cssLayoutViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 },
+          cssContentSize: { width: 1280, height: 720, x: 0, y: 0 },
+        }) as unknown as Protocol.Page.GetLayoutMetricsResponse,
+    );
+    const opened = (await client.callTool({
+      name: 'browser_navigate',
+      arguments: { action: 'open' },
+    })) as CallToolResult;
+    const tabId = (opened.structuredContent as { tabId: string }).tabId;
+    const first = (await client.callTool({
+      name: 'browser_observe',
+      arguments: { action: 'snapshot', tabId, mode: 'interactive' },
+    })) as CallToolResult;
+    const firstData = first.structuredContent as { activeDialog?: SnapshotLandmark };
+    assert.equal(firstData.activeDialog?.name, 'Approve payment');
+
+    const second = (await client.callTool({
+      name: 'browser_observe',
+      arguments: { action: 'snapshot', tabId, mode: 'diff' },
+    })) as CallToolResult;
+    const secondData = second.structuredContent as { diff?: { activeDialog?: SnapshotLandmark } };
+    assert.ok(
+      secondData.diff,
+      'mode="diff" after mode="interactive" must return an incremental diff',
+    );
+    assert.equal(secondData.diff.activeDialog?.name, 'Approve payment');
+  } finally {
+    await client.close();
+    await server.close();
+    await manager.close();
+    await chrome.close();
+  }
+});
+
+test('browser_act excludes pending dialog-blocked step from completedSteps and preserves progress on mid-batch budget expiry', async () => {
+  const chrome = await ScriptedChrome.start();
+  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const lease = manager.create('audit');
+  const server = createBrowserMcpServer({}, { manager, principal: 'audit', leaseId: lease.id });
+  const client = new Client(
+    { name: 'audit-test', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  try {
+    const opened = (await client.callTool({
+      name: 'browser_navigate',
+      arguments: { action: 'open' },
+    })) as CallToolResult;
+    const tabId = (opened.structuredContent as { tabId: string }).tabId;
+
+    // Mid-batch budget expiry between step 0 and step 1 must keep stepResults and set retryable:false.
+    chrome.handle('Page.bringToFront', () => {});
+    chrome.handle('Input.dispatchKeyEvent', () => {});
+    let fakeNow = 1000;
+    const realNow = performance.now.bind(performance);
+    const origAct = BrowserMcpSession.prototype.act;
+    let actCalls = 0;
+    BrowserMcpSession.prototype.act = async function (
+      this: BrowserMcpSession,
+      ...actArgs: Parameters<typeof origAct>
+    ) {
+      const res = await origAct.apply(this, actArgs);
+      if (++actCalls === 1) fakeNow = 10_000;
+      return res;
+    } as typeof origAct;
+    performance.now = () => fakeNow;
+    let expired: CallToolResult;
+    try {
+      expired = (await client.callTool({
+        name: 'browser_act',
+        arguments: {
+          tabId,
+          timeout: 500,
+          steps: [
+            { action: 'press_key', key: 'a' },
+            { action: 'press_key', key: 'b' },
+          ],
+        },
+      })) as CallToolResult;
+    } finally {
+      BrowserMcpSession.prototype.act = origAct;
+      performance.now = realNow;
+    }
+    assert.equal(expired.isError, true);
+    const errData = expired.structuredContent as {
+      failedStepIndex: number;
+      failedStepAction: string;
+      completedSteps: number;
+      retryable: boolean;
+      stepResults: unknown[];
+    };
+    assert.equal(errData.failedStepIndex, 1);
+    assert.equal(errData.failedStepAction, 'press_key');
+    assert.equal(errData.completedSteps, 1);
+    assert.equal(errData.stepResults.length, 1);
+    assert.equal(errData.retryable, false);
+
+    // Dialog interrupting step 0 while in flight reports completedSteps:0 and pendingSteps:1.
+    const pendingAct = client.callTool({
+      name: 'browser_act',
+      arguments: {
+        tabId,
+        steps: [
+          { action: 'wait', ms: 500 },
+          { action: 'wait', ms: 10 },
+        ],
+      },
+    }) as Promise<CallToolResult>;
+    const pageSessionId = chrome.commands.find((c) => c.sessionId)?.sessionId;
+    setTimeout(() => {
+      chrome.emit(
+        'Page.javascriptDialogOpening',
+        {
+          url: 'about:blank',
+          frameId: 'page-1',
+          message: 'Confirm?',
+          type: 'confirm',
+          hasBrowserHandler: true,
+        },
+        pageSessionId,
+      );
+    }, 30);
+    const blocked = (await pendingAct).structuredContent as {
+      completedSteps: number;
+      pendingSteps?: number;
+      remainingSteps?: number;
+      stopReason?: string;
+    };
+    assert.equal(blocked.completedSteps, 0);
+    assert.equal(blocked.pendingSteps, 1);
+    assert.equal(blocked.remainingSteps, 1);
+    assert.equal(blocked.stopReason, 'dialog');
+  } finally {
+    await client.close();
+    await server.close();
+    await manager.close();
+    await chrome.close();
+  }
+});
+
+test('Connection pairs consecutive plain-session crashes by generation without cancelling recovered requests', async () => {
+  const chrome = await ScriptedChrome.start();
+  try {
+    let resolveRecovered: ((value: Protocol.Runtime.EvaluateResponse) => void) | undefined;
+    chrome.handle('Runtime.evaluate', () => new Promise((r) => (resolveRecovered = r)));
+    chrome.handle('Page.bringToFront', () => {});
+    const browser = await chrome.connect();
+    try {
+      const tab = browser.tabs[0]!;
+      const sid = tab.session.id!;
+      const tid = tab.id;
+      let crashCount = 0;
+      tab.session.crashed?.on(() => {
+        crashCount++;
+      });
+      // Two rapid Inspector crashes before the two lagging browser-level Target crash notices arrive.
+      chrome.emit('Inspector.targetCrashed', undefined, sid);
+      chrome.emit('Inspector.targetCrashed', undefined, sid);
+      await poll(
+        async () => (crashCount === 2 ? true : undefined),
+        { timeout: 2000 },
+        'two crashes',
+      );
+      const recovered = tab.session.send('Runtime.evaluate', { expression: '1+1' });
+      await poll(
+        async () => (resolveRecovered ? true : undefined),
+        { timeout: 2000 },
+        'recovered sent',
+      );
+      chrome.emit('Target.targetCrashed', { targetId: tid, status: 'crashed', errorCode: 1 });
+      chrome.emit('Target.targetCrashed', { targetId: tid, status: 'crashed', errorCode: 1 });
+      await tab.session.send('Page.bringToFront');
+      assert.equal(crashCount, 2, 'lagging paired target crashes must not trigger a third crash');
+      resolveRecovered!({ result: { type: 'number', value: 2 } });
+      assert.equal((await recovered).result.value, 2);
+    } finally {
+      await browser.close();
+    }
+  } finally {
     await chrome.close();
   }
 });

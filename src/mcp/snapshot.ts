@@ -101,6 +101,10 @@ export interface SnapshotDiff {
   baselineNodes: number;
   currentNodes: number;
   unchangedCount: number;
+  totalNodes?: number;
+  truncated?: boolean;
+  nextOffset?: number | null;
+  reordered?: boolean;
   added: SnapshotNode[];
   changed: Array<{ node: SnapshotNode; changes: string[] }>;
   removed: Array<{ ref: string | null; role: string; name: string }>;
@@ -1237,7 +1241,7 @@ export function renderSnapshot(snapshot: Snapshot): string {
       i === snapshot.pinnedTailStart
     ) {
       lines.push(
-        `  [...${snapshot.omittedBeforeTail} nodes omitted; pinned dialog/footer below — continue with offset=${snapshot.nextOffset}]`,
+        `  [...${snapshot.omittedBeforeTail} total omitted nodes; pinned dialog/footer below — continue with offset=${snapshot.nextOffset}]`,
       );
     }
     const node = snapshot.nodes[i]!;
@@ -1285,13 +1289,21 @@ function nodeKey(node: SnapshotNode, unreffedCounts: Map<string, number>): strin
 export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
   const prevCounts = new Map<string, number>();
   const prevByKey = new Map<string, SnapshotNode>();
-  for (const node of prev.nodes) prevByKey.set(nodeKey(node, prevCounts), node);
+  const prevOrder = new Map<string, number>();
+  for (let i = 0; i < prev.nodes.length; i++) {
+    const node = prev.nodes[i]!;
+    const key = nodeKey(node, prevCounts);
+    prevByKey.set(key, node);
+    prevOrder.set(key, i);
+  }
 
   const nextCounts = new Map<string, number>();
   const seenKeys = new Set<string>();
   const added: SnapshotNode[] = [];
   const changed: Array<{ node: SnapshotNode; changes: string[] }> = [];
   let unchangedCount = 0;
+  let lastCommonPrevIdx = -1;
+  let reordered = false;
 
   for (const node of next.nodes) {
     const key = nodeKey(node, nextCounts);
@@ -1301,6 +1313,9 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
       added.push(node);
       continue;
     }
+    const prevIdx = prevOrder.get(key)!;
+    if (prevIdx < lastCommonPrevIdx) reordered = true;
+    else lastCommonPrevIdx = prevIdx;
     const changes: string[] = [];
     if (old.role !== node.role) changes.push(`role:${old.role}->${node.role}`);
     if (old.name !== node.name) changes.push(`name:${quote(old.name)}->${quote(node.name)}`);
@@ -1337,6 +1352,10 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
     baselineNodes: prev.nodes.length,
     currentNodes: next.nodes.length,
     unchangedCount,
+    totalNodes: next.totalNodes,
+    truncated: next.truncated,
+    nextOffset: next.nextOffset,
+    ...(reordered ? { reordered: true } : {}),
     added,
     changed,
     removed,
@@ -1350,9 +1369,10 @@ function renderDiffNodeLine(prefix: '+' | '~', node: SnapshotNode, suffix = ''):
 /** Compact model-friendly rendering of an incremental snapshot diff. */
 export function renderSnapshotDiff(diff: SnapshotDiff): string {
   const title = diff.title ? ` (${quote(diff.title)})` : '';
+  const reorderedTag = diff.reordered ? ', reordered' : '';
   const lines = [
     `Tab ${diff.tabId} frame ${diff.frameId} diff: ${diff.url}${title}`,
-    `Summary: +${diff.added.length} added, ~${diff.changed.length} changed, -${diff.removed.length} removed, =${diff.unchangedCount} unchanged${formatScrollSummary(diff.viewport, diff.scroll)}`,
+    `Summary: +${diff.added.length} added, ~${diff.changed.length} changed, -${diff.removed.length} removed, =${diff.unchangedCount} unchanged${reorderedTag}${formatScrollSummary(diff.viewport, diff.scroll)}`,
   ];
   if (diff.dialog) lines.push(`Dialog open (${diff.dialog.type}): ${quote(diff.dialog.message)}`);
   if (diff.activeDialog) lines.push(formatActiveDialogLine(diff.activeDialog));
@@ -1367,5 +1387,13 @@ export function renderSnapshotDiff(diff: SnapshotDiff): string {
   }
   if (diff.removed.length > maxRemoved)
     lines.push(`  [...${diff.removed.length - maxRemoved} more removed nodes]`);
+  if (diff.nextOffset !== undefined && diff.nextOffset !== null)
+    lines.push(
+      `[${diff.currentNodes} of ${diff.totalNodes ?? diff.currentNodes} nodes; continue with offset=${diff.nextOffset}]`,
+    );
+  else if (diff.truncated)
+    lines.push(
+      `[Truncated at ${diff.currentNodes} of ${diff.totalNodes ?? diff.currentNodes} nodes; snapshot a root element or another frame for the rest]`,
+    );
   return lines.join('\n');
 }

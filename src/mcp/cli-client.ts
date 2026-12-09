@@ -85,8 +85,10 @@ const SNAP_COMMANDS = new Set([
   'press',
   'select',
   'check',
+  'hover',
   'drag',
   'scroll',
+  'dialog',
   'batch',
 ]);
 
@@ -502,8 +504,19 @@ async function readBatchStepsFromStdin(
 function parseBatchStepsJson(raw: string): unknown[] {
   const parsed: unknown = JSON.parse(raw);
   if (Array.isArray(parsed)) return parsed;
-  if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { steps?: unknown }).steps))
+  if (
+    parsed &&
+    typeof parsed === 'object' &&
+    Array.isArray((parsed as { steps?: unknown }).steps)
+  ) {
+    const extraKeys = Object.keys(parsed).filter((key) => key !== 'steps');
+    if (extraKeys.length) {
+      throw new TypeError(
+        `Unsupported top-level batch key(s): ${extraKeys.join(', ')}; pass CLI flags such as --tab or --timeout instead`,
+      );
+    }
     return (parsed as { steps: unknown[] }).steps;
+  }
   throw new TypeError('Expected a JSON array of steps (or { "steps": [...] })');
 }
 
@@ -876,9 +889,13 @@ export async function runCliSubcommand(
       break;
     }
     case 'dialog': {
+      const verb = positionals[0] ?? 'accept';
+      if (verb !== 'accept' && verb !== 'dismiss') {
+        throw new TypeError(`Usage: stealthcdp dialog <accept|dismiss> [prompt] (got: ${verb})`);
+      }
       const step: Record<string, unknown> = {
         action: 'dialog',
-        accept: (positionals[0] ?? 'accept') !== 'dismiss',
+        accept: verb === 'accept',
       };
       if (positionals[1] !== undefined) step.promptText = positionals[1];
       toolName = actStep(step);

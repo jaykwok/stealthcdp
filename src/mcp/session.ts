@@ -1256,21 +1256,37 @@ export class BrowserMcpSession {
       });
     const truncated = nextOffset !== null || capped;
     const hasBoxes = geometry.boxes.size > 0;
+    const nodesById = new Map(nodes.map((n) => [n.nodeId, n]));
+    const focusedAncestors = new Set<string>();
+    for (const candidate of nodes) {
+      if (candidate.ignored || axProperty(candidate, 'focused') !== true) continue;
+      for (
+        let cur: Protocol.Accessibility.AXNode | undefined = candidate;
+        cur && !focusedAncestors.has(cur.nodeId);
+        cur = cur.parentId ? nodesById.get(cur.parentId) : undefined
+      ) {
+        focusedAncestors.add(cur.nodeId);
+      }
+    }
     let activeDialogNode: Protocol.Accessibility.AXNode | undefined;
-    for (let i = nodes.length - 1; i >= 0; i--) {
-      const candidate = nodes[i]!;
+    let bestDialogScore = -1;
+    for (const candidate of nodes) {
       if (candidate.ignored || isHiddenIgnored(candidate)) continue;
       const role = String(candidate.role?.value ?? '');
       if (!DIALOG_ROLES.has(role)) continue;
-      if (hasBoxes && candidate.backendDOMNodeId !== undefined) {
-        const b = box(candidate);
-        if (!b || b.width <= 0 || b.height <= 0) {
-          activeDialogNode ??= candidate;
-          continue;
-        }
+      const b = hasBoxes && candidate.backendDOMNodeId !== undefined ? box(candidate) : null;
+      const hasVisibleBox =
+        !hasBoxes ||
+        candidate.backendDOMNodeId === undefined ||
+        Boolean(b && b.width > 0 && b.height > 0);
+      const score =
+        (hasVisibleBox ? 4 : 0) +
+        (focusedAncestors.has(candidate.nodeId) ? 2 : 0) +
+        (axProperty(candidate, 'modal') === true ? 1 : 0);
+      if (score >= bestDialogScore) {
+        bestDialogScore = score;
+        activeDialogNode = candidate;
       }
-      activeDialogNode = candidate;
-      break;
     }
     let activeDialog: SnapshotLandmark | undefined;
     if (
