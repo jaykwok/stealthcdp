@@ -707,7 +707,7 @@ test('a world mismatch reads as a changed document; timeouts are not unknown foc
   await error.cleanup;
 });
 
-test('explicit ime.cancel failure fails cleanup, does not resend cancel, and blocks only that page', async () => {
+test('explicit ime.cancel failure fails cleanup, does not resend cancel, and blocks the connection', async () => {
   await using chrome = await ScriptedChrome.start();
   model(chrome);
   let cancelAttempts = 0;
@@ -737,14 +737,14 @@ test('explicit ime.cancel failure fails cleanup, does not resend cancel, and blo
   const cleanup = await error.cleanup;
   assert.equal(cleanup.status, 'failed');
   assert.equal(cancelAttempts, 1);
-  // Subsequent input on the same page is blocked by that page's composition block.
+  // Subsequent input on the same page and other pages on the connection is blocked.
   const blocked = await keyboardA.insertText('after').catch((e) => e);
   assert.ok(blocked instanceof InputActionError);
   assert.ok(blocked.cause instanceof InputBlockedError);
+  const blockedOther = await keyboardB.insertText('other-page').catch((e) => e);
+  assert.ok(blockedOther instanceof InputActionError);
+  assert.ok(blockedOther.cause instanceof InputBlockedError);
   assert.equal(chrome.commands.filter((c) => c.method === 'Input.insertText').length, 0);
-  // Another page on the same connection remains usable (page-scoped composition block).
-  await keyboardB.insertText('other-page');
-  assert.equal(chrome.commands.filter((c) => c.method === 'Input.insertText').length, 1);
 });
 
 test('explicit ime.cancel respects commandTimeout for cancel command and probes without resending cancel', async () => {

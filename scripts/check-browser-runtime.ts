@@ -38,8 +38,19 @@ const ALLOWED_BROWSER_GLOBALS = new Set([
   'innerWidth',
   'innerHeight',
   'Node',
+  'Date',
+  'performance',
+  'location',
+  'AbortController',
+  'fetch',
+  'Uint8Array',
+  'btoa',
+  'TextDecoder',
+  'MutationObserver',
+  'PerformanceObserver',
   'Element',
   'HTMLElement',
+  'SVGElement',
   'HTMLInputElement',
   'HTMLTextAreaElement',
   'HTMLSelectElement',
@@ -78,12 +89,49 @@ class MockHTMLSelectElement extends MockHTMLInputElement {
   multiple = false;
   selectedOptions = [{ value: 'a' }];
 }
+class MockSVGElement {}
+class MockMutationObserver {
+  private readonly cb: () => void;
+  constructor(cb: () => void) {
+    this.cb = cb;
+  }
+  observe() {}
+  takeRecords() {
+    void this.cb;
+    return [];
+  }
+  disconnect() {}
+}
+class MockPerformanceObserver {
+  private readonly cb: (list: { getEntries(): unknown[] }) => void;
+  constructor(cb: (list: { getEntries(): unknown[] }) => void) {
+    this.cb = cb;
+  }
+  observe() {}
+  disconnect() {}
+}
 
 function makeIsolatedBrowserSandbox() {
   const base: Record<string, unknown> = {
+    Element: MockHTMLInputElement,
+    HTMLElement: MockHTMLInputElement,
     HTMLInputElement: MockHTMLInputElement,
     HTMLTextAreaElement: MockHTMLTextAreaElement,
     HTMLSelectElement: MockHTMLSelectElement,
+    SVGElement: MockSVGElement,
+    MutationObserver: MockMutationObserver,
+    PerformanceObserver: MockPerformanceObserver,
+    location: { href: 'https://example.test/' },
+    fetch: async () => ({
+      url: 'https://example.test/',
+      status: 200,
+      statusText: 'OK',
+      ok: true,
+      redirected: false,
+      type: 'basic',
+      headers: new Map([['content-type', 'text/plain']]),
+      body: null,
+    }),
     getComputedStyle: () => ({
       display: 'block',
       visibility: 'visible',
@@ -94,6 +142,9 @@ function makeIsolatedBrowserSandbox() {
     getSelection: () => ({ removeAllRanges() {}, addRange() {} }),
     document: {
       nodeType: 9,
+      visibilityState: 'hidden',
+      activeElement: null,
+      documentElement: { nodeType: 1, tagName: 'HTML' },
       body: {
         nodeType: 1,
         tagName: 'BODY',
@@ -133,6 +184,7 @@ function makeIsolatedBrowserSandbox() {
       return (globalThis as Record<string, unknown>)[prop];
     },
   });
+  base.globalThis = base;
   return vm.createContext(proxy);
 }
 
@@ -198,6 +250,63 @@ for (const [name, fn] of exportedEntries) {
       getRootNode: () => ({ nodeType: 11, mode: 'closed', host: null }),
     });
     assert.equal(compiled(other, closedTarget), 'closed-shadow');
+  } else if (name === 'describeElement') {
+    const desc = compiled(mockEl);
+    assert.equal(desc.tag, 'input');
+    assert.equal(desc.visible, true);
+    assert.equal(desc.enabled, true);
+  } else if (name === 'checkRefState') {
+    assert.equal(
+      compiled(Object.assign(new MockHTMLInputElement(), { isConnected: true }), 'enabled'),
+      true,
+    );
+    assert.equal(
+      compiled(Object.assign(new MockHTMLInputElement(), { isConnected: false }), 'attached'),
+      false,
+    );
+  } else if (name === 'diagnoseObstructionInFrame') {
+    const shadow = {
+      composedParent: () => null,
+      isInComposedTree: (a: unknown, b: unknown) => a === b,
+    };
+    assert.equal(compiled(shadow, { sameFrame: true }, [mockEl, mockEl]), null);
+    assert.equal(compiled(shadow, { sameFrame: false }, [mockEl]).tag, 'input');
+  } else if (name === 'observeSpaQuietWindow') {
+    const out = await compiled(40);
+    assert.deepEqual({ ...out }, { mutated: false, resources: 0 });
+  } else if (name === 'startClickEffectProbe') {
+    const connectedEl = Object.assign(new MockHTMLInputElement(), { isConnected: true });
+    assert.equal(compiled(connectedEl, { id: 'p1', ttlMs: 500 }), true);
+    const finish = vm.runInContext(
+      `(${browserRuntime.finishClickEffectProbe.toString()})`,
+      context,
+    );
+    const snap = finish('p1');
+    assert.deepEqual(
+      { ...snap },
+      {
+        mutated: false,
+        stateChanged: false,
+        focusChanged: false,
+        urlChanged: false,
+      },
+    );
+  } else if (name === 'finishClickEffectProbe') {
+    assert.equal(compiled('missing'), null);
+  } else if (name === 'pageFetch') {
+    const res = await compiled({
+      id: 'f1',
+      url: 'https://example.test/',
+      init: {},
+      responseType: 'text',
+      maxBytes: 1024,
+    });
+    assert.equal(res.status, 200);
+  } else if (name === 'abortPageFetch') {
+    assert.equal(compiled('missing'), false);
+  } else if (name === 'waitForFrameInPage') {
+    const wf = await compiled({ frames: 1, rafTimeoutMs: 20, hiddenDelayMs: 0 });
+    assert.equal(wf.mode, 'hidden-timer');
   }
 }
 

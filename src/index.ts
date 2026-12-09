@@ -38,8 +38,7 @@ export type {
 } from './browser/startup.ts';
 export { XvfbSession } from './optional/xvfb.ts';
 export type { XvfbOptions, XvfbStartOptions } from './optional/xvfb.ts';
-export { resolveProxyEnvironment } from './optional/native-environment.ts';
-export type { NativeEnvironment, ProxyEnvironmentOptions } from './optional/native-environment.ts';
+export type { NativeEnvironment } from './optional/native-environment.ts';
 export { ProxyForwarder } from './optional/proxy.ts';
 export { Download } from './browser/download.ts';
 export { Tab } from './page/tab.ts';
@@ -72,7 +71,6 @@ export {
   type DragMode,
   type DragOptions,
   type FillCadence,
-  type FillChunkOptions,
   type FillOptions,
   type FillPolicyCadence,
   type SetCheckedResult,
@@ -142,7 +140,6 @@ export type {
   SessionEndReason,
   ConnectionObserver,
   ResponseObservation,
-  PerformanceObservation,
 } from './protocol/connection.ts';
 export type { EventHub, Listener, WaitOptions } from './utils.ts';
 export * from './errors.ts';

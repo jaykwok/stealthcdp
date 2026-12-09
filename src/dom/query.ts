@@ -217,6 +217,18 @@ const SEARCH = `function(spec, visible, limit, walk, useDocument, ...extra) {
   return selected;
 }`;
 
+function sameRoots(
+  a: readonly Protocol.DOM.BackendNodeId[] | undefined,
+  b: readonly Protocol.DOM.BackendNodeId[] | undefined,
+): boolean {
+  if (a === b) return true;
+  if (!a || !b || a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
 /**
  * Author shadow roots in the frame when at least one is closed (which only a CDP DOM scan can
  * reach); `undefined` when there are none. Positive entries expire on `CLOSED_SHADOW_SCAN_TTL`
@@ -229,17 +241,19 @@ async function closedShadowRoots(
   executionContextId: Protocol.Runtime.ExecutionContextId,
   group: ReleaseGroupRef,
   step: () => WaitOptions,
-): Promise<Protocol.DOM.BackendNodeId[] | undefined> {
+  forceRefresh = false,
+): Promise<{ roots: Protocol.DOM.BackendNodeId[] | undefined; fromCache: boolean }> {
   const revision = domRevision(session).value;
   const cached = scans.get(frame);
   if (
+    !forceRefresh &&
     cached &&
     cached.session === session &&
     cached.revision === revision &&
     cached.generation === frame.generation &&
     ((cached.roots && revision > 0) || performance.now() - cached.at < CLOSED_SHADOW_SCAN_TTL)
   )
-    return cached.roots;
+    return { roots: cached.roots, fromCache: true };
   const generation = frame.generation;
   const send: ClosedShadowSend = (method, ...params) => {
     const wait =
@@ -261,7 +275,7 @@ async function closedShadowRoots(
     );
   } catch (error) {
     if ((error instanceof ProtocolError && error.code === -32601) || isNodeGone(error))
-      return undefined;
+      return { roots: undefined, fromCache: false };
     throw error;
   }
   const roots = entries.some((entry) => entry.shadowRootType === 'closed')
@@ -269,7 +283,7 @@ async function closedShadowRoots(
     : undefined;
   if (generation === frame.generation && revision === domRevision(session).value)
     scans.set(frame, { session, generation, revision, at: performance.now(), roots });
-  return roots;
+  return { roots, fromCache: false };
 }
 
 /** @internal */
@@ -427,91 +441,109 @@ export async function query(
     { value: useDocument },
   ];
   try {
-    const closed = pierce
-      ? await closedShadowRoots(frame, session, context, group, step)
-      : undefined;
-    let extraBackendIds: readonly Protocol.DOM.BackendNodeId[] = [];
-    if (closed) {
-      if (scope !== undefined) {
-        try {
-          const { node } = await session.sendWith('DOM.describeNode', step(), {
-            backendNodeId: scope,
-            depth: -1,
-            pierce: true,
-          });
-          extraBackendIds = collectShadowRootEntries(node, true).map(
-            (entry) => entry.shadowRootBackendNodeId,
-          );
-        } catch (error) {
-          if (isNodeGone(error))
-            throw new StaleElementError('Scope node no longer exists', {
-              cause: error,
-              reason: 'node-detached',
-            });
-          throw error;
-        }
-      } else {
-        extraBackendIds = closed;
-      }
-    }
     const resolveSend: ResolveNodeSend = (params, opts) =>
       session.sendWith('DOM.resolveNode', opts, params);
-    const resolveWait = scope !== undefined || extraBackendIds.length ? step() : undefined;
-    const [scopeObjectId, extraResolved] = await Promise.all([
-      scope !== undefined
-        ? resolveBackendNode(resolveSend, scope, {
-            session,
-            wait: resolveWait!,
-            group,
-            objectGroup: group.name,
-            executionContextId: context,
-            required: true,
-            missingMessage: 'Scope node no longer exists',
-          })
-        : Promise.resolve(undefined),
-      extraBackendIds.length
-        ? resolveBackendNodes(resolveSend, extraBackendIds, {
-            session,
-            wait: resolveWait!,
-            group,
-            objectGroup: group.name,
-            executionContextId: context,
-          })
-        : Promise.resolve([]),
-    ]);
-    const callWait = lateGroupRelease(step(), session, group, (reply) =>
-      Boolean((reply as Protocol.Runtime.CallFunctionOnResponse | undefined)?.result?.objectId),
-    );
-    const result = await session.sendWith('Runtime.callFunctionOn', callWait, {
-      ...(scopeObjectId ? { objectId: scopeObjectId } : { executionContextId: context }),
-      objectGroup: group.name,
-      functionDeclaration: SEARCH,
-      arguments: [
-        ...args(closed ? false : pierce, !scopeObjectId),
-        ...extraResolved
-          .filter((id): id is string => Boolean(id))
-          .map((objectId) => ({ objectId })),
-      ],
-    });
-    checkException(result);
-    const matches: Element[] = [];
-    if (result.result.objectId) {
-      const { result: properties } = await session.sendWith('Runtime.getProperties', step(), {
-        objectId: result.result.objectId,
-        ownProperties: true,
-      });
-      const items = properties
-        .filter((p) => /^\d+$/.test(p.name) && p.value?.objectId)
-        .sort((a, b) => Number(a.name) - Number(b.name));
-      // One budget for the batch: a step() that throws midway would orphan sent requests.
-      const wait = step();
-      const nodes = await Promise.all(
-        items.map((p) =>
-          session.sendWith('DOM.describeNode', wait, { objectId: p.value!.objectId! }),
-        ),
+    let scopeObjectId: string | undefined;
+    const executeSearch = async (
+      closed: readonly Protocol.DOM.BackendNodeId[] | undefined,
+    ): Promise<{ matches: Element[]; missingExtra: boolean }> => {
+      let extraBackendIds: readonly Protocol.DOM.BackendNodeId[] = [];
+      if (closed) {
+        if (scope !== undefined) {
+          try {
+            const { node } = await session.sendWith('DOM.describeNode', step(), {
+              backendNodeId: scope,
+              depth: -1,
+              pierce: true,
+            });
+            extraBackendIds = collectShadowRootEntries(node, true).map(
+              (entry) => entry.shadowRootBackendNodeId,
+            );
+          } catch (error) {
+            if (isNodeGone(error))
+              throw new StaleElementError('Scope node no longer exists', {
+                cause: error,
+                reason: 'node-detached',
+              });
+            throw error;
+          }
+        } else {
+          extraBackendIds = closed;
+        }
+      }
+      const needScope = scope !== undefined && scopeObjectId === undefined;
+      const resolveWait = needScope || extraBackendIds.length ? step() : undefined;
+      const [resolvedScope, extraResolved] = await Promise.all([
+        needScope
+          ? resolveBackendNode(resolveSend, scope, {
+              session,
+              wait: resolveWait!,
+              group,
+              objectGroup: group.name,
+              executionContextId: context,
+              required: true,
+              missingMessage: 'Scope node no longer exists',
+            })
+          : Promise.resolve(scopeObjectId),
+        extraBackendIds.length
+          ? resolveBackendNodes(resolveSend, extraBackendIds, {
+              session,
+              wait: resolveWait!,
+              group,
+              objectGroup: group.name,
+              executionContextId: context,
+            })
+          : Promise.resolve([]),
+      ]);
+      scopeObjectId = resolvedScope;
+      const callWait = lateGroupRelease(step(), session, group, (reply) =>
+        Boolean((reply as Protocol.Runtime.CallFunctionOnResponse | undefined)?.result?.objectId),
       );
-      for (const { node } of nodes)
-        matches.push(new Element(frame, node.backendNodeId, generation, session));
+      const result = await session.sendWith('Runtime.callFunctionOn', callWait, {
+        ...(scopeObjectId ? { objectId: scopeObjectId } : { executionContextId: context }),
+        objectGroup: group.name,
+        functionDeclaration: SEARCH,
+        arguments: [
+          ...args(closed ? false : pierce, !scopeObjectId),
+          ...extraResolved
+            .filter((id): id is string => Boolean(id))
+            .map((objectId) => ({ objectId })),
+        ],
+      });
+      checkException(result);
+      const matches: Element[] = [];
+      if (result.result.objectId) {
+        const { result: properties } = await session.sendWith('Runtime.getProperties', step(), {
+          objectId: result.result.objectId,
+          ownProperties: true,
+        });
+        const items = properties
+          .filter((p) => /^\d+$/.test(p.name) && p.value?.objectId)
+          .sort((a, b) => Number(a.name) - Number(b.name));
+        // One budget for the batch: a step() that throws midway would orphan sent requests.
+        const wait = step();
+        const nodes = await Promise.all(
+          items.map((p) =>
+            session.sendWith('DOM.describeNode', wait, { objectId: p.value!.objectId! }),
+          ),
+        );
+        for (const { node } of nodes)
+          matches.push(new Element(frame, node.backendNodeId, generation, session));
+      }
+      return { matches, missingExtra: extraResolved.some((id) => !id) };
+    };
+    const scan = pierce ? await closedShadowRoots(frame, session, context, group, step) : undefined;
+    let { matches, missingExtra } = await executeSearch(scan?.roots);
+    if (
+      pierce &&
+      scan?.fromCache &&
+      domRevision(session).value === 0 &&
+      (missingExtra || matches.length === 0)
+    ) {
+      const refreshed = await closedShadowRoots(frame, session, context, group, step, true);
+      if (!sameRoots(refreshed.roots, scan.roots)) {
+        ({ matches } = await executeSearch(refreshed.roots));
+      }
     }
     assertFrameCurrent(frame, generation, session);
     return options.limit ? matches.slice(0, options.limit) : matches;

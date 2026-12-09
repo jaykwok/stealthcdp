@@ -16,9 +16,9 @@ import {
   UnsupportedError,
 } from '../../src/index.ts';
 import {
-  createIsolatedWorld,
   evaluateIsolated,
   invalidateIsolatedWorlds,
+  IsolatedWorld,
   type IsolatedWorldEvent,
 } from '../../src/raw/index.ts';
 import type { Transport } from '../../src/transport/transport.ts';
@@ -183,10 +183,27 @@ test('isContextGone identifies Chrome context-loss errors and rejects unrelated 
   expect(isContextGone(new Error('Cannot find context with specified id'))).toBe(false);
 });
 
-test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cross-process contextId reuse, never enable domains or fall back to main world', async () => {
+test('Frame.evaluate fails closed with UnsupportedError on non-numeric RemoteObjectId', async () => {
+  const transport = new ContextTransport();
+  transport.objectId = 'opaque-remote-id';
+  const connection = new Connection(transport);
+  const frame = new Frame(
+    { worldName: 'test' } as unknown as FrameManager,
+    'frame',
+    connection.session('page'),
+  );
+  try {
+    await expect(frame.evaluate('1 + 1')).rejects.toBeInstanceOf(UnsupportedError);
+    expect(transport.messages.some((m) => m.method === 'Runtime.enable')).toBe(false);
+    expect(transport.messages.some((m) => m.method === 'Runtime.callFunctionOn')).toBe(false);
+  } finally {
+    await connection.close();
+  }
+});
+
+test('IsolatedWorld and evaluateIsolated verify guard tokens by default, survive cross-process contextId reuse, never enable domains or fall back to main world', async () => {
   let isolate = 1;
   let nextContext = 10;
-  const mainContext = 1;
   let staleContexts = new Set<number>();
   type WorldState = {
     isolate: number;
@@ -197,9 +214,23 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
   };
   const liveObjects = new Map<string, WorldState>();
   const namedWorlds = new Map<string, number>();
-  const docObjects = new Map<string, { isolate: number; contextId: number; frameId: string }>();
   const releasedGroups: string[] = [];
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
+  const mismatchReply = (id: number, sessionId: string | undefined, mismatch: string) =>
+    JSON.stringify({
+      id,
+      sessionId,
+      result: {
+        result: { type: 'string', value: mismatch },
+        exceptionDetails: {
+          exceptionId: 1,
+          text: 'Uncaught',
+          lineNumber: 0,
+          columnNumber: 0,
+          exception: { type: 'string', value: mismatch },
+        },
+      },
+    });
   const transport: Transport = {
     send(raw: string) {
       const m = JSON.parse(raw) as {
@@ -243,52 +274,20 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
           );
           return;
         }
-        if (m.method === 'DOM.describeNode') {
-          const doc = docObjects.get(String(m.params?.objectId ?? ''));
-          if (!doc || doc.isolate !== isolate) {
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                error: { code: -32000, message: 'No node with given id found' },
-              }),
-            );
-            return;
-          }
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: { node: { backendNodeId: 42, frameId: doc.frameId } },
-            }),
-          );
-          return;
-        }
-        if (m.method === 'DOM.resolveNode') {
-          const resolvedCtx = (m.params?.executionContextId as number | undefined) ?? mainContext;
-          const resolvedId = `${isolate}.${resolvedCtx}.${m.params?.executionContextId ? 4 : 3}`;
-          if (m.params?.executionContextId) {
-            const owner = liveObjects.get(`${isolate}.${resolvedCtx}.1`);
-            if (owner)
-              docObjects.set(resolvedId, {
-                isolate: owner.isolate,
-                contextId: owner.contextId,
-                frameId: owner.frameId,
-              });
-          }
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: { object: { type: 'object', objectId: resolvedId } },
-            }),
-          );
-          return;
-        }
         if (m.method === 'Runtime.evaluate') {
           const ctx = m.params?.contextId as number | undefined;
           // Must NEVER fall back to main world (omitting contextId).
           expect(typeof ctx).toBe('number');
+          if (staleContexts.has(ctx!)) {
+            this.onmessage?.(
+              JSON.stringify({
+                id: m.id,
+                sessionId: m.sessionId,
+                error: { code: -32000, message: 'Cannot find context with specified id' },
+              }),
+            );
+            return;
+          }
           if (m.params?.expression === 'globalThis') {
             const objectId = `${isolate}.${ctx}.1`;
             this.onmessage?.(
@@ -300,123 +299,17 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
             );
             return;
           }
-          if (staleContexts.has(ctx!)) {
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                error: { code: -32000, message: 'Cannot find context with specified id' },
-              }),
-            );
-            return;
-          }
           const expr = String(m.params?.expression ?? '');
-          const guardMatch = expr.match(
-            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="([^"]+)"[\s\S]*throw "([^"]+)"/,
+          const owner = liveObjects.get(`${isolate}.${ctx}.1`);
+          const verifyMatch = expr.match(
+            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value!=="([^"]+)"\)throw 0\}catch\{throw "([^"]+)"\};return 1/,
           );
-          if (guardMatch) {
-            const [, key, token, mismatch] = guardMatch;
-            const owner = liveObjects.get(`${isolate}.${ctx}.1`);
+          if (verifyMatch) {
+            const [, key, token, mismatch] = verifyMatch;
             if (!owner || owner.guards.get(key!) !== token) {
-              this.onmessage?.(
-                JSON.stringify({
-                  id: m.id,
-                  sessionId: m.sessionId,
-                  result: {
-                    result: { type: 'string', value: mismatch },
-                    exceptionDetails: {
-                      exceptionId: 1,
-                      text: 'Uncaught',
-                      lineNumber: 0,
-                      columnNumber: 0,
-                      exception: { type: 'string', value: mismatch },
-                    },
-                  },
-                }),
-              );
+              this.onmessage?.(mismatchReply(m.id, m.sessionId, mismatch!));
               return;
             }
-          }
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: { result: { type: 'string', value: `iso${isolate}:ctx${ctx}` } },
-            }),
-          );
-          return;
-        }
-        if (m.method === 'Runtime.callFunctionOn') {
-          const objectId = m.params?.objectId as string | undefined;
-          // Bound to the isolated world's globalThis or document handle, never bare numeric executionContextId.
-          expect(typeof objectId).toBe('string');
-          const fnDecl = String(m.params?.functionDeclaration ?? '');
-          const args = m.params?.arguments as
-            Array<{ value?: unknown; objectId?: string }> | undefined;
-          if (fnDecl === 'function(other){return this === other}') {
-            const docA = docObjects.get(objectId!);
-            const docB = docObjects.get(String(args?.[0]?.objectId ?? ''));
-            const match =
-              !!docA &&
-              !!docB &&
-              docA.isolate === isolate &&
-              docA.isolate === docB.isolate &&
-              docA.contextId === docB.contextId &&
-              docA.frameId === docB.frameId;
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'boolean', value: match } },
-              }),
-            );
-            return;
-          }
-          const owner = liveObjects.get(objectId!);
-          if (!owner || owner.isolate !== isolate || staleContexts.has(owner.contextId)) {
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                error: { code: -32000, message: 'Cannot find context with specified id' },
-              }),
-            );
-            return;
-          }
-          const arg0 = args?.[0]?.value;
-          if (fnDecl === 'function(){return this.document}') {
-            const docId = `${owner.isolate}.${owner.contextId}.2`;
-            docObjects.set(docId, {
-              isolate: owner.isolate,
-              contextId: owner.contextId,
-              frameId: owner.frameId,
-            });
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'object', objectId: docId } },
-              }),
-            );
-            return;
-          }
-          if (fnDecl.includes('Object.defineProperty')) {
-            const key = String(args?.[0]?.value);
-            let token = owner.guards.get(key);
-            if (!token) {
-              token = String(args?.[1]?.value);
-              owner.guards.set(key, token);
-            }
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'string', value: token } },
-              }),
-            );
-            return;
-          }
-          if (fnDecl === 'function(){return 1}') {
             this.onmessage?.(
               JSON.stringify({
                 id: m.id,
@@ -426,7 +319,17 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
             );
             return;
           }
-          if (arg0 === 'throwError()') {
+          const guardMatch = expr.match(
+            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value==="([^"]+)"[\s\S]*throw "([^"]+)"/,
+          );
+          if (guardMatch) {
+            const [, key, token, mismatch] = guardMatch;
+            if (!owner || owner.guards.get(key!) !== token) {
+              this.onmessage?.(mismatchReply(m.id, m.sessionId, mismatch!));
+              return;
+            }
+          }
+          if (expr.includes('"throwError()"')) {
             this.onmessage?.(
               JSON.stringify({
                 id: m.id,
@@ -450,17 +353,49 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
               id: m.id,
               sessionId: m.sessionId,
               result: {
-                result:
-                  arg0 === 'bigint'
-                    ? { type: 'bigint', unserializableValue: '42n' }
-                    : {
-                        type: 'string',
-                        value: `iso${owner.isolate}:ctx${owner.contextId}:${owner.worldName}`,
-                      },
+                result: expr.includes('"bigint"')
+                  ? { type: 'bigint', unserializableValue: '42n' }
+                  : {
+                      type: 'string',
+                      value: `iso${owner!.isolate}:ctx${owner!.contextId}:${owner!.worldName}`,
+                    },
               },
             }),
           );
           return;
+        }
+        if (m.method === 'Runtime.callFunctionOn') {
+          const objectId = m.params?.objectId as string | undefined;
+          expect(typeof objectId).toBe('string');
+          const fnDecl = String(m.params?.functionDeclaration ?? '');
+          const args = m.params?.arguments as Array<{ value?: unknown }> | undefined;
+          const owner = liveObjects.get(objectId!);
+          if (!owner || owner.isolate !== isolate || staleContexts.has(owner.contextId)) {
+            this.onmessage?.(
+              JSON.stringify({
+                id: m.id,
+                sessionId: m.sessionId,
+                error: { code: -32000, message: 'Cannot find context with specified id' },
+              }),
+            );
+            return;
+          }
+          if (fnDecl.includes('Object.defineProperty')) {
+            const key = String(args?.[0]?.value);
+            let token = owner.guards.get(key);
+            if (!token) {
+              token = String(args?.[1]?.value);
+              owner.guards.set(key, token);
+            }
+            this.onmessage?.(
+              JSON.stringify({
+                id: m.id,
+                sessionId: m.sessionId,
+                result: { result: { type: 'string', value: token } },
+              }),
+            );
+            return;
+          }
         }
         throw new Error(`Unexpected CDP command: ${m.method}`);
       });
@@ -472,7 +407,7 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
     const session = await connection.attachSession('target-1');
     expect(session).toBeInstanceOf(TargetSession);
 
-    // Repeated calls share cached handle for (session, frameId, worldName) with 1 RTT per call.
+    // Repeated calls share cached guard entry for (session, frameId, worldName) with 1 RTT per call.
     expect(await evaluateIsolated<string>(session, 'ctx', undefined, { worldName: 'w1' })).toBe(
       'iso1:ctx11:w1',
     );
@@ -493,7 +428,7 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
     ).toBe('iso1:ctx13:w1');
 
     // Cross-process navigation: new isolate reuses numeric contextId 11 (e.g. for its MAIN world)!
-    // Old globalThis handle (1.11.1) MUST fail in isolate 2 and trigger rebuild instead of hitting wrong context.
+    // Missing guard token in isolate 2 MUST trigger mismatch and rebuild instead of hitting wrong context.
     isolate = 2;
     nextContext = 10; // Next created context in isolate 2 will reuse numeric ID 11!
     const [r1, r2] = await Promise.all([
@@ -511,14 +446,14 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
         worldName: 'w1',
         executionTimeout: 500,
       }),
-    ).toBe('iso3:ctx11');
+    ).toBe('iso3:ctx11:w1');
     isolate = 4;
     nextContext = 10;
-    const world = createIsolatedWorld(session, { worldName: 'w-cross' });
+    const world = new IsolatedWorld(session, { worldName: 'w-cross' });
     expect(await world.context()).toBe(11);
     isolate = 5;
     nextContext = 10;
-    // world.context() verifies handle before returning cached numeric ID -> detects isolate change and rebuilds.
+    // world.context() verifies guard token before returning cached numeric ID -> detects isolate change and rebuilds.
     const createsBefore = sent.filter((m) => m.method === 'Page.createIsolatedWorld').length;
     expect(await world.context()).toBe(11);
     expect(sent.filter((m) => m.method === 'Page.createIsolatedWorld').length).toBe(
@@ -531,7 +466,7 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
     staleContexts.clear();
 
     // retryOnContextGone: false clears cache for the NEXT call without replaying the failing one.
-    const noReplay = createIsolatedWorld(session, { worldName: 'w-noreplay' });
+    const noReplay = new IsolatedWorld(session, { worldName: 'w-noreplay' });
     const firstVal = await noReplay.evaluate<string>('ctx');
     const firstCtx = Number(firstVal.match(/ctx(\d+)/)![1]);
     staleContexts.add(firstCtx);
@@ -567,8 +502,9 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
       noReplay.run(() => new Promise(() => {}), { signal: controller.signal, timeout: 5000 }),
     ).rejects.toBe(abortReason);
 
-    // Never sent Runtime.enable or Page.enable, and old objectGroups were released.
+    // Never sent *.enable or DOM.*, and temporary guard objectGroups were released.
     expect(sent.some((m) => m.method.endsWith('.enable'))).toBe(false);
+    expect(sent.some((m) => m.method.startsWith('DOM.'))).toBe(false);
     expect(releasedGroups.length).toBeGreaterThan(0);
 
     // After single-session detach, rejects with SessionEndedError (not DisconnectedError).
@@ -583,7 +519,6 @@ test('IsolatedWorld and evaluateIsolated bind to globalThis handles, survive cro
 
 test('IsolatedWorld catches mid-binding main-world and named-world collisions, executionTimeout swap, concurrent cold-start retries, abort-before-run-callback, pre-aborted signal, and initial globalThis context loss', async () => {
   let isolate = 1;
-  let mainContext = 1;
   let nextContext = 1;
   let swapAfterCreate: false | 'main' | 'other-world' = false;
   let swapBeforeTimeoutEval = false;
@@ -604,7 +539,6 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
   const handles = new Map<string, WorldState>();
   const groupHandles = new Map<string, Set<string>>();
   const releasedHandles = new Set<string>();
-  const docs = new Map<string, WorldState>();
   const sent: Array<{ method: string; params: Record<string, unknown> }> = [];
   const registerHandle = (objectId: string, state: WorldState, group?: string) => {
     handles.set(objectId, state);
@@ -635,7 +569,6 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
             for (const id of ids) {
               releasedHandles.add(id);
               handles.delete(id);
-              docs.delete(id);
             }
             groupHandles.delete(group);
           }
@@ -663,10 +596,8 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
             const mode = swapAfterCreate;
             swapAfterCreate = false;
             isolate++;
+            nextContext = executionContextId;
             if (mode === 'main') {
-              // New renderer's MAIN world reuses executionContextId!
-              mainContext = executionContextId;
-              nextContext = executionContextId;
               worlds.set(`${isolate}.${executionContextId}`, {
                 isolate,
                 contextId: executionContextId,
@@ -676,9 +607,6 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
                 guards: new Map(),
               });
             } else {
-              // New renderer's OTHER named isolated world reuses executionContextId!
-              mainContext = 1;
-              nextContext = executionContextId;
               namedWorlds.set(`${isolate}\0${frameId}\0other-world`, executionContextId);
               worlds.set(`${isolate}.${executionContextId}`, {
                 isolate,
@@ -723,11 +651,44 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
             );
             return;
           }
+          const verifyMatch = expr.match(
+            /getOwnPropertyDescriptor\(globalThis,"([^"]+)"\)\?\.value!=="([^"]+)"\)throw 0\}catch\{throw "([^"]+)"\};return 1/,
+          );
+          if (verifyMatch) {
+            onVerifyProbe?.();
+            const [, key, token, mismatch] = verifyMatch;
+            const target = worlds.get(`${isolate}.${ctx}`);
+            if (!target || target.guards.get(key!) !== token) {
+              this.onmessage?.(
+                JSON.stringify({
+                  id: m.id,
+                  sessionId: m.sessionId,
+                  result: {
+                    result: { type: 'string', value: mismatch },
+                    exceptionDetails: {
+                      exceptionId: 1,
+                      text: 'Uncaught',
+                      lineNumber: 0,
+                      columnNumber: 0,
+                      exception: { type: 'string', value: mismatch },
+                    },
+                  },
+                }),
+              );
+              return;
+            }
+            this.onmessage?.(
+              JSON.stringify({
+                id: m.id,
+                sessionId: m.sessionId,
+                result: { result: { type: 'number', value: 1 } },
+              }),
+            );
+            return;
+          }
           if (swapBeforeTimeoutEval) {
             swapBeforeTimeoutEval = false;
-            // Renderer swaps right between ensureGuard and Runtime.evaluate; new MAIN world reuses ctx!
             isolate++;
-            mainContext = ctx;
             nextContext = ctx;
             worlds.set(`${isolate}.${ctx}`, {
               isolate,
@@ -781,34 +742,13 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
         if (m.method === 'Runtime.callFunctionOn') {
           const objectId = String(m.params?.objectId ?? '');
           const fnDecl = String(m.params?.functionDeclaration ?? '');
-          const args = m.params?.arguments as
-            Array<{ value?: unknown; objectId?: string }> | undefined;
-          const group = m.params?.objectGroup as string | undefined;
+          const args = m.params?.arguments as Array<{ value?: unknown }> | undefined;
           if (releasedHandles.has(objectId)) {
             this.onmessage?.(
               JSON.stringify({
                 id: m.id,
                 sessionId: m.sessionId,
                 error: { code: -32000, message: 'Could not find object with given id' },
-              }),
-            );
-            return;
-          }
-          if (fnDecl === 'function(other){return this === other}') {
-            const docA = docs.get(objectId);
-            const docB = docs.get(String(args?.[0]?.objectId ?? ''));
-            const match =
-              !!docA &&
-              !!docB &&
-              docA.isolate === isolate &&
-              docA.isolate === docB.isolate &&
-              docA.contextId === docB.contextId &&
-              docA.frameId === docB.frameId;
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'boolean', value: match } },
               }),
             );
             return;
@@ -820,19 +760,6 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
                 id: m.id,
                 sessionId: m.sessionId,
                 error: { code: -32000, message: 'Cannot find context with specified id' },
-              }),
-            );
-            return;
-          }
-          if (fnDecl === 'function(){return this.document}') {
-            const docId = `${owner.isolate}.${owner.contextId}.${++nextHandleSeq}`;
-            docs.set(docId, owner);
-            registerHandle(docId, owner, group);
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'object', objectId: docId } },
               }),
             );
             return;
@@ -853,60 +780,6 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
             );
             return;
           }
-          if (fnDecl === 'function(){return 1}') {
-            onVerifyProbe?.();
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'number', value: 1 } },
-              }),
-            );
-            return;
-          }
-          if (owner.isMain || owner.worldName === 'other-world') userCodeInWrongWorld = true;
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: {
-                result: {
-                  type: 'string',
-                  value: `safe:iso${owner.isolate}:ctx${owner.contextId}:${owner.worldName}`,
-                },
-              },
-            }),
-          );
-          return;
-        }
-        if (m.method === 'DOM.describeNode') {
-          const doc = docs.get(String(m.params?.objectId ?? ''));
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: { node: { backendNodeId: 77, frameId: doc!.frameId } },
-            }),
-          );
-          return;
-        }
-        if (m.method === 'DOM.resolveNode') {
-          const group = m.params?.objectGroup as string | undefined;
-          const ctx = (m.params?.executionContextId as number | undefined) ?? mainContext;
-          const resolvedId = `${isolate}.${ctx}.${++nextHandleSeq}`;
-          const state = worlds.get(`${isolate}.${ctx}`);
-          if (state) {
-            docs.set(resolvedId, state);
-            registerHandle(resolvedId, state, group);
-          }
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: { object: { type: 'object', objectId: resolvedId } },
-            }),
-          );
-          return;
         }
         throw new Error(`Unexpected CDP command: ${m.method}`);
       });
@@ -916,8 +789,8 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
   const connection = new Connection(transport);
   try {
     const session = await connection.attachSession('target-race');
-    expect(() => createIsolatedWorld(session, { worldName: '' })).toThrow(TypeError);
-    const world = createIsolatedWorld(session, { worldName: 'w-race' });
+    expect(() => new IsolatedWorld(session, { worldName: '' })).toThrow(TypeError);
+    const world = new IsolatedWorld(session, { worldName: 'w-race' });
 
     // 1. Pre-aborted signal on cold cache sends ZERO CDP commands.
     const sentBeforeAbort = sent.length;
@@ -947,7 +820,7 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
 
     // 2b. Window A (other named isolated world): renderer swap reusing numeric ID for 'other-world'
     //     passes main-world check, is caught by worldName confirmation, and rebuilds into 'w-named'.
-    const named = createIsolatedWorld(session, { worldName: 'w-named' });
+    const named = new IsolatedWorld(session, { worldName: 'w-named' });
     swapAfterCreate = 'other-world';
     const resNamed = await named.evaluate<string>('1');
     expect(resNamed).toBe('safe:iso4:ctx6:w-named');
@@ -955,7 +828,7 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
 
     // 4. Context loss during initial globalThis binding shares the single rebuild retry cleanly
     //    even across CONCURRENT cold-start callers (never releasing the rebuilt handle!).
-    const concurrent = createIsolatedWorld(session, { worldName: 'w-concurrent' });
+    const concurrent = new IsolatedWorld(session, { worldName: 'w-concurrent' });
     failFirstGlobalThis = true;
     const globalEvaluatesBefore = sent.filter(
       (m) => m.method === 'Runtime.evaluate' && m.params.expression === 'globalThis',
@@ -973,7 +846,7 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
     ).toBe(globalEvaluatesBefore + 2);
 
     // Same single rebuild retry on initial globalThis loss for concurrent world.run() / world.context().
-    const freshRun = createIsolatedWorld(session, { worldName: 'w-run-retry' });
+    const freshRun = new IsolatedWorld(session, { worldName: 'w-run-retry' });
     failFirstGlobalThis = true;
     const [runA, runB] = await Promise.all([freshRun.run(async (ctx) => ctx), freshRun.context()]);
     expect(runA).toBe(8);
@@ -1020,7 +893,7 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
 
     // 7. Concurrent executionTimeout calls coalesce guard initialization and repeated helper
     //    lifecycles on the same named world keep the global guard property count bounded to 1.
-    const guarded = createIsolatedWorld(session, { worldName: 'w-guarded' });
+    const guarded = new IsolatedWorld(session, { worldName: 'w-guarded' });
     const guardCallsBefore = sent.filter(
       (m) =>
         m.method === 'Runtime.callFunctionOn' &&
@@ -1041,7 +914,7 @@ test('IsolatedWorld catches mid-binding main-world and named-world collisions, e
     ).toBe(guardCallsBefore + 1);
     guarded.dispose();
     for (let i = 0; i < 3; i++) {
-      const again = createIsolatedWorld(session, { worldName: 'w-guarded' });
+      const again = new IsolatedWorld(session, { worldName: 'w-guarded' });
       expect(await again.evaluate<string>('1', undefined, { executionTimeout: 500 })).toMatch(
         /:w-guarded$/,
       );
@@ -1113,58 +986,31 @@ test('IsolatedWorld dispose settles pending creation immediately, cleans late re
           }
           return;
         }
-        if (m.method === 'DOM.describeNode') {
+        if (
+          m.method === 'Runtime.evaluate' &&
+          String(m.params?.expression ?? '').includes('?.value!=="')
+        ) {
           this.onmessage?.(
             JSON.stringify({
               id: m.id,
               sessionId: m.sessionId,
-              result: { node: { backendNodeId: 77, frameId: 'target-disp' } },
+              result: { result: { type: 'number', value: 1 } },
             }),
           );
-          return;
-        }
-        if (m.method === 'DOM.resolveNode') {
-          const ctx = (m.params?.executionContextId as number | undefined) ?? 1;
-          this.onmessage?.(
-            JSON.stringify({
-              id: m.id,
-              sessionId: m.sessionId,
-              result: { object: { type: 'object', objectId: `1.${ctx}.3` } },
-            }),
-          );
+          onVerifyReplied?.();
           return;
         }
         if (m.method === 'Runtime.callFunctionOn') {
           const fnDecl = String(m.params?.functionDeclaration ?? '');
-          if (fnDecl === 'function(){return this.document}') {
+          const args = m.params?.arguments as Array<{ value?: unknown }> | undefined;
+          if (fnDecl.includes('Object.defineProperty')) {
             this.onmessage?.(
               JSON.stringify({
                 id: m.id,
                 sessionId: m.sessionId,
-                result: { result: { type: 'object', objectId: '1.2.2' } },
+                result: { result: { type: 'string', value: String(args?.[1]?.value ?? '') } },
               }),
             );
-            return;
-          }
-          if (fnDecl === 'function(other){return this === other}') {
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'boolean', value: true } },
-              }),
-            );
-            return;
-          }
-          if (fnDecl === 'function(){return 1}') {
-            this.onmessage?.(
-              JSON.stringify({
-                id: m.id,
-                sessionId: m.sessionId,
-                result: { result: { type: 'number', value: 1 } },
-              }),
-            );
-            onVerifyReplied?.();
             return;
           }
         }
@@ -1184,7 +1030,7 @@ test('IsolatedWorld dispose settles pending creation immediately, cleans late re
   try {
     const session = await connection.attachSession('target-disp');
     const listenersBefore = session.disconnected.size;
-    const world = createIsolatedWorld(session, { worldName: 'w-disp' });
+    const world = new IsolatedWorld(session, { worldName: 'w-disp' });
     const pendingEval = world.evaluate<number>('1 + 1').catch((e) => e);
     await globalThisReady;
 
@@ -1214,7 +1060,7 @@ test('IsolatedWorld dispose settles pending creation immediately, cleans late re
 
     // 2. Warm cache: dispose right after acquire()'s last check and before run() resumes
     //    must NEVER invoke the user callback!
-    const warm = createIsolatedWorld(session, { worldName: 'w-warm-disp' });
+    const warm = new IsolatedWorld(session, { worldName: 'w-warm-disp' });
     expect(await warm.context()).toBe(2);
     let callbackInvocations = 0;
     onVerifyReplied = () => {
@@ -1236,7 +1082,7 @@ test('IsolatedWorld dispose settles pending creation immediately, cleans late re
     expect(callbackInvocations).toBe(0);
 
     // Same microtask gap for warm evaluate() when dispose() is called synchronously after launch.
-    const warmEval = createIsolatedWorld(session, { worldName: 'w-warm-eval-disp' });
+    const warmEval = new IsolatedWorld(session, { worldName: 'w-warm-eval-disp' });
     expect(await warmEval.context()).toBe(2);
     const evalsBefore = userEvaluations;
     const warmEvalPromise = warmEval.evaluate<number>('1 + 1').catch((e) => e);
@@ -1650,11 +1496,13 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
     const events: IsolatedWorldEvent[] = [];
     const onEvent = (e: IsolatedWorldEvent) => events.push(e);
 
-    // Reject invalid scope: 'target' + verification: 'strict'
+    // Reject removed 'strict' and unknown verification modes.
     const sInit = await connection.attachSession('tab-1');
-    expect(() => createIsolatedWorld(sInit, { scope: 'target', verification: 'strict' })).toThrow(
-      TypeError,
-    );
+    expect(() => new IsolatedWorld(sInit, { verification: 'strict' as never })).toThrow(TypeError);
+    expect(
+      () => new IsolatedWorld(sInit, { scope: 'target', verification: 'strict' as never }),
+    ).toThrow(TypeError);
+    expect(() => new IsolatedWorld(sInit, { verification: 'bogus' as never })).toThrow(TypeError);
     await sInit.detach();
 
     // --- Part A: Default scope: 'target' uses verification: 'guard' with verified cold bind (zero DOM.*) & 1-RTT warm start across ephemeral sessions ---
@@ -1783,7 +1631,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
     expect(noneEvents).toEqual(['created']);
 
     // Create wrapper on s4, call context() in 0 RTT, then dispose() wrapper AND detach s4
-    const w4 = createIsolatedWorld(s4, {
+    const w4 = new IsolatedWorld(s4, {
       scope: 'target',
       verification: 'none',
       worldName: 'raw-probe',
@@ -1796,7 +1644,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
 
     // Ephemeral session s5: w5.context() and w5.run(DOM.resolveNode) hit shared cache in 0 setup RTT!
     const s5 = await connection.attachSession('tab-1');
-    const w5 = createIsolatedWorld(s5, {
+    const w5 = new IsolatedWorld(s5, {
       scope: 'target',
       verification: 'none',
       worldName: 'raw-probe',
@@ -1838,7 +1686,7 @@ test('scope "target" reuses isolated worlds across ephemeral TargetSessions with
     );
     expect(connection.events.size).toBe(baselineEvents);
     const s6 = await connection.attachSession('tab-1');
-    const w6 = createIsolatedWorld(s6, {
+    const w6 = new IsolatedWorld(s6, {
       scope: 'target',
       verification: 'none',
       worldName: 'raw-none',
@@ -2104,7 +1952,7 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
     expect(swappedMain?.props.size).toBe(0);
 
     // 3. P1 #1c: Cold context() in 'guard' mode seeds guard BEFORE returning; subsequent process swap reusing numeric ID fails closed!
-    const wCold = createIsolatedWorld(s, {
+    const wCold = new IsolatedWorld(s, {
       scope: 'target',
       verification: 'guard',
       worldName: 'cold-ctx-guard',
@@ -2122,7 +1970,7 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
     expect(mainWorldUserRuns).toBe(0);
 
     // 4. P2 #1: dispose() settles already-running run() callbacks AND in-flight evaluate() commands IMMEDIATELY
-    const wDispose = createIsolatedWorld(s, {
+    const wDispose = new IsolatedWorld(s, {
       scope: 'target',
       verification: 'none',
       worldName: 'dispose-inflight',
@@ -2155,9 +2003,9 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
     resolveRunTask('late-callback-value');
     await new Promise((r) => setTimeout(r, 10));
 
-    // In-flight evaluate() across 'strict' (session), 'none' and 'guard' settles immediately on dispose() without waiting for CDP reply
+    // In-flight evaluate() across 'none' and 'guard' settles immediately on dispose() without waiting for CDP reply
     for (const verification of ['none', 'guard'] as const) {
-      const wEval = createIsolatedWorld(s, {
+      const wEval = new IsolatedWorld(s, {
         scope: 'target',
         verification,
         worldName: `dispose-eval-${verification}`,
@@ -2189,7 +2037,7 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
 
     // Also verify session-scoped 'guard' in-flight evaluate() rejects immediately on dispose()
     {
-      const wSessGuard = createIsolatedWorld(s, {
+      const wSessGuard = new IsolatedWorld(s, {
         scope: 'session',
         verification: 'guard',
         worldName: 'dispose-eval-session-guard',
@@ -2221,7 +2069,7 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
     // Total Page.createIsolatedWorld calls = 2 (initial + 1 retry), and immediate follow-up context() hits cache (0 extra)!
     createCalls = 0;
     holdNextCreate = true;
-    const wInv = createIsolatedWorld(s, {
+    const wInv = new IsolatedWorld(s, {
       scope: 'target',
       verification: 'none',
       worldName: 'concurrent-invalidate',
@@ -2246,7 +2094,7 @@ test('guard cold-bind rejects cross-process swap before mutating main world, col
   }
 });
 
-test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argument parity across none, guard, and strict modes', async () => {
+test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argument parity across none and guard modes', async () => {
   const v8 = new inspector.Session();
   v8.connect();
   const createdContexts: Array<{ id: number; name: string }> = [];
@@ -2263,8 +2111,6 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
     return added.id;
   };
 
-  // Real V8 contexts representing main world, isolated worlds, and a swapped unguarded world
-  const mainCtxId = createRealVmContext('scdp-v8-main');
   const worldContexts = new Map<string, number>();
   // Optional virtual-ID alias to simulate cross-process numeric executionContextId reuse on real V8!
   const ctxAlias = new Map<number, number>();
@@ -2320,42 +2166,9 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
             let cid = worldContexts.get(worldName);
             if (cid === undefined) {
               cid = createRealVmContext(`scdp-v8-iso-${worldName}`);
-              // Populate a minimal document object so strict-mode verification can also run on real V8!
-              await v8.post('Runtime.evaluate', {
-                contextId: cid,
-                expression: 'globalThis.document = { __scdpDoc: true };',
-              });
               worldContexts.set(worldName, cid);
             }
             sendReply({ result: { executionContextId: cid } });
-            return;
-          }
-          if (m.method === 'DOM.describeNode') {
-            sendReply({
-              result: {
-                node: {
-                  nodeId: 1,
-                  backendNodeId: 100,
-                  nodeType: 9,
-                  nodeName: '#document',
-                  localName: '',
-                  nodeValue: '',
-                  frameId: 'v8-tab',
-                },
-              },
-            });
-            return;
-          }
-          if (m.method === 'DOM.resolveNode') {
-            const requestedCtx = m.params?.executionContextId as number | undefined;
-            const targetCtx = requestedCtx ?? mainCtxId;
-            const actualCtx = ctxAlias.get(targetCtx) ?? targetCtx;
-            const docRes = await v8.post('Runtime.evaluate', {
-              contextId: actualCtx,
-              expression: 'globalThis.document ?? (globalThis.document = { __scdpDoc: true })',
-              objectGroup: m.params?.objectGroup as string | undefined,
-            });
-            sendReply({ result: { object: docRes.result } });
             return;
           }
           if (m.method === 'Runtime.evaluate') {
@@ -2422,27 +2235,21 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
   const connection = new Connection(transport);
   try {
     const s = await connection.attachSession('v8-tab');
-    const wNone = createIsolatedWorld(s, {
+    const wNone = new IsolatedWorld(s, {
       scope: 'target',
       verification: 'none',
       worldName: 'v8-none',
     });
-    const wGuard = createIsolatedWorld(s, {
+    const wGuard = new IsolatedWorld(s, {
       scope: 'target',
       verification: 'guard',
       worldName: 'v8-guard',
-    });
-    const wStrict = createIsolatedWorld(s, {
-      scope: 'session',
-      verification: 'strict',
-      worldName: 'v8-strict',
     });
 
     // 1. Pure expressions, explicit strict & default non-strict semantics, unshadowed global `ok`, and side-effect rejection in ALL modes on real V8!
     for (const [name, world] of [
       ['none', wNone],
       ['guard', wGuard],
-      ['strict', wStrict],
     ] as const) {
       expect(await world.evaluate('1+1', undefined, { throwOnSideEffect: true })).toBe(2);
       expect(
@@ -2477,36 +2284,14 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       ).toBe(true);
       expect(
         await world.evaluate(
-          '<!-- banner\n"use strict"; (function(){return this === undefined})()',
-          undefined,
-          { throwOnSideEffect: true },
-        ),
-      ).toBe(true);
-      expect(
-        await world.evaluate(
-          '/* lead */ --> banner\n"use strict"; (function(){return this === undefined})()',
-          undefined,
-          { throwOnSideEffect: true },
-        ),
-      ).toBe(true);
-      expect(
-        await world.evaluate(
           '/* comment */\n"other"; \'use strict\'; (function(){return this === undefined})()',
           undefined,
           { throwOnSideEffect: true },
         ),
       ).toBe(true);
-      await world.evaluate('globalThis.index = 1');
       expect(
         await world.evaluate(
-          '"use strict"\nin\\u0064ex; (function(){return this === undefined})()',
-          undefined,
-          { throwOnSideEffect: true },
-        ),
-      ).toBe(true);
-      expect(
-        await world.evaluate(
-          '"use strict"\nin\\u{64}ex; (function(){return this === undefined})()',
+          '"use strict"\n// line comment\nvoid 0; (function(){return this === undefined})()',
           undefined,
           { throwOnSideEffect: true },
         ),
@@ -2514,14 +2299,6 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       expect(
         await world.evaluate('"use strict"\nin ({})', undefined, { throwOnSideEffect: true }),
       ).toBe(false);
-      // Distinguish newline + numeric literal `.5` (triggers ASI -> strict) from newline + member access `.length` (continues expression -> non-strict)!
-      expect(
-        await world.evaluate(
-          '"use strict"\n.5;\n(function(){return this === undefined})()',
-          undefined,
-          { throwOnSideEffect: true },
-        ),
-      ).toBe(true);
       expect(
         await world.evaluate(
           '"use strict"\n.length;\n(function(){return this === globalThis})()',
@@ -2625,13 +2402,10 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
     ];
 
     for (const sample of samples) {
-      // Baseline: native CDP Runtime.callFunctionOn (strict default)
-      const baseline = await wStrict.evaluate(inspectArg, sample);
-      // Compare against Runtime.evaluate paths: guard, strict+disableBreaks, none+disableBreaks, guard+throwOnSideEffect
+      // Baseline: native CDP Runtime.callFunctionOn (none mode with function argument)
+      const baseline = await wNone.evaluate(inspectArg, sample);
+      // Compare against Runtime.evaluate paths: guard, none+disableBreaks, guard+throwOnSideEffect
       expect(await wGuard.evaluate(inspectArg, sample)).toEqual(baseline);
-      expect(await wStrict.evaluate(inspectArg, sample, { disableBreaks: false })).toEqual(
-        baseline,
-      );
       expect(await wNone.evaluate(inspectArg, sample, { disableBreaks: false })).toEqual(baseline);
       expect(await wGuard.evaluate(inspectArg, sample, { throwOnSideEffect: true })).toEqual(
         baseline,
@@ -2712,7 +2486,7 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       await assertHandleGoneInV8(lateExceptionObjectId);
     }
 
-    // 3c. Late exception after AbortSignal cancellation releases BOTH distinct V8 remote handles on Runtime.callFunctionOn (strict)!
+    // 3c. Late exception after AbortSignal cancellation releases BOTH distinct V8 remote handles on Runtime.callFunctionOn!
     {
       const ctrl = new AbortController();
       let deliverLate!: () => void;
@@ -2731,10 +2505,14 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
         lateExceptionObjectId = String(details?.exception?.objectId ?? '');
         resolveCaptured();
       };
-      const abortedEval = wStrict
-        .evaluate('(() => { throw new Error("late-abort"); })()', undefined, {
-          signal: ctrl.signal,
-        })
+      const abortedEval = wNone
+        .evaluate(
+          () => {
+            throw new Error('late-abort');
+          },
+          undefined,
+          { signal: ctrl.signal },
+        )
         .catch((e) => e);
       await captured;
       expect(typeof deliverLate).toBe('function');
@@ -2753,34 +2531,36 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
       await assertHandleGoneInV8(lateExceptionObjectId);
     }
 
-    // Strict-mode in-flight evaluate() (Runtime.callFunctionOn) also settles immediately on dispose()!
+    // In-flight Runtime.callFunctionOn evaluate() also settles immediately on dispose()!
     {
-      let deliverStrict!: () => void;
+      let deliverCall!: () => void;
       let resolveCaptured!: () => void;
       const captured = new Promise<void>((r) => {
         resolveCaptured = r;
       });
       holdNextV8Reply = (deliver) => {
-        deliverStrict = deliver;
+        deliverCall = deliver;
         resolveCaptured();
       };
-      let strictSettled = false;
-      const strictEvalPromise = wStrict.evaluate('1 + 1').then(
-        (v) => {
-          strictSettled = true;
-          return v;
-        },
-        (e) => {
-          strictSettled = true;
-          return e;
-        },
-      );
+      let callSettled = false;
+      const callEvalPromise = wNone
+        .evaluate(() => 1 + 1)
+        .then(
+          (v) => {
+            callSettled = true;
+            return v;
+          },
+          (e) => {
+            callSettled = true;
+            return e;
+          },
+        );
       await captured;
-      expect(strictSettled).toBe(false);
-      expect(typeof deliverStrict).toBe('function');
-      wStrict.dispose();
-      expect(await strictEvalPromise).toBeInstanceOf(StaleElementError);
-      deliverStrict();
+      expect(callSettled).toBe(false);
+      expect(typeof deliverCall).toBe('function');
+      wNone.dispose();
+      expect(await callEvalPromise).toBeInstanceOf(StaleElementError);
+      deliverCall();
       await connection.drain();
     }
 

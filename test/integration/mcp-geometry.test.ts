@@ -74,7 +74,7 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
         action: 'find',
         tabId,
         frameId,
-        selector,
+        css: selector,
       });
       const snapshot = await call('browser_observe', {
         action: 'snapshot',
@@ -107,8 +107,8 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
       marks: 'interactive',
     });
     expect(marked.isError).toBeFalsy();
-    const { legend } = marked.structuredContent as any;
-    expect(legend.some((entry: any) => entry.role === 'button' && entry.name === 'Click')).toBe(
+    const { marks } = marked.structuredContent as any;
+    expect(marks.some((entry: any) => entry.role === 'button' && entry.name === 'Click')).toBe(
       true,
     );
     const image = decodePng(Buffer.from((marked.content[0] as any).data, 'base64'));
@@ -125,11 +125,11 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
       includeFrames: true,
     });
     expect(withFrames.isError).toBeFalsy();
-    const frameLegend = (withFrames.structuredContent as any).legend as Array<{
+    const frameMarks = (withFrames.structuredContent as any).marks as Array<{
       frameId?: string;
       name: string;
     }>;
-    expect(frameLegend.some((entry) => entry.frameId && entry.frameId !== 'f1')).toBe(true);
+    expect(frameMarks.some((entry) => entry.frameId && entry.frameId !== 'f1')).toBe(true);
   } finally {
     await client.close().catch(() => {});
     await server.close().catch(() => {});

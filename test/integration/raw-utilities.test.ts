@@ -5,19 +5,15 @@ import {
   composeBeforeSend,
   createCommandGuard,
   createInputScope,
-  createIsolatedWorld,
-  createIsolatedWorldPool,
-  createObjectGroup,
-  discoverClosedShadowRoots,
-  evaluateAcrossFrames,
+  IsolatedWorld,
+  IsolatedWorldPool,
+  ObjectGroupScope,
   getNodeEventListeners,
   hitTestPoint,
   inspectScrollContext,
   parseDOMSnapshot,
   setWindowState,
   waitForFrame,
-  withClosedShadowRoots,
-  withClosedShadowRootsAcrossFrames,
 } from '../../src/raw/index.ts';
 import { poll } from '../../src/utils.ts';
 
@@ -56,7 +52,7 @@ test('raw-session utilities work end-to-end on real Chrome with zero *.enable co
   const { targetId } = await browser.cdp.send('Target.createTarget', { url });
   const session = await browser.attachSession(targetId);
 
-  const world = createIsolatedWorld(session, {
+  const world = new IsolatedWorld(session, {
     worldName: 'raw-utils-world',
     scope: 'target',
     verification: 'guard',
@@ -137,7 +133,7 @@ test('raw-session utilities work end-to-end on real Chrome with zero *.enable co
   assert.equal(sends.filter((m) => m === 'Runtime.releaseObject').length, releaseObjBefore);
 
   // Direct proof that Blink places DOMDebugger.getEventListeners handler handles in the input objectGroup:
-  const proofGroup = createObjectGroup(session);
+  const proofGroup = new ObjectGroupScope(session);
   const { object: docObj } = await session.send('DOM.resolveNode', {
     backendNodeId: docBackendId,
     objectGroup: proofGroup.name,
@@ -184,27 +180,26 @@ test('raw-session utilities work end-to-end on real Chrome with zero *.enable co
     'isolated-world handle returns listeners registered inside that isolated world',
   );
 
-  // 3) IsolatedWorld.callOnNodes with throwOnSideEffect: true on real V8.
-  const batch = await world.callOnNodes(
-    [buttonBackendId],
-    (el, tagPrefix) => `${tagPrefix}:${el.tagName}:${el.id}`,
-    'btn',
-    { throwOnSideEffect: true },
-  );
-  assert.deepEqual(batch, [
-    { ok: true, backendNodeId: buttonBackendId, value: 'btn:BUTTON:action' },
-  ]);
-
-  // 4) evaluateAcrossFrames across main + child + nonexistent frame.
+  // 3) IsolatedWorldPool.evaluateAll across main + child + nonexistent frame.
   const frameIds = snap.documents.map((d) => d.frameId).filter(Boolean);
   assert.ok(frameIds.length >= 2);
-  const outcomes = await evaluateAcrossFrames<string>(
-    session,
-    [...frameIds, 'nonexistent-frame-id'],
-    () => document.body?.textContent?.trim() ?? '',
-    undefined,
-    { scope: 'target', verification: 'guard', worldName: 'raw-utils-world', concurrency: 2 },
-  );
+  const evalPool = new IsolatedWorldPool(session, {
+    scope: 'target',
+    verification: 'guard',
+    worldName: 'raw-utils-world',
+  });
+  const outcomes = await (async () => {
+    try {
+      return await evalPool.evaluateAll<string>(
+        [...frameIds, 'nonexistent-frame-id'],
+        () => document.body?.textContent?.trim() ?? '',
+        undefined,
+        { concurrency: 2 },
+      );
+    } finally {
+      evalPool.dispose();
+    }
+  })();
   assert.equal(outcomes[0]!.status, 'ok');
   assert.equal(outcomes[1]!.status, 'ok');
   const lastOutcome = outcomes.at(-1)!;
@@ -301,7 +296,7 @@ test('closed Shadow DOM discovery, hitTestPoint/inspectScrollContext, DOMSnapsho
     (e: unknown) => e instanceof CommandBlockedError && e.method === 'Runtime.enable',
   );
 
-  const world = createIsolatedWorld(session, {
+  const world = new IsolatedWorld(session, {
     worldName: 'closed-shadow-e2e',
     scope: 'target',
     verification: 'none',
@@ -344,10 +339,9 @@ test('closed Shadow DOM discovery, hitTestPoint/inspectScrollContext, DOMSnapsho
   const globalsBefore = await world.evaluate<string[]>(() =>
     Object.getOwnPropertyNames(globalThis).sort(),
   );
-  const discovery = await discoverClosedShadowRoots(world);
+  const discovery = await world.discoverClosedShadowRoots();
   assert.equal(discovery.entries.length, 3);
-  const shadowCheck = await withClosedShadowRoots(
-    world,
+  const shadowCheck = await world.withClosedShadowRoots(
     (shadow) => {
       const host = document.getElementById('x-closed')!;
       const label = document.getElementById('slotted-label')!;
@@ -385,7 +379,7 @@ test('closed Shadow DOM discovery, hitTestPoint/inspectScrollContext, DOMSnapsho
   assert.deepEqual(globalsAfter, globalsBefore);
 
   // 3) hitTestPoint + inspectScrollContext across main frame, <input type="number"> and same-origin iframe.
-  const pool = createIsolatedWorldPool(session, { verification: 'none', worldName: 'hit-pool' });
+  const pool = new IsolatedWorldPool(session, { verification: 'none', worldName: 'hit-pool' });
   const numHit = await hitTestPoint(session, 40, 20);
   assert.equal(numHit?.tag, 'input');
   assert.equal(numHit?.wheelMutable, true);
@@ -495,7 +489,7 @@ test('closed Shadow DOM discovery, hitTestPoint/inspectScrollContext, DOMSnapsho
   assert.equal(clippedIframeCtx.inViewport, false);
   assert.ok(clippedIframeCtx.containerViewportClip.height <= 51);
 
-  // withClosedShadowRoots({ nodeBackendIds }) & callOnNodes({ includeClosedShadow: true }) with zero globalThis writes.
+  // withClosedShadowRoots({ nodeBackendIds }) with zero globalThis writes.
   let slottedLabelId: number | undefined;
   for (const n of snap.rootDocument!.nodes()) {
     if (n.attribute('id') === 'slotted-label') {
@@ -504,8 +498,7 @@ test('closed Shadow DOM discovery, hitTestPoint/inspectScrollContext, DOMSnapsho
     }
   }
   assert.ok(slottedLabelId);
-  const combo = await withClosedShadowRoots(
-    world,
+  const combo = await world.withClosedShadowRoots(
     (shadow, _arg, nodes) => ({
       nodeTag: (nodes[0] as globalThis.Element | null)?.tagName ?? null,
       slotTag: shadow.assignedSlotOf(nodes[0])?.tagName ?? null,
@@ -515,22 +508,18 @@ test('closed Shadow DOM discovery, hitTestPoint/inspectScrollContext, DOMSnapsho
   );
   assert.deepEqual(combo, { nodeTag: 'SPAN', slotTag: 'SLOT' });
 
-  const batchWithShadow = await world.callOnNodes(
-    [slottedLabelId],
-    (el, _arg, shadow) => shadow.assignedSlotOf(el)?.tagName ?? null,
-    undefined,
-    { includeClosedShadow: true, discovered: discovery },
-  );
-  assert.deepEqual(batchWithShadow, [{ ok: true, backendNodeId: slottedLabelId, value: 'SLOT' }]);
-
-  // withClosedShadowRootsAcrossFrames across main frame + child iframe with closed shadow roots in both.
-  const multiFrameShadow = await withClosedShadowRootsAcrossFrames<number>(
-    session,
-    [targetId, childDoc.frameId],
-    (shadow) => shadow.roots.length,
-    undefined,
-    { verification: 'none' },
-  );
+  // IsolatedWorldPool.withClosedShadowRootsAll across main frame + child iframe with closed shadow roots in both.
+  const shadowPool = new IsolatedWorldPool(session, { verification: 'none' });
+  const multiFrameShadow = await (async () => {
+    try {
+      return await shadowPool.withClosedShadowRootsAll<number>(
+        [targetId, childDoc.frameId],
+        (shadow) => shadow.roots.length,
+      );
+    } finally {
+      shadowPool.dispose();
+    }
+  })();
   assert.equal(multiFrameShadow[0]!.status, 'ok');
   assert.equal(multiFrameShadow[1]!.status, 'ok');
   if (multiFrameShadow[0]!.status === 'ok') assert.equal(multiFrameShadow[0]!.value, 3);

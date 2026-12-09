@@ -1,11 +1,5 @@
 import type { Session } from '../protocol/connection.ts';
-import {
-  inputCoordinator,
-  type InputBehavior,
-  type InputOptions,
-  type InputPolicy,
-  type InputReport,
-} from './behavior.ts';
+import type { InputBehavior, InputOptions, InputPolicy, InputReport } from './behavior.ts';
 import { createSessionBehavior, Keyboard, Mouse, type PointerState } from './input.ts';
 import { Composition, type CompositionOptions } from './composition.ts';
 export interface InputScopeOptions {
@@ -65,16 +59,6 @@ export class InputScope {
    */
   get position(): Readonly<{ x: number; y: number; placed: boolean }> {
     return Object.freeze({ x: this.pointer.x, y: this.pointer.y, placed: this.pointer.placed });
-  }
-  /**
-   * Acknowledge that you inspected/restored this page after failed composition cleanup.
-   * Await the failed action's cleanup and verify the page before calling. Sends no commands
-   * and does not cancel composition itself. Clears only a page-level composition block,
-   * across all its attachments/frames; connection-wide failures remain blocked.
-   * Returns false if the page has no block. Uses the connection's input queue.
-   */
-  recoverComposition(): Promise<boolean> {
-    return inputCoordinator(this.session.connection).recoverComposition(this.session);
   }
   run(
     task: (input: ScopedInput) => Promise<void>,

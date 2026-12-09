@@ -592,3 +592,478 @@ export function hasVisibleTextInTree(
   }
   return false;
 }
+
+export interface ElementBrief {
+  tag: string;
+  text: string;
+  visible: boolean;
+  enabled: boolean;
+  inViewport: boolean;
+}
+
+export function describeElement(el: HTMLElement): ElementBrief {
+  const r = el.getBoundingClientRect();
+  const password = el instanceof HTMLInputElement && el.type === 'password';
+  return {
+    tag: el.tagName.toLowerCase(),
+    text: password
+      ? ''
+      : (el.innerText ?? el.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 160),
+    visible: isElementVisible(el),
+    enabled: isElementEnabled(el),
+    inViewport:
+      r.width > 0 &&
+      r.height > 0 &&
+      r.bottom > 0 &&
+      r.right > 0 &&
+      r.top < innerHeight &&
+      r.left < innerWidth,
+  };
+}
+withBrowserHelpers(describeElement, [isElementVisible, isElementEnabled]);
+
+export function checkRefState(el: HTMLElement, state: string): boolean {
+  if (state === 'attached') return el.isConnected;
+  if (state === 'visible') return isElementVisible(el);
+  if (state === 'enabled') return isElementVisible(el) && isElementEnabled(el);
+  if (state === 'hidden') return !isElementVisible(el);
+  return false;
+}
+withBrowserHelpers(checkRefState, [isElementVisible, isElementEnabled]);
+
+export interface FrameObstructionInfo {
+  tag: string;
+  role: string;
+  name: string;
+  text: string;
+}
+
+export function diagnoseObstructionInFrame(
+  shadow: BrowserClosedShadowLookup,
+  arg: { sameFrame: boolean },
+  nodes: readonly (Node | null)[],
+): FrameObstructionInfo | null {
+  const rawHit = nodes[0];
+  const target = arg.sameFrame ? (nodes[1] ?? null) : null;
+  if (!rawHit) return null;
+  const el = rawHit.nodeType === 1 ? rawHit : shadow.composedParent(rawHit);
+  if (!(el instanceof HTMLElement || el instanceof SVGElement)) return null;
+  if (target && shadow.isInComposedTree(rawHit, target)) return null;
+  const interactiveTags = new Set([
+    'BUTTON',
+    'A',
+    'INPUT',
+    'SELECT',
+    'TEXTAREA',
+    'SUMMARY',
+    'DIALOG',
+  ]);
+  const interactiveRoles = new Set([
+    'button',
+    'link',
+    'dialog',
+    'alertdialog',
+    'menu',
+    'menuitem',
+    'tab',
+    'option',
+    'checkbox',
+    'radio',
+    'switch',
+  ]);
+  let subject: globalThis.Element = el;
+  for (
+    let n: Node | null = el;
+    n instanceof globalThis.Element && n !== document.body && n !== document.documentElement;
+    n = shadow.composedParent(n)
+  ) {
+    const role = (n.getAttribute('role') || '').toLowerCase();
+    const tabindex = n.getAttribute('tabindex');
+    if (
+      interactiveTags.has(n.tagName) ||
+      interactiveRoles.has(role) ||
+      (tabindex !== null && tabindex !== '' && tabindex !== '-1')
+    ) {
+      subject = n;
+      break;
+    }
+  }
+  const isPassword = subject instanceof HTMLInputElement && subject.type === 'password';
+  const role = (subject.getAttribute('role') || '').slice(0, 100);
+  const name = (
+    subject.getAttribute('aria-label') ||
+    subject.getAttribute('title') ||
+    subject.getAttribute('alt') ||
+    ''
+  )
+    .trim()
+    .slice(0, 200);
+  const text = isPassword
+    ? ''
+    : (subject instanceof HTMLElement ? (subject.innerText ?? '') : (subject.textContent ?? ''))
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 160);
+  return { tag: subject.tagName.toLowerCase(), role, name, text };
+}
+
+export interface SpaQuietOutcome {
+  mutated: boolean;
+  resources: number;
+}
+
+export function observeSpaQuietWindow(capMs: number): Promise<SpaQuietOutcome> {
+  return new Promise((resolve) => {
+    const quietMs = Math.min(120, Math.max(20, Math.floor(capMs / 2)));
+    let quietTimer: ReturnType<typeof setTimeout> | undefined;
+    let hardTimer: ReturnType<typeof setTimeout> | undefined;
+    let done = false;
+    let mutated = false;
+    let resources = 0;
+    let mo: MutationObserver | null = null;
+    let po: PerformanceObserver | null = null;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(quietTimer);
+      clearTimeout(hardTimer);
+      try {
+        if (mo && mo.takeRecords().length > 0) mutated = true;
+        mo?.disconnect();
+      } catch {}
+      try {
+        po?.disconnect();
+      } catch {}
+      const outcome: SpaQuietOutcome = { mutated, resources };
+      if (typeof requestAnimationFrame === 'function' && document.visibilityState === 'visible') {
+        const t = setTimeout(() => resolve(outcome), 16);
+        requestAnimationFrame(() => {
+          clearTimeout(t);
+          resolve(outcome);
+        });
+      } else {
+        resolve(outcome);
+      }
+    };
+    const bump = () => {
+      if (done) return;
+      clearTimeout(quietTimer);
+      quietTimer = setTimeout(finish, quietMs);
+    };
+    try {
+      if (typeof MutationObserver === 'function' && (document.documentElement || document.body)) {
+        mo = new MutationObserver(() => {
+          mutated = true;
+          bump();
+        });
+        mo.observe(document.documentElement || document.body, {
+          childList: true,
+          subtree: true,
+          attributes: true,
+          characterData: true,
+        });
+      }
+    } catch {}
+    try {
+      if (typeof PerformanceObserver === 'function') {
+        po = new PerformanceObserver((list) => {
+          resources += list.getEntries().length || 1;
+          bump();
+        });
+        po.observe({ type: 'resource', buffered: false });
+      }
+    } catch {}
+    bump();
+    hardTimer = setTimeout(finish, capMs);
+  });
+}
+
+export interface ClickEffectSnapshot {
+  mutated: boolean;
+  stateChanged: boolean;
+  focusChanged: boolean;
+  urlChanged: boolean;
+}
+
+/** Records pre-click DOM/focus/control baseline inside the isolated world (auto-expiring). */
+export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number }): boolean {
+  if (typeof MutationObserver !== 'function') return false;
+  const root = document.documentElement || document.body;
+  if (!root) return false;
+  const deepActive = (): globalThis.Element | null => {
+    let cur: globalThis.Element | null = document.activeElement ?? null;
+    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+      cur = cur.shadowRoot.activeElement;
+    }
+    return cur;
+  };
+  const readState = (node: Node): string => {
+    if (!node || node.nodeType !== 1) return '';
+    const e = node as HTMLElement & {
+      value?: unknown;
+      checked?: unknown;
+      selectedIndex?: unknown;
+      open?: unknown;
+    };
+    return JSON.stringify([
+      typeof e.value === 'string' ? e.value : null,
+      typeof e.checked === 'boolean' ? e.checked : null,
+      typeof e.selectedIndex === 'number' ? e.selectedIndex : null,
+      typeof e.open === 'boolean' ? e.open : null,
+      e.getAttribute?.('aria-expanded') ?? null,
+      e.getAttribute?.('aria-selected') ?? null,
+      e.getAttribute?.('aria-pressed') ?? null,
+      e.getAttribute?.('aria-checked') ?? null,
+    ]);
+  };
+  type ProbeEntry = {
+    el: Node;
+    mo: MutationObserver;
+    mutated: boolean;
+    activeBefore: globalThis.Element | null;
+    stateBefore: string;
+    urlBefore: string;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  const registry = ((
+    globalThis as { __scdpClickProbes?: Map<string, ProbeEntry> }
+  ).__scdpClickProbes ??= new Map());
+  const prev = registry.get(arg.id);
+  if (prev) {
+    clearTimeout(prev.timer);
+    try {
+      prev.mo.disconnect();
+    } catch {}
+    registry.delete(arg.id);
+  }
+  const entry: ProbeEntry = {
+    el,
+    mo: new MutationObserver(() => {
+      entry.mutated = true;
+    }),
+    mutated: false,
+    activeBefore: deepActive(),
+    stateBefore: readState(el),
+    urlBefore: typeof location === 'object' && location ? String(location.href ?? '') : '',
+    timer: setTimeout(
+      () => {
+        try {
+          entry.mo.disconnect();
+        } catch {}
+        registry.delete(arg.id);
+      },
+      Math.max(500, arg.ttlMs),
+    ),
+  };
+  entry.mo.observe(root, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    characterData: true,
+  });
+  registry.set(arg.id, entry);
+  return true;
+}
+
+/** Disconnects a click effect probe (flushing pending records) and reports observed page changes. */
+export function finishClickEffectProbe(id: string): ClickEffectSnapshot | null {
+  type ProbeEntry = {
+    el: Node;
+    mo: MutationObserver;
+    mutated: boolean;
+    activeBefore: globalThis.Element | null;
+    stateBefore: string;
+    urlBefore: string;
+    timer: ReturnType<typeof setTimeout>;
+  };
+  const registry = (globalThis as { __scdpClickProbes?: Map<string, ProbeEntry> })
+    .__scdpClickProbes;
+  const entry = registry?.get(id);
+  if (!entry) return null;
+  registry!.delete(id);
+  clearTimeout(entry.timer);
+  try {
+    if (entry.mo.takeRecords().length > 0) entry.mutated = true;
+    entry.mo.disconnect();
+  } catch {}
+  let cur: globalThis.Element | null = document.activeElement ?? null;
+  while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+    cur = cur.shadowRoot.activeElement;
+  }
+  const readState = (node: Node): string => {
+    if (!node || node.nodeType !== 1) return '';
+    const e = node as HTMLElement & {
+      value?: unknown;
+      checked?: unknown;
+      selectedIndex?: unknown;
+      open?: unknown;
+    };
+    return JSON.stringify([
+      typeof e.value === 'string' ? e.value : null,
+      typeof e.checked === 'boolean' ? e.checked : null,
+      typeof e.selectedIndex === 'number' ? e.selectedIndex : null,
+      typeof e.open === 'boolean' ? e.open : null,
+      e.getAttribute?.('aria-expanded') ?? null,
+      e.getAttribute?.('aria-selected') ?? null,
+      e.getAttribute?.('aria-pressed') ?? null,
+      e.getAttribute?.('aria-checked') ?? null,
+    ]);
+  };
+  const urlNow = typeof location === 'object' && location ? String(location.href ?? '') : '';
+  return {
+    mutated: entry.mutated,
+    stateChanged: !entry.el.isConnected || readState(entry.el) !== entry.stateBefore,
+    focusChanged: cur !== entry.activeBefore,
+    urlChanged: urlNow !== entry.urlBefore,
+  };
+}
+
+/** Runs in the isolated world so the page cannot observe or hook `fetch` or the abort registry. */
+export async function pageFetch({
+  id,
+  url,
+  init,
+  responseType,
+  maxBytes,
+}: {
+  id: string;
+  url: string;
+  init: Record<string, unknown>;
+  responseType: string;
+  maxBytes: number;
+}): Promise<{
+  url: string;
+  status: number;
+  statusText: string;
+  ok: boolean;
+  redirected: boolean;
+  type: string;
+  headers: Record<string, string>;
+  body: unknown;
+}> {
+  const registry = ((
+    globalThis as { __scdpFetches?: Map<string, AbortController> }
+  ).__scdpFetches ??= new Map());
+  const controller = new AbortController();
+  registry.set(id, controller);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal } as RequestInit);
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = response.body?.getReader();
+    if (reader)
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) {
+          controller.abort();
+          throw new Error(`Response body exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    let body: unknown;
+    if (responseType === 'base64') {
+      let binary = '';
+      for (let i = 0; i < bytes.length; i += 0x8000)
+        binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+      body = btoa(binary);
+    } else {
+      const text = new TextDecoder().decode(bytes);
+      body = responseType === 'json' ? JSON.parse(text) : text;
+    }
+    return {
+      url: response.url,
+      status: response.status,
+      statusText: response.statusText,
+      ok: response.ok,
+      redirected: response.redirected,
+      type: response.type,
+      headers: Object.fromEntries(response.headers),
+      body,
+    };
+  } finally {
+    registry.delete(id);
+  }
+}
+
+export function abortPageFetch(id: string): boolean {
+  const controller = (
+    globalThis as { __scdpFetches?: Map<string, AbortController> }
+  ).__scdpFetches?.get(id);
+  controller?.abort();
+  return !!controller;
+}
+
+/** Bounded frame-commit helper (background-tab and occluded-window safe). */
+export function waitForFrameInPage(arg: {
+  frames: number;
+  rafTimeoutMs: number;
+  hiddenDelayMs: number;
+}): Promise<{
+  readonly mode: 'raf' | 'hidden-timer' | 'raf-timeout';
+  readonly frames: number;
+  readonly visibilityState: string;
+  readonly elapsedMs: number;
+}> {
+  return new Promise((resolve) => {
+    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
+    const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const vis =
+      typeof document !== 'undefined' && typeof document.visibilityState === 'string'
+        ? document.visibilityState
+        : 'visible';
+    if (vis !== 'visible' || typeof requestAnimationFrame !== 'function') {
+      if (arg.hiddenDelayMs <= 0) {
+        resolve({ mode: 'hidden-timer', frames: 0, visibilityState: vis, elapsedMs: 0 });
+        return;
+      }
+      setTimeout(() => {
+        resolve({
+          mode: 'hidden-timer',
+          frames: 0,
+          visibilityState: vis,
+          elapsedMs: Math.max(0, now() - started),
+        });
+      }, arg.hiddenDelayMs);
+      return;
+    }
+    let done = false;
+    let count = 0;
+    let rafId = 0;
+    const finish = (mode: 'raf' | 'raf-timeout') => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (rafId && typeof cancelAnimationFrame === 'function') {
+        try {
+          cancelAnimationFrame(rafId);
+        } catch {}
+      }
+      resolve({
+        mode,
+        frames: count,
+        visibilityState: vis,
+        elapsedMs: Math.max(0, now() - started),
+      });
+    };
+    const timer = setTimeout(() => finish('raf-timeout'), arg.rafTimeoutMs);
+    const tick = () => {
+      if (done) return;
+      rafId = 0;
+      count++;
+      if (count >= arg.frames) {
+        finish('raf');
+      } else {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+    rafId = requestAnimationFrame(tick);
+  });
+}

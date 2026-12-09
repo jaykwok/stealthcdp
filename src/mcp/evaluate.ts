@@ -49,7 +49,40 @@ export async function evaluateScript(
     };
     let packet: unknown;
     const element = options.element;
-    if (element) {
+    if (element && options.world === 'main') {
+      // In the page's main world, bind `el` via Runtime.callFunctionOn instead of installing a
+      // transient getter on globalThis so pages observing Object.defineProperty(globalThis, ...)
+      // see zero global writes. CDP callFunctionOn has no synchronous executionTimeout parameter,
+      // so the host-side deadline and AbortSignal bound the wait instead.
+      const functionDeclaration = `async function(rawArg) {
+        if (!this?.isConnected) return { type: 'detached' };
+        const value = await (async (arg, el) => {
+          ${script}
+        })(JSON.parse(rawArg), this);
+        if (value === undefined) return { type: 'undefined' };
+        const json = JSON.stringify(value);
+        if (json === undefined) throw new TypeError('Return a JSON-serializable value or undefined');
+        if (json.length > ${MAX_RESULT_LENGTH}) throw new RangeError('Script result exceeds ${MAX_RESULT_LENGTH} JSON characters; return a smaller projection');
+        return { type: 'json', json };
+      }`;
+      packet = await element.withObject(
+        async (objectId, objectGroup) => {
+          element.assertValid();
+          const call = await element.session.sendWith('Runtime.callFunctionOn', step(), {
+            objectId,
+            objectGroup,
+            functionDeclaration,
+            arguments: [{ value: JSON.stringify(arg) }],
+            returnByValue: true,
+            awaitPromise: true,
+          });
+          checkException(call);
+          element.assertValid();
+          return call.result.value;
+        },
+        { world: 'main', ...step() },
+      );
+    } else if (element) {
       packet = await element.withObject(
         async (objectId, objectGroup) => {
           // Only Runtime.evaluate supports a renderer execution deadline. A non-enumerable,

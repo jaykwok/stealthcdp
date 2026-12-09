@@ -65,8 +65,8 @@ async function clientFor(
 async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
   return data(await client.callTool({ name, arguments: args }));
 }
-async function ref(client: Client, tabId: unknown, selector = '#name') {
-  return (await call(client, 'browser_observe', { action: 'find', tabId, selector })).elements as {
+async function ref(client: Client, tabId: unknown, css = '#name') {
+  return (await call(client, 'browser_observe', { action: 'find', tabId, css })).elements as {
     ref: string;
   }[];
 }
@@ -110,19 +110,16 @@ for (const version of ['2026-07-28'])
       });
       const observed = (await ref(client, tabId))[0]!.ref;
       await call(client, 'browser_act', {
-        action: 'fill',
         tabId,
-        ref: observed,
-        text: 'HTTP 中文😀',
+        steps: [{ action: 'fill', ref: observed, text: 'HTTP 中文😀' }],
       });
       const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
       expect(JSON.stringify(snapshot)).toContain('HTTP 中文😀');
       await call(client, 'browser_act', {
-        action: 'click',
         tabId,
-        ref: (await ref(client, tabId, '#delayed'))[0]!.ref,
+        steps: [{ action: 'click', ref: (await ref(client, tabId, '#delayed'))[0]!.ref }],
       });
-      await call(client, 'browser_observe', { action: 'wait', tabId, selector: '#later' });
+      await call(client, 'browser_observe', { action: 'wait', tabId, css: '#later' });
       expect(
         JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
       ).toContain('ready');
@@ -134,7 +131,7 @@ for (const version of ['2026-07-28'])
           (
             await other.client.callTool({
               name: 'browser_act',
-              arguments: { action: 'click', tabId, ref: observed },
+              arguments: { tabId, steps: [{ action: 'click', ref: observed }] },
             })
           ).isError,
         ).toBe(true);
@@ -146,7 +143,10 @@ for (const version of ['2026-07-28'])
           (
             await other.client.callTool({
               name: 'browser_act',
-              arguments: { action: 'fill', tabId: otherTab, ref: observed, text: 'forbidden' },
+              arguments: {
+                tabId: otherTab,
+                steps: [{ action: 'fill', ref: observed, text: 'forbidden' }],
+              },
             })
           ).isError,
         ).toBe(true);
@@ -161,7 +161,7 @@ for (const version of ['2026-07-28'])
       const waiting = client.callTool(
         {
           name: 'browser_observe',
-          arguments: { action: 'wait', tabId, selector: '#never', timeout: 5000 },
+          arguments: { action: 'wait', tabId, css: '#never', timeout: 5000 },
         },
         { signal: controller.signal },
       );
@@ -174,10 +174,8 @@ for (const version of ['2026-07-28'])
       controller.abort();
       expect(await failure).toBeInstanceOf(Error);
       await call(client, 'browser_act', {
-        action: 'fill',
         tabId,
-        ref: observed,
-        text: 'after cancel',
+        steps: [{ action: 'fill', ref: observed, text: 'after cancel' }],
       });
       await call(client, 'browser_navigate', {
         action: 'goto',
@@ -188,7 +186,7 @@ for (const version of ['2026-07-28'])
         (
           await client.callTool({
             name: 'browser_act',
-            arguments: { action: 'fill', tabId, ref: observed, text: 'stale' },
+            arguments: { tabId, steps: [{ action: 'fill', ref: observed, text: 'stale' }] },
           })
         ).isError,
       ).toBe(true);
@@ -211,13 +209,17 @@ for (const version of ['2026-07-28'])
           action: 'find',
           tabId,
           frameId,
-          selector: '#closed-input',
+          css: '#closed-input',
         });
         await call(client, 'browser_act', {
-          action: 'fill',
           tabId,
-          ref: (found.elements as { ref: string }[])[0]!.ref,
-          text: 'frame 中文😀',
+          steps: [
+            {
+              action: 'fill',
+              ref: (found.elements as { ref: string }[])[0]!.ref,
+              text: 'frame 中文😀',
+            },
+          ],
         });
         const frameSnapshot = await call(client, 'browser_observe', {
           action: 'snapshot',
@@ -227,7 +229,7 @@ for (const version of ['2026-07-28'])
         const button = (frameSnapshot.nodes as { ref: string; role: string }[]).find(
           (n) => n.role === 'button',
         )!;
-        await call(client, 'browser_act', { action: 'click', tabId, ref: button.ref });
+        await call(client, 'browser_act', { tabId, steps: [{ action: 'click', ref: button.ref }] });
         expect(
           await server.manager
             .session('alice', id)
@@ -422,7 +424,7 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   const session = manager.session('alice', id);
   const active = client.callTool({
     name: 'browser_observe',
-    arguments: { action: 'wait', tabId, selector: '#never', timeout: 4000 },
+    arguments: { action: 'wait', tabId, css: '#never', timeout: 4000 },
   });
   await poll(async () => (session.status().queuedOperations >= 1 ? true : undefined), {
     timeout: 5000,
@@ -430,7 +432,7 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   const controller = new AbortController();
   const queued = client
     .callTool(
-      { name: 'browser_act', arguments: { action: 'click', tabId, ref: button } },
+      { name: 'browser_act', arguments: { tabId, steps: [{ action: 'click', ref: button }] } },
       { signal: controller.signal },
     )
     .catch((e) => e);
@@ -439,7 +441,7 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   });
   const rejected = await client.callTool({
     name: 'browser_act',
-    arguments: { action: 'click', tabId, ref: button },
+    arguments: { tabId, steps: [{ action: 'click', ref: button }] },
   });
   expect(rejected.isError).toBe(true);
   expect(JSON.stringify(rejected)).toContain('queue limit');
@@ -729,7 +731,7 @@ for (const version of ['2026-07-28'])
       server,
       id,
       'browser_observe',
-      { action: 'wait', tabId, selector: '#never', timeout: 5000 },
+      { action: 'wait', tabId, css: '#never', timeout: 5000 },
       version,
       connected.transport.sessionId,
     );
@@ -767,7 +769,7 @@ test('HTTP request quota and raw header mirror mismatch do not reach browser act
     const response = await rawTool(server, id, 'browser_observe', {
       action: 'wait',
       tabId,
-      selector: '#never',
+      css: '#never',
       timeout: 5000,
     });
     const reader = response.body!.getReader();
@@ -957,7 +959,7 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
     const response = await rawTool(server, id, 'browser_observe', {
       action: 'wait',
       tabId,
-      selector: '#never',
+      css: '#never',
       timeout: 16000,
     });
     expect([200, 499]).toContain(response.status);

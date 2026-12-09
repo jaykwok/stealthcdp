@@ -1,3 +1,4 @@
+import { waitForFrameInPage } from '../dom/browser-runtime.ts';
 import { TargetSession, type Session } from '../protocol/connection.ts';
 import { budget, positiveInt, timeoutValue, type WaitOptions } from '../utils.ts';
 import {
@@ -53,65 +54,11 @@ export interface WaitForFrameResult {
 }
 
 /** @internal Browser-side bounded frame-commit helper (background-tab and occluded-window safe). */
-export const WAIT_FOR_FRAME_FN = (arg: {
+export const WAIT_FOR_FRAME_FN: (arg: {
   frames: number;
   rafTimeoutMs: number;
   hiddenDelayMs: number;
-}): Promise<WaitForFrameResult> =>
-  new Promise((resolve) => {
-    const started = typeof performance !== 'undefined' ? performance.now() : Date.now();
-    const now = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
-    const vis =
-      typeof document !== 'undefined' && typeof document.visibilityState === 'string'
-        ? document.visibilityState
-        : 'visible';
-    if (vis !== 'visible' || typeof requestAnimationFrame !== 'function') {
-      if (arg.hiddenDelayMs <= 0) {
-        resolve({ mode: 'hidden-timer', frames: 0, visibilityState: vis, elapsedMs: 0 });
-        return;
-      }
-      setTimeout(() => {
-        resolve({
-          mode: 'hidden-timer',
-          frames: 0,
-          visibilityState: vis,
-          elapsedMs: Math.max(0, now() - started),
-        });
-      }, arg.hiddenDelayMs);
-      return;
-    }
-    let done = false;
-    let count = 0;
-    let rafId = 0;
-    const finish = (mode: 'raf' | 'raf-timeout') => {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      if (rafId && typeof cancelAnimationFrame === 'function') {
-        try {
-          cancelAnimationFrame(rafId);
-        } catch {}
-      }
-      resolve({
-        mode,
-        frames: count,
-        visibilityState: vis,
-        elapsedMs: Math.max(0, now() - started),
-      });
-    };
-    const timer = setTimeout(() => finish('raf-timeout'), arg.rafTimeoutMs);
-    const tick = () => {
-      if (done) return;
-      rafId = 0;
-      count++;
-      if (count >= arg.frames) {
-        finish('raf');
-      } else {
-        rafId = requestAnimationFrame(tick);
-      }
-    };
-    rafId = requestAnimationFrame(tick);
-  });
+}) => Promise<WaitForFrameResult> = waitForFrameInPage;
 
 /**
  * Waits for Blink to commit one (or `frames`) animation frame in an isolated world without

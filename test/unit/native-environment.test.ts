@@ -1,20 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { createServer } from 'node:http';
-import { createServer as createTcpServer, type AddressInfo, type Socket } from 'node:net';
-import {
-  Browser,
-  resolveProxyEnvironment,
-  TimeoutError,
-  type LaunchOptions,
-} from '../../src/index.ts';
+import { Browser, type LaunchOptions } from '../../src/index.ts';
 import { nativeEnvironment, nativeVariables } from '../../src/optional/native-environment.ts';
 import { checkNativeSamples } from '../../src/optional/native-verification.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { BrowserProcess } from '../../src/browser/launcher.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import { Script } from 'node:vm';
-import { poll } from '../../src/utils.ts';
 
 test('native environment validates platforms and creates child-only variables', async () => {
   const variables = () => ['TZ', 'LANG', 'LANGUAGE', 'LC_ALL'].map((key) => process.env[key]);
@@ -97,112 +89,20 @@ test('native verification accepts zone aliases and a UI locale without region sh
     /service/,
   );
 });
-test('Geo preflight goes only through its proxy, rejects redirects and malformed replies, and aborts', async () => {
-  const seen: string[] = [];
-  let mode = 'ok';
-  const server = createServer((req, res) => {
-    seen.push(req.url!);
-    if (mode === 'hang') return;
-    if (mode === 'redirect') {
-      res.writeHead(302, { location: 'http://direct.invalid/' });
-      res.end();
-      return;
-    }
-    res.end(
-      mode === 'bad'
-        ? '{}'
-        : mode === 'huge'
-          ? ' '.repeat(70000)
-          : JSON.stringify({ timezone: 'Asia/Singapore' }),
-    );
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  try {
-    const proxy = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    const options = { endpoint: 'http://geo.invalid/json', locale: 'en-SG' };
-    assert.deepEqual(await resolveProxyEnvironment(proxy, options), {
-      timezone: 'Asia/Singapore',
-      locale: 'en-SG',
-    });
-    assert.deepEqual(seen, [options.endpoint]);
-    for (const [value, message] of [
-      ['redirect', /HTTP 302/],
-      ['bad', /timezone: string/],
-      ['huge', /64 KiB/],
-    ] as const) {
-      mode = value;
-      await assert.rejects(resolveProxyEnvironment(proxy, options), message);
-    }
-    mode = 'hang';
-    await assert.rejects(resolveProxyEnvironment(proxy, options, { timeout: 30 }), TimeoutError);
-    const controller = new AbortController();
-    const stop = new Error('stop');
-    controller.abort(stop);
-    await assert.rejects(
-      resolveProxyEnvironment(proxy, options, { signal: controller.signal }),
-      (e) => e === stop,
-    );
-  } finally {
-    server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
-  }
-});
-test('Geo preflight to an HTTPS endpoint settles when the proxy stalls the tunnel, and closes it', async () => {
-  const sockets: Socket[] = [];
-  let connected: (() => void) | undefined;
-  // Accepts CONNECT and never answers it.
-  const proxy = createTcpServer((socket) => {
-    sockets.push(socket);
-    socket.resume();
-    connected?.();
-  });
-  await new Promise<void>((r) => proxy.listen(0, '127.0.0.1', r));
-  try {
-    const url = `http://127.0.0.1:${(proxy.address() as AddressInfo).port}`;
-    const options = { endpoint: 'https://geo.invalid/json', locale: 'en-SG' };
-    await assert.rejects(resolveProxyEnvironment(url, options, { timeout: 200 }), TimeoutError);
-    const controller = new AbortController();
-    const stop = new Error('stop');
-    connected = () => controller.abort(stop);
-    await assert.rejects(
-      resolveProxyEnvironment(url, options, { signal: controller.signal }),
-      (e) => e === stop,
-    );
-    assert.equal(sockets.length, 2);
-    await poll(async () => sockets.every((s) => s.closed) || undefined, { timeout: 2000 });
-  } finally {
-    for (const socket of sockets) socket.destroy();
-    await new Promise<void>((r) => proxy.close(() => r()));
-  }
-});
-
-test('native launch options are checked before the proxy or the host is consulted', async () => {
-  let contacted = 0;
-  const server = createServer((_, res) => {
-    contacted++;
-    res.end(JSON.stringify({ timezone: 'Europe/Paris' }));
-  });
-  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
+test('native launch options are checked before the host is consulted', async () => {
   const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
   Object.defineProperty(process, 'platform', { ...platform, value: 'linux' });
   try {
-    const proxyServer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
     const nativeEnvironment = { timezone: 'Europe/Paris', locale: 'fr-FR' };
-    const autoAlignEnv = { endpoint: 'http://geo.invalid/json', locale: 'fr-FR' };
     const cases: Array<[LaunchOptions, RegExp]> = [
-      [{ nativeEnvironment, autoAlignEnv }, /Choose nativeEnvironment or autoAlignEnv/],
       [{ nativeEnvironment, attach: 'none' }, /page attachment/],
       [{ nativeEnvironment, lang: 'de-DE' }, /conflicts/],
       [{ nativeEnvironment, args: ['--lang=de'] }, /conflicts/],
       [{ nativeEnvironment, env: { TZ: 'UTC' } }, /conflicts/],
       [{ nativeEnvironment, maskHeadless: true }, /conflicts/],
-      [{ autoAlignEnv }, /requires one proxyServer/],
-      [{ autoAlignEnv, proxyServer, proxyBypassList: 'localhost' }, /requires one proxyServer/],
-      [{ autoAlignEnv, proxyServer, args: ['--proxy-pac-url=data:,'] }, /requires one proxyServer/],
-      [{ autoAlignEnv, proxyServer: proxyServer.replace('//', '//user:pass@') }, /ProxyForwarder/],
-      [{ autoAlignEnv, proxyServer, windowSize: { width: 0, height: 600 } }, /Invalid windowSize/],
+      [{ nativeEnvironment, windowSize: { width: 0, height: 600 } }, /Invalid windowSize/],
       [
-        { autoAlignEnv, proxyServer, args: ['--enable-blink-features=AutomationControlled'] },
+        { nativeEnvironment, args: ['--enable-blink-features=AutomationControlled'] },
         /automationControlled: true/,
       ],
     ];
@@ -217,11 +117,8 @@ test('native launch options are checked before the proxy or the host is consulte
         }),
         message,
       );
-    assert.equal(contacted, 0);
   } finally {
     Object.defineProperty(process, 'platform', platform);
-    server.closeAllConnections();
-    await new Promise<void>((r) => server.close(() => r()));
   }
 });
 

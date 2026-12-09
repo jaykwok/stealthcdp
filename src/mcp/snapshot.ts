@@ -73,6 +73,12 @@ export type Snapshot = {
   /** Document scroll offset and scrollable content size in CSS pixels, when available. */
   scroll?: SnapshotScroll | null;
   includeBoxes?: boolean;
+  /** Topmost visible ARIA `dialog`/`alertdialog` in the frame, when present (`root` scoping target). */
+  activeDialog?: SnapshotLandmark;
+  /** Index inside `nodes` where pinned trailing dialog/footer nodes begin when the middle was omitted. */
+  pinnedTailStart?: number;
+  /** Number of omitted nodes excluded before/around the pinned trailing dialog/footer section. */
+  omittedBeforeTail?: number;
   /** Top-level semantic landmarks across the full frame when the node list is truncated. */
   landmarks?: SnapshotLandmark[];
   nodes: SnapshotNode[];
@@ -89,6 +95,7 @@ export interface SnapshotDiff {
   title?: string;
   generation: number;
   dialog: Snapshot['dialog'];
+  activeDialog?: SnapshotLandmark;
   viewport: Snapshot['viewport'];
   scroll?: SnapshotScroll | null;
   baselineNodes: number;
@@ -198,7 +205,7 @@ const MATH_ROOT_ROLES = new Set(['MathMLMath', 'math']);
 
 type AXNode = Protocol.Accessibility.AXNode;
 
-function isHiddenIgnored(node: AXNode): boolean {
+export function isHiddenIgnored(node: AXNode): boolean {
   return node.ignoredReasons?.some((r) => HIDDEN_IGNORED_REASONS.has(r.name)) === true;
 }
 
@@ -286,6 +293,7 @@ const INTERACTIVE = new Set([
   'MenuListOption',
   'PopUpButton',
 ]);
+export const DIALOG_ROLES = new Set(['dialog', 'alertdialog']);
 const FEEDBACK_ROLES = new Set(['alert', 'alertdialog', 'status']);
 export const LANDMARK_ROLES = new Set([
   'banner',
@@ -312,13 +320,15 @@ interface SelectNodesOptions {
   >;
 }
 
-interface SelectedAXNode {
+export interface SelectedAXNode {
   node: AXNode;
   depth: number;
   syntheticName?: string;
   clickable?: boolean;
   selected?: boolean;
   noRef?: boolean;
+  inDialog?: boolean;
+  inFooter?: boolean;
 }
 
 export function selectNodes(
@@ -510,12 +520,23 @@ export function selectNodes(
       inFeedback: false,
       inInteractive: false,
       inEditable: false,
+      inDialog: false,
+      inFooter: false,
       suppressStaticText: false,
     }))
     .reverse();
   for (let item = stack.pop(); item; item = stack.pop()) {
-    const { node, depth, parentName, inFeedback, inInteractive, inEditable, suppressStaticText } =
-      item;
+    const {
+      node,
+      depth,
+      parentName,
+      inFeedback,
+      inInteractive,
+      inEditable,
+      inDialog,
+      inFooter,
+      suppressStaticText,
+    } = item;
     if (seen.has(node.nodeId)) continue;
     if (selected.length >= MAX_SNAPSHOT_NODES) {
       capped = true;
@@ -527,6 +548,8 @@ export function selectNodes(
     const live = axProperty(node, 'live');
     const entersFeedback = FEEDBACK_ROLES.has(role) || live === 'polite' || live === 'assertive';
     const nextInFeedback = inFeedback || entersFeedback;
+    const nextInDialog = inDialog || DIALOG_ROLES.has(role);
+    const nextInFooter = inFooter || role === 'contentinfo';
     const axEditable = axProperty(node, 'editable');
     const isEditingHost =
       !inEditable &&
@@ -573,6 +596,7 @@ export function selectNodes(
         focusableInteractive ||
         promotedClickable ||
         role === 'Iframe' ||
+        (role === 'dialog' && Boolean(effectiveName)) ||
         entersFeedback ||
         (inFeedback &&
           ((role === 'StaticText' && Boolean(rawName.trim())) ||
@@ -587,6 +611,8 @@ export function selectNodes(
         ...(promotedClickable ? { clickable: true } : {}),
         ...(domSelected ? { selected: true } : {}),
         ...(isFoldedMath && !promotedClickable ? { noRef: true } : {}),
+        ...(nextInDialog ? { inDialog: true } : {}),
+        ...(nextInFooter ? { inFooter: true } : {}),
       });
     }
     if (isFoldedMath) continue;
@@ -613,11 +639,82 @@ export function selectNodes(
           inFeedback: nextInFeedback,
           inInteractive: nextInInteractive,
           inEditable: nextInEditable,
+          inDialog: nextInDialog,
+          inFooter: nextInFooter,
           suppressStaticText: nextSuppressStaticText,
         });
     }
   }
   return { selected, capped, rootFound: starts.length > 0 };
+}
+
+/**
+ * Slices `out` for a snapshot page. On an unscoped first page (`offset === 0`) that overflows
+ * `limit`, reserves up to 30% (max 48 nodes) of the budget to pin trailing `dialog`/`alertdialog`
+ * (and remaining `contentinfo` footer) nodes into view without mutating order or losing access to
+ * omitted rows via `nextOffset`.
+ */
+export function sliceWithFocus<T extends { inDialog?: boolean; inFooter?: boolean }>(
+  out: readonly T[],
+  offset: number,
+  limit: number,
+  preserveFocus: boolean,
+): {
+  page: T[];
+  nextOffset: number | null;
+  pinnedTailStart?: number;
+  omittedBeforeTail?: number;
+} {
+  if (!preserveFocus || offset !== 0 || out.length <= limit || limit < 8) {
+    const page = out.slice(offset, offset + limit);
+    const next = offset + page.length;
+    return { page, nextOffset: next < out.length ? next : null };
+  }
+  let hasTailFocus = false;
+  for (let i = limit; i < out.length; i++) {
+    if (out[i]!.inDialog || out[i]!.inFooter) {
+      hasTailFocus = true;
+      break;
+    }
+  }
+  if (!hasTailFocus) {
+    return { page: out.slice(0, limit), nextOffset: limit };
+  }
+  const tailBudget = Math.min(48, Math.floor(limit * 0.3));
+  const tailZone = Math.max(0, limit - tailBudget);
+  const dialogIndices: number[] = [];
+  const footerIndices: number[] = [];
+  for (let i = tailZone; i < out.length; i++) {
+    const entry = out[i]!;
+    if (entry.inDialog) dialogIndices.push(i);
+    else if (entry.inFooter) footerIndices.push(i);
+  }
+  const pickedDialogs = dialogIndices.slice(-tailBudget);
+  const remaining = tailBudget - pickedDialogs.length;
+  const pickedFooters = remaining > 0 ? footerIndices.slice(-remaining) : [];
+  const pinnedSet = new Set<number>([...pickedDialogs, ...pickedFooters]);
+  let headCount = limit - pinnedSet.size;
+  const sorted = [...pinnedSet].sort((a, b) => a - b);
+  for (const idx of sorted) {
+    if (idx <= headCount) {
+      pinnedSet.delete(idx);
+      headCount++;
+    } else {
+      break;
+    }
+  }
+  if (pinnedSet.size === 0) {
+    return { page: out.slice(0, limit), nextOffset: limit };
+  }
+  const tailIndices = sorted.filter((i) => pinnedSet.has(i));
+  const page = [...out.slice(0, headCount), ...tailIndices.map((i) => out[i]!)];
+  const omittedBeforeTail = out.length - page.length;
+  return {
+    page,
+    nextOffset: headCount,
+    pinnedTailStart: headCount,
+    omittedBeforeTail,
+  };
 }
 
 /** Whether a box overlaps the viewport by any area. */
@@ -1093,36 +1190,57 @@ function formatNodeLine(
   return line;
 }
 
+function formatScrollSummary(
+  viewport: { width: number; height: number } | null | undefined,
+  scroll: SnapshotScroll | null | undefined,
+): string {
+  if (!viewport || !scroll) return '';
+  const maxY = Math.max(0, scroll.height - viewport.height);
+  const maxX = Math.max(0, scroll.width - viewport.width);
+  const hasY = maxY > 0 || scroll.y > 0;
+  const hasX = maxX > 0 || scroll.x > 0;
+  if (!hasY && !hasX) return '';
+  const parts: string[] = [];
+  if (hasY) {
+    const pct = maxY > 0 ? Math.min(100, Math.max(0, Math.round((scroll.y / maxY) * 100))) : 100;
+    parts.push(`y=${round(scroll.y)}/${round(scroll.height)} (${pct}%)`);
+  }
+  if (hasX) parts.push(`x=${round(scroll.x)}/${round(scroll.width)}`);
+  return ` | Scroll ${parts.join(' ')}`;
+}
+
+function formatActiveDialogLine(dialog: SnapshotLandmark): string {
+  const name = dialog.name ? ` ${quote(dialog.name)}` : '';
+  const ref = dialog.ref
+    ? ` [${dialog.ref}] (snapshot with root=${quote(dialog.ref)} to scope)`
+    : '';
+  return `Active dialog: ${dialog.role}${name}${ref}`;
+}
+
 /** Indented, model-friendly rendering of a snapshot, one node per line. */
 export function renderSnapshot(snapshot: Snapshot): string {
   const title = snapshot.title ? ` (${quote(snapshot.title)})` : '';
   const lines = [`Tab ${snapshot.tabId} frame ${snapshot.frameId}: ${snapshot.url}${title}`];
   if (snapshot.viewport) {
-    let header = `Viewport ${round(snapshot.viewport.width)}x${round(snapshot.viewport.height)}`;
-    if (snapshot.scroll) {
-      const maxY = Math.max(0, snapshot.scroll.height - snapshot.viewport.height);
-      const maxX = Math.max(0, snapshot.scroll.width - snapshot.viewport.width);
-      const hasY = maxY > 0 || snapshot.scroll.y > 0;
-      const hasX = maxX > 0 || snapshot.scroll.x > 0;
-      if (hasY || hasX) {
-        const parts: string[] = [];
-        if (hasY) {
-          const pct =
-            maxY > 0
-              ? Math.min(100, Math.max(0, Math.round((snapshot.scroll.y / maxY) * 100)))
-              : 100;
-          parts.push(`y=${round(snapshot.scroll.y)}/${round(snapshot.scroll.height)} (${pct}%)`);
-        }
-        if (hasX) parts.push(`x=${round(snapshot.scroll.x)}/${round(snapshot.scroll.width)}`);
-        header += ` | Scroll ${parts.join(' ')}`;
-      }
-    }
-    lines.push(header);
+    lines.push(
+      `Viewport ${round(snapshot.viewport.width)}x${round(snapshot.viewport.height)}${formatScrollSummary(snapshot.viewport, snapshot.scroll)}`,
+    );
   }
   if (snapshot.dialog)
     lines.push(`Dialog open (${snapshot.dialog.type}): ${quote(snapshot.dialog.message)}`);
+  if (snapshot.activeDialog) lines.push(formatActiveDialogLine(snapshot.activeDialog));
   const showBoxes = snapshot.includeBoxes !== false;
-  for (const node of snapshot.nodes) {
+  for (let i = 0; i < snapshot.nodes.length; i++) {
+    if (
+      snapshot.pinnedTailStart !== undefined &&
+      snapshot.omittedBeforeTail &&
+      i === snapshot.pinnedTailStart
+    ) {
+      lines.push(
+        `  [...${snapshot.omittedBeforeTail} nodes omitted; pinned dialog/footer below — continue with offset=${snapshot.nextOffset}]`,
+      );
+    }
+    const node = snapshot.nodes[i]!;
     lines.push(
       formatNodeLine(`${'  '.repeat(Math.min(node.depth, 40))}-`, node, {
         showBox: showBoxes,
@@ -1213,6 +1331,7 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
     ...(next.title ? { title: next.title } : {}),
     generation: next.generation,
     dialog: next.dialog,
+    ...(next.activeDialog ? { activeDialog: next.activeDialog } : {}),
     viewport: next.viewport,
     ...(next.scroll !== undefined ? { scroll: next.scroll } : {}),
     baselineNodes: prev.nodes.length,
@@ -1233,9 +1352,10 @@ export function renderSnapshotDiff(diff: SnapshotDiff): string {
   const title = diff.title ? ` (${quote(diff.title)})` : '';
   const lines = [
     `Tab ${diff.tabId} frame ${diff.frameId} diff: ${diff.url}${title}`,
-    `Summary: +${diff.added.length} added, ~${diff.changed.length} changed, -${diff.removed.length} removed, =${diff.unchangedCount} unchanged`,
+    `Summary: +${diff.added.length} added, ~${diff.changed.length} changed, -${diff.removed.length} removed, =${diff.unchangedCount} unchanged${formatScrollSummary(diff.viewport, diff.scroll)}`,
   ];
   if (diff.dialog) lines.push(`Dialog open (${diff.dialog.type}): ${quote(diff.dialog.message)}`);
+  if (diff.activeDialog) lines.push(formatActiveDialogLine(diff.activeDialog));
   for (const node of diff.added) lines.push(renderDiffNodeLine('+', node));
   for (const { node, changes } of diff.changed)
     lines.push(renderDiffNodeLine('~', node, changes.join(', ')));

@@ -1,10 +1,42 @@
 import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
+import type { Readable } from 'node:stream';
 import { randomUUID } from 'node:crypto';
 import type { Browser } from '../browser/browser.ts';
-import { readJsonStream, type NativeEnvironment } from './native-environment.ts';
+import type { NativeEnvironment } from './native-environment.ts';
 import { bounded, type WaitOptions } from '../utils.ts';
 import { UnsupportedError } from '../errors.ts';
+
+function readJsonStream(
+  stream: Readable,
+  maxBytes: number,
+  onOverflow: () => Error,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let overflow = false;
+    stream.on('data', (chunk: Buffer) => {
+      if (overflow) return;
+      bytes += chunk.length;
+      if (bytes > maxBytes) {
+        overflow = true;
+        reject(onOverflow());
+      } else chunks.push(chunk);
+    });
+    stream.on('error', (error) => {
+      if (!overflow) reject(error);
+    });
+    stream.on('end', () => {
+      if (overflow) return;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
 
 interface Sample {
   timezone: string;

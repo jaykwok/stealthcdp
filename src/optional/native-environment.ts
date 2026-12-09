@@ -1,54 +1,13 @@
-import { Agent as HttpAgent, request as httpRequest } from 'node:http';
-import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
-import { abortReason, bounded, timeoutValue, withSignal, type WaitOptions } from '../utils.ts';
-import { StealthCdpError, TimeoutError, UnsupportedError } from '../errors.ts';
+import { abortReason, timeoutValue, withSignal, type WaitOptions } from '../utils.ts';
+import { TimeoutError, UnsupportedError } from '../errors.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Duplex, Readable } from 'node:stream';
-
-/** @internal Buffers a UTF-8 JSON stream up to `maxBytes`, rejecting with `onOverflow()` if exceeded. */
-export function readJsonStream(
-  stream: Readable,
-  maxBytes: number,
-  onOverflow: () => Error,
-): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const chunks: Buffer[] = [];
-    let bytes = 0;
-    let overflow = false;
-    stream.on('data', (chunk: Buffer) => {
-      if (overflow) return;
-      bytes += chunk.length;
-      if (bytes > maxBytes) {
-        overflow = true;
-        reject(onOverflow());
-      } else chunks.push(chunk);
-    });
-    stream.on('error', (error) => {
-      if (!overflow) reject(error);
-    });
-    stream.on('end', () => {
-      if (overflow) return;
-      try {
-        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-      } catch (error) {
-        reject(error);
-      }
-    });
-  });
-}
 
 /** Process-wide Linux defaults, inherited by renderers and all Worker processes at startup. */
 export interface NativeEnvironment {
   timezone: string;
-  locale: string;
-}
-/** Explicit opt-in: a JSON endpoint returning { timezone: string }; no built-in third party. */
-export interface ProxyEnvironmentOptions {
-  endpoint: string;
-  /** Language is a user preference, never inferred from an IP address. */
   locale: string;
 }
 /** A language-region tag, the form of glibc locale names (fr-FR for fr_FR.UTF-8). */
@@ -61,7 +20,7 @@ function nativeLocale(value: unknown): string {
     throw new TypeError('Use a language-region locale such as fr-FR');
   return locale;
 }
-/** @internal Validate before launching or contacting the proxy. */
+/** @internal Validate before launching. */
 export function nativeEnvironment(
   value: NativeEnvironment,
   platform = process.platform,
@@ -107,87 +66,4 @@ export async function checkNativeHost(value: NativeEnvironment, wait: WaitOption
   const wanted = normalize(nativeVariables(value).LANG!);
   if (!stdout.split(/\r?\n/).some((s) => normalize(s) === wanted))
     throw new UnsupportedError(`Linux locale ${nativeVariables(value).LANG} is not installed`);
-}
-/**
- * Resolves the timezone through an explicit HTTP(S) proxy. DNS for the destination is left to
- * the proxy; redirects, oversized replies and errors fail closed, without a direct fallback.
- */
-export async function resolveProxyEnvironment(
-  proxyServer: string,
-  options: ProxyEnvironmentOptions,
-  wait: WaitOptions = {},
-): Promise<NativeEnvironment> {
-  const proxy = new URL(proxyServer),
-    endpoint = new URL(options.endpoint);
-  if (
-    !['http:', 'https:'].includes(proxy.protocol) ||
-    proxy.pathname !== '/' ||
-    proxy.search ||
-    proxy.hash
-  )
-    throw new TypeError('Use one HTTP(S) proxy URL; wrap SOCKS with ProxyForwarder');
-  if (
-    !['http:', 'https:'].includes(endpoint.protocol) ||
-    endpoint.username ||
-    endpoint.password ||
-    endpoint.hash
-  )
-    throw new TypeError('Use an HTTP(S) JSON endpoint without URL credentials or fragment');
-  nativeLocale(options.locale);
-  const timeout = timeoutValue(wait.timeout ?? 10000);
-  if (wait.signal?.aborted) throw abortReason(wait.signal);
-  const proxyEnv = { HTTP_PROXY: proxy.href, HTTPS_PROXY: proxy.href, NO_PROXY: '' };
-  const secure = endpoint.protocol === 'https:';
-  const agent = secure ? new HttpsAgent({ proxyEnv }) : new HttpAgent({ proxyEnv });
-  // A tunnelled request gets its socket only after CONNECT and TLS, and the agent does not track
-  // the proxy socket before then: the deadline settles here and closes every socket directly.
-  const sockets = new Set<Duplex>();
-  const connect = agent.createConnection;
-  agent.createConnection = function (this: unknown, ...args: Parameters<typeof connect>) {
-    const socket = connect.apply(this, args);
-    if (socket) sockets.add(socket);
-    return socket;
-  };
-  try {
-    return await bounded(
-      new Promise<NativeEnvironment>((resolve, reject) => {
-        const req = (secure ? httpsRequest : httpRequest)(
-          endpoint,
-          { agent, headers: { accept: 'application/json' } },
-          (response) => {
-            if (response.statusCode !== 200) {
-              response.resume();
-              reject(new StealthCdpError(`Environment probe returned HTTP ${response.statusCode}`));
-              return;
-            }
-            void readJsonStream(response, 65536, () => {
-              req.destroy();
-              return new RangeError('Environment probe exceeds 64 KiB');
-            })
-              .then((value) => {
-                if (
-                  !value ||
-                  typeof value !== 'object' ||
-                  !('timezone' in value) ||
-                  typeof value.timezone !== 'string'
-                )
-                  throw new TypeError('Environment probe must return { timezone: string }');
-                // Validation is platform independent here; launch enforces Linux before probing.
-                resolve(
-                  nativeEnvironment({ timezone: value.timezone, locale: options.locale }, 'linux'),
-                );
-              })
-              .catch(reject);
-          },
-        );
-        req.on('error', reject);
-        req.end();
-      }),
-      { timeout, signal: wait.signal },
-      'Environment probe',
-    );
-  } finally {
-    agent.destroy();
-    for (const socket of sockets) socket.destroy();
-  }
 }

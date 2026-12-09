@@ -36,24 +36,20 @@ await tab.goto('https://example.com');
 
 ## 代理转发、原生进程环境与 Xvfb
 
-通过上游 HTTP/SOCKS 代理出网时，`ProxyForwarder` 负责本地无感认证转发，`resolveProxyEnvironment` 与 `tab.alignEnvironment` 可配合调用方提供的 `GeoIPResolver` 将时区、语言与地理位置对齐至出口 IP：
+通过上游 HTTP/SOCKS 代理出网时，`ProxyForwarder` 负责本地无感认证转发；启动前自行解析代理出口时区并传入 `nativeEnvironment`，运行时可用 `tab.alignEnvironment` 配合调用方提供的 `GeoIPResolver` 将时区、语言与地理位置对齐至出口 IP：
 
 ```ts
-import { Browser, resolveProxyEnvironment, XvfbSession } from 'stealthcdp';
+import { Browser, XvfbSession } from 'stealthcdp';
 
 // Linux 无显示器服务器上可按需启动虚拟 X11 显示器运行有头渲染
 await using xvfb =
   process.platform === 'linux' ? await XvfbSession.start({ screen: '1920x1080x24' }) : undefined;
 
 const proxyServer = 'http://127.0.0.1:8080';
-const nativeEnv = await resolveProxyEnvironment(proxyServer, {
-  endpoint: 'https://geo.example.internal/tz.json',
-  locale: 'en-GB',
-});
 
 await using browser = await Browser.launch({
   proxyServer,
-  nativeEnvironment: nativeEnv,
+  nativeEnvironment: { timezone: 'Europe/London', locale: 'en-GB' },
   headless: !xvfb,
   env: xvfb ? { ...process.env, ...xvfb.env } : undefined,
 });

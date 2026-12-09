@@ -62,7 +62,7 @@ for (const transport of ['websocket', 'pipe'] as const) {
     t.diagnostic(browser.version.product);
   });
 
-  test(`${transport}: a composition block covers the page and its OOPIF, while another page remains usable`, async (t) => {
+  test(`${transport}: an unconfirmed composition cleanup blocks the entire connection`, async (t) => {
     const server = createServer((request, response) => {
       response.setHeader('content-type', 'text/html;charset=utf-8');
       response.end(
@@ -105,34 +105,21 @@ for (const transport of ['websocket', 'pipe'] as const) {
     assert.equal((await error.cleanup).status, 'failed');
     assert.equal(await a.evaluate('document.getElementById("outside").value'), '');
     assert.equal(await child.evaluate('document.getElementById("editor").value'), '文');
+    const b = await browser.newTab('data:text/html,<textarea id=editor></textarea>');
     for (const session of [
       a.session,
       child.session,
       await browser.attachSession(a.id),
       await browser.attachSession(child.id),
+      b.session,
     ]) {
       const blocked = await new Keyboard(session).insertText('不得写入').catch((e) => e);
       assert.ok(blocked instanceof InputActionError);
       assert.ok(blocked.cause instanceof InputBlockedError);
-      assert.match(String(blocked.cause), /close this page/);
+      assert.match(String(blocked.cause), /new connection/);
       await blocked.cleanup;
     }
-    const b = await browser.newTab('data:text/html,<textarea id=editor></textarea>');
-    await b.evaluate('document.querySelector("#editor").focus()');
-    await b.keyboard.insertText('其他页');
-    await b.keyboard.compose(async (ime) => {
-      await ime.update('组合');
-      await ime.commit();
-    });
-    assert.equal(await b.evaluate('document.querySelector("#editor").value'), '其他页组合');
-    const destroyed = browser.cdp.waitFor(
-      'Target.targetDestroyed',
-      (event) => event.targetId === a.id,
-    );
-    await a.close();
-    await destroyed;
-    await b.keyboard.insertText('继续');
-    assert.equal(await b.evaluate('document.querySelector("#editor").value'), '其他页组合继续');
+    assert.equal(await b.evaluate('document.querySelector("#editor").value'), '');
     assert.equal(browser.connection.unansweredCount, 0);
   });
 }

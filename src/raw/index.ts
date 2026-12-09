@@ -13,7 +13,6 @@ export type {
   SessionEndReason,
   ConnectionObserver,
   ResponseObservation,
-  PerformanceObservation,
 } from '../protocol/connection.ts';
 export {
   READ_ONLY_BLOCKED_COMMANDS,
@@ -55,7 +54,7 @@ export type {
   InputCheckpoint,
   InputCleanupReport,
 } from '../input/behavior.ts';
-export { PresentationLease, createPresentationLease } from '../page/presentation.ts';
+export { PresentationLease } from '../page/presentation.ts';
 export type {
   PresentationLeaseLifecycle,
   PresentationLeaseReason,
@@ -68,15 +67,8 @@ export {
   IsolatedWorld,
   IsolatedWorldPool,
   ObjectGroupScope,
-  createIsolatedWorld,
-  createIsolatedWorldPool,
-  createObjectGroup,
-  discoverClosedShadowRoots,
   evaluateIsolated,
-  evaluateAcrossFrames,
   invalidateIsolatedWorlds,
-  withClosedShadowRoots,
-  withClosedShadowRootsAcrossFrames,
 } from '../page/isolated-world.ts';
 export type {
   IsolatedWorldScope,
@@ -87,18 +79,13 @@ export type {
   IsolatedWorldOptions,
   IsolatedRunOptions,
   IsolatedEvaluateOptions,
-  IsolatedCallOnNodesOptions,
-  SyncNodeCallResult,
-  NodeCallResult,
   IsolatedWorldPoolOptions,
   FrameEvaluationOutcome,
-  EvaluateAcrossFramesOptions,
   EvaluateIsolatedOptions,
   InvalidateIsolatedWorldsFilter,
   DiscoverClosedShadowRootsOptions,
   WithClosedShadowRootsOptions,
   WithClosedShadowRootsAllOptions,
-  WithClosedShadowRootsAcrossFramesOptions,
   ClosedShadowRootEntry,
   ClosedShadowDiscovery,
   BrowserClosedShadowLookup,

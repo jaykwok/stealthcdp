@@ -124,17 +124,23 @@ async function browserContract(client: Client, base: string) {
       action: 'find',
       tabId,
       frameId,
-      selector: '#closed-input',
+      css: '#closed-input',
     });
     const ref = elements[0].ref;
     oldRef = ref;
-    await call(client, 'browser_act', { action: 'fill', tabId, ref, text: '统一契约 中文😀' });
-    const typed = await call(client, 'browser_act', { action: 'type', tabId, ref, text: '续😀' });
-    expect(typed.input.completedSegments).toBe(2);
+    await call(client, 'browser_act', {
+      tabId,
+      steps: [{ action: 'fill', ref, text: '统一契约 中文😀' }],
+    });
+    const typed = await call(client, 'browser_act', {
+      tabId,
+      steps: [{ action: 'type', ref, text: '续😀' }],
+    });
+    expect(typed.stepResults[0].input.completedSegments).toBe(2);
     const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId, frameId });
     expect(JSON.stringify(snapshot)).toContain('统一契约 中文😀');
     const button = snapshot.nodes.find((n: any) => n.role === 'button');
-    await call(client, 'browser_act', { action: 'click', tabId, ref: button.ref });
+    await call(client, 'browser_act', { tabId, steps: [{ action: 'click', ref: button.ref }] });
     expect(
       JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId, frameId })),
     ).toContain('统一契约 中文😀');
@@ -163,12 +169,13 @@ async function browserContract(client: Client, base: string) {
   });
   expect(diagnostic.diagnostic.frames).toHaveLength(1);
   expect(diagnostic.diagnostic.http.status).toBe('not-requested');
-  await call(client, 'browser_act', { action: 'scroll', tabId, deltaY: 60 });
+  expect(diagnostic.diagnostics).toBeUndefined();
+  await call(client, 'browser_act', { tabId, steps: [{ action: 'scroll', deltaY: 60 }] });
   expect(
     (
       await client.callTool({
         name: 'browser_act',
-        arguments: { action: 'fill', tabId, ref: oldRef, text: 'stale' },
+        arguments: { tabId, steps: [{ action: 'fill', ref: oldRef, text: 'stale' }] },
       })
     ).isError,
   ).toBe(true);
@@ -502,6 +509,7 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
     expect(alignment.alignment.after.http.status).toBe('observed');
     expect(alignment.alignment.after.webrtc.value.complete).toBe(true);
     expect(alignment.alignment.after.frames[0].document.timezone).toBe('Europe/Paris');
+    expect(alignment.aligned).toBeUndefined();
     await call(client, 'browser_devtools', {
       action: 'input_policy',
       subAction: 'set',
@@ -512,11 +520,15 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
     const { elements } = await call(client, 'browser_observe', {
       action: 'find',
       tabId,
-      selector: '#name',
+      css: '#name',
     });
     const reply = await client.callTool({
       name: 'browser_act',
-      arguments: { action: 'type', tabId, ref: elements[0].ref, text: '甲乙丙', timeout: 1500 },
+      arguments: {
+        tabId,
+        steps: [{ action: 'type', ref: elements[0].ref, text: '甲乙丙' }],
+        timeout: 1500,
+      },
     });
     expect(reply.isError).toBe(true);
     const partial = reply.structuredContent as any;

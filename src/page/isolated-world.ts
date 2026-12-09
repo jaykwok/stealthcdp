@@ -15,14 +15,7 @@ import {
   StaleElementError,
   TimeoutError,
 } from '../errors.ts';
-import {
-  CONTEXT_GONE,
-  isContextGone,
-  isFrameGone,
-  isNodeGone,
-  isObjectGone,
-  isWorldMismatch,
-} from '../protocol/errors.ts';
+import { CONTEXT_GONE, isContextGone, isFrameGone, isObjectGone } from '../protocol/errors.ts';
 import {
   abortReason,
   bounded,
@@ -37,7 +30,6 @@ import { parseRemoteObjectId } from './execution-context.ts';
 import {
   decodeRemoteValue,
   encodeCallArgument,
-  formatExceptionDetails,
   lateGroupRelease,
   releaseObjectGroup,
   releaseRemoteObjects,
@@ -55,7 +47,7 @@ import {
 export type { BrowserClosedShadowLookup, ClosedShadowDiscovery, ClosedShadowRootEntry };
 
 export type IsolatedWorldScope = 'session' | 'target';
-export type IsolatedWorldVerification = 'strict' | 'guard' | 'none';
+export type IsolatedWorldVerification = 'guard' | 'none';
 export type IsolatedWorldEvent = 'created' | 'create-failed' | 'recovered';
 
 export interface IsolatedWorldEventInfo {
@@ -99,17 +91,14 @@ export interface IsolatedWorldOptions {
   targetId?: string;
   /**
    * World binding verification level:
-   * - `'strict'` (default for `scope: 'session'`): binds a `globalThis` `RemoteObjectId` handle and
-   *   verifies against the frame's main world (`DOM.describeNode` + `DOM.resolveNode`) and named
-   *   world. Supported only with `scope: 'session'` because Chromium object handles end with their
-   *   `TargetSession`.
-   * - `'guard'` (default for `scope: 'target'`): zero `DOM.*` / main-world touch; on cold bind,
-   *   binds a temporary `globalThis` handle, re-confirms `(frameId, worldName)` via
-   *   `Page.createIsolatedWorld`, stamps a single non-enumerable random token onto that verified
-   *   handle via `Runtime.callFunctionOn`, and releases the temporary object group before returning
-   *   (for `evaluate()`, `context()`, and `run()` alike). Warm calls across new `TargetSession`s
-   *   verify that token read-only in 1 RTT, preventing cross-process numeric `executionContextId`
-   *   reuse from executing user code or writing properties in the wrong world.
+   * - `'guard'` (default): zero `DOM.*` / main-world touch; on cold bind, binds a temporary
+   *   `globalThis` handle, re-confirms `(frameId, worldName)` via `Page.createIsolatedWorld`,
+   *   stamps a single non-enumerable random token onto that verified handle via
+   *   `Runtime.callFunctionOn`, and releases the temporary object group before returning (for
+   *   `evaluate()`, `context()`, and `run()` alike). Warm calls (including across new
+   *   `TargetSession`s under `scope: 'target'`) verify that token read-only in 1 RTT, preventing
+   *   cross-process numeric `executionContextId` reuse from executing user code or writing
+   *   properties in the wrong world.
    * - `'none'`: zero `DOM.*` / main-world touch, zero `globalThis` properties, zero remote handles,
    *   and unwrapped string expressions on `Runtime.evaluate` (2-RTT cold start, 1-RTT warm
    *   `evaluate()`, 0-RTT warm `context()` / `run()`).
@@ -169,74 +158,12 @@ export interface InvalidateIsolatedWorldsFilter {
   worldName?: string;
 }
 
-export interface IsolatedCallOnNodesOptions extends IsolatedRunOptions {
-  /** Nodes resolved and evaluated per batch. Positive integer; defaults to 128. */
-  chunkSize?: number;
-  /** Forwarded to `Runtime.callFunctionOn`. Omitted when `undefined`. */
-  silent?: boolean;
-  /** Forwarded to `Runtime.callFunctionOn`. Omitted when `undefined`. */
-  throwOnSideEffect?: boolean;
-  /** Forwarded to `Runtime.callFunctionOn`. Omitted when `undefined`. */
-  userGesture?: boolean;
-  /**
-   * Mark disconnected nodes (`!el.isConnected`) as `{ ok: false, stale: true }` instead of
-   * invoking `fn`. Defaults to `true`.
-   */
-  requireConnected?: boolean;
-  /**
-   * Mark nodes whose `DOM.resolveNode` fails with `No node found` as `{ ok: false, stale: true }`
-   * instead of rejecting. Defaults to `true`.
-   */
-  skipMissingNodes?: boolean;
-  /**
-   * Discover closed shadow roots in this frame and inject a frozen read-only
-   * `BrowserClosedShadowLookup` as the third argument to `fn(el, arg, shadow)` with zero
-   * `globalThis` writes. Defaults to `false` (or `true` when `discovered` is supplied and
-   * `includeClosedShadow` is omitted).
-   */
-  includeClosedShadow?: boolean;
-  /**
-   * Optional pre-discovered `ClosedShadowDiscovery` (or entries) from
-   * `discoverClosedShadowRoots()` to reuse without issuing another `DOM.describeNode` scan.
-   * Ignored when `includeClosedShadow: false`.
-   */
-  discovered?: ClosedShadowDiscovery | readonly ClosedShadowRootEntry[];
-  /**
-   * Also include `mode: 'open'` shadow roots alongside `mode: 'closed'` when discovering closed
-   * shadow roots. Defaults to `false`.
-   */
-  includeOpen?: boolean;
-  /** Optional subtree root `backendNodeId` to scan when discovering closed shadow roots. */
-  rootBackendNodeId?: Protocol.DOM.BackendNodeId;
-}
-
-/** Rejects async / Promise-returning callbacks in `IsolatedWorld.callOnNodes()`. */
-export type SyncNodeCallResult<T> = T extends PromiseLike<unknown> ? never : T;
-
-export type NodeCallResult<T> =
-  | {
-      readonly ok: true;
-      readonly backendNodeId: Protocol.DOM.BackendNodeId;
-      readonly value: T;
-    }
-  | {
-      readonly ok: false;
-      readonly backendNodeId: Protocol.DOM.BackendNodeId;
-      readonly stale: true;
-    };
-
 export type IsolatedWorldPoolOptions = Omit<IsolatedWorldOptions, 'frameId'>;
 
 export type FrameEvaluationOutcome<T> =
   | { readonly status: 'ok'; readonly frameId: string; readonly value: T }
   | { readonly status: 'detached'; readonly frameId: string; readonly error: StaleElementError }
   | { readonly status: 'error'; readonly frameId: string; readonly error: unknown };
-
-export interface EvaluateAcrossFramesOptions
-  extends IsolatedWorldPoolOptions, IsolatedEvaluateOptions {
-  /** Maximum frames evaluated concurrently. Positive integer; defaults to all frames in parallel. */
-  concurrency?: number;
-}
 
 export interface DiscoverClosedShadowRootsOptions extends IsolatedRunOptions {
   /** Optional subtree root `backendNodeId` to scan instead of this frame's document element. */
@@ -280,9 +207,6 @@ export interface WithClosedShadowRootsAllOptions extends Omit<
     | ReadonlyMap<string, readonly Protocol.DOM.BackendNodeId[]>
     | Readonly<Record<string, readonly Protocol.DOM.BackendNodeId[]>>;
 }
-
-export interface WithClosedShadowRootsAcrossFramesOptions
-  extends IsolatedWorldPoolOptions, WithClosedShadowRootsAllOptions {}
 
 /**
  * Managed CDP `Runtime` object-group lease implementing `AsyncDisposable`.
@@ -406,25 +330,6 @@ export class ObjectGroupScope implements AsyncDisposable {
   }
 }
 
-export function createObjectGroup(session: Session, name?: string): ObjectGroupScope {
-  return new ObjectGroupScope(session, name);
-}
-
-interface WorldGuard {
-  readonly key: string;
-  readonly token: string;
-  readonly mismatch: string;
-}
-
-interface StrictWorldEntry {
-  readonly kind: 'strict';
-  readonly contextId: number;
-  readonly objectId: string;
-  readonly objectGroup: string;
-  guard?: WorldGuard;
-  guardPending?: Promise<WorldGuard>;
-}
-
 interface GuardWorldEntry {
   readonly kind: 'guard';
   readonly contextId: number;
@@ -436,10 +341,9 @@ interface NoneWorldEntry {
   readonly contextId: number;
 }
 
-type LightWorldEntry = GuardWorldEntry | NoneWorldEntry;
-type WorldEntry = StrictWorldEntry | LightWorldEntry;
+type WorldEntry = GuardWorldEntry | NoneWorldEntry;
 
-interface WorldSlot<E extends WorldEntry = WorldEntry> {
+interface WorldSlot {
   readonly targetId?: string;
   readonly frameId: string;
   readonly worldName: string;
@@ -447,8 +351,8 @@ interface WorldSlot<E extends WorldEntry = WorldEntry> {
   readonly verification: IsolatedWorldVerification;
   generation: number;
   recovering: boolean;
-  cached?: E;
-  pending?: Promise<E>;
+  cached?: WorldEntry;
+  pending?: Promise<WorldEntry>;
   pendingObservers?: Set<IsolatedWorldObserver>;
 }
 
@@ -534,13 +438,9 @@ function normalizeWorldOptions(
   const scope = options.scope ?? 'session';
   if (scope !== 'session' && scope !== 'target')
     throw new TypeError('IsolatedWorld scope must be "session" or "target"');
-  const verification = options.verification ?? (scope === 'target' ? 'guard' : 'strict');
-  if (verification !== 'strict' && verification !== 'guard' && verification !== 'none')
-    throw new TypeError('IsolatedWorld verification must be "strict", "guard" or "none"');
-  if (scope === 'target' && verification === 'strict')
-    throw new TypeError(
-      'IsolatedWorld verification "strict" requires scope "session" because RemoteObjectId handles are session-scoped',
-    );
+  const verification = options.verification ?? 'guard';
+  if (verification !== 'guard' && verification !== 'none')
+    throw new TypeError('IsolatedWorld verification must be "guard" or "none"');
   let targetId: string | undefined;
   if (session instanceof TargetSession) {
     if (options.targetId !== undefined && options.targetId !== session.targetId)
@@ -596,21 +496,16 @@ function validateShadowOptions(options: {
     positiveInt(options.rootBackendNodeId, 'rootBackendNodeId');
 }
 
-function resetSlot(
-  slot: WorldSlot,
-  staleContextId?: number,
-  recovering = false,
-): WorldEntry | undefined | false {
+function resetSlot(slot: WorldSlot, staleContextId?: number, recovering = false): boolean {
   if (staleContextId !== undefined) {
     if (slot.cached !== undefined && slot.cached.contextId !== staleContextId) return false;
     if (slot.cached === undefined && slot.pending) return false;
   }
-  const previous = slot.cached;
   slot.generation++;
   slot.recovering = recovering;
   slot.cached = undefined;
   slot.pending = undefined;
-  return previous;
+  return true;
 }
 
 function releaseResponseObjects(session: Session, response: EvalLikeResponse): void {
@@ -638,189 +533,62 @@ function checkEvaluationException(
   }
 }
 
-const ID_START = /^[$_\p{ID_Start}]$/u;
-const ID_CONTINUE = /^[$_\u200C\u200D\p{ID_Continue}]$/u;
-
-function isLineTerminator(ch: number): boolean {
-  return ch === 0x0a || ch === 0x0d || ch === 0x2028 || ch === 0x2029;
-}
-
-/** Splits an ECMA-262 HashbangComment (`#!` at byte 0) so it stays on line 1 of a wrapped Script. */
+/** Splits an optional leading `#!` hashbang line so it stays on line 1 of a wrapped script. */
 function splitHashbang(code: string): { hashbang: string; body: string } {
   if (!code.startsWith('#!')) return { hashbang: '', body: code };
-  let p = 2;
-  while (p < code.length) {
-    const ch = code.charCodeAt(p);
-    if (ch === 0x0d && code.charCodeAt(p + 1) === 0x0a) {
-      p += 2;
-      return { hashbang: code.slice(0, p), body: code.slice(p) };
-    }
-    if (isLineTerminator(ch)) {
-      p++;
-      return { hashbang: code.slice(0, p), body: code.slice(p) };
-    }
-    p++;
-  }
-  return { hashbang: `${code}\n`, body: '' };
+  const nl = code.search(/[\r\n\u2028\u2029]/);
+  if (nl === -1) return { hashbang: `${code}\n`, body: '' };
+  const end = code[nl] === '\r' && code[nl + 1] === '\n' ? nl + 2 : nl + 1;
+  return { hashbang: code.slice(0, end), body: code.slice(end) };
 }
 
-function decodeUnicodeEscape(code: string, pos: number): { ch: string; next: number } | null {
-  if (code[pos] !== '\\' || code[pos + 1] !== 'u') return null;
-  if (code[pos + 2] === '{') {
-    const close = code.indexOf('}', pos + 3);
-    if (close === -1 || close === pos + 3) return null;
-    const hex = code.slice(pos + 3, close);
-    if (!/^[0-9a-fA-F]+$/.test(hex)) return null;
-    const cp = parseInt(hex, 16);
-    if (cp > 0x10ffff) return null;
-    return { ch: String.fromCodePoint(cp), next: close + 1 };
-  }
-  const hex = code.slice(pos + 2, pos + 6);
-  if (hex.length !== 4 || !/^[0-9a-fA-F]{4}$/.test(hex)) return null;
-  const cp = parseInt(hex, 16);
-  return { ch: String.fromCodePoint(cp), next: pos + 6 };
-}
+const CONTINUES_EXPR = new Set(['[', '(', '.', '?', ',', '+', '-', '*', '/', '=']);
 
-function scanIdentifier(
-  code: string,
-  pos: number,
-): { value: string; hasEscape: boolean; next: number } | null {
-  let p = pos;
-  let value = '';
-  let hasEscape = false;
-  while (p < code.length) {
-    const test = value.length === 0 ? ID_START : ID_CONTINUE;
-    if (code[p] === '\\') {
-      const esc = decodeUnicodeEscape(code, p);
-      if (!esc || !test.test(esc.ch)) break;
-      hasEscape = true;
-      value += esc.ch;
-      p = esc.next;
-    } else {
-      const cp = code.codePointAt(p)!;
-      const ch = String.fromCodePoint(cp);
-      if (!test.test(ch)) break;
-      value += ch;
-      p += ch.length;
-    }
-  }
-  return value.length > 0 ? { value, hasEscape, next: p } : null;
-}
-
-/**
- * Detects whether a JavaScript Script body (after any leading `#!` hashbang) starts with an
- * ECMA-262 `"use strict"` / `'use strict'` Directive Prologue, including Annex B HTML comments
- * (`<!--`, `-->`) and full Unicode-escaped identifier tokenization for ASI boundaries.
- */
+/** Detects a leading `'use strict'` / `"use strict"` directive (after any `#!` hashbang). */
 function hasUseStrictDirective(code: string): boolean {
   const len = code.length;
-  const skipWsAndComments = (start: number, lineStart: boolean) => {
-    let p = start;
-    let sawLineTerminator = false;
-    let atLineStart = lineStart;
+  const skip = (p: number) => {
+    let sawNewline = false;
     while (p < len) {
-      const ch = code.charCodeAt(p);
-      if (isLineTerminator(ch)) {
-        sawLineTerminator = true;
-        atLineStart = true;
+      const ch = code[p]!;
+      if (ch === '\n' || ch === '\r') {
+        sawNewline = true;
         p++;
-      } else if (ch === 0x2f && code.charCodeAt(p + 1) === 0x2f) {
-        p += 2;
-        while (p < len && !isLineTerminator(code.charCodeAt(p))) p++;
-      } else if (ch === 0x2f && code.charCodeAt(p + 1) === 0x2a) {
-        p += 2;
-        while (p + 1 < len && !(code.charCodeAt(p) === 0x2a && code.charCodeAt(p + 1) === 0x2f)) {
-          if (isLineTerminator(code.charCodeAt(p))) {
-            sawLineTerminator = true;
-            atLineStart = true;
-          }
-          p++;
-        }
-        if (p + 1 >= len) return { pos: len, sawLineTerminator };
-        p += 2;
-      } else if (code.startsWith('<!--', p)) {
-        p += 4;
-        while (p < len && !isLineTerminator(code.charCodeAt(p))) p++;
-      } else if (atLineStart && code.startsWith('-->', p)) {
-        p += 3;
-        while (p < len && !isLineTerminator(code.charCodeAt(p))) p++;
-      } else if (/\s/.test(code[p]!)) {
+      } else if (ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f') {
         p++;
-      } else {
-        break;
-      }
+      } else if (ch === '/' && code[p + 1] === '/') {
+        p += 2;
+        while (p < len && code[p] !== '\n' && code[p] !== '\r') p++;
+      } else if (ch === '/' && code[p + 1] === '*') {
+        const close = code.indexOf('*/', p + 2);
+        if (close === -1) return { pos: len, sawNewline };
+        if (/[\r\n]/.test(code.slice(p + 2, close))) sawNewline = true;
+        p = close + 2;
+      } else break;
     }
-    return { pos: p, sawLineTerminator };
+    return { pos: p, sawNewline };
   };
-  const continuesExpression = (pos: number) => {
-    if (pos >= len) return false;
-    const ch = code[pos];
-    const next = code[pos + 1];
-    if (ch === '.') return !(next !== undefined && next >= '0' && next <= '9');
-    if (
-      ch === '[' ||
-      ch === '(' ||
-      ch === '`' ||
-      ch === '?' ||
-      ch === ',' ||
-      ch === '*' ||
-      ch === '/' ||
-      ch === '%' ||
-      ch === '<' ||
-      ch === '>' ||
-      ch === '=' ||
-      ch === '&' ||
-      ch === '|' ||
-      ch === '^'
-    ) {
-      return true;
-    }
-    if (ch === '+' && next !== '+') return true;
-    if (ch === '-' && next !== '-') return true;
-    if (ch === '!' && next === '=') return true;
-    const ident = scanIdentifier(code, pos);
-    if (ident) {
-      return !ident.hasEscape && (ident.value === 'in' || ident.value === 'instanceof');
-    }
-    return false;
-  };
-  let i = 0;
-  let atLineStart = true;
-  for (;;) {
-    i = skipWsAndComments(i, atLineStart).pos;
-    if (i >= len) return false;
+  for (let i = 0; ;) {
+    i = skip(i).pos;
     const quote = code[i];
     if (quote !== '"' && quote !== "'") return false;
     let end = i + 1;
-    while (end < len) {
-      const c = code[end];
-      if (c === '\\') {
-        end += code[end + 1] === '\r' && code[end + 2] === '\n' ? 3 : 2;
-        continue;
-      }
-      if (c === '\n' || c === '\r') return false;
-      if (c === quote) break;
-      end++;
+    while (end < len && code[end] !== quote) {
+      if (code[end] === '\n' || code[end] === '\r') return false;
+      end += code[end] === '\\' ? 2 : 1;
     }
-    if (end >= len || code[end] !== quote) return false;
-    const raw = code.slice(i, end + 1);
-    const after = skipWsAndComments(end + 1, false);
-    if (after.pos >= len) {
-      return raw === '"use strict"' || raw === "'use strict'";
-    }
-    if (code[after.pos] === ';') {
-      if (raw === '"use strict"' || raw === "'use strict'") return true;
+    if (code[end] !== quote) return false;
+    const isStrict = code.slice(i, end + 1) === `${quote}use strict${quote}`;
+    const after = skip(end + 1);
+    const next = code[after.pos];
+    if (after.pos >= len) return isStrict;
+    if (next === ';') {
+      if (isStrict) return true;
       i = after.pos + 1;
-      atLineStart = false;
-      continue;
-    }
-    if (after.sawLineTerminator && !continuesExpression(after.pos)) {
-      if (raw === '"use strict"' || raw === "'use strict'") return true;
+    } else if (after.sawNewline && !CONTINUES_EXPR.has(next!)) {
+      if (isStrict) return true;
       i = after.pos;
-      atLineStart = true;
-      continue;
-    }
-    return false;
+    } else return false;
   }
 }
 
@@ -928,7 +696,7 @@ function isFailedBeforeCall(error: unknown): boolean {
 }
 
 class TargetWorldRegistry {
-  readonly slots = new Map<string, WorldSlot<LightWorldEntry>>();
+  readonly slots = new Map<string, WorldSlot>();
   private readonly connection: Connection;
   private offDestroyed?: () => void;
   private offCrashed?: () => void;
@@ -967,8 +735,8 @@ class TargetWorldRegistry {
     frameId: string,
     worldName: string,
     grantUniversalAccess: boolean,
-    verification: 'guard' | 'none',
-  ): WorldSlot<LightWorldEntry> {
+    verification: IsolatedWorldVerification,
+  ): WorldSlot {
     const key = `${targetId}\0${frameId}\0${worldName}\0${grantUniversalAccess ? 1 : 0}\0${verification}`;
     let slot = this.slots.get(key);
     if (!slot) {
@@ -1034,7 +802,7 @@ export function invalidateIsolatedWorlds(
  * Lightweight isolated-world helper for raw sessions (`attach: 'none'`).
  * Never calls `Runtime.enable`, `Page.enable` or `DOM.enable`, never falls back to the page's main
  * world, supports both session-bound (`scope: 'session'`) and cross-`TargetSession`
- * (`scope: 'target'`) caching with configurable `verification` (`'strict'`, `'guard'`, `'none'`),
+ * (`scope: 'target'`) caching with configurable `verification` (`'guard'` or `'none'`),
  * and rebuilds/retries at most once on context loss.
  */
 export class IsolatedWorld {
@@ -1081,7 +849,7 @@ export class IsolatedWorld {
       this.frameId,
       this.worldName,
       this.grantUniversalAccess,
-      this.verification as 'guard' | 'none',
+      this.verification,
     );
   }
 
@@ -1152,7 +920,7 @@ export class IsolatedWorld {
     epoch: number,
     onAllocated: () => void,
     onLateAllocated: () => void,
-  ): Promise<{ objectId: string; isolated: { isolate: string; context: number } }> {
+  ): Promise<string> {
     const globalRes = await session.sendWith(
       'Runtime.evaluate',
       {
@@ -1182,15 +950,14 @@ export class IsolatedWorld {
     const isolated = parseRemoteObjectId(objectId);
     if (isolated.context !== executionContextId)
       throw worldMismatchError('Isolated world handle context does not match creation');
-    return { objectId, isolated };
+    return objectId;
   }
 
   private async stampGuardToken(
     session: Session,
     objectId: string,
     initStep: () => WaitOptions,
-    errorMessage: string,
-    epoch?: number,
+    epoch: number,
   ): Promise<string> {
     const res = await session.sendWith('Runtime.callFunctionOn', initStep(), {
       objectId,
@@ -1199,14 +966,14 @@ export class IsolatedWorld {
       returnByValue: true,
       silent: true,
     });
-    if (epoch !== undefined && this.scope === 'session' && this.disposeEpoch !== epoch) {
+    if (this.scope === 'session' && this.disposeEpoch !== epoch) {
       releaseResponseObjects(session, res);
       throw this.disposedError();
     }
     checkEvaluationException(session, res);
     const token = res.result.value;
     if (typeof token !== 'string' || !token.startsWith('scdp:'))
-      throw worldMismatchError(errorMessage);
+      throw worldMismatchError('Isolated world guard token could not be initialized');
     return token;
   }
 
@@ -1216,11 +983,7 @@ export class IsolatedWorld {
     disposeSignal: AbortSignal,
     callerTimeout: number | undefined,
     callObserver: IsolatedWorldObserver | undefined,
-    build: (
-      session: Session,
-      initStep: () => WaitOptions,
-      onRollback: (fn: () => void) => void,
-    ) => Promise<E>,
+    build: (session: Session, initStep: () => WaitOptions) => Promise<E>,
   ): Promise<E> {
     if (this.disposeEpoch !== epoch) return Promise.reject(this.disposedError());
     const observers = (slot.pendingObservers ??= new Set());
@@ -1235,14 +998,11 @@ export class IsolatedWorld {
       const batchObservers = observers;
       const session = this.session;
       const initStep = this.initWait(disposeSignal, callerTimeout);
-      let rollback: (() => void) | undefined;
       let settled = false;
       let task!: Promise<E>;
       task = (async (): Promise<E> => {
         try {
-          const entry = await build(session, initStep, (fn) => {
-            rollback = fn;
-          });
+          const entry = await build(session, initStep);
           settled = true;
           this.assertSessionActive(epoch);
           if (slot.pending === task && slot.generation === generation) {
@@ -1265,7 +1025,6 @@ export class IsolatedWorld {
             slot.pending = undefined;
             slot.pendingObservers = undefined;
           }
-          rollback?.();
           if (this.scope !== 'session' || this.disposeEpoch === epoch) {
             notifyObservers(batchObservers, 'create-failed', {
               targetId: this.targetId,
@@ -1304,138 +1063,6 @@ export class IsolatedWorld {
     };
   }
 
-  private createStrictEntry(
-    slot: WorldSlot,
-    epoch: number,
-    disposeSignal: AbortSignal,
-    callerTimeout?: number,
-    callObserver?: IsolatedWorldObserver,
-  ): Promise<StrictWorldEntry> {
-    return this.createEntry(
-      slot,
-      epoch,
-      disposeSignal,
-      callerTimeout,
-      callObserver,
-      async (session, initStep, onRollback) => {
-        const objectGroup = `scdp-isolated-${randomUUID()}`;
-        const group = this.makeGroupReleaser(session, objectGroup);
-        onRollback(group.releaseOnce);
-        const executionContextId = await this.createWorldContext(session, initStep);
-        this.assertSessionActive(epoch);
-        const { objectId, isolated } = await this.bindGlobalObject(
-          session,
-          executionContextId,
-          objectGroup,
-          initStep,
-          epoch,
-          group.markAllocated,
-          group.onLateAllocated,
-        );
-        const verifyGroup = `scdp-isolated-verify-${randomUUID()}`;
-        const alwaysReleaseVerify = { name: verifyGroup, released: true };
-        let verifyAllocated = false;
-        const resolveVerifyNode = async (
-          backendNodeId: number,
-          contextId: number | undefined,
-          missingMessage: string,
-        ): Promise<string> => {
-          const { object } = await session.sendWith(
-            'DOM.resolveNode',
-            lateGroupRelease(initStep(), session, alwaysReleaseVerify),
-            {
-              backendNodeId,
-              ...(contextId !== undefined ? { executionContextId: contextId } : {}),
-              objectGroup: verifyGroup,
-            },
-          );
-          if (object.objectId) verifyAllocated = true;
-          this.assertSessionActive(epoch);
-          if (!object.objectId) throw worldMismatchError(missingMessage);
-          return object.objectId;
-        };
-        try {
-          const doc = await session.sendWith(
-            'Runtime.callFunctionOn',
-            {
-              ...initStep(),
-              [ON_LATE_REPLY]: (reply: Protocol.Runtime.CallFunctionOnResponse) => {
-                if (reply.exceptionDetails) releaseResponseObjects(session, reply);
-                if (reply.result?.objectId) this.releaseGroup(verifyGroup);
-              },
-            } as LedgerOptions,
-            {
-              objectId,
-              functionDeclaration: 'function(){return this.document}',
-              objectGroup: verifyGroup,
-              generatePreview: false,
-              silent: true,
-            },
-          );
-          if (doc.result.objectId) verifyAllocated = true;
-          if (this.disposeEpoch !== epoch) {
-            if (doc.exceptionDetails) releaseResponseObjects(session, doc);
-            throw this.disposedError();
-          }
-          checkEvaluationException(session, doc);
-          if (!doc.result.objectId)
-            throw worldMismatchError('Isolated world document is unavailable');
-          const { node } = await session.sendWith('DOM.describeNode', initStep(), {
-            objectId: doc.result.objectId,
-          });
-          this.assertSessionActive(epoch);
-          if (node.frameId && node.frameId !== this.frameId)
-            throw worldMismatchError('Isolated world resolved to a different frame');
-          const mainDocId = await resolveVerifyNode(
-            node.backendNodeId,
-            undefined,
-            'Main-world document is unavailable during verification',
-          );
-          const main = parseRemoteObjectId(mainDocId);
-          if (main.isolate !== isolated.isolate || main.context === isolated.context)
-            throw worldMismatchError(
-              'Isolated world handle collided with the main-world execution context',
-            );
-          const confirmedId = await this.confirmWorldContext(
-            session,
-            executionContextId,
-            initStep,
-            epoch,
-          );
-          const confirmedDocId = await resolveVerifyNode(
-            node.backendNodeId,
-            confirmedId,
-            'Isolated world document confirmation is unavailable',
-          );
-          const confirmed = parseRemoteObjectId(confirmedDocId);
-          if (confirmed.isolate !== isolated.isolate || confirmed.context !== isolated.context)
-            throw worldMismatchError('Isolated world confirmation resolved to a different context');
-          const sameWorld = await session.sendWith('Runtime.callFunctionOn', initStep(), {
-            objectId: doc.result.objectId,
-            functionDeclaration: 'function(other){return this === other}',
-            arguments: [{ objectId: confirmedDocId }],
-            returnByValue: true,
-            silent: true,
-          });
-          releaseResponseObjects(session, sameWorld);
-          this.assertSessionActive(epoch);
-          if (sameWorld.exceptionDetails || sameWorld.result.value !== true)
-            throw worldMismatchError('Isolated world handle does not match the named world');
-        } catch (error) {
-          this.assertSessionActive(epoch);
-          if (isNodeGone(error) || isWorldMismatch(error))
-            throw worldMismatchError(
-              'Isolated world document or world changed during verification',
-            );
-          throw error;
-        } finally {
-          if (verifyAllocated) this.releaseGroup(verifyGroup);
-        }
-        return { kind: 'strict', contextId: executionContextId, objectId, objectGroup };
-      },
-    );
-  }
-
   private createGuardEntry(
     slot: WorldSlot,
     epoch: number,
@@ -1455,7 +1082,7 @@ export class IsolatedWorld {
         try {
           const executionContextId = await this.createWorldContext(session, initStep);
           this.assertSessionActive(epoch);
-          const { objectId } = await this.bindGlobalObject(
+          const objectId = await this.bindGlobalObject(
             session,
             executionContextId,
             objectGroup,
@@ -1465,13 +1092,7 @@ export class IsolatedWorld {
             group.onLateAllocated,
           );
           await this.confirmWorldContext(session, executionContextId, initStep, epoch);
-          const token = await this.stampGuardToken(
-            session,
-            objectId,
-            initStep,
-            'Isolated world guard token could not be initialized',
-            epoch,
-          );
+          const token = await this.stampGuardToken(session, objectId, initStep, epoch);
           return { kind: 'guard', contextId: executionContextId, token };
         } finally {
           group.releaseOnce();
@@ -1499,27 +1120,6 @@ export class IsolatedWorld {
         return { kind: 'none', contextId: executionContextId };
       },
     );
-  }
-
-  private async verifyStrictEntry(
-    slot: WorldSlot,
-    entry: StrictWorldEntry,
-    options: LedgerOptions,
-  ): Promise<boolean> {
-    try {
-      const res = await this.session.sendWith('Runtime.callFunctionOn', options, {
-        objectId: entry.objectId,
-        functionDeclaration: 'function(){return 1}',
-        returnByValue: true,
-        silent: true,
-      });
-      releaseResponseObjects(this.session, res);
-      return true;
-    } catch (error) {
-      if (!isWorldGone(error)) throw error;
-      this.markEntryLost(slot, entry);
-      return false;
-    }
   }
 
   private async verifyGuardEntry(
@@ -1556,49 +1156,6 @@ export class IsolatedWorld {
     }
   }
 
-  private async ensureStrictGuard(
-    entry: StrictWorldEntry,
-    step: () => WaitOptions,
-    disposeSignal: AbortSignal,
-  ): Promise<WorldGuard> {
-    if (entry.guard) return entry.guard;
-    const wait = step();
-    let pending = entry.guardPending;
-    if (!pending) {
-      const mismatch = `__scdp_iso_mismatch_${randomUUID()}__`;
-      const initStep = this.initWait(disposeSignal, wait.timeout);
-      let settled = false;
-      let task!: Promise<WorldGuard>;
-      task = (async () => {
-        try {
-          const token = await this.stampGuardToken(
-            this.session,
-            entry.objectId,
-            initStep,
-            'Isolated world guard token is unavailable',
-          );
-          const guard: WorldGuard = { key: GUARD_KEY, token, mismatch };
-          entry.guard = guard;
-          return guard;
-        } finally {
-          settled = true;
-          if (entry.guardPending === task) entry.guardPending = undefined;
-        }
-      })();
-      if (!settled) entry.guardPending = task;
-      void task.catch(() => {});
-      pending = task;
-    }
-    return boundedOnSession(
-      pending,
-      wait,
-      this.session,
-      disposeSignal,
-      () => this.disposedError(),
-      'isolated world guard',
-    );
-  }
-
   private async acquire(
     slot: WorldSlot,
     step: () => WaitOptions,
@@ -1609,36 +1166,21 @@ export class IsolatedWorld {
   ): Promise<WorldEntry> {
     if (this.session.closed) throw this.session.closedError();
     if (this.disposeEpoch !== epoch) throw this.disposedError();
-    const wait = step();
+    step();
     const cached = slot.cached;
     if (cached) {
       if (!verify || cached.kind === 'none') return cached;
-      if (cached.kind === 'strict') {
-        if (
-          await this.verifyStrictEntry(
-            slot,
-            cached,
-            withLateExceptionCleanup(wait, this.session, disposeSignal),
-          )
-        ) {
-          if (this.disposeEpoch !== epoch) throw this.disposedError();
-          return cached;
-        }
-      } else {
-        if (await this.verifyGuardEntry(slot, cached, step, epoch, disposeSignal)) {
-          if (this.disposeEpoch !== epoch) throw this.disposedError();
-          return cached;
-        }
+      if (await this.verifyGuardEntry(slot, cached, step, epoch, disposeSignal)) {
+        if (this.disposeEpoch !== epoch) throw this.disposedError();
+        return cached;
       }
     }
     if (this.disposeEpoch !== epoch) throw this.disposedError();
     const createWait = step();
     const creating: Promise<WorldEntry> =
-      this.verification === 'strict'
-        ? this.createStrictEntry(slot, epoch, disposeSignal, createWait.timeout, callObserver)
-        : this.verification === 'guard'
-          ? this.createGuardEntry(slot, epoch, disposeSignal, createWait.timeout, callObserver)
-          : this.createNoneEntry(slot, epoch, disposeSignal, createWait.timeout, callObserver);
+      this.verification === 'guard'
+        ? this.createGuardEntry(slot, epoch, disposeSignal, createWait.timeout, callObserver)
+        : this.createNoneEntry(slot, epoch, disposeSignal, createWait.timeout, callObserver);
     const entry = await boundedOnSession(
       creating,
       createWait,
@@ -1654,7 +1196,6 @@ export class IsolatedWorld {
   private markEntryLost(slot: WorldSlot, stale: WorldEntry): void {
     if (slot.cached !== stale) return;
     resetSlot(slot, undefined, true);
-    if (stale.kind === 'strict') this.releaseGroup(stale.objectGroup);
   }
 
   private async withWorld<T>(
@@ -1731,26 +1272,14 @@ export class IsolatedWorld {
     wait: WaitOptions,
     required = false,
     missingMessage?: string,
-    releaseMode: 'group' | 'object' = 'group',
   ): Promise<Protocol.Runtime.RemoteObjectId | undefined> {
-    const sendWait: LedgerOptions =
-      releaseMode === 'object'
-        ? {
-            ...wait,
-            [ON_LATE_REPLY]: (reply) => {
-              const lateId = (reply as Protocol.DOM.ResolveNodeResponse | undefined)?.object
-                ?.objectId;
-              releaseRemoteObjects(this.session, [lateId]);
-            },
-          }
-        : wait;
     const objectId = await resolveBackendNode(
       (params, sendOpts) => this.session.sendWith('DOM.resolveNode', sendOpts, params),
       backendNodeId,
       {
         session: this.session,
-        wait: sendWait,
-        ...(releaseMode === 'group' ? { group } : {}),
+        wait,
+        group,
         objectGroup: group.name,
         executionContextId,
         required,
@@ -1758,8 +1287,7 @@ export class IsolatedWorld {
       },
     );
     if (objectId && group.releasing) {
-      if (releaseMode === 'object') releaseRemoteObjects(this.session, [objectId]);
-      else this.releaseGroup(group.name);
+      this.releaseGroup(group.name);
       return undefined;
     }
     return objectId;
@@ -1774,7 +1302,6 @@ export class IsolatedWorld {
       awaitPromise?: boolean;
       extras: CallFunctionExtras;
       mismatch?: string;
-      asyncSentinel?: string;
     },
     step: () => WaitOptions,
     epoch: number,
@@ -1787,9 +1314,7 @@ export class IsolatedWorld {
         'Runtime.callFunctionOn',
         withLateExceptionCleanup(step(), this.session, disposeSignal),
         {
-          ...(entry.kind === 'strict'
-            ? { objectId: entry.objectId }
-            : { executionContextId: entry.contextId }),
+          executionContextId: entry.contextId,
           objectGroup: groupName,
           functionDeclaration: params.functionDeclaration,
           arguments: params.arguments,
@@ -1806,14 +1331,6 @@ export class IsolatedWorld {
       releaseResponseObjects(this.session, res);
       throw this.disposedError();
     }
-    if (
-      params.asyncSentinel &&
-      res.exceptionDetails &&
-      formatExceptionDetails(res.exceptionDetails).includes(params.asyncSentinel)
-    ) {
-      releaseResponseObjects(this.session, res);
-      throw new TypeError('callOnNodes callback must return a synchronous value, not a Promise');
-    }
     try {
       checkEvaluationException(this.session, res, params.mismatch);
     } catch (error) {
@@ -1828,14 +1345,13 @@ export class IsolatedWorld {
    * enabling `Runtime`, `Page` or `DOM`.
    *
    * With `verification: 'none'`, a warm cache returns in **0 CDP roundtrips** (ideal for passing
-   * `executionContextId` to `DOM.resolveNode`). With `'strict'` or `'guard'`, cold bind verifies
-   * the world (and seeds the guard token in `'guard'` mode) before returning, and warm cache hits
-   * verify in 1 roundtrip.
+   * `executionContextId` to `DOM.resolveNode`). With `'guard'`, cold bind verifies the world and
+   * seeds the guard token before returning, and warm cache hits verify in 1 roundtrip.
    *
    * Note on lifetime: a numeric `executionContextId` is a point-in-time snapshot valid only while
    * the current document and renderer process stay alive; Chrome may reuse numeric IDs across
-   * process boundaries after navigation. Prefer `evaluate()` when you want handle- or guard-bound
-   * execution without exposing a numeric ID.
+   * process boundaries after navigation. Prefer `evaluate()` when you want guard-bound execution
+   * without exposing a numeric ID.
    */
   async context(options: IsolatedRunOptions = {}): Promise<number> {
     return this.withWorld(
@@ -1862,17 +1378,16 @@ export class IsolatedWorld {
       );
       return;
     }
-    const previous = resetSlot(this.localSlot, staleContextId);
-    if (previous && previous.kind === 'strict') this.releaseGroup(previous.objectGroup);
+    resetSlot(this.localSlot, staleContextId);
   }
 
   /**
    * Disposes this `IsolatedWorld` wrapper: immediately settles any pending waits on this instance
    * (including active `run()` callbacks and in-flight `evaluate()` commands) with
    * `StaleElementError`, removes its disconnect listener, and—for `scope: 'session'`—clears cached
-   * state and releases its remote object handle. For `scope: 'target'`, the shared connection-level
-   * target cache is preserved for subsequent `TargetSession`s (use `invalidate()` or
-   * `invalidateIsolatedWorlds()` for explicit eviction).
+   * state. For `scope: 'target'`, the shared connection-level target cache is preserved for
+   * subsequent `TargetSession`s (use `invalidate()` or `invalidateIsolatedWorlds()` for explicit
+   * eviction).
    */
   dispose(): void {
     const controller = this.disposeController;
@@ -1951,269 +1466,6 @@ export class IsolatedWorld {
   }
 
   /**
-   * Resolves a batch of `backendNodeId`s into this isolated world in chunks, invokes synchronous
-   * `fn(el, arg, shadow)` on every resolved node in one `Runtime.callFunctionOn` per chunk, and
-   * registers each chunk's `ObjectGroupScope` release on the connection without delaying caller
-   * deadlines. Never enables `DOM`, `Runtime`, or `Page`, never shadows page globals in `fn`'s
-   * lexical scope, never writes to `globalThis`, and rejects `async` functions or Promise-returning
-   * callbacks with `TypeError`.
-   *
-   * When `includeClosedShadow: true` (or `discovered` is supplied without `includeClosedShadow:
-   * false`), discovers/resolves closed shadow roots once per attempt and injects a frozen read-only
-   * `BrowserClosedShadowLookup` as the third argument to `fn(el, arg, shadow)`.
-   *
-   * Respects `verification` (`'strict'` binds to `entry.objectId`, `'guard'` verifies the world
-   * guard token before invoking `fn`, `'none'` executes directly). Rebuilds and retries once on
-   * context loss only before any chunk's user callback has executed (unless `retryOnContextGone:
-   * false`), so already-completed chunks are never replayed or mixed across documents.
-   */
-  callOnNodes<T = unknown, A = unknown>(
-    backendNodeIds: readonly Protocol.DOM.BackendNodeId[],
-    fn: (element: Element, arg: A, shadow: BrowserClosedShadowLookup) => SyncNodeCallResult<T>,
-    arg: A | undefined,
-    options: IsolatedCallOnNodesOptions &
-      (
-        | { includeClosedShadow: true }
-        | {
-            includeClosedShadow?: true;
-            discovered: ClosedShadowDiscovery | readonly ClosedShadowRootEntry[];
-          }
-      ),
-  ): Promise<Array<NodeCallResult<T>>>;
-  callOnNodes<T = unknown, A = unknown>(
-    backendNodeIds: readonly Protocol.DOM.BackendNodeId[],
-    fn: (element: Element, arg: A, shadow?: BrowserClosedShadowLookup) => SyncNodeCallResult<T>,
-    arg?: A,
-    options?: IsolatedCallOnNodesOptions,
-  ): Promise<Array<NodeCallResult<T>>>;
-  async callOnNodes<T = unknown, A = unknown>(
-    backendNodeIds: readonly Protocol.DOM.BackendNodeId[],
-    fn: (element: Element, arg: A, shadow: never) => SyncNodeCallResult<T>,
-    arg?: A,
-    options: IsolatedCallOnNodesOptions = {},
-  ): Promise<Array<NodeCallResult<T>>> {
-    if (!Array.isArray(backendNodeIds)) throw new TypeError('backendNodeIds must be an array');
-    if (typeof fn !== 'function') throw new TypeError('callOnNodes requires a function');
-    if (fn.constructor?.name === 'AsyncFunction')
-      throw new TypeError(
-        'callOnNodes requires a synchronous function (async functions are not supported)',
-      );
-    for (const id of backendNodeIds) positiveInt(id, 'backendNodeId');
-    const chunkSize = positiveInt(options.chunkSize ?? 128, 'chunkSize');
-    if (
-      options.includeClosedShadow !== undefined &&
-      typeof options.includeClosedShadow !== 'boolean'
-    )
-      throw new TypeError('includeClosedShadow must be a boolean');
-    validateShadowOptions(options);
-    const useClosedShadow = options.includeClosedShadow ?? options.discovered !== undefined;
-    const prediscovered =
-      options.discovered === undefined
-        ? undefined
-        : useClosedShadow
-          ? normalizeDiscoveredShadowRoots(options.discovered, this.frameId)
-          : (normalizeDiscoveredShadowRoots(options.discovered), undefined);
-
-    budget(options, 'isolated world callOnNodes');
-    if (this.session.closed) throw this.session.closedError();
-    if (options.signal?.aborted) throw abortReason(options.signal);
-    if (!backendNodeIds.length) return [];
-
-    const requireConnected = options.requireConnected ?? true;
-    const skipMissingNodes = options.skipMissingNodes ?? true;
-    const extras = pickCallExtras(options);
-    const encodedArg = encodeCallArgument(arg);
-    const fnSource = fn.toString();
-    const singleChunk = backendNodeIds.length <= chunkSize;
-
-    return this.withWorld(
-      options,
-      { label: 'isolated world callOnNodes', verify: false },
-      async ({ entry, step, epoch, disposeSignal, setRetriable }) => {
-        let callbackInvokedOrUncertain = false;
-        const outerShadowGroup =
-          useClosedShadow && !singleChunk ? new ObjectGroupScope(this.session) : undefined;
-        try {
-          const resolveShadowIdsInto = async (
-            shadowGroup: ObjectGroupScope,
-            entries: readonly ClosedShadowRootEntry[],
-          ): Promise<Protocol.Runtime.RemoteObjectId[]> => {
-            if (!entries.length) return [];
-            const wait = withSignal(step(), disposeSignal);
-            const resolved = await Promise.all(
-              entries.map((item) =>
-                this.resolveNodeInGroup(
-                  item.shadowRootBackendNodeId,
-                  entry.contextId,
-                  shadowGroup,
-                  wait,
-                ),
-              ),
-            );
-            if (this.disposeEpoch !== epoch) throw this.disposedError();
-            return resolved.filter((id): id is Protocol.Runtime.RemoteObjectId => Boolean(id));
-          };
-
-          let sharedShadowObjectIds: Protocol.Runtime.RemoteObjectId[] = [];
-          if (outerShadowGroup) {
-            const shadowEntries =
-              prediscovered ??
-              (await this.scanClosedShadowEntries(
-                entry,
-                outerShadowGroup,
-                step,
-                epoch,
-                disposeSignal,
-                options,
-              ));
-            if (this.disposeEpoch !== epoch) throw this.disposedError();
-            sharedShadowObjectIds = await resolveShadowIdsInto(outerShadowGroup, shadowEntries);
-          }
-
-          const { mismatch, statement: guardCheck } = createGuardCheck(entry);
-          const asyncSentinel = `__scdp_iso_async_${randomUUID()}__`;
-          const prelude = useClosedShadow
-            ? `const __scdp_arg=__scdp_a[0],__scdp_end=2+__scdp_a[1],__scdp_start=__scdp_end;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}const __scdp_out=[];for(let __scdp_i=2;__scdp_i<__scdp_end;__scdp_i++){`
-            : 'const __scdp_arg=__scdp_a[0],__scdp_out=[];for(let __scdp_i=1;__scdp_i<__scdp_a.length;__scdp_i++){';
-          const invoke = useClosedShadow
-            ? '__scdp_fn(__scdp_el,__scdp_arg,__scdp_lookup)'
-            : '__scdp_fn(__scdp_el,__scdp_arg)';
-          // Evaluate `${fnSource}` as an argument to the outer arrow IIFE in global scope so ZERO
-          // wrapper bindings (not even `__scdp_a`, `__scdp_fn` or `arguments`) exist in `fn`'s lexical
-          // environment, while using no `eval` so V8 `throwOnSideEffect: true` works cleanly.
-          // Attach a no-op rejection handler on native Promises before throwing `asyncSentinel` so a
-          // rejected Promise returned by a sync callback never leaks an unhandledRejection in V8.
-          const functionDeclaration = `((__scdp_fn)=>function(...__scdp_a){${guardCheck}${prelude}const __scdp_el=__scdp_a[__scdp_i];if(!__scdp_el${requireConnected ? '||!__scdp_el.isConnected' : ''}){__scdp_out.push({ok:false,stale:true});continue;}const __scdp_v=${invoke};if(__scdp_v!==null&&(typeof __scdp_v==="object"||typeof __scdp_v==="function")&&typeof __scdp_v.then==="function"){try{Promise.prototype.then.call(__scdp_v,undefined,()=>{});}catch{}throw ${JSON.stringify(asyncSentinel)};}__scdp_out.push({ok:true,value:__scdp_v});}return __scdp_out;})(${fnSource})`;
-
-          const results: Array<NodeCallResult<T>> = [];
-          for (let offset = 0; offset < backendNodeIds.length; offset += chunkSize) {
-            if (this.disposeEpoch !== epoch) throw this.disposedError();
-            const chunk = backendNodeIds.slice(offset, offset + chunkSize);
-            const group = new ObjectGroupScope(this.session);
-            try {
-              let chunkShadowObjectIds = sharedShadowObjectIds;
-              let singleChunkShadowEntries: readonly ClosedShadowRootEntry[] | undefined;
-              if (useClosedShadow && singleChunk) {
-                singleChunkShadowEntries =
-                  prediscovered ??
-                  (await this.scanClosedShadowEntries(
-                    entry,
-                    group,
-                    step,
-                    epoch,
-                    disposeSignal,
-                    options,
-                  ));
-                if (this.disposeEpoch !== epoch) throw this.disposedError();
-              }
-
-              const resolveWait = withSignal(step(), disposeSignal);
-              const [resolved, resolvedSingleShadows] = await Promise.all([
-                Promise.all(
-                  chunk.map((backendNodeId) =>
-                    this.resolveNodeInGroup(
-                      backendNodeId,
-                      entry.contextId,
-                      group,
-                      resolveWait,
-                      !skipMissingNodes,
-                      'Node no longer exists',
-                      'object',
-                    ),
-                  ),
-                ),
-                singleChunkShadowEntries?.length
-                  ? resolveShadowIdsInto(group, singleChunkShadowEntries)
-                  : Promise.resolve(undefined),
-              ]);
-              if (this.disposeEpoch !== epoch) throw this.disposedError();
-              if (resolvedSingleShadows) chunkShadowObjectIds = resolvedSingleShadows;
-
-              const validIndices: number[] = [];
-              const objectIds: string[] = [];
-              for (let i = 0; i < resolved.length; i++) {
-                const id = resolved[i];
-                if (id) {
-                  validIndices.push(i);
-                  objectIds.push(id);
-                }
-              }
-              const chunkResults: Array<NodeCallResult<T>> = chunk.map((backendNodeId) => ({
-                ok: false,
-                backendNodeId,
-                stale: true,
-              }));
-
-              if (objectIds.length) {
-                const prevInvoked: boolean = callbackInvokedOrUncertain;
-                callbackInvokedOrUncertain = true;
-                setRetriable(false);
-                const callArguments: Protocol.Runtime.CallArgument[] = [
-                  encodedArg,
-                  ...(useClosedShadow ? [{ value: objectIds.length }] : []),
-                  ...objectIds.map((objectId) => ({ objectId })),
-                  ...(useClosedShadow
-                    ? chunkShadowObjectIds.map((objectId) => ({ objectId }))
-                    : []),
-                ];
-                const payload = (await this.callWorldFunction(
-                  entry,
-                  group.name,
-                  {
-                    functionDeclaration,
-                    arguments: callArguments,
-                    extras,
-                    mismatch,
-                    asyncSentinel,
-                  },
-                  step,
-                  epoch,
-                  disposeSignal,
-                  () => {
-                    if (!prevInvoked) {
-                      callbackInvokedOrUncertain = false;
-                      setRetriable(true);
-                    }
-                  },
-                )) as Array<{ ok: true; value: T } | { ok: false; stale: true }>;
-                let chunkInvoked = false;
-                for (let j = 0; j < validIndices.length; j++) {
-                  const idx = validIndices[j]!;
-                  const item = payload[j];
-                  if (item?.ok) {
-                    chunkInvoked = true;
-                    chunkResults[idx] = {
-                      ok: true,
-                      backendNodeId: chunk[idx]!,
-                      value: item.value,
-                    };
-                  }
-                }
-                // Confirmed zero callback invocations in this chunk (every resolved node was already
-                // disconnected): preserve the prior invocation state so later pre-call context loss
-                // can still safely rebuild and retry from chunk 0.
-                if (!chunkInvoked) {
-                  callbackInvokedOrUncertain = prevInvoked;
-                  setRetriable(!prevInvoked);
-                }
-              }
-              results.push(...chunkResults);
-            } finally {
-              // Queue group release immediately without stalling past the caller's deadline;
-              // `connection.drain()` waits for wire settlement (not release success).
-              void group.release().catch(() => {});
-            }
-          }
-          if (this.disposeEpoch !== epoch) throw this.disposedError();
-          return results;
-        } finally {
-          void outerShadowGroup?.release().catch(() => {});
-        }
-      },
-    );
-  }
-
-  /**
    * Evaluates a string expression or function in this isolated world and returns its value.
    * Never enables `Runtime`, `Page` or `DOM`, never falls back to the main world, forwards
    * `silent`, `disableBreaks`, `throwOnSideEffect`, `userGesture` and `executionTimeout`, and
@@ -2258,36 +1510,27 @@ export class IsolatedWorld {
           });
         let mismatch: string | undefined;
         let result: EvalLikeResponse;
-        if (entry.kind === 'guard' || (entry.kind === 'strict' && needsEvaluate)) {
-          let token: string;
-          if (entry.kind === 'guard') {
-            token = entry.token;
-            mismatch = `__scdp_iso_mismatch_${randomUUID()}__`;
-          } else {
-            const guard = await this.ensureStrictGuard(entry, step, disposeSignal);
-            if (this.disposeEpoch !== epoch) throw this.disposedError();
-            token = guard.token;
-            mismatch = guard.mismatch;
-          }
+        if (entry.kind === 'guard') {
+          mismatch = `__scdp_iso_mismatch_${randomUUID()}__`;
           result = await sendEvaluate(
             typeof fn === 'string'
-              ? buildGuardedCodeExpression(fn, token, mismatch, noEval)
-              : buildGuardedFunctionExpression(fn.toString(), serializedArg!, token, mismatch),
+              ? buildGuardedCodeExpression(fn, entry.token, mismatch, noEval)
+              : buildGuardedFunctionExpression(
+                  fn.toString(),
+                  serializedArg!,
+                  entry.token,
+                  mismatch,
+                ),
           );
-        } else if (entry.kind === 'none' && (typeof fn === 'string' || needsEvaluate)) {
+        } else if (typeof fn === 'string' || needsEvaluate) {
           result = await sendEvaluate(
             typeof fn === 'string' ? fn : `(${fn.toString()})(${serializedArg!})`,
           );
         } else {
-          const isCode = typeof fn === 'string';
           result = await this.session.sendWith('Runtime.callFunctionOn', sendWait(), {
-            ...(entry.kind === 'strict'
-              ? { objectId: entry.objectId }
-              : { executionContextId: entry.contextId }),
-            functionDeclaration: isCode
-              ? 'function(code){return (0,eval)(code)}'
-              : `function(arg){return (${fn.toString()})(arg)}`,
-            arguments: [isCode ? { value: fn } : encodeCallArgument(arg)],
+            executionContextId: entry.contextId,
+            functionDeclaration: `function(arg){return (${fn.toString()})(arg)}`,
+            arguments: [encodeCallArgument(arg)],
             awaitPromise: true,
             returnByValue: true,
             ...callFnExtras,
@@ -2343,9 +1586,7 @@ export class IsolatedWorld {
         },
       };
       const res = await this.session.sendWith('Runtime.callFunctionOn', docWait, {
-        ...(acquired.kind === 'strict'
-          ? { objectId: acquired.objectId }
-          : { executionContextId: acquired.contextId }),
+        executionContextId: acquired.contextId,
         objectGroup: group.name,
         functionDeclaration: `function(){${guardCheck}return document.documentElement||document;}`,
         returnByValue: false,
@@ -2499,50 +1740,12 @@ export class IsolatedWorld {
 const probeWorldNames = new WeakMap<Session, string>();
 /** @internal Read-only probes share a realm while owning their wrapper and cancellation. */
 export function createProbeWorld(session: Session, frameId: string): IsolatedWorld {
-  return createIsolatedWorld(session, {
+  return new IsolatedWorld(session, {
     frameId,
     worldName: defaultWorldName(probeWorldNames, session),
     scope: 'session',
     verification: 'none',
   });
-}
-export function createIsolatedWorld(
-  session: Session,
-  options: IsolatedWorldOptions = {},
-): IsolatedWorld {
-  return new IsolatedWorld(session, options);
-}
-
-/**
- * Convenience wrapper for `world.discoverClosedShadowRoots(options)`: discovers author closed
- * shadow roots in `world`'s frame without enabling `DOM`, `Runtime` or `Page` and without touching
- * `globalThis`.
- */
-export function discoverClosedShadowRoots(
-  world: IsolatedWorld,
-  options: DiscoverClosedShadowRootsOptions = {},
-): Promise<ClosedShadowDiscovery> {
-  return world.discoverClosedShadowRoots(options);
-}
-
-/**
- * Convenience wrapper for `world.withClosedShadowRoots(fn, arg, options)`: runs
- * `fn(shadow, arg, nodes)` in `world` with a frozen read-only `BrowserClosedShadowLookup`
- * (`roots`, `hosts`, `slots`, `shadowRootOf`, `assignedSlotOf`, `composedParent`,
- * `isInComposedTree`), optional resolved `options.nodeBackendIds`, and O(1) object-group cleanup,
- * with zero `globalThis` writes.
- */
-export function withClosedShadowRoots<T = unknown, A = unknown>(
-  world: IsolatedWorld,
-  fn: (
-    shadow: BrowserClosedShadowLookup,
-    arg: A,
-    nodes: readonly (Node | null)[],
-  ) => T | Promise<T>,
-  arg?: A,
-  options: WithClosedShadowRootsOptions = {},
-): Promise<T> {
-  return world.withClosedShadowRoots<T, A>(fn, arg, options);
 }
 
 function assertFrameLookup<V>(
@@ -2820,77 +2023,6 @@ export class IsolatedWorldPool {
     for (const world of this.worlds.values()) world.dispose();
     this.worlds.clear();
   }
-}
-
-export function createIsolatedWorldPool(
-  session: Session,
-  options: IsolatedWorldPoolOptions = {},
-): IsolatedWorldPool {
-  return new IsolatedWorldPool(session, options);
-}
-
-async function withEphemeralPool<T>(
-  session: Session,
-  options: IsolatedWorldPoolOptions,
-  run: (pool: IsolatedWorldPool) => Promise<T>,
-): Promise<T> {
-  const worldName =
-    options.worldName === undefined && (options.scope ?? 'session') === 'target'
-      ? defaultWorldName(connectionDefaultWorldNames, session.connection)
-      : options.worldName;
-  const pool = new IsolatedWorldPool(session, {
-    worldName,
-    grantUniversalAccess: options.grantUniversalAccess,
-    scope: options.scope,
-    targetId: options.targetId,
-    verification: options.verification,
-    onEvent: options.onEvent,
-  });
-  try {
-    return await run(pool);
-  } finally {
-    pool.dispose();
-  }
-}
-
-/**
- * Fans out an isolated-world evaluation across multiple `frameIds` on `session` without enabling
- * any CDP domain. Tolerates disappearing subframes (`status: 'detached'`) and per-frame script
- * errors (`status: 'error'`), and shares connection-level target caches when `scope: 'target'`.
- */
-export async function evaluateAcrossFrames<T = unknown, A = unknown>(
-  session: Session,
-  frameIds: readonly string[],
-  fn: string | ((arg: A) => T | Promise<T>),
-  arg?: A,
-  options: EvaluateAcrossFramesOptions = {},
-): Promise<Array<FrameEvaluationOutcome<T>>> {
-  return withEphemeralPool(session, options, (pool) =>
-    pool.evaluateAll<T, A>(frameIds, fn, arg, options),
-  );
-}
-
-/**
- * Fans out `withClosedShadowRoots()` across multiple `frameIds` on `session` without enabling any
- * CDP domain and without writing to `globalThis`. Tolerates disappearing subframes
- * (`status: 'detached'`) and per-frame script errors (`status: 'error'`), supports per-frame
- * `discoveredByFrame` / `nodeBackendIdsByFrame`, and shares connection-level target caches when
- * `scope: 'target'`.
- */
-export async function withClosedShadowRootsAcrossFrames<T = unknown, A = unknown>(
-  session: Session,
-  frameIds: readonly string[],
-  fn: (
-    shadow: BrowserClosedShadowLookup,
-    arg: A,
-    nodes: readonly (Node | null)[],
-  ) => T | Promise<T>,
-  arg?: A,
-  options: WithClosedShadowRootsAcrossFramesOptions = {},
-): Promise<Array<FrameEvaluationOutcome<T>>> {
-  return withEphemeralPool(session, options, (pool) =>
-    pool.withClosedShadowRootsAll<T, A>(frameIds, fn, arg, options),
-  );
 }
 
 const sessionWorlds = new WeakMap<Session, Map<string, IsolatedWorld>>();

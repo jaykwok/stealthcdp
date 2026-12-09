@@ -38,12 +38,12 @@ async function call<T>(
 ): Promise<T> {
   return data<T>(await client.callTool({ name, arguments: args }));
 }
-async function find(client: Client, tabId: string, selector: string) {
+async function find(client: Client, tabId: string, css: string) {
   return (
     await call<{ elements: Array<{ ref: string }> }>(client, 'browser_observe', {
       action: 'find',
       tabId,
-      selector,
+      css,
     })
   ).elements[0]!.ref;
 }
@@ -116,7 +116,10 @@ for (const mode of ['websocket', 'pipe'] as const) {
         });
         const button = snapshot.nodes.find((n) => n.role === 'button');
         expect(button?.ref).toEqual(expect.any(String));
-        await call(client, 'browser_act', { action: 'click', tabId, ref: button!.ref });
+        await call(client, 'browser_act', {
+          tabId,
+          steps: [{ action: 'click', ref: button!.ref }],
+        });
       }
       const snapshot = await call<Snapshot>(client, 'browser_observe', {
         action: 'snapshot',
@@ -124,7 +127,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
       });
       const closed = snapshot.nodes.find((n) => n.role === 'button' && n.name === 'Closed shadow')!;
       expect(closed.ref).toEqual(expect.any(String));
-      await call(client, 'browser_act', { action: 'click', tabId, ref: closed.ref });
+      await call(client, 'browser_act', { tabId, steps: [{ action: 'click', ref: closed.ref }] });
       expect(
         (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
           (n) => n.name === 'shadow-clicked',
@@ -139,7 +142,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
         (
           await client.callTool({
             name: 'browser_act',
-            arguments: { action: 'click', tabId: other.tabId, ref: closed.ref },
+            arguments: { tabId: other.tabId, steps: [{ action: 'click', ref: closed.ref }] },
           })
         ).isError,
       ).toBe(true);
@@ -149,30 +152,34 @@ for (const mode of ['websocket', 'pipe'] as const) {
         (
           await client.callTool({
             name: 'browser_act',
-            arguments: { action: 'click', tabId, ref: closed.ref },
+            arguments: { tabId, steps: [{ action: 'click', ref: closed.ref }] },
           })
         ).isError,
       ).toBe(true);
       const name = await find(client, tabId, '#name');
-      await call(client, 'browser_act', { action: 'fill', tabId, ref: name, text: '中文😀' });
+      await call(client, 'browser_act', {
+        tabId,
+        steps: [{ action: 'fill', ref: name, text: '中文😀' }],
+      });
       expect(
         (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
           (n) => n.name === '中文😀',
         ),
       ).toBe(true);
-      await call(client, 'browser_act', { action: 'press_key', tabId, key: 'End' });
+      await call(client, 'browser_act', { tabId, steps: [{ action: 'press_key', key: 'End' }] });
       const check = await find(client, tabId, '#check');
-      await call(client, 'browser_act', { action: 'check', tabId, ref: check, checked: true });
+      await call(client, 'browser_act', {
+        tabId,
+        steps: [{ action: 'check', ref: check, checked: true }],
+      });
       expect(
         (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.find(
           (n) => n.role === 'checkbox',
         )?.states.checked,
       ).toBe('true');
       await call(client, 'browser_act', {
-        action: 'select',
         tabId,
-        ref: await find(client, tabId, '#choice'),
-        values: ['b'],
+        steps: [{ action: 'select', ref: await find(client, tabId, '#choice'), values: ['b'] }],
       });
       expect(
         (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
@@ -180,18 +187,17 @@ for (const mode of ['websocket', 'pipe'] as const) {
         ),
       ).toBe(true);
       await call(client, 'browser_act', {
-        action: 'click',
         tabId,
-        ref: await find(client, tabId, '#delayed'),
+        steps: [{ action: 'click', ref: await find(client, tabId, '#delayed') }],
       });
       expect(
         (
-          await call<{ ref: string }>(client, 'browser_observe', {
+          await call<{ element: { ref: string } }>(client, 'browser_observe', {
             action: 'wait',
             tabId,
-            selector: '#later',
+            css: '#later',
           })
-        ).ref,
+        ).element.ref,
       ).toEqual(expect.any(String));
       const shot = await client.callTool({
         name: 'browser_observe',
@@ -213,7 +219,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
       const pending = client.callTool(
         {
           name: 'browser_observe',
-          arguments: { action: 'wait', tabId, selector: '#never', timeout: 5000 },
+          arguments: { action: 'wait', tabId, css: '#never', timeout: 5000 },
         },
         { signal: controller.signal },
       );
@@ -228,7 +234,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
       const dialogRef = await find(client, tabId, '#dialog');
       const click = client.callTool({
         name: 'browser_act',
-        arguments: { action: 'click', tabId, ref: dialogRef },
+        arguments: { tabId, steps: [{ action: 'click', ref: dialogRef }] },
       });
       // Human-mode clicks take a variable time to reach the page; poll for the dialog.
       expect(
@@ -243,7 +249,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
             ).tabs.find((t) => t.tabId === tabId)?.dialog?.type,
         ),
       ).toBe('alert');
-      await call(client, 'browser_act', { action: 'dialog', tabId, accept: true });
+      await call(client, 'browser_act', { tabId, steps: [{ action: 'dialog', accept: true }] });
       expect((await click).isError).not.toBe(true);
       expect(
         (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
@@ -303,10 +309,8 @@ test('MCP embedding: no Runtime.enable on wire; disconnect cleans owned profile'
     });
     await call(client, 'browser_observe', { action: 'snapshot', tabId });
     await call(client, 'browser_act', {
-      action: 'fill',
       tabId,
-      ref: await find(client, tabId, '#input'),
-      text: '测试',
+      steps: [{ action: 'fill', ref: await find(client, tabId, '#input'), text: '测试' }],
     });
     expect(methods).toContain('Accessibility.getFullAXTree');
     expect(

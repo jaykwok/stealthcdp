@@ -505,7 +505,7 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
     ['browser_navigate', { action: 'close_tab' }],
     ['browser_observe', { action: 'find', tabId }],
     ['browser_observe', { action: 'find', tabId, css: 'a', xpath: '//a' }],
-    ['browser_observe', { action: 'find', tabId, selector: 'a', frameId: 'f1', allFrames: true }],
+    ['browser_observe', { action: 'find', tabId, css: 'a', frameId: 'f1', allFrames: true }],
     ['browser_observe', { action: 'wait', tabId }],
     ['browser_observe', { action: 'screenshot', tabId, ref: 'e1', fullPage: true }],
     ['browser_observe', { action: 'screenshot', tabId, includeFrames: true }],
@@ -515,8 +515,6 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
       'browser_observe',
       { action: 'screenshot', tabId, marks: 'interactive', scale: 1, maxWidth: 800 },
     ],
-    ['browser_act', { tabId }],
-    ['browser_act', { tabId, action: 'click', steps: [{ action: 'press_key', key: 'Enter' }] }],
     ['browser_devtools', { action: 'network', subAction: 'body', tabId }],
     ['browser_devtools', { action: 'input_policy', subAction: 'set', tabId }],
     ['browser_devtools', { action: 'environment', subAction: 'set', tabId }],
@@ -524,6 +522,18 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
     const reply = await tool(name, args);
     expect(reply.isError).toBe(true);
     expect(reported(reply).error).toBe('TypeError');
+  }
+  // Legacy flat browser_act fields, empty/missing steps, and nested selector fail schema validation.
+  for (const [name, args] of [
+    ['browser_act', { tabId }],
+    ['browser_act', { tabId, steps: [] }],
+    ['browser_act', { tabId, action: 'click', ref: 'e1' }],
+    ['browser_act', { tabId, action: 'click', steps: [{ action: 'press_key', key: 'Enter' }] }],
+    ['browser_observe', { action: 'find', tabId, selector: 'a' }],
+    ['browser_observe', { action: 'wait', tabId, selector: 'a' }],
+  ] as const) {
+    const reply = await tool(name, args);
+    expect(reply.isError).toBe(true);
   }
   // Valid forms with an unknown tabId fail with DisconnectedError.
   for (const [name, args] of [
@@ -536,9 +546,15 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
         environment: { timezone: 'UTC' },
       },
     ],
-    ['browser_act', { action: 'drag', tabId: 'missing', from: { ref: 'e1' }, to: { ref: 'e2' } }],
-    ['browser_act', { action: 'drag', tabId: 'missing', from: { ref: 'e1' }, to: { x: 1, y: 2 } }],
-    ['browser_act', { action: 'scroll', tabId: 'missing', ref: 'e1', deltaY: 10 }],
+    [
+      'browser_act',
+      { tabId: 'missing', steps: [{ action: 'drag', from: { ref: 'e1' }, to: { ref: 'e2' } }] },
+    ],
+    [
+      'browser_act',
+      { tabId: 'missing', steps: [{ action: 'drag', from: { ref: 'e1' }, to: { x: 1, y: 2 } }] },
+    ],
+    ['browser_act', { tabId: 'missing', steps: [{ action: 'scroll', ref: 'e1', deltaY: 10 }] }],
     ['browser_observe', { action: 'screenshot', tabId: 'missing', fullPage: true }],
     ['browser_observe', { action: 'screenshot', tabId: 'missing', ref: 'e1' }],
     ['browser_observe', { action: 'screenshot', tabId: 'missing', maxWidth: 800 }],
@@ -556,17 +572,22 @@ test('a failed follow-up snapshot does not turn a completed action into an error
     throw new Error('Tree is gone');
   };
   const reply = await tool('browser_act', {
-    action: 'press_key',
     tabId: 'tab',
-    key: 'Enter',
+    steps: [{ action: 'press_key', key: 'Enter' }],
     waitFor: 'none',
     snapshot: true,
   });
   expect(reply.isError).toBeFalsy();
   expect(reported(reply)).toMatchObject({
-    pressed: 'Enter',
+    completedSteps: 1,
+    totalSteps: 1,
     tabId: 't1',
     snapshotError: 'Tree is gone',
+  });
+  expect(reported(reply).stepResults[0]).toEqual({
+    index: 0,
+    action: 'press_key',
+    pressed: 'Enter',
   });
   expect(reported(reply).snapshot).toBeUndefined();
 });
@@ -595,7 +616,7 @@ test('tool steps without a timeout of their own stop at the operation deadline',
   for (const [name, args] of [
     ['browser_observe', { action: 'screenshot', tabId: 'tab' }],
     ['browser_observe', { action: 'screenshot', tabId: 'tab', ref }],
-    ['browser_act', { action: 'upload', tabId: 'tab', ref, files: ['a.txt'] }],
+    ['browser_act', { tabId: 'tab', steps: [{ action: 'upload', ref, files: ['a.txt'] }] }],
     [
       'browser_devtools',
       { action: 'storage_state', subAction: 'save', name: 'login', tabId: 'tab' },
@@ -638,10 +659,8 @@ test('browser_act select stops at its own timeout', async (t) => {
   const ref = session.addRef(new Element(tab.mainFrame, 1, 0, tab.session));
   tab.withInput = () => new Promise(() => {});
   const reply = await tool('browser_act', {
-    action: 'select',
     tabId: 'tab',
-    ref,
-    values: ['a'],
+    steps: [{ action: 'select', ref, values: ['a'] }],
     timeout: 20,
   });
   expect(reported(reply)).toMatchObject({

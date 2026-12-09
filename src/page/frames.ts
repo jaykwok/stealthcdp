@@ -22,15 +22,10 @@ import type { Element } from '../dom/element.ts';
 import { Locator } from '../dom/locator.ts';
 import type { Tab } from './tab.ts';
 import { frameFetch, type FetchOptions, type FetchResponse } from './fetch.ts';
-import {
-  isNonNumericObjectIdError,
-  resolveMainContext,
-  resolveMainDocumentObjectId,
-} from './execution-context.ts';
+import { resolveMainContext } from './execution-context.ts';
 import {
   decodeRemoteValue,
   encodeCallArgument,
-  releaseObjectGroup,
   releaseRemoteObjects,
   throwEvaluationException,
 } from './runtime.ts';
@@ -285,12 +280,7 @@ export class Frame {
     const session = this.session;
     const step = budget(options, 'evaluation');
     const targetWorld = options.world ?? 'main';
-    let contextId: number | undefined;
-    try {
-      contextId = await this.context(targetWorld, step());
-    } catch (error) {
-      if (targetWorld !== 'main' || !isNonNumericObjectIdError(error)) throw error;
-    }
+    const contextId = await this.context(targetWorld, step());
     this.assertDocument(generation, session);
     if (arg instanceof JSHandle && (arg.session !== session || arg.frame !== this))
       throw new TypeError('Handle arguments must belong to this frame');
@@ -304,49 +294,22 @@ export class Frame {
     const sendOptions = (): LedgerOptions => ({ ...step(), [ON_LATE_REPLY]: onLateReply });
     let result: Protocol.Runtime.EvaluateResponse;
     try {
-      if (contextId === undefined) {
-        const isolatedId = await this.context('isolated', step());
-        this.assertDocument(generation, session);
-        const docGroup = randomUUID();
-        try {
-          const docObjectId = await resolveMainDocumentObjectId(session, isolatedId, docGroup);
-          this.assertDocument(generation, session);
-          result =
-            typeof fn === 'string'
-              ? await session.sendWith('Runtime.callFunctionOn', sendOptions(), {
-                  objectId: docObjectId,
-                  functionDeclaration: `function(){return (0, (this.defaultView ?? globalThis).eval)(${JSON.stringify(fn)})}`,
-                  awaitPromise: true,
-                  returnByValue: !handle,
-                })
-              : await session.sendWith('Runtime.callFunctionOn', sendOptions(), {
-                  objectId: docObjectId,
-                  functionDeclaration: `function(arg){return (${fn.toString()}).call(this.defaultView ?? globalThis, arg)}`,
-                  arguments: [argument(arg)],
-                  awaitPromise: true,
-                  returnByValue: !handle,
-                });
-        } finally {
-          await releaseObjectGroup(session, docGroup);
-        }
-      } else {
-        result =
-          typeof fn === 'string'
-            ? await session.sendWith('Runtime.evaluate', sendOptions(), {
-                expression: fn,
-                contextId,
-                awaitPromise: true,
-                returnByValue: !handle,
-                timeout: options.executionTimeout,
-              })
-            : await session.sendWith('Runtime.callFunctionOn', sendOptions(), {
-                functionDeclaration: `function(arg){return (${fn.toString()})(arg)}`,
-                executionContextId: contextId,
-                arguments: [argument(arg)],
-                awaitPromise: true,
-                returnByValue: !handle,
-              });
-      }
+      result =
+        typeof fn === 'string'
+          ? await session.sendWith('Runtime.evaluate', sendOptions(), {
+              expression: fn,
+              contextId,
+              awaitPromise: true,
+              returnByValue: !handle,
+              timeout: options.executionTimeout,
+            })
+          : await session.sendWith('Runtime.callFunctionOn', sendOptions(), {
+              functionDeclaration: `function(arg){return (${fn.toString()})(arg)}`,
+              executionContextId: contextId,
+              arguments: [argument(arg)],
+              awaitPromise: true,
+              returnByValue: !handle,
+            });
     } catch (error) {
       // Invalidate for the NEXT call; user code may already have had side effects.
       if (generation === this.generation && session === this.session && isContextGone(error))
@@ -623,10 +586,12 @@ export class FrameManager {
       }
     }
   }
+  private readonly autoAttachPaused = new WeakMap<Session, boolean>();
   private async applyAutoAttach(session: Session): Promise<void> {
+    const waitForDebuggerOnStart = this.tab.needsSubtargetPause;
     await session.send('Target.setAutoAttach', {
       autoAttach: true,
-      waitForDebuggerOnStart: true,
+      waitForDebuggerOnStart,
       flatten: true,
       // Chromium can pause child Dedicated Workers when waitForDebuggerOnStart is true;
       // SharedWorkers and ServiceWorkers are handled on the browser root session.
@@ -639,6 +604,17 @@ export class FrameManager {
         {},
       ],
     });
+    this.autoAttachPaused.set(session, waitForDebuggerOnStart);
+  }
+  async syncAutoAttach(): Promise<void> {
+    const desired = this.tab.needsSubtargetPause;
+    for (const s of [...this.sessions]) {
+      if (!s.closed && this.autoAttachPaused.has(s) && this.autoAttachPaused.get(s) !== desired) {
+        await this.applyAutoAttach(s).catch((error: unknown) => {
+          if (!s.closed) this.tab.reportError(error);
+        });
+      }
+    }
   }
   async initialize(session = this.session, frameId?: string): Promise<void> {
     await session.send('Page.enable');

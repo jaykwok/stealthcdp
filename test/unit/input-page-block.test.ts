@@ -5,7 +5,6 @@ import {
   InputActionError,
   InputBlockedError,
   Keyboard,
-  Mouse,
   type Browser,
   type Session,
   type ScopedInput,
@@ -70,65 +69,30 @@ async function blocked(keyboard: Keyboard) {
   return error.cause;
 }
 
-test('composition-only failure blocks all attachments to one page, not other tabs', async () => {
+test('unconfirmed composition cancel blocks the entire connection, even after the page closes', async () => {
   await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
   const blur = model(chrome);
   await using browser = await chrome.connect();
   const [a, b] = browser.tabs;
   const raw = await browser.attachSession(a!.id);
+  assert.equal('recoverComposition' in browser.inputScope(raw), false);
   const error = await loseFocus(browser, raw, blur);
   assert.equal((await error.cleanup).status, 'failed');
-  assert.match(String(await blocked(a!.keyboard)), /close this page/);
-  await b!.keyboard.insertText('other tab');
-  await new Keyboard(await browser.attachSession(b!.id)).compose(
-    async (ime) => {
-      await ime.update('other composition');
-      await ime.commit();
-    },
-    { executionContextId: 42, pageEvents: false },
-  );
+  assert.match(String(await blocked(a!.keyboard)), /new connection/);
+  assert.match(String(await blocked(b!.keyboard)), /new connection/);
 
   await raw.detach();
   const reattached = await browser.attachSession(a!.id);
-  await blocked(new Keyboard(reattached));
-  chrome.emit(
-    'Page.frameNavigated',
-    {
-      type: 'Navigation',
-      frame: {
-        id: a!.id,
-        loaderId: 'next',
-        url: 'about:blank',
-        domainAndRegistry: '',
-        securityOrigin: 'null',
-        mimeType: 'text/html',
-        secureContextType: 'InsecureScheme',
-        crossOriginIsolatedContextType: 'NotIsolated',
-        gatedAPIFeatures: [],
-      },
-    },
-    reattached.id,
-  );
-  await browser.cdp.send('Browser.getVersion');
-  await blocked(new Keyboard(reattached));
-  // The root notification can follow the session's; an attach sent between them ends with it.
-  const crashed = browser.cdp.waitFor('Target.targetCrashed', (e) => e.targetId === a!.id);
-  chrome.crashTarget(a!.id);
-  await reattached.ended;
-  await crashed;
-  await blocked(new Keyboard(await browser.attachSession(a!.id)));
+  assert.match(String(await blocked(new Keyboard(reattached))), /new connection/);
 
-  const unknown = new Keyboard(browser.connection.session('unmapped'));
-  assert.match(String(await blocked(unknown)), /ownership is unknown/);
   const destroyed = browser.cdp.waitFor('Target.targetDestroyed', (e) => e.targetId === a!.id);
   chrome.destroyTarget(a!.id);
   await destroyed;
-  await unknown.insertText('no blocked page remains');
-  await b!.keyboard.insertText('still usable');
+  assert.match(String(await blocked(b!.keyboard)), /new connection/);
   chrome.assertDone();
 });
 
-test('OOPIF failure blocks its top-level page and sibling/raw frame attachments', async () => {
+test('OOPIF composition cleanup failure blocks the connection across frames and other pages', async () => {
   await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
   const blur = model(chrome);
   await using browser = await chrome.connect({ attach: 'none' });
@@ -160,82 +124,23 @@ test('OOPIF failure blocks its top-level page and sibling/raw frame attachments'
   await browser.cdp.send('Browser.getVersion');
   const child = browser.connection.session('child-session');
   assert.equal((await (await loseFocus(browser, child, blur)).cleanup).status, 'failed');
-  await blocked(new Keyboard(a!));
-  await blocked(new Keyboard(browser.connection.session('sibling-session')));
-  await blocked(new Keyboard(new TargetSession(browser.connection, 'independent-child', 'child')));
-  // A later direct attachment is also identified from CDP parentId, without auto-attachment.
-  chrome.emit('Target.targetCreated', {
-    targetInfo: { ...info, targetId: 'later-child', parentId: a!.targetId },
-  });
-  await browser.cdp.send('Browser.getVersion');
-  await blocked(
-    new Keyboard(new TargetSession(browser.connection, 'later-session', 'later-child')),
+  assert.match(String(await blocked(new Keyboard(a!))), /new connection/);
+  assert.match(
+    String(await blocked(new Keyboard(browser.connection.session('sibling-session')))),
+    /new connection/,
   );
-  chrome.emit('Target.targetDestroyed', { targetId: 'child' });
-  await browser.cdp.send('Browser.getVersion');
-  await blocked(new Keyboard(a!));
-  await new Keyboard(b!).insertText('different page');
+  assert.match(
+    String(
+      await blocked(new Keyboard(new TargetSession(browser.connection, 'ind-child', 'child'))),
+    ),
+    /new connection/,
+  );
+  assert.match(String(await blocked(new Keyboard(b!))), /new connection/);
   chrome.assertDone();
 });
 
-for (const hold of ['key', 'mouse', 'released'] as const) {
-  test(`composition failure with ${hold} held input selects the appropriate block scope`, async () => {
-    await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
-    const blur = model(chrome);
-    await using browser = await chrome.connect({ attach: 'none' });
-    const [a, b] = await Promise.all(
-      browser.pageTargets.map((p) => browser.attachSession(p.targetId)),
-    );
-    if (hold === 'key') await new Keyboard(b!).down('Shift');
-    if (hold === 'mouse') await new Mouse(b!).down();
-    const error = await loseFocus(
-      browser,
-      a!,
-      blur,
-      hold === 'released'
-        ? async (input) => {
-            await input.keyboard.down('Shift');
-            await input.mouse.down();
-          }
-        : undefined,
-    );
-    assert.equal((await error.cleanup).status, 'failed');
-    if (hold === 'released') await new Keyboard(b!).insertText('holds released');
-    else {
-      assert.match(String(await blocked(new Keyboard(b!))), /new connection/);
-      const destroyed = browser.cdp.waitFor('Target.targetDestroyed');
-      chrome.destroyTarget(a!.targetId);
-      await destroyed;
-      await blocked(new Keyboard(b!));
-    }
-    chrome.assertDone();
-  });
-}
-
-for (const end of ['closed page', 'other attachment'] as const) {
-  test(`a hold ended by its ${end} keeps composition failure page-scoped`, async () => {
-    await using chrome = await ScriptedChrome.start({ pages: [{}, {}, {}] });
-    const blur = model(chrome);
-    await using browser = await chrome.connect({ attach: 'none' });
-    const [a, b, c] = await Promise.all(
-      browser.pageTargets.map((p) => browser.attachSession(p.targetId)),
-    );
-    await new Keyboard(b!).down('Shift');
-    if (end === 'closed page') {
-      const destroyed = browser.cdp.waitFor('Target.targetDestroyed');
-      chrome.destroyTarget(b!.targetId);
-      await destroyed;
-    } else await new Keyboard(await browser.attachSession(b!.targetId)).up('Shift');
-    const error = await loseFocus(browser, a!, blur);
-    assert.equal((await error.cleanup).status, 'failed');
-    assert.match(String(await blocked(new Keyboard(a!))), /close this page/);
-    await new Keyboard(c!).insertText('other page');
-    chrome.assertDone();
-  });
-}
-
 for (const destroy of [false, true]) {
-  test(`page block waits for late replies; destroyed during drain=${destroy}`, async () => {
+  test(`composition cleanup waits for late replies; destroyed during drain=${destroy}`, async () => {
     await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
     const blur = model(chrome),
       reply = gate(),
@@ -260,9 +165,15 @@ for (const destroy of [false, true]) {
     });
     await sent.promise;
     let finished = false;
-    const next = new Keyboard(b!).insertText('next').then(() => {
-      finished = true;
-    });
+    const next = new Keyboard(b!).insertText('next').then(
+      () => {
+        finished = true;
+      },
+      (e) => {
+        finished = true;
+        return e;
+      },
+    );
     await sleep(20);
     assert.equal(finished, false);
     assert.equal(chrome.commands.filter((c) => c.method === 'Input.insertText').length, 0);
@@ -273,9 +184,17 @@ for (const destroy of [false, true]) {
     }
     reply.resolve();
     assert.equal((await error.cleanup).status, 'failed');
-    await next;
-    if (!destroy) await blocked(new Keyboard(a!));
-    else await new Keyboard(browser.connection.session('unmapped')).insertText('no stale block');
+    const outcome = await next;
+    if (!destroy) {
+      assert.ok(outcome instanceof InputActionError);
+      assert.ok(outcome.cause instanceof InputBlockedError);
+      assert.match(String(outcome.cause), /new connection/);
+      await outcome.cleanup;
+      assert.match(String(await blocked(new Keyboard(a!))), /new connection/);
+    } else {
+      assert.equal(outcome, undefined);
+      await new Keyboard(browser.connection.session('unmapped')).insertText('no stale block');
+    }
     chrome.assertDone();
   });
 }
@@ -328,126 +247,10 @@ for (const otherFailure of [
     );
     assert.equal((await error.cleanup).status, 'failed');
     assert.match(String(await blocked(new Keyboard(b!))), /new connection/);
-    await assert.rejects(browser.inputScope(a!).recoverComposition(), InputBlockedError);
     const destroyed = browser.cdp.waitFor('Target.targetDestroyed');
     chrome.destroyTarget(a!.targetId);
     await destroyed;
-    await blocked(new Keyboard(b!));
+    assert.match(String(await blocked(new Keyboard(b!))), /new connection/);
     chrome.assertDone();
   });
 }
-
-test('explicit recovery clears only the inspected page, including its attachments and child frames', async () => {
-  await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
-  const blur = model(chrome);
-  await using browser = await chrome.connect();
-  const [a, b] = browser.tabs;
-  const raw = await browser.attachSession(a!.id);
-  const error = await loseFocus(browser, raw, blur);
-  assert.equal((await error.cleanup).status, 'failed');
-  assert.equal((await (await loseFocus(browser, b!.session, blur)).cleanup).status, 'failed');
-  chrome.emit(
-    'Target.attachedToTarget',
-    {
-      sessionId: 'child-session',
-      targetInfo: {
-        targetId: 'child',
-        type: 'iframe',
-        title: '',
-        url: 'https://child.test',
-        attached: true,
-        canAccessOpener: false,
-      },
-      waitingForDebugger: false,
-    },
-    raw.id,
-  );
-  await browser.cdp.send('Browser.getVersion');
-  const child = browser.connection.session('child-session');
-  await blocked(new Keyboard(child));
-  // Caller inspection/repair is external to recovery. The acknowledgement sends no CDP.
-  const before = chrome.commands.length;
-  assert.equal(await browser.inputScope(raw).recoverComposition(), true);
-  assert.equal(chrome.commands.length, before);
-  assert.equal(await browser.inputScope(child).recoverComposition(), false);
-  await a!.keyboard.insertText('tab');
-  await new Keyboard(child).insertText('child');
-  await new Keyboard(await browser.attachSession(a!.id)).insertText('new attachment');
-  await blocked(b!.keyboard);
-  assert.equal((await error.cleanup).status, 'failed');
-  await assert.rejects(
-    browser.inputScope(browser.connection.session('unmapped')).recoverComposition(),
-    /known live page/,
-  );
-  await raw.detach();
-  await assert.rejects(browser.inputScope(raw).recoverComposition(), /closed session/);
-  chrome.assertDone();
-});
-
-test('recovery is not stopped by holds or pending replies on other pages', async () => {
-  await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
-  const blur = model(chrome);
-  await using browser = await chrome.connect({ attach: 'none' });
-  const [a, b] = await Promise.all(
-    browser.pageTargets.map((p) => browser.attachSession(p.targetId)),
-  );
-  const error = await loseFocus(browser, a!, blur);
-  assert.equal((await error.cleanup).status, 'failed');
-  const scope = browser.inputScope(a!);
-  const keyboard = new Keyboard(b!),
-    mouse = new Mouse(b!),
-    sent = gate(),
-    reply = gate();
-  await keyboard.down('Shift');
-  await mouse.down();
-  chrome.handle('Runtime.evaluate', async () => {
-    sent.resolve();
-    await reply.promise;
-    return { result: { type: 'undefined' } };
-  });
-  const pending = b!.send('Runtime.evaluate', { expression: 'other page work' });
-  await sent.promise;
-  await blocked(new Keyboard(a!));
-  assert.equal(await scope.recoverComposition(), true);
-  // Input cleanup waits for its own replies, not for the other page's pending command.
-  await new Keyboard(a!).insertText('recovered');
-  reply.resolve();
-  await pending;
-  await mouse.up();
-  await keyboard.up('Shift');
-  chrome.assertDone();
-});
-
-test('recovery queued before cleanup cannot clear a failure the caller has not inspected', async () => {
-  await using chrome = await ScriptedChrome.start();
-  const blur = model(chrome),
-    sent = gate(),
-    reply = gate();
-  chrome.handle('Runtime.releaseObjectGroup', async () => {
-    sent.resolve();
-    await reply.promise;
-  });
-  await using browser = await chrome.connect({ attach: 'none' });
-  const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
-  const error = await loseFocus(browser, session, blur);
-  await sent.promise;
-  const scope = browser.inputScope(session);
-  let settled = false;
-  const recovery = scope
-    .recoverComposition()
-    .catch((e) => e)
-    .finally(() => {
-      settled = true;
-    });
-  await sleep(20);
-  assert.equal(settled, false);
-  reply.resolve();
-  assert.equal((await error.cleanup).status, 'failed');
-  const rejected = await recovery;
-  assert.ok(rejected instanceof InputBlockedError);
-  assert.match(rejected.message, /failure changed/);
-  await blocked(new Keyboard(session));
-  assert.equal(await scope.recoverComposition(), true);
-  await new Keyboard(session).insertText('recovered');
-  chrome.assertDone();
-});

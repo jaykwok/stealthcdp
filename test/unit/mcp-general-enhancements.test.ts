@@ -310,7 +310,8 @@ test('non-ARIA cursor:pointer and isClickable promotion deduplicates inherited c
       maxWidth: 1000,
     }),
   );
-  expect(marked.legend.map((l: any) => [l.name, l.box.y])).toEqual([
+  expect(marked.legend).toBeUndefined();
+  expect(marked.marks.map((l: any) => [l.name, l.box.y])).toEqual([
     ['A. Binary Search', 40],
     ['B. Merge Sort', 90],
     ['', 10],
@@ -502,8 +503,16 @@ test('InputPolicy.activateTab:never suppresses automatic Page.bringToFront while
   const bringCount = () => f.chrome.commands.filter((c) => c.method === 'Page.bringToFront').length;
 
   expect(tab.inputBehavior.policy.activateTab).toBe('never');
-  await f.tool('browser_act', { action: 'click_at', tabId, x: 10, y: 10, waitFor: 'none' });
-  await f.tool('browser_act', { action: 'press_key', tabId, key: 'Escape', waitFor: 'none' });
+  await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click_at', x: 10, y: 10 }],
+    waitFor: 'none',
+  });
+  await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'press_key', key: 'Escape' }],
+    waitFor: 'none',
+  });
   await f.tool('browser_act', {
     tabId,
     steps: [
@@ -679,32 +688,38 @@ test('beforeAction blocks mutating, navigation, dialog, and batch substeps befor
   expect(f.chrome.commands.filter((c) => c.method === 'Page.navigate').length).toBe(navBefore);
 
   // 2. Blocked click sends zero input
-  const blockedClick = await f.tool('browser_act', { action: 'click', tabId, ref: dangerRef });
+  const blockedClick = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click', ref: dangerRef }],
+  });
   expect(blockedClick.isError).toBe(true);
   expect(reported(blockedClick)).toMatchObject({
     error: 'ActionBlockedError',
     retryable: false,
     reason: 'danger-button',
     hint: 'Never click submit.',
+    failedStepIndex: 0,
+    failedStepAction: 'click',
+    completedSteps: 0,
   });
   expect(clickedBackendIds).toEqual([]);
 
   // 3. Blocked click_at & press_key send zero CDP input events
   const inputBefore = f.chrome.commands.filter((c) => c.method.startsWith('Input.')).length;
-  expect((await f.tool('browser_act', { action: 'click_at', tabId, x: 666, y: 10 })).isError).toBe(
-    true,
-  );
-  expect((await f.tool('browser_act', { action: 'press_key', tabId, key: 'Enter' })).isError).toBe(
-    true,
-  );
+  expect(
+    (await f.tool('browser_act', { tabId, steps: [{ action: 'click_at', x: 666, y: 10 }] }))
+      .isError,
+  ).toBe(true);
+  expect(
+    (await f.tool('browser_act', { tabId, steps: [{ action: 'press_key', key: 'Enter' }] }))
+      .isError,
+  ).toBe(true);
   expect(f.chrome.commands.filter((c) => c.method.startsWith('Input.')).length).toBe(inputBefore);
 
   // 4. Drag receives both element and toElement
   const blockedDrag = await f.tool('browser_act', {
-    action: 'drag',
     tabId,
-    from: safeRef,
-    to: dangerRef,
+    steps: [{ action: 'drag', from: safeRef, to: dangerRef }],
   });
   expect(blockedDrag.isError).toBe(true);
   expect(reported(blockedDrag).error).toBe('ActionBlockedError');
@@ -724,8 +739,10 @@ test('beforeAction blocks mutating, navigation, dialog, and batch substeps befor
     error: 'ActionBlockedError',
     retryable: false,
     completedSteps: 1,
-    failedStep: 1,
+    failedStepIndex: 1,
+    failedStepAction: 'click',
   });
+  expect(reported(batchRes).failedStep).toBeUndefined();
   expect(reported(batchRes).hint).toContain('Never click submit.');
   expect(seen.at(-1)?.batch).toEqual({ stepIndex: 1, totalSteps: 2 });
 
@@ -746,15 +763,23 @@ test('beforeAction blocks mutating, navigation, dialog, and batch substeps befor
     tab.session.id,
   );
   await f.browser.cdp.send('Browser.getVersion');
-  const blockedDialog = await f.tool('browser_act', { action: 'dialog', tabId, accept: true });
+  const blockedDialog = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'dialog', accept: true }],
+  });
   expect(blockedDialog.isError).toBe(true);
   expect(reported(blockedDialog)).toMatchObject({
     error: 'ActionBlockedError',
     retryable: false,
     reason: 'danger-dialog',
+    failedStepIndex: 0,
+    failedStepAction: 'dialog',
   });
   expect(dialogHandled).toBe(0);
-  const dismissedDialog = await f.tool('browser_act', { action: 'dialog', tabId, accept: false });
+  const dismissedDialog = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'dialog', accept: false }],
+  });
   expect(dismissedDialog.isError).toBeFalsy();
   expect(dialogHandled).toBe(1);
 });
@@ -846,25 +871,25 @@ test('defaultIncludeBoxes:false omits boxes by default and snapshotDiff isolates
   t.mock.method(Element.prototype, 'hover', async () => {});
   const btnRef = reported(fullSnap).nodes.find((n: any) => n.role === 'button').ref;
   const firstDiff = await f.tool('browser_act', {
-    action: 'hover',
     tabId,
-    ref: btnRef,
+    steps: [{ action: 'hover', ref: btnRef }],
     snapshot: true,
     snapshotMode: 'diff',
   });
   // First interactive snapshot returns baseline (not a bogus diff removing "Question 1"!)
   expect(reported(firstDiff).snapshotDiff).toBeUndefined();
+  expect(reported(firstDiff).snapshot).toBeDefined();
   expect(replyText(firstDiff)).not.toContain('removed');
 
-  // Second interactive diff compares cleanly against the interactive baseline and reports only the changed button!
+  // Second interactive diff compares cleanly against the interactive baseline without embedding full snapshot!
   btnName = 'Saved!';
   const secondDiff = await f.tool('browser_act', {
-    action: 'hover',
     tabId,
-    ref: btnRef,
+    steps: [{ action: 'hover', ref: btnRef }],
     snapshot: true,
     snapshotMode: 'diff',
   });
+  expect(reported(secondDiff).snapshot).toBeUndefined();
   expect(reported(secondDiff).snapshotDiff).toBeDefined();
   expect(reported(secondDiff).snapshotDiff.removed).toEqual([]);
   expect(reported(secondDiff).snapshotDiff.changed).toHaveLength(1);
@@ -1219,6 +1244,7 @@ test('non-ARIA selected class and data-state heuristics drive snapshotDiff witho
     diff: true,
   });
   const diff = reported(diffRes).diff;
+  expect(reported(diffRes).nodes).toBeUndefined();
   expect(diff.changed.map((c: any) => [c.node.name, c.changes])).toEqual([
     ['Option A', ['state:selected']],
     ['Option B', ['state:selected']],
@@ -1290,8 +1316,15 @@ test('tabId supports "active" alias and optional omission on non-destructive too
     raw2.session.id,
   );
   await f.browser.cdp.send('Browser.getVersion');
-  const dialogRes = reported(await f.tool('browser_act', { action: 'dialog', accept: false }));
-  expect(dialogRes).toMatchObject({ handled: true, tabId: t2 });
+  const dialogRes = reported(
+    await f.tool('browser_act', { steps: [{ action: 'dialog', accept: false }] }),
+  );
+  expect(dialogRes).toMatchObject({
+    completedSteps: 1,
+    totalSteps: 1,
+    tabId: t2,
+    stepResults: [expect.objectContaining({ index: 0, action: 'dialog', handled: true })],
+  });
 
   // Destructive browser_navigate(close_tab) rejects omitted tabId, but accepts explicit 'active'
   const omitClose = await f.tool('browser_navigate', { action: 'close_tab' });
@@ -1424,31 +1457,31 @@ test('Element.fill and browser_act(fill) support chunked human-cadence insertion
 
   const code = [
     'def solve(arr):',
-    '    # 🚀 Unicode & emoji check',
+    '    # 🚀 Unicode & emoji check across multiple chunked slices',
     '    return sum(x * 2 for x in arr if x > 0)',
   ].join('\n');
   const el = new Element(tab.mainFrame, 50, tab.mainFrame.generation, tab.session);
-  await el.fill(code, {
-    cadence: { mode: 'chunked', chunkSize: [8, 14], delayMs: [1, 2], linePauseMs: [2, 3] },
-  });
+  await el.fill(code, { cadence: 'chunked' });
   expect(insertedChunks.length).toBeGreaterThan(3);
   expect(insertedChunks.join('')).toBe(code);
   expect(insertedChunks.every((c) => !/[\uD800-\uDBFF]$|^[\uDC00-\uDFFF]/.test(c))).toBe(true);
 
   // Invalid cadence fails explicitly
-  await expect(
-    el.fill('abc', { cadence: { mode: 'chunked', chunkSize: [10, 5] } }),
-  ).rejects.toThrow(RangeError);
+  await expect(el.fill('abc', { cadence: 'bogus' as any })).rejects.toThrow(TypeError);
 
-  // MCP browser_act(fill)({ cadence: 'chunked' }) also streams multiple insertText chunks
+  // MCP browser_act fill with cadence: 'chunked' also streams multiple insertText chunks
   insertedChunks.length = 0;
   const ref = f.session.addRef(el);
   const fillRes = await f.tool('browser_act', {
-    action: 'fill',
     tabId,
-    ref,
-    text: 'line one with enough words\nline two with more words\nline three end',
-    cadence: 'chunked',
+    steps: [
+      {
+        action: 'fill',
+        ref,
+        text: 'line one with enough words\nline two with more words\nline three end',
+        cadence: 'chunked',
+      },
+    ],
   });
   expect(fillRes.isError).toBeFalsy();
   expect(insertedChunks.length).toBeGreaterThan(2);
@@ -1932,8 +1965,14 @@ test('chunked fill bounds chunk count, adapts to slow IPC within tight deadlines
     },
   );
   const ref = f.session.addRef(el);
-  await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'hello', cadence: 'instant' });
-  await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'hello', cadence: 'chunked' });
+  await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'fill', ref, text: 'hello', cadence: 'instant' }],
+  });
+  await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'fill', ref, text: 'hello', cadence: 'chunked' }],
+  });
   expect(seenTimeouts[0]!).toBeLessThanOrEqual(10_000);
   expect(seenTimeouts[1]!).toBeGreaterThan(20_000);
   expect(seenTimeouts[1]!).toBeLessThanOrEqual(30_000);
@@ -1998,9 +2037,7 @@ test('chunked fill uses indent-safe chunk boundaries preventing auto-indent stac
   ].join('\n');
 
   const el = new Element(tab.mainFrame, 71, tab.mainFrame.generation, tab.session);
-  await el.fill(nestedCode, {
-    cadence: { mode: 'chunked', chunkSize: [10, 18], delayMs: [0, 1], linePauseMs: [0, 1] },
-  });
+  await el.fill(nestedCode, { cadence: 'chunked' });
 
   expect(chunks.length).toBeGreaterThan(5);
   expect(chunks.join('')).toBe(nestedCode);
@@ -2028,10 +2065,15 @@ test('chunked fill uses indent-safe chunk boundaries preventing auto-indent stac
 
   // 4. CRLF and trailing whitespace-only line preserve exact code without dangling newline chunks.
   chunks.length = 0;
-  const crlfCode = 'def f(x):\r\n    if x > 0:\r\n        return x * 2\r\n    \r\n';
-  await el.fill(crlfCode, {
-    cadence: { mode: 'chunked', chunkSize: [8, 12], delayMs: [0, 1], linePauseMs: [0, 1] },
-  });
+  const crlfCode = [
+    'def f(x, y):',
+    '    if x > 0 and y > 0:',
+    '        return x * 2 + y * 3',
+    '    return x - y',
+    '    ',
+    '',
+  ].join('\r\n');
+  await el.fill(crlfCode, { cadence: 'chunked' });
   expect(chunks.join('')).toBe(crlfCode);
   for (let i = 0; i < chunks.length - 1; i++) {
     expect(/[\r\n]$/.test(chunks[i]!)).toBe(false);
@@ -2039,7 +2081,7 @@ test('chunked fill uses indent-safe chunk boundaries preventing auto-indent stac
   }
 });
 
-test('InputPolicy.fillCadence configures auto/chunked/custom pacing and inherits into browser_act(fill) and browser_act(steps)', async (t) => {
+test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into browser_act steps', async (t) => {
   const f = await scriptedMcp(t, { operationTimeout: 60_000 });
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
@@ -2085,14 +2127,16 @@ test('InputPolicy.fillCadence configures auto/chunked/custom pacing and inherits
   // Short single-line text stays instant (1 insertText)
   chunks.length = 0;
   expect(
-    (await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'hello world' })).isError,
+    (await f.tool('browser_act', { tabId, steps: [{ action: 'fill', ref, text: 'hello world' }] }))
+      .isError,
   ).toBeFalsy();
   expect(chunks).toEqual(['hello world']);
 
   // Multi-line text automatically switches to chunked when cadence is omitted
   chunks.length = 0;
   expect(
-    (await f.tool('browser_act', { action: 'fill', tabId, ref, text: multiLine })).isError,
+    (await f.tool('browser_act', { tabId, steps: [{ action: 'fill', ref, text: multiLine }] }))
+      .isError,
   ).toBeFalsy();
   expect(chunks.length).toBeGreaterThan(2);
   expect(chunks.join('')).toBe(multiLine);
@@ -2102,11 +2146,8 @@ test('InputPolicy.fillCadence configures auto/chunked/custom pacing and inherits
   expect(
     (
       await f.tool('browser_act', {
-        action: 'fill',
         tabId,
-        ref,
-        text: multiLine,
-        cadence: 'instant',
+        steps: [{ action: 'fill', ref, text: multiLine, cadence: 'instant' }],
       })
     ).isError,
   ).toBeFalsy();
@@ -2121,27 +2162,21 @@ test('InputPolicy.fillCadence configures auto/chunked/custom pacing and inherits
   });
   chunks.length = 0;
   expect(
-    (await f.tool('browser_act', { action: 'fill', tabId, ref, text: multiLine })).isError,
+    (await f.tool('browser_act', { tabId, steps: [{ action: 'fill', ref, text: multiLine }] }))
+      .isError,
   ).toBeFalsy();
   expect(chunks).toEqual([multiLine]);
 
-  // 2. Object fillCadence via browser_devtools(input_policy) scales omitted MCP timeout for both browser_act(fill) & browser_act(steps)
-  const polCustom = reported(
+  // 2. Policy fillCadence: 'chunked' expands omitted MCP timeout and passes undefined cadence to Element.fill
+  const polChunked = reported(
     await f.tool('browser_devtools', {
       action: 'input_policy',
       subAction: 'set',
       tabId,
-      policy: {
-        mode: 'human',
-        fillCadence: { mode: 'chunked', maxDurationMs: 20_000, charsPerSecond: [80, 140] },
-      },
+      policy: { mode: 'human', fillCadence: 'chunked' },
     }),
   );
-  expect(polCustom.policy.fillCadence).toEqual({
-    mode: 'chunked',
-    maxDurationMs: 20_000,
-    charsPerSecond: [80, 140],
-  });
+  expect(polChunked.policy.fillCadence).toBe('chunked');
 
   const seenCalls: Array<{ cadence: unknown; timeout: number | undefined }> = [];
   t.mock.method(
@@ -2151,28 +2186,27 @@ test('InputPolicy.fillCadence configures auto/chunked/custom pacing and inherits
       seenCalls.push({ cadence: opts?.cadence, timeout: opts?.timeout });
     },
   );
-  await f.tool('browser_act', { action: 'fill', tabId, ref, text: multiLine });
   await f.tool('browser_act', {
     tabId,
     steps: [{ action: 'fill', ref, text: multiLine }],
     waitFor: 'none',
   });
-  expect(seenCalls).toHaveLength(2);
-  // Both omitted cadence (inherited by Element.fill) and expanded timeout above 30s (ceil(20000*1.5+5000) = 35000)
+  expect(seenCalls).toHaveLength(1);
   expect(seenCalls[0]!.cadence).toBeUndefined();
-  expect(seenCalls[0]!.timeout).toBeGreaterThan(30_000);
-  expect(seenCalls[0]!.timeout).toBeLessThanOrEqual(35_000);
-  expect(seenCalls[1]!.cadence).toBeUndefined();
-  expect(seenCalls[1]!.timeout).toBeGreaterThan(30_000);
-  expect(seenCalls[1]!.timeout).toBeLessThanOrEqual(35_000);
+  expect(seenCalls[0]!.timeout).toBeGreaterThan(20_000);
+  expect(seenCalls[0]!.timeout).toBeLessThanOrEqual(30_000);
 
-  // Invalid policy ranges fail cleanly
-  expect(() => tab.setInputPolicy({ fillCadence: { mode: 'chunked', maxDurationMs: -1 } })).toThrow(
-    RangeError,
-  );
-  expect(() =>
-    tab.setInputPolicy({ fillCadence: { mode: 'chunked', charsPerSecond: [200, 100] } }),
-  ).toThrow(RangeError);
+  // Legacy object fillCadence is rejected by MCP schema validation
+  expect(
+    (
+      await f.tool('browser_devtools', {
+        action: 'input_policy',
+        subAction: 'set',
+        tabId,
+        policy: { mode: 'human', fillCadence: { mode: 'chunked', maxDurationMs: 20_000 } },
+      })
+    ).isError,
+  ).toBe(true);
 });
 
 test('chunked fill detects mid-fill focus loss and stops without sending remaining chunks', async (t) => {
@@ -2208,9 +2242,7 @@ test('chunked fill detects mid-fill focus loss and stops without sending remaini
 
   let caught: unknown;
   try {
-    await el.fill(code, {
-      cadence: { mode: 'chunked', chunkSize: [12, 16], delayMs: [0, 1], linePauseMs: [0, 1] },
-    });
+    await el.fill(code, { cadence: 'chunked' });
   } catch (error) {
     caught = error;
   }
@@ -2223,16 +2255,13 @@ test('chunked fill detects mid-fill focus loss and stops without sending remaini
   // Remaining chunks were NEVER sent after focus was lost!
   expect(chunks).toHaveLength(2);
 
-  // Over MCP browser_act(fill), mid-fill focus loss returns non-retryable structured error
+  // Over MCP browser_act fill, mid-fill focus loss returns non-retryable structured error
   chunks.length = 0;
   focusRemaining = true;
   const ref = f.session.addRef(el);
   const mcpRes = await f.tool('browser_act', {
-    action: 'fill',
     tabId,
-    ref,
-    text: code,
-    cadence: 'chunked',
+    steps: [{ action: 'fill', ref, text: code, cadence: 'chunked' }],
   });
   expect(mcpRes.isError).toBe(true);
   const errBody = reported(mcpRes);
@@ -2240,66 +2269,6 @@ test('chunked fill detects mid-fill focus loss and stops without sending remaini
   expect(errBody.causeError).toBe('ActionabilityError');
   expect(String(errBody.message)).toMatch(/lost focus mid-insertion after 2\/\d+ chunks/);
   expect(chunks).toHaveLength(2);
-});
-
-test('FillChunkOptions maxDurationMs and charsPerSecond tune pacing while honoring validation', async (t) => {
-  const f = await scriptedMcp(t);
-  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
-  const tab = f.session.tab(tabId);
-  tab.setInputPolicy({ mode: 'human', seed: 123 });
-  const chunks: string[] = [];
-
-  f.chrome.handle('Input.insertText', (p) => {
-    chunks.push(String(p.text ?? ''));
-  });
-  f.chrome.handle('DOM.resolveNode', () => ({
-    object: { type: 'object', objectId: 'pacing-el' },
-  }));
-  f.chrome.handle('Runtime.callFunctionOn', (p) => {
-    const fn = String(p.functionDeclaration ?? '');
-    if (fn === 'function(){return this.isConnected}')
-      return { result: { type: 'boolean', value: true } };
-    if (fn.includes('activeElement')) return { result: { type: 'boolean', value: true } };
-    return {
-      result: {
-        type: 'object',
-        value: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
-      },
-    };
-  });
-
-  const text = Array.from({ length: 6 }, (_, i) => `    row_${i} = compute(${i})`).join('\n');
-  const el = new Element(tab.mainFrame, 74, tab.mainFrame.generation, tab.session);
-
-  // 1. maxDurationMs: 0 streams all chunks with zero artificial pause
-  const tFast0 = performance.now();
-  await el.fill(text, {
-    cadence: { mode: 'chunked', maxDurationMs: 0 },
-  });
-  const fastMs = performance.now() - tFast0;
-  expect(chunks.join('')).toBe(text);
-  expect(chunks.length).toBeGreaterThan(3);
-  expect(fastMs).toBeLessThan(1000);
-
-  // 2. charsPerSecond paces slower when maxDurationMs allows
-  chunks.length = 0;
-  const tSlow0 = performance.now();
-  await el.fill(text, {
-    cadence: { mode: 'chunked', charsPerSecond: 350, maxDurationMs: 800 },
-  });
-  const slowMs = performance.now() - tSlow0;
-  expect(chunks.join('')).toBe(text);
-  expect(chunks.length).toBeGreaterThan(3);
-  expect(slowMs).toBeGreaterThan(150);
-  expect(slowMs).toBeLessThan(2000);
-
-  // 3. Invalid charsPerSecond / maxDurationMs reject before any input
-  await expect(el.fill('abc', { cadence: { mode: 'chunked', charsPerSecond: 0 } })).rejects.toThrow(
-    RangeError,
-  );
-  await expect(
-    el.fill('abc', { cadence: { mode: 'chunked', maxDurationMs: -10 } }),
-  ).rejects.toThrow(RangeError);
 });
 
 test('proxy <textarea> omits misleading value in readElementControlValue and annotates fill/type receipts with valueOmitted', async (t) => {
@@ -2649,22 +2618,22 @@ test('proxy <textarea> omits misleading value in readElementControlValue and ann
   const ref = f.session.addRef(el);
 
   const proxyFill = reported(
-    await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'int main() {}' }),
-  );
+    await f.tool('browser_act', { tabId, steps: [{ action: 'fill', ref, text: 'int main() {}' }] }),
+  ).stepResults[0];
   expect('value' in proxyFill).toBe(false);
   expect(proxyFill.valueOmitted).toBe('proxy-textarea');
 
   const proxyType = reported(
-    await f.tool('browser_act', { action: 'type', tabId, ref, text: 'x' }),
-  );
+    await f.tool('browser_act', { tabId, steps: [{ action: 'type', ref, text: 'x' }] }),
+  ).stepResults[0];
   expect('value' in proxyType).toBe(false);
   expect(proxyType.valueOmitted).toBe('proxy-textarea');
 
   targetIsProxy = false;
   targetResolvedToChild = true;
   const normalFill = reported(
-    await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'hello world' }),
-  );
+    await f.tool('browser_act', { tabId, steps: [{ action: 'fill', ref, text: 'hello world' }] }),
+  ).stepResults[0];
   expect(normalFill.value).toBe('hello world');
   expect('valueOmitted' in normalFill).toBe(false);
   expect(lastChildTargetArg).toEqual({ path: [0], tag: 'TEXTAREA', id: 'field-a' });
@@ -2674,8 +2643,8 @@ test('proxy <textarea> omits misleading value in readElementControlValue and ann
   targetIsProxy = true;
   readThrows = true;
   const failedReadFill = reported(
-    await f.tool('browser_act', { action: 'fill', tabId, ref, text: 'retry' }),
-  );
+    await f.tool('browser_act', { tabId, steps: [{ action: 'fill', ref, text: 'retry' }] }),
+  ).stepResults[0];
   expect('value' in failedReadFill).toBe(false);
   expect('valueOmitted' in failedReadFill).toBe(false);
   readThrows = false;
@@ -2683,15 +2652,13 @@ test('proxy <textarea> omits misleading value in readElementControlValue and ann
   // If navigation commits after fill (!stillSameDoc), do not falsely tag valueOmitted: 'proxy-textarea'.
   navigateDuringRead = true;
   const navFillReply = await f.tool('browser_act', {
-    action: 'fill',
     tabId,
-    ref,
-    text: 'go',
-    submit: true,
+    steps: [{ action: 'fill', ref, text: 'go', submit: true }],
   });
   expect(navFillReply.isError).toBeFalsy();
   const navFill = reported(navFillReply);
-  expect(navFill.interruptedBy).toBe('navigated');
+  expect(navFill.stoppedEarly).toBe(true);
+  expect(navFill.stopReason).toBe('navigated');
   expect('value' in navFill).toBe(false);
   expect('valueOmitted' in navFill).toBe(false);
   navigateDuringRead = false;
@@ -2723,18 +2690,15 @@ test('chunked fill avoids splitting after opening brackets/quotes and avoids 1-c
 
   const el = new Element(tab.mainFrame, 81, tab.mainFrame.generation, tab.session);
   const samples = [
-    'const cfg = {a:[1,2],b:"hello",c:\'world\',d:`tpl`};',
-    'fn(alpha("one"),beta([\'two\',`three`]),{key:"val"})',
-    'abcdefg}',
-    'foobar("x")',
+    'const cfg = {a:[1,2],b:"hello",c:\'world\',d:`tpl`}; const next = {e:[3,4],f:"more"};',
+    'fn(alpha("one"),beta([\'two\',`three`]),{key:"val"}) + fn(gamma("four"),delta("five"))',
   ];
-  for (const seed of [1, 7, 19, 42, 99]) {
+  for (const seed of [1, 7, 19]) {
     tab.setInputPolicy({ mode: 'human', seed });
     for (const sample of samples) {
       chunks.length = 0;
-      await el.fill(sample, {
-        cadence: { mode: 'chunked', chunkSize: [4, 7], delayMs: [0, 0], linePauseMs: [0, 0] },
-      });
+      await el.fill(sample, { cadence: 'chunked' });
+      expect(chunks.length).toBeGreaterThan(1);
       expect(chunks.join('')).toBe(sample);
       for (let i = 0; i < chunks.length - 1; i++) {
         expect(/[({["'`]$/.test(chunks[i]!)).toBe(false);
@@ -2747,26 +2711,15 @@ test('chunked fill avoids splitting after opening brackets/quotes and avoids 1-c
 
   // Pure opening-delimiter string must never loop forever or drop characters.
   chunks.length = 0;
-  const allOpen = '((((([[[[{{{{""""\'\'\'\'````';
-  await el.fill(allOpen, {
-    cadence: { mode: 'chunked', chunkSize: [3, 5], delayMs: [0, 0], linePauseMs: [0, 0] },
-  });
+  const allOpen = '((((([[[[{{{{""""\'\'\'\'````((((([[[[{{{{';
+  await el.fill(allOpen, { cadence: 'chunked' });
   expect(chunks).toEqual([allOpen]);
 
-  // Explicit chunkSize: [1, 1] still honors single-character chunks.
-  chunks.length = 0;
-  await el.fill('abcde', {
-    cadence: { mode: 'chunked', chunkSize: [1, 1], delayMs: [0, 0], linePauseMs: [0, 0] },
-  });
-  expect(chunks.join('')).toBe('abcde');
-  expect(chunks.length).toBe(5);
-
   // Grapheme-safe chunking never splits ZWJ emoji sequences or CRLF pairs across chunks.
-  const graphemeSample = 'x👩‍💻yz';
+  const graphemeSample = 'ab👩‍💻cd '.repeat(12).trim();
   chunks.length = 0;
-  await el.fill(graphemeSample, {
-    cadence: { mode: 'chunked', chunkSize: [2, 2], delayMs: [0, 0], linePauseMs: [0, 0] },
-  });
+  await el.fill(graphemeSample, { cadence: 'chunked' });
+  expect(chunks.length).toBeGreaterThan(1);
   expect(chunks.join('')).toBe(graphemeSample);
   expect(chunks.some((piece) => piece.includes('👩‍💻'))).toBe(true);
   for (const piece of chunks) {
@@ -2774,11 +2727,11 @@ test('chunked fill avoids splitting after opening brackets/quotes and avoids 1-c
     expect(piece.endsWith('\u200d')).toBe(false);
   }
 
-  const crlfSample = 'alpha\r\n  beta\r\n    gamma';
+  const crlfSample =
+    'alpha_one\r\n  beta_two\r\n    gamma_three\r\n      delta_four\r\n        epsilon';
   chunks.length = 0;
-  await el.fill(crlfSample, {
-    cadence: { mode: 'chunked', chunkSize: [4, 6], delayMs: [0, 0], linePauseMs: [0, 0] },
-  });
+  await el.fill(crlfSample, { cadence: 'chunked' });
+  expect(chunks.length).toBeGreaterThan(1);
   expect(chunks.join('')).toBe(crlfSample);
   for (let i = 0; i < chunks.length - 1; i++) {
     expect(chunks[i]!.endsWith('\r')).toBe(false);

@@ -133,6 +133,41 @@ test('CLI close honors --tab without closing the whole browser and supports --al
   assert.equal(tabsFinal.connected, false);
 });
 
+test('CLI action subcommands dispatch canonical browser_act steps batches', async (t) => {
+  const chrome = await ScriptedChrome.start();
+  t.after(() => chrome.close());
+  chrome.handle('Page.bringToFront', () => {});
+  chrome.handle('Input.dispatchKeyEvent', () => {});
+  chrome.handle('Input.dispatchMouseEvent', () => {});
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Runtime.releaseObjectGroup', () => {});
+
+  const browser = await chrome.connect();
+  t.after(() => browser.close().catch(() => {}));
+  t.mock.method(Browser, 'launch', async () => browser);
+
+  const token = 'e'.repeat(40);
+  const socketServer = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'cli-act-user' },
+  });
+  t.after(() => socketServer.close());
+
+  const conn = { path: socketServer.path, token, leaseId: 'cli-act-test' };
+  const { tabId } = JSON.parse((await runCliSubcommand(['open', '--json'], conn)).stdout) as {
+    tabId: string;
+  };
+  const pressed = await runCliSubcommand(['press', 'Enter', '--tab', tabId, '--json'], conn);
+  assert.equal(pressed.exitCode, 0, pressed.stderr);
+  assert.deepEqual((pressed.data as { stepResults: unknown[] }).stepResults, [
+    { index: 0, action: 'press_key', pressed: 'Enter' },
+  ]);
+  const clicked = await runCliSubcommand(['click', '12,34', '--tab', tabId, '--json'], conn);
+  assert.equal(clicked.exitCode, 0, clicked.stderr);
+  assert.deepEqual((clicked.data as { stepResults: unknown[] }).stepResults, [
+    { index: 0, action: 'click_at', point: { x: 12, y: 34 } },
+  ]);
+});
+
 test('CLI daemon start serializes concurrent launches and daemon stop uses authenticated shutdown without killing recycled PIDs', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-daemon-test-'));
   const stateFile = join(dir, 'nested', 'daemon.json');

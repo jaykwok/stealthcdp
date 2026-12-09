@@ -6,7 +6,6 @@ import { EventHub } from '../utils.ts';
 export interface InputPage {
   readonly id: string;
   destroyed: boolean;
-  failure?: Error;
   /** A JavaScript dialog is open; Chrome holds the replies to input the page was handling. */
   dialog: boolean;
 }
@@ -56,7 +55,6 @@ export class InputTargets {
         const page = this.pages.get(targetId);
         if (page) {
           page.destroyed = true;
-          page.failure = undefined;
           page.dialog = false;
           for (const [id, owner] of this.dialogs) if (owner === page) this.dialogs.delete(id);
           const children = [...this.parents.keys()].filter((id) => this.pageForTarget(id) === page);
@@ -169,9 +167,5 @@ export class InputTargets {
   /** Whether a JavaScript dialog is open on the page, by default the session's page. */
   dialogOpen(session: Session, page = this.pageFor(session)): boolean {
     return page ? page.dialog : !!session.id && this.dialogs.has(session.id);
-  }
-
-  get hasBlockedPage(): boolean {
-    return [...this.pages.values()].some((page) => !!page.failure);
   }
 }

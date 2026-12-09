@@ -152,20 +152,13 @@ for (const transport of ['websocket', 'pipe'] as const) {
         const blocked = await tab.keyboard.insertText('不得写入').catch((e) => e);
         assert.ok(blocked instanceof InputActionError);
         assert.ok(blocked.cause instanceof InputBlockedError);
+        assert.match(String(blocked.cause), /new connection/);
         await blocked.cleanup;
-        // The caller restores and verifies the browser state before acknowledging recovery.
-        await session.send('Input.imeSetComposition', {
-          text: '',
-          selectionStart: 0,
-          selectionEnd: 0,
-        });
-        assert.equal(await tab.evaluate('document.querySelector("#other").value'), '');
-        assert.equal(await scope.recoverComposition(), true);
         assert.equal((await error.cleanup).status, 'failed');
+        return;
       }
       const events = await tab.evaluate<Array<{ type: string; id: string }>>('window.inputEvents');
       assert.ok(events.some((event) => event.type === 'compositionend' && event.id === 'other'));
-      assert.equal(await scope.recoverComposition(), false);
       await tab.evaluate('document.querySelector("#editor").focus()');
       await scope.run(async (input) => {
         await input.composition.update('继续中文');
@@ -638,10 +631,11 @@ for (const selection of ['range', 'caret'] as const) {
     if (selection === 'range') {
       const blocked = await tab.keyboard.insertText('x').catch((e) => e);
       assert.ok(blocked.cause instanceof InputBlockedError);
+      assert.match(String(blocked.cause), /new connection/);
       await blocked.cleanup;
-      assert.equal(await scope.recoverComposition(), true);
+      return;
     }
     await tab.keyboard.insertText('!');
-    assert.deepEqual(await values(), ['文', selection === 'range' ? '!' : 'abc!']);
+    assert.deepEqual(await values(), ['文', 'abc!']);
   });
 }

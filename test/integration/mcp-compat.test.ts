@@ -49,8 +49,8 @@ function data(reply: CallToolResult): Record<string, any> {
 async function call(client: Client, name: string, args: Record<string, unknown> = {}) {
   return data(await client.callTool({ name, arguments: args }));
 }
-async function find(client: Client, tabId: string, selector: string) {
-  return (await call(client, 'browser_observe', { action: 'find', tabId, selector })).elements[0]
+async function find(client: Client, tabId: string, css: string) {
+  return (await call(client, 'browser_observe', { action: 'find', tabId, css })).elements[0]
     .ref as string;
 }
 for (const version of MCP_COMPATIBLE_VERSIONS)
@@ -150,12 +150,15 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
           (node: { name: string }) => node.name === 'Closed shadow',
         );
         assert.ok(button?.ref);
-        await call(client, 'browser_act', { action: 'click', tabId, ref: button.ref });
         await call(client, 'browser_act', {
-          action: 'fill',
           tabId,
-          ref: await find(client, tabId, '#input'),
-          text: '通用 agent 😀',
+          steps: [{ action: 'click', ref: button.ref }],
+        });
+        await call(client, 'browser_act', {
+          tabId,
+          steps: [
+            { action: 'fill', ref: await find(client, tabId, '#input'), text: '通用 agent 😀' },
+          ],
         });
         assert.match(
           JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
@@ -173,7 +176,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
         const waiting = client.callTool(
           {
             name: 'browser_observe',
-            arguments: { action: 'wait', tabId, selector: '#never', timeout: 10000 },
+            arguments: { action: 'wait', tabId, css: '#never', timeout: 10000 },
           },
           { signal: controller.signal },
         );
@@ -184,7 +187,10 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
         // Follow-up write must acquire the same queue after the cancelled wait.
         data(
           await client.callTool(
-            { name: 'browser_act', arguments: { action: 'click', tabId, ref: clickRef } },
+            {
+              name: 'browser_act',
+              arguments: { tabId, steps: [{ action: 'click', ref: clickRef }] },
+            },
             { timeout: 10000 },
           ),
         );
@@ -214,7 +220,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
           (
             await client.callTool({
               name: 'browser_act',
-              arguments: { action: 'click', tabId, ref: button.ref },
+              arguments: { tabId, steps: [{ action: 'click', ref: button.ref }] },
             })
           ).isError,
           true,
@@ -421,7 +427,10 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
       'idle session expiry',
     );
     await second.connect(secondTransport);
-    await call(second, 'browser_act', { action: 'fill', tabId, ref, text: 'same browser lease' });
+    await call(second, 'browser_act', {
+      tabId,
+      steps: [{ action: 'fill', ref, text: 'same browser lease' }],
+    });
     assert.match(
       JSON.stringify(await call(second, 'browser_observe', { action: 'snapshot', tabId })),
       /same browser lease/,
@@ -429,7 +438,7 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
     const pending = second.callTool(
       {
         name: 'browser_observe',
-        arguments: { action: 'wait', tabId, selector: '#never', timeout: 10000 },
+        arguments: { action: 'wait', tabId, css: '#never', timeout: 10000 },
       },
       { timeout: 10000 },
     );

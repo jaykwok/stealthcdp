@@ -49,25 +49,19 @@ try {
 
 ## Isolated Worlds and Closed Shadow DOM
 
-`IsolatedWorld`, `IsolatedWorldPool`, `ObjectGroupScope`, `createIsolatedWorld`, `createIsolatedWorldPool`, `createObjectGroup`, `evaluateIsolated`, `evaluateAcrossFrames`, and `invalidateIsolatedWorlds` manage reusable isolated execution worlds verified by retained object handles—without `Runtime.enable`:
+`IsolatedWorld`, `IsolatedWorldPool`, `ObjectGroupScope`, `evaluateIsolated`, and `invalidateIsolatedWorlds` manage reusable isolated execution worlds verified via `'guard'` (default, non-enumerable per-world guard token) or `'none'`—without `Runtime.enable`:
 
 ```ts
-import {
-  createIsolatedWorldPool,
-  discoverClosedShadowRoots,
-  withClosedShadowRoots,
-  withClosedShadowRootsAcrossFrames,
-} from 'stealthcdp/raw';
+import { IsolatedWorldPool } from 'stealthcdp/raw';
 
-const pool = createIsolatedWorldPool(session);
+const pool = new IsolatedWorldPool(session);
 try {
   const title = await pool.evaluate(frameId, () => document.title);
 
   // Pierce closed Shadow DOM roots via CDP backendNodeId inspection (zero Element.prototype patching)
   const world = pool.world(frameId);
-  const discovery = await discoverClosedShadowRoots(world);
-  const text = await withClosedShadowRoots(
-    world,
+  const discovery = await world.discoverClosedShadowRoots();
+  const text = await world.withClosedShadowRoots(
     (shadow, selector) => {
       for (const root of shadow.roots) {
         const match = root.querySelector(selector);
@@ -78,7 +72,7 @@ try {
     '.secret-label',
     { discovered: discovery },
   );
-  console.log(title, discovery.entries.length, text, typeof withClosedShadowRootsAcrossFrames);
+  console.log(title, discovery.entries.length, text);
 } finally {
   pool.dispose();
 }
@@ -117,15 +111,15 @@ if (hit) {
 
 ## Scoped Raw Input and IME Composition
 
-Use `createInputScope` (`InputScope`), `Composition`, and `createPresentationLease` (`PresentationLease`) to drive `Mouse`, `Keyboard`, and IME composition directly against a raw `Session` or `TargetSession` without constructing a `Tab`:
+Use `createInputScope` (`InputScope`), `Composition`, and `PresentationLease` to drive `Mouse`, `Keyboard`, and IME composition directly against a raw `Session` or `TargetSession` without constructing a `Tab`:
 
 ```ts
-import { createInputScope, createPresentationLease } from 'stealthcdp/raw';
+import { createInputScope, PresentationLease } from 'stealthcdp/raw';
 
 const input = createInputScope(session, {
   policy: { mode: 'human', seed: 99, activateTab: 'never' },
 });
-const lease = createPresentationLease(session, {
+const lease = new PresentationLease(session, {
   screencast: { format: 'jpeg', quality: 70 },
 });
 await lease.start();

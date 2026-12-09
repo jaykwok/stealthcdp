@@ -1021,6 +1021,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   extraVisible = true;
   const diffSnap = await f.tool('browser_observe', { action: 'snapshot', tabId, diff: true });
   const diffData = reported(diffSnap).diff;
+  assert.equal(reported(diffSnap).nodes, undefined);
   assert.ok(diffData, 'expected diff object on matching generation');
   assert.equal(diffData.added.length, 1);
   assert.equal(diffData.changed.length, 1);
@@ -1108,7 +1109,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   const foundOpt = await f.tool('browser_observe', {
     action: 'find',
     tabId,
-    selector: { role: 'option' },
+    role: 'option',
   });
   assert.equal(reported(foundOpt).elements.length, 1);
   assert.equal(reported(foundOpt).elements[0].role, 'MenuListOption');
@@ -1248,14 +1249,15 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   });
   assert.equal(batchFail.isError, true);
   assert.equal(reported(batchFail).completedSteps, 1);
-  assert.equal(reported(batchFail).failedStep, 1);
+  assert.equal(reported(batchFail).failedStepIndex, 1);
+  assert.equal(reported(batchFail).failedStepAction, 'click');
+  assert.equal(reported(batchFail).failedStep, undefined);
   assert.equal(reported(batchFail).retryable, false);
 
   // Deterministic ActionabilityError on single tool call is classified retryable: false with tool hint.
   const badFill = await f.tool('browser_act', {
-    action: 'click',
     tabId,
-    ref: btnRef,
+    steps: [{ action: 'click', ref: btnRef }],
     waitFor: 'none',
   });
   assert.equal(badFill.isError, true);
@@ -1265,17 +1267,22 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   // 4. waitFor: 'settle' runs isolated quiet probe with zero Runtime.enable and zero Network.enable.
   t.mock.method(Element.prototype, 'click', async () => {});
   let settleRan = false;
-  f.chrome.handle('Runtime.evaluate', (p) => {
-    if (p.expression.includes('MutationObserver')) settleRan = true;
-    return { result: { type: 'boolean', value: true } };
+  f.chrome.handle('Runtime.callFunctionOn', (p) => {
+    const decl = String(p.functionDeclaration ?? '');
+    if (decl.includes('MutationObserver') && decl.includes('PerformanceObserver')) {
+      settleRan = true;
+      return { result: { type: 'object', value: { mutated: false, resources: 0 } } };
+    }
+    return { result: { type: 'undefined' } };
   });
   const settledRes = await f.tool('browser_act', {
-    action: 'click',
     tabId,
-    ref: btnRef,
+    steps: [{ action: 'click', ref: btnRef }],
     waitFor: 'settle',
   });
   assert.equal(settledRes.isError, undefined);
+  assert.equal(reported(settledRes).stepResults[0].clicked, btnRef);
+  assert.equal(reported(settledRes).stepResults[0].ref, undefined);
   assert.equal(settleRan, true);
   assert.equal(
     f.chrome.commands.some((c) => c.method === 'Runtime.enable'),
@@ -1298,9 +1305,8 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     } as any);
   });
   const dlClick = await f.tool('browser_act', {
-    action: 'click',
     tabId,
-    ref: btnRef,
+    steps: [{ action: 'click', ref: btnRef }],
     waitFor: 'none',
   });
   assert.equal(reported(dlClick).downloads.length, 1);
@@ -1390,9 +1396,8 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     await gone;
   });
   const popClick = await f.tool('browser_act', {
-    action: 'click',
     tabId: popupTabId,
-    ref: popRef,
+    steps: [{ action: 'click', ref: popRef }],
     waitFor: 'none',
     snapshot: true,
   });
@@ -1605,8 +1610,7 @@ test('batch shares scroll target validation, wait states and iframe snapshot sel
   assert.ok(!f.chrome.commands.some((c) => c.method === 'Input.dispatchMouseEvent'));
   t.mock.method(f.session, 'findByRole', async () => []);
   assert.equal(
-    reported(await batch({ action: 'wait', selector: { role: 'button' }, state: 'hidden' }))
-      .completedSteps,
+    reported(await batch({ action: 'wait', role: 'button', state: 'hidden' })).completedSteps,
     1,
   );
   f.chrome.handle('Accessibility.getFullAXTree', () => ({ nodes: [] }));

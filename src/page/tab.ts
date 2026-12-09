@@ -255,6 +255,14 @@ export class Tab {
   async initialize(): Promise<void> {
     await this.framesManager.initialize();
   }
+  /** @internal Whether newly attached subframes/workers must pause before running user code. */
+  get needsSubtargetPause(): boolean {
+    return (
+      this.scripts.length > 0 ||
+      this.network.hasActiveConfiguration ||
+      Object.values(this.environment).some((value) => value !== undefined)
+    );
+  }
   /** @internal Whether this tab has Worker-relevant environment overrides (`timezone`, `userAgent`, `acceptLanguage`). */
   get hasWorkerEnvironmentOverrides(): boolean {
     return Boolean(
@@ -594,6 +602,7 @@ export class Tab {
       if (given.userAgent === '' && given.userAgentMetadata === undefined)
         delete merged.userAgentMetadata;
       this.environment = merged;
+      await this.framesManager.syncAutoAttach();
       this.environmentApplications = [];
       try {
         if (this.hasWorkerEnvironmentOverrides) {
@@ -671,9 +680,11 @@ export class Tab {
       removed: false,
     };
     this.scripts.push(script);
+    await this.framesManager.syncAutoAttach();
     const remove = async () => {
       script.removed = true;
       this.scripts = this.scripts.filter((item) => item !== script);
+      void this.framesManager.syncAutoAttach();
       const failures: unknown[] = [];
       for (const s of [...script.sessions.keys()])
         await this.unregisterScript(script, s).catch((error: unknown) => failures.push(error));

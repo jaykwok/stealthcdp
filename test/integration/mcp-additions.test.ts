@@ -49,10 +49,13 @@ for (const transport of ['pipe', 'websocket'] as const)
       const { elements } = await call('browser_observe', {
         action: 'find',
         tabId,
-        selector: '#name',
+        css: '#name',
       });
       expect(elements[0]).toMatchObject({ role: 'textbox', tag: 'input', visible: true });
-      await call('browser_act', { action: 'fill', tabId, ref: elements[0].ref, text: 'Ada' });
+      await call('browser_act', {
+        tabId,
+        steps: [{ action: 'fill', ref: elements[0].ref, text: 'Ada' }],
+      });
       const snapshot = await tool('browser_observe', {
         action: 'snapshot',
         tabId,
@@ -83,23 +86,21 @@ for (const transport of ['pipe', 'websocket'] as const)
         limit: 1,
       });
       expect(second.nodes[0].ref).not.toBe(first.nodes[0].ref);
-      const find = async (selector: string) =>
-        (await call('browser_observe', { action: 'find', tabId, selector })).elements[0].ref;
+      const find = async (css: string) =>
+        (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref;
       // The timeout covers the click as well as the wait for a navigation that never starts,
       // which uses all of it.
       const failed = await tool('browser_act', {
-        action: 'click',
         tabId,
-        ref: await find('#once'),
+        steps: [{ action: 'click', ref: await find('#once') }],
         waitFor: 'load',
         timeout: 3000,
       });
       expect(failed.isError).toBe(true);
       expect(JSON.stringify(failed.content)).toContain('navigation did not start');
       const hash = await call('browser_act', {
-        action: 'click',
         tabId,
-        ref: await find('#hash'),
+        steps: [{ action: 'click', ref: await find('#hash') }],
         waitFor: 'load',
         snapshot: true,
         timeout: 1500,
@@ -345,11 +346,11 @@ test('MCP download wait runs beside the triggering click, before or after it', a
       action: 'open',
       url: `http://127.0.0.1:${files.port}/`,
     });
-    const ref = async (selector: string) =>
-      (await call('browser_observe', { action: 'find', tabId, selector })).elements[0].ref;
-    const click = (selector: string) =>
-      ref(selector).then((r) =>
-        call('browser_act', { action: 'click', tabId, ref: r, waitFor: 'none' }),
+    const ref = async (css: string) =>
+      (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref;
+    const click = (css: string) =>
+      ref(css).then((r) =>
+        call('browser_act', { tabId, steps: [{ action: 'click', ref: r }], waitFor: 'none' }),
       );
 
     // Wait first: the click must not queue behind it.
@@ -538,7 +539,7 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     const visibleItems = await call('browser_observe', {
       action: 'find',
       tabId,
-      selector: '.item',
+      css: '.item',
       visible: true,
       enabled: true,
       limit: 1,
@@ -549,7 +550,8 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     const childBtns = await call('browser_observe', {
       action: 'find',
       tabId,
-      selector: { role: 'button', name: 'Child Action' },
+      role: 'button',
+      name: 'Child Action',
       allFrames: true,
     });
     expect(childBtns.elements).toHaveLength(1);
@@ -583,19 +585,13 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     expect(probe.value).toBe('started');
 
     // 4. browser_act(fill)(submit:true) + browser_observe(wait)(ref detached + text).
-    const spinnerRef = (
-      await call('browser_observe', { action: 'find', tabId, selector: '#spinner' })
-    ).elements[0].ref;
-    const searchRef = (
-      await call('browser_observe', { action: 'find', tabId, selector: '#search' })
-    ).elements[0].ref;
+    const spinnerRef = (await call('browser_observe', { action: 'find', tabId, css: '#spinner' }))
+      .elements[0].ref;
+    const searchRef = (await call('browser_observe', { action: 'find', tabId, css: '#search' }))
+      .elements[0].ref;
     await call('browser_act', {
-      action: 'type',
       tabId,
-      ref: searchRef,
-      text: 'stealthcdp',
-      replace: true,
-      submit: true,
+      steps: [{ action: 'type', ref: searchRef, text: 'stealthcdp', replace: true, submit: true }],
       waitFor: 'none',
     });
     const gone = await call('browser_observe', {
@@ -613,27 +609,24 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     expect(appeared.matched).toBe(true);
 
     // 5. browser_act(scroll) container with direction + boundary receipt.
-    const panelRef = (await call('browser_observe', { action: 'find', tabId, selector: '#panel' }))
+    const panelRef = (await call('browser_observe', { action: 'find', tabId, css: '#panel' }))
       .elements[0].ref;
-    const scrolled = await call('browser_act', {
-      action: 'scroll',
-      tabId,
-      ref: panelRef,
-      direction: 'down',
-      pages: 1,
-    });
+    const scrolled = (
+      await call('browser_act', {
+        tabId,
+        steps: [{ action: 'scroll', ref: panelRef, direction: 'down', pages: 1 }],
+      })
+    ).stepResults[0];
     expect(scrolled.moved).toBe(true);
     expect(scrolled.scrollTop).toBeGreaterThan(0);
     expect(scrolled.atTop).toBe(false);
 
     // 6. browser_act(click) obstruction returns obscuredBy with clickable overlay ref.
-    const blockedRef = (
-      await call('browser_observe', { action: 'find', tabId, selector: '#blocked' })
-    ).elements[0].ref;
+    const blockedRef = (await call('browser_observe', { action: 'find', tabId, css: '#blocked' }))
+      .elements[0].ref;
     const blocked = await tool('browser_act', {
-      action: 'click',
       tabId,
-      ref: blockedRef,
+      steps: [{ action: 'click', ref: blockedRef }],
       timeout: 600,
     });
     expect(blocked.isError).toBe(true);
@@ -644,18 +637,16 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
       text: 'Dismiss Banner',
     });
     await call('browser_act', {
-      action: 'click',
       tabId,
-      ref: blockedErr.obscuredBy.ref,
+      steps: [{ action: 'click', ref: blockedErr.obscuredBy.ref }],
       waitFor: 'none',
     });
     const unblocked = await call('browser_act', {
-      action: 'click',
       tabId,
-      ref: blockedRef,
+      steps: [{ action: 'click', ref: blockedRef }],
       waitFor: 'none',
     });
-    expect(unblocked.clicked).toBe(blockedRef);
+    expect(unblocked.stepResults[0].clicked).toBe(blockedRef);
 
     for (const host of ['127.0.0.1', 'localhost']) {
       const childUrl = `http://${host}:${site.port}/scroll-child`;
@@ -680,7 +671,7 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
               action: 'find',
               tabId,
               allFrames: true,
-              selector: '#inner-scroll',
+              css: '#inner-scroll',
             })
           ).elements[0],
         { timeout: 5000 },
@@ -688,10 +679,8 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
       );
       expect(inner).toBeDefined();
       const blockedWheel = await tool('browser_act', {
-        action: 'scroll',
         tabId,
-        ref: inner.ref,
-        direction: 'down',
+        steps: [{ action: 'scroll', ref: inner.ref, direction: 'down' }],
       });
       expect(blockedWheel.isError).toBe(true);
       await call('browser_evaluate', {
@@ -699,12 +688,10 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
         script: "document.querySelector('#frame-host .cover').remove()",
       });
       const moved = await call('browser_act', {
-        action: 'scroll',
         tabId,
-        ref: inner.ref,
-        direction: 'down',
+        steps: [{ action: 'scroll', ref: inner.ref, direction: 'down' }],
       });
-      expect(moved.scrollTop).toBeGreaterThan(0);
+      expect(moved.stepResults[0].scrollTop).toBeGreaterThan(0);
     }
 
     // 7. browser_devtools(network) captures method/requestId/onlyErrors/resourceTypes and refuses body by default.

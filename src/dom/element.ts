@@ -61,12 +61,11 @@ import {
   resolveEffectiveFillCadence,
   validateFillCadence,
   type FillCadence,
-  type FillChunkOptions,
   type InputCheckpoint,
   type InputOptions,
   type InputReport,
 } from '../input/behavior.ts';
-export type { FillCadence, FillChunkOptions, FillPolicyCadence } from '../input/behavior.ts';
+export type { FillCadence, FillPolicyCadence } from '../input/behavior.ts';
 import type { KeyboardTypeOptions } from '../input/input.ts';
 import { targetCoordinate } from '../input/human.ts';
 type Point = { x: number; y: number };
@@ -89,9 +88,9 @@ export interface FillOptions extends InputOptions {
   clearStrategy?: ClearStrategy;
   /**
    * Text insertion cadence override (defaults to `tab.inputBehavior.policy.fillCadence`, which
-   * defaults to `'instant'`). `'instant'` issues one `Input.insertText`; `'chunked'` (or
-   * `FillChunkOptions`) streams indent-safe word chunks via `Input.insertText` with seeded
-   * human-like jitter, mid-insertion focus checks, and live IPC-aware timeout pacing.
+   * defaults to `'instant'`). `'instant'` issues one `Input.insertText`; `'chunked'` streams
+   * indent-safe word chunks via `Input.insertText` with light seeded jitter and mid-insertion focus
+   * checks.
    */
   cadence?: FillCadence;
 }
@@ -124,50 +123,18 @@ let objectGroupId = 0;
 const operation = new AsyncLocalStorage<() => WaitOptions>();
 /** How long human-mode scrolling wheels toward an element before Chrome finishes. */
 const WHEEL_INTO_VIEW = 3000;
-interface NormalizedChunkCadence {
-  chunkSize: [number, number];
-  delayMs: [number, number];
-  linePauseMs: [number, number];
-  maxDurationMs: number | undefined;
-  charsPerSecond: [number, number] | undefined;
-  autoChunkSize: boolean;
-  autoScale: boolean;
-  explicitDelay: boolean;
-  explicitLinePause: boolean;
-}
-function toNumberPair(
-  value: number | readonly [number, number] | undefined,
-  fallback: [number, number],
-): [number, number] {
-  if (value === undefined) return fallback;
-  return typeof value === 'number' ? [value, value] : [value[0], value[1]];
-}
-function normalizeFillCadence(cadence: FillCadence | undefined): NormalizedChunkCadence | null {
-  if (cadence === undefined || cadence === 'instant') return null;
-  validateFillCadence(cadence, false);
-  const opts: Partial<FillChunkOptions> = cadence === 'chunked' ? {} : cadence;
-  const cps = opts.charsPerSecond;
-  return {
-    chunkSize: toNumberPair(opts.chunkSize, [12, 28]),
-    delayMs: toNumberPair(opts.delayMs, [20, 60]),
-    linePauseMs: toNumberPair(opts.linePauseMs, [40, 110]),
-    maxDurationMs: opts.maxDurationMs ?? (cps !== undefined ? undefined : 4500),
-    charsPerSecond: cps === undefined ? undefined : toNumberPair(cps, [0, 0]),
-    autoChunkSize: opts.chunkSize === undefined,
-    autoScale: opts.delayMs === undefined && opts.linePauseMs === undefined,
-    explicitDelay: opts.delayMs !== undefined,
-    explicitLinePause: opts.linePauseMs !== undefined,
-  };
-}
+const DEFAULT_FILL_CHUNK_SIZE: [number, number] = [12, 28];
+const DEFAULT_FILL_DELAY_MS: [number, number] = [12, 36];
 const INTRA_LINE_BREAK_RE = /^[ \t,;)}\].]$/;
 const OPEN_DELIMITER_RE = /^[({["'`]$/;
 const isLineBreakCluster = (cluster: string): boolean =>
   cluster === '\n' || cluster === '\r' || cluster === '\r\n';
 const DEFAULT_MAX_AUTO_CHUNKS = 45;
-function splitFillChunks(
+/** @internal */
+export function splitFillChunks(
   text: string,
-  chunkSize: [number, number],
-  rand: () => number,
+  chunkSize: [number, number] = DEFAULT_FILL_CHUNK_SIZE,
+  rand: () => number = Math.random,
   autoChunkSize = false,
   maxAutoChunks = DEFAULT_MAX_AUTO_CHUNKS,
 ): string[] {
@@ -742,12 +709,14 @@ export class Element {
   /** Internal probes never inherit the world selected by a public evaluation. */
   private withIsolatedObject<T>(
     fn: (objectId: string, group: string, context: number) => Promise<T>,
+    checkConnected = true,
   ): Promise<T> {
-    return this.withWorldObject('isolated', fn);
+    return this.withWorldObject('isolated', fn, checkConnected);
   }
   private async withWorldObject<T>(
     world: World,
     fn: (objectId: string, group: string, context: number) => Promise<T>,
+    checkConnected = true,
   ): Promise<T> {
     this.assertValid();
     const context = await this.frame.context(world, this.step());
@@ -771,15 +740,17 @@ export class Element {
         },
       ))!;
       this.assertValid();
-      const connected = await this.send(this.session, 'Runtime.callFunctionOn', {
-        objectId,
-        functionDeclaration: 'function(){return this.isConnected}',
-        returnByValue: true,
-      });
-      if (connected.result.value !== true)
-        throw new StaleElementError('Element was removed from its document', {
-          reason: 'node-detached',
+      if (checkConnected) {
+        const connected = await this.send(this.session, 'Runtime.callFunctionOn', {
+          objectId,
+          functionDeclaration: 'function(){return this.isConnected}',
+          returnByValue: true,
         });
+        if (connected.result.value !== true)
+          throw new StaleElementError('Element was removed from its document', {
+            reason: 'node-detached',
+          });
+      }
       const wait = this.step();
       return await bounded(fn(objectId, group.name, context), wait, 'Element callback');
     } finally {
@@ -793,29 +764,37 @@ export class Element {
     arg?: A,
     options: ElementEvaluateOptions = {},
   ): Promise<T> {
-    return this.withObject(async (objectId, objectGroup) => {
-      const detachedSentinel = `__scdp_detached_${randomUUID()}__`;
-      const result = await this.send(this.session, 'Runtime.callFunctionOn', {
-        objectId,
-        objectGroup,
-        functionDeclaration: `function(arg){if(!this.isConnected)throw ${JSON.stringify(detachedSentinel)};return (${declaration})(this,arg)}`,
-        arguments: [argument(arg)],
-        returnByValue: true,
-        awaitPromise: true,
-      });
-      if (result.exceptionDetails) {
-        const desc = formatExceptionDetails(result.exceptionDetails);
-        if (desc.includes(detachedSentinel)) {
-          releaseRemoteObjects(this.session, [result.exceptionDetails.exception?.objectId]);
-          throw new StaleElementError('Element was removed from its document', {
-            reason: 'node-detached',
+    if (options.world !== undefined && !['main', 'isolated'].includes(options.world))
+      throw new TypeError('Invalid execution world');
+    return this.read('element handle', options, () =>
+      this.withWorldObject(
+        options.world ?? 'isolated',
+        async (objectId, objectGroup) => {
+          const detachedSentinel = `__scdp_detached_${randomUUID()}__`;
+          const result = await this.send(this.session, 'Runtime.callFunctionOn', {
+            objectId,
+            objectGroup,
+            functionDeclaration: `function(arg){if(!this.isConnected)throw ${JSON.stringify(detachedSentinel)};return (${declaration})(this,arg)}`,
+            arguments: [argument(arg)],
+            returnByValue: true,
+            awaitPromise: true,
           });
-        }
-      }
-      checkException(result);
-      this.assertValid();
-      return valueOf(result.result) as T;
-    }, options);
+          if (result.exceptionDetails) {
+            const desc = formatExceptionDetails(result.exceptionDetails);
+            if (desc.includes(detachedSentinel)) {
+              releaseRemoteObjects(this.session, [result.exceptionDetails.exception?.objectId]);
+              throw new StaleElementError('Element was removed from its document', {
+                reason: 'node-detached',
+              });
+            }
+          }
+          checkException(result);
+          this.assertValid();
+          return valueOf(result.result) as T;
+        },
+        false,
+      ),
+    );
   }
   async evaluate<T = unknown, A = unknown>(
     fn: (element: HTMLElement, arg: A) => T | Promise<T>,
@@ -1547,7 +1526,7 @@ export class Element {
         });
         checkException(res);
         return res.result.value !== false;
-      });
+      }, false);
     } catch (error) {
       if (error instanceof StaleElementError) return false;
       throw error;
@@ -1569,7 +1548,7 @@ export class Element {
       const val = valueOf(res.result) as WheelBox | null | undefined;
       if (!val) throw new StaleElementError('Node is disconnected', { reason: 'node-detached' });
       return val;
-    });
+    }, false);
   }
   private async checkWheelTargetSafe(
     hitBackendNodeId: Protocol.DOM.BackendNodeId,
@@ -1603,7 +1582,7 @@ export class Element {
       });
       checkException(res);
       return res.result.value === true;
-    });
+    }, false);
   }
   private async probeWheelPoint(
     pt: Point,
@@ -1999,7 +1978,7 @@ export class Element {
       cadence,
       text,
     );
-    const chunkCadence = normalizeFillCadence(effectiveCadence);
+    validateFillCadence(effectiveCadence, false);
     await this.input('fill', input, async () => {
       this.lastEditableWasProxy = false;
       this.lastEditableChildTarget = undefined;
@@ -2014,7 +1993,7 @@ export class Element {
       const checkFocus = () =>
         this.assertFocused(resolvedToChild, 'Fill target lost focus before insertion');
       const insertContent = async () => {
-        if (!chunkCadence) {
+        if (effectiveCadence !== 'chunked') {
           await this.frame.tab.keyboard.insertText(text, {
             ...input,
             guard: () => this.assertValid(),
@@ -2023,25 +2002,7 @@ export class Element {
         }
         const behavior = this.frame.tab.inputBehavior;
         const rand = () => behavior.random();
-        const remainingAtStart = this.step().timeout;
-        const slowTargetMs =
-          chunkCadence.maxDurationMs ??
-          (chunkCadence.charsPerSecond
-            ? remainingAtStart !== undefined && Number.isFinite(remainingAtStart)
-              ? Math.max(4500, remainingAtStart * 0.7)
-              : 20_000
-            : 4500);
-        const maxAutoChunks =
-          slowTargetMs > 4500 || chunkCadence.charsPerSecond
-            ? Math.min(120, Math.max(DEFAULT_MAX_AUTO_CHUNKS, Math.round(slowTargetMs / 120)))
-            : DEFAULT_MAX_AUTO_CHUNKS;
-        const chunks = splitFillChunks(
-          text,
-          chunkCadence.chunkSize,
-          rand,
-          chunkCadence.autoChunkSize,
-          maxAutoChunks,
-        );
+        const chunks = splitFillChunks(text, DEFAULT_FILL_CHUNK_SIZE, rand, true);
         if (chunks.length <= 1) {
           await this.frame.tab.keyboard.insertText(text, {
             ...input,
@@ -2049,45 +2010,7 @@ export class Element {
           });
           return;
         }
-        const sampleRange = ([lo, hi]: [number, number]) =>
-          lo >= hi ? lo : lo + rand() * (hi - lo);
-        const pauses: number[] = [];
-        let plannedSleep = 0;
-        for (let i = 0; i < chunks.length - 1; i++) {
-          const piece = chunks[i]!;
-          let base: number;
-          if (!chunkCadence.explicitDelay && chunkCadence.charsPerSecond) {
-            const cpsRate = sampleRange(chunkCadence.charsPerSecond);
-            base = (Array.from(piece).length / cpsRate) * 1000;
-          } else {
-            base = sampleRange(chunkCadence.delayMs);
-          }
-          const hasLineBreak = piece.includes('\n') || piece.includes('\r');
-          const extra = hasLineBreak
-            ? chunkCadence.explicitLinePause || !chunkCadence.charsPerSecond
-              ? sampleRange(chunkCadence.linePauseMs)
-              : Math.min(120, base * 0.25)
-            : 0;
-          const total = base + extra;
-          pauses.push(total);
-          plannedSleep += total;
-        }
-        let scale = 1;
-        if (chunkCadence.autoScale && plannedSleep > 0) {
-          const budgetRatio =
-            chunkCadence.maxDurationMs !== undefined && chunkCadence.maxDurationMs <= 4500
-              ? 0.45
-              : 0.7;
-          const budgetCap =
-            remainingAtStart !== undefined && Number.isFinite(remainingAtStart)
-              ? Math.max(0, remainingAtStart * budgetRatio)
-              : slowTargetMs;
-          const cap =
-            chunkCadence.maxDurationMs !== undefined
-              ? Math.min(chunkCadence.maxDurationMs, budgetCap)
-              : budgetCap;
-          if (plannedSleep > cap) scale = cap / plannedSleep;
-        }
+        const [minDelay, maxDelay] = DEFAULT_FILL_DELAY_MS;
         await this.withIsolatedObject(async (objectId) => {
           const verifyMidFillFocus = async (completedChunks: number, insertedChars: number) => {
             let reply: Protocol.Runtime.CallFunctionOnResponse;
@@ -2114,13 +2037,11 @@ export class Element {
               );
             }
           };
-          let totalIpcMs = 0;
           let insertedChars = 0;
           const activeAction = behavior.current;
           for (let i = 0; i < chunks.length; i++) {
             this.assertValid();
             if (input.signal?.aborted) throw abortReason(input.signal);
-            const t0 = performance.now();
             if (i > 0) await verifyMidFillFocus(i, insertedChars);
             const stepWait = this.step();
             await this.frame.tab.keyboard.insertText(chunks[i]!, {
@@ -2128,22 +2049,12 @@ export class Element {
               ...stepWait,
               guard: () => this.assertValid(),
             });
-            totalIpcMs += Math.max(0, performance.now() - t0);
             insertedChars += Array.from(chunks[i]!).length;
             if (i < chunks.length - 1) {
               const waitAfter = this.step();
-              const remaining = chunks.length - 1 - i;
-              let pause = Math.round(pauses[i]! * scale);
+              let pause = Math.round(minDelay + rand() * (maxDelay - minDelay));
               if (waitAfter.timeout !== undefined && Number.isFinite(waitAfter.timeout)) {
-                if (chunkCadence.autoScale) {
-                  const avgIpcMs = totalIpcMs / (i + 1);
-                  const reservedMs = remaining * Math.max(25, avgIpcMs * 1.3) + 600;
-                  const availableSleep = Math.max(0, waitAfter.timeout - reservedMs);
-                  pause = Math.min(pause, Math.floor(availableSleep / remaining));
-                  if (pause < 8) pause = 0;
-                } else {
-                  pause = Math.min(pause, waitAfter.timeout);
-                }
+                pause = Math.min(pause, Math.max(0, waitAfter.timeout));
               }
               if (pause > 0) {
                 if (activeAction) await activeAction.pace(pause);

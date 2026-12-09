@@ -51,7 +51,7 @@ await tab.screenshot({ path: 'page.png', fullPage: true });
 Key capabilities across package subpaths:
 
 - **`stealthcdp`**: High-level `Browser`, `BrowserContext`, `Tab`, `TabScope`, `Frame`, `Element` (`click`, `fill`, `type`, `select`, `setChecked`, `dragTo`, `readControlValue`), `Locator`, `Network`, `Route`, `Download`, and AES-256-GCM state encryption (`encryptState` / `decryptState`). See [Core API Guide](docs/api.md).
-- **`stealthcdp/raw`**: Unmanaged `attach: 'none'` sessions, `TargetSession`, `IsolatedWorldPool`, `withClosedShadowRoots`, `parseDOMSnapshot`, `hitTestPoint`, `inspectScrollContext`, `getNodeEventListeners`, `InputScope`, `Composition`, and `createCommandGuard`. See [Raw CDP Sessions](docs/raw-sessions.md).
+- **`stealthcdp/raw`**: Unmanaged `attach: 'none'` sessions, `TargetSession`, `IsolatedWorldPool` (with `withClosedShadowRoots()`), `parseDOMSnapshot`, `hitTestPoint`, `inspectScrollContext`, `getNodeEventListeners`, `InputScope`, `Composition`, and `createCommandGuard`. See [Raw CDP Sessions](docs/raw-sessions.md).
 - **`stealthcdp/testing`**: Offline `ScriptedChrome` harness for deterministic unit tests without launching Chrome. See [Core API Guide](docs/api.md#error-hierarchy-and-offline-testing-stealthcdptesting).
 
 ## MCP Server & Zero-Token CLI
@@ -87,7 +87,7 @@ The 6 orthogonal MCP tools (`BROWSER_MCP_TOOLS`):
 
 1. **`browser_navigate`**: `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close_tab`, `close_browser` (with optional `snapshot: true`).
 2. **`browser_observe`**: `snapshot` (`interactive`, `diff`, `viewport`, `full`), `find` (CSS/`>>>`/XPath/text/ARIA `role`), `wait` (selector/ref/closed-shadow text/URL/loadState), `screenshot` (including `marks: 'interactive' | 'all'`).
-3. **`browser_act`**: Single action (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`) or sequential fail-fast `steps: [...]` batch (stops on error/navigation/dialog without rollback) with post-write control value readback.
+3. **`browser_act`**: Sequential fail-fast `steps: [...]` execution (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`, `wait`; stops on error/navigation/dialog without rollback) with post-write control value readback.
 4. **`browser_evaluate`**: Runs async JS in `world: 'isolated'` by default (pass `world: 'main'` explicitly for page globals), with optional `ref` bound as `el`.
 5. **`browser_devtools`**: `network`, `console`, `input_policy`, `environment`, `downloads`, and `storage_state`.
 6. **`browser_handoff`**: `request`, `wait`, `cancel` (`elicit` visible window or `remote` viewer link; registered only when handoff is enabled).

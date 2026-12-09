@@ -2,7 +2,7 @@ import type { Protocol } from 'devtools-protocol';
 import { ON_LATE_REPLY, type LedgerOptions, type Session } from '../protocol/connection.ts';
 import { StaleElementError } from '../errors.ts';
 import { budget, positiveInt, type WaitOptions } from '../utils.ts';
-import { createObjectGroup, type IsolatedWorld } from '../page/isolated-world.ts';
+import { ObjectGroupScope, type IsolatedWorld } from '../page/isolated-world.ts';
 import {
   lateGroupRelease,
   releaseObjectGroup,
@@ -247,7 +247,7 @@ export async function getNodeEventListeners(
     );
   }
 
-  const group = createObjectGroup(session);
+  const group = new ObjectGroupScope(session);
   try {
     return await resolveAndQuery(group, options.executionContextId, step);
   } finally {

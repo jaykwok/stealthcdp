@@ -9,7 +9,7 @@ import {
   TimeoutError,
   type ConnectionObserver,
 } from '../../src/index.ts';
-import { createIsolatedWorld, evaluateIsolated } from '../../src/raw/index.ts';
+import { evaluateIsolated, IsolatedWorld } from '../../src/raw/index.ts';
 import { poll, removeTree } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 
@@ -245,8 +245,8 @@ test('IsolatedWorld survives cross-process navigation and strict CSP without Run
   await waitOrigin('127.0.0.1');
   // Stamp a main-world marker that isolated worlds must never observe.
   await session.send('Runtime.evaluate', { expression: 'window.__mainOnly = "main-a"' });
-  const world = createIsolatedWorld(session, { worldName: 'iso-cross-proc' });
-  const otherWorld = createIsolatedWorld(session, { worldName: 'iso-other-world' });
+  const world = new IsolatedWorld(session, { worldName: 'iso-cross-proc' });
+  const otherWorld = new IsolatedWorld(session, { worldName: 'iso-other-world' });
   await otherWorld.evaluate('window.__otherOnly = "other-a"');
   const first = await world.evaluate(() => ({
     host: location.hostname,
@@ -296,7 +296,7 @@ test('IsolatedWorld survives cross-process navigation and strict CSP without Run
   // 8 concurrent executionTimeout evaluations + 3 repeated helper create/evaluate/dispose cycles
   // on the same named world must leave at most 1 guard property on globalThis.
   const guardWorldName = 'iso-guard-bounded';
-  const guardWorld = createIsolatedWorld(session, { worldName: guardWorldName });
+  const guardWorld = new IsolatedWorld(session, { worldName: guardWorldName });
   const batch = await Promise.all(
     Array.from({ length: 8 }, () =>
       guardWorld.evaluate<string>('document.title', undefined, { executionTimeout: 2000 }),
@@ -305,7 +305,7 @@ test('IsolatedWorld survives cross-process navigation and strict CSP without Run
   assert.deepEqual(batch, Array(8).fill('csp-ok'));
   guardWorld.dispose();
   for (let i = 0; i < 3; i++) {
-    const again = createIsolatedWorld(session, { worldName: guardWorldName });
+    const again = new IsolatedWorld(session, { worldName: guardWorldName });
     assert.equal(
       await again.evaluate<string>('document.title', undefined, { executionTimeout: 2000 }),
       'csp-ok',

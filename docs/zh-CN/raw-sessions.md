@@ -49,25 +49,19 @@ try {
 
 ## 隔离世界池与闭合 Shadow DOM 穿透
 
-`IsolatedWorld`、`IsolatedWorldPool`、`ObjectGroupScope`、`createIsolatedWorld`、`createIsolatedWorldPool`、`createObjectGroup`、`evaluateIsolated`、`evaluateAcrossFrames` 与 `invalidateIsolatedWorlds` 依靠对象句柄验证并复用隔离执行世界，全程无需 `Runtime.enable`：
+`IsolatedWorld`、`IsolatedWorldPool`、`ObjectGroupScope`、`evaluateIsolated` 与 `invalidateIsolatedWorlds` 通过 `'guard'`（默认，隔离世界内不可枚举校验令牌）或 `'none'` 校验并复用隔离执行世界，全程无需 `Runtime.enable`：
 
 ```ts
-import {
-  createIsolatedWorldPool,
-  discoverClosedShadowRoots,
-  withClosedShadowRoots,
-  withClosedShadowRootsAcrossFrames,
-} from 'stealthcdp/raw';
+import { IsolatedWorldPool } from 'stealthcdp/raw';
 
-const pool = createIsolatedWorldPool(session);
+const pool = new IsolatedWorldPool(session);
 try {
   const title = await pool.evaluate(frameId, () => document.title);
 
   // 通过 CDP backendNodeId 检查穿透 closed Shadow DOM（绝不篡改页面 Element.prototype）
   const world = pool.world(frameId);
-  const discovery = await discoverClosedShadowRoots(world);
-  const text = await withClosedShadowRoots(
-    world,
+  const discovery = await world.discoverClosedShadowRoots();
+  const text = await world.withClosedShadowRoots(
     (shadow, selector) => {
       for (const root of shadow.roots) {
         const match = root.querySelector(selector);
@@ -78,7 +72,7 @@ try {
     '.secret-label',
     { discovered: discovery },
   );
-  console.log(title, discovery.entries.length, text, typeof withClosedShadowRootsAcrossFrames);
+  console.log(title, discovery.entries.length, text);
 } finally {
   pool.dispose();
 }
@@ -117,15 +111,15 @@ if (hit) {
 
 ## 作用域化原始输入与输入法合成
 
-使用 `createInputScope`（`InputScope`）、`Composition` 与 `createPresentationLease`（`PresentationLease`）无需实例化 `Tab`，即可在原始 `Session` 或 `TargetSession` 上安全驱动 `Mouse`、`Keyboard` 与输入法预编辑：
+使用 `createInputScope`（`InputScope`）、`Composition` 与 `PresentationLease` 无需实例化 `Tab`，即可在原始 `Session` 或 `TargetSession` 上安全驱动 `Mouse`、`Keyboard` 与输入法预编辑：
 
 ```ts
-import { createInputScope, createPresentationLease } from 'stealthcdp/raw';
+import { createInputScope, PresentationLease } from 'stealthcdp/raw';
 
 const input = createInputScope(session, {
   policy: { mode: 'human', seed: 99, activateTab: 'never' },
 });
-const lease = createPresentationLease(session, {
+const lease = new PresentationLease(session, {
   screencast: { format: 'jpeg', quality: 70 },
 });
 await lease.start();

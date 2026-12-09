@@ -35,9 +35,7 @@ import {
   nativeEnvironment,
   nativeVariables,
   checkNativeHost,
-  resolveProxyEnvironment,
   type NativeEnvironment,
-  type ProxyEnvironmentOptions,
 } from '../optional/native-environment.ts';
 import { updateProfileSettings, type ProfileSettings } from './profile.ts';
 import {
@@ -135,8 +133,6 @@ export interface LaunchOptions extends WaitOptions, ConnectionOptions {
    * Workers before launch returns. Nothing is emulated per target or patched in JavaScript.
    */
   nativeEnvironment?: NativeEnvironment;
-  /** Like nativeEnvironment, with the timezone looked up through proxyServer before launch. */
-  autoAlignEnv?: ProxyEnvironmentOptions;
   /**
    * Runs headful Chrome on its own Xvfb server, ended with the browser, for Linux machines without
    * a display. Cannot be combined with headless: true.
@@ -532,16 +528,11 @@ export class BrowserProcess {
       { timeout: options.timeout ?? CONNECT_TIMEOUT, signal: options.signal },
       'Chrome launch',
     );
-    if (options.nativeEnvironment && options.autoAlignEnv)
-      throw new TypeError('Choose nativeEnvironment or autoAlignEnv');
-    const native = !!(options.nativeEnvironment || options.autoAlignEnv);
     let validatedNative: NativeEnvironment | undefined;
-    if (native) {
+    if (options.nativeEnvironment) {
       if (options.attach === 'none')
         throw new TypeError('Native environment requires page attachment for startup verification');
-      validatedNative = nativeEnvironment(
-        options.nativeEnvironment ?? { timezone: 'UTC', locale: options.autoAlignEnv!.locale },
-      );
+      validatedNative = nativeEnvironment(options.nativeEnvironment);
       if (
         options.maskHeadless ||
         options.lang ||
@@ -553,20 +544,6 @@ export class BrowserProcess {
         throw new TypeError(
           'Native environment conflicts with language, timezone or maskHeadless overrides',
         );
-      if (
-        options.autoAlignEnv &&
-        (!options.proxyServer ||
-          options.proxyBypassList ||
-          options.args?.some((a) => a.startsWith('--proxy-')))
-      )
-        throw new TypeError(
-          'autoAlignEnv requires one proxyServer and no bypass/extra proxy flags',
-        );
-      if (options.autoAlignEnv) {
-        const proxyUrl = new URL(options.proxyServer!);
-        if (proxyUrl.username || proxyUrl.password)
-          throw new TypeError('Use ProxyForwarder for authenticated browser proxies');
-      }
     }
     if (options.supervised && (!options.detached || options.transport === 'pipe'))
       throw new TypeError('supervised requires detached: true and WebSocket transport');
@@ -644,18 +621,15 @@ export class BrowserProcess {
       }
       extraArgs.push(`--disable-blink-features=${[...disabled].join(',')}`);
     }
-    if (native) {
-      // The proxy and the host are consulted only once every option is known to be valid.
+    if (validatedNative) {
+      // The host is consulted only once every option is known to be valid.
       startup.enter('environment-configuration');
-      const environment = options.nativeEnvironment
-        ? validatedNative!
-        : await resolveProxyEnvironment(options.proxyServer!, options.autoAlignEnv!, step());
-      await checkNativeHost(environment, step());
+      await checkNativeHost(validatedNative, step());
       options = {
         ...options,
-        nativeEnvironment: environment,
-        lang: environment.locale,
-        env: { ...options.env, ...nativeVariables(environment) },
+        nativeEnvironment: validatedNative,
+        lang: validatedNative.locale,
+        env: { ...options.env, ...nativeVariables(validatedNative) },
       };
     }
     startup.enter('profile-preparation');

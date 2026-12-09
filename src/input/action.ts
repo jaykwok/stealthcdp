@@ -45,8 +45,6 @@ interface CleanupFailure {
   error: unknown;
   /** The page whose input state the step concerned, as captured when the action used it. */
   page?: InputPage;
-  /** A failed composition cancel blocks only its page. */
-  composition: boolean;
   /** The step's session had already ended; if its page closed, the closure failed the step. */
   sessionEnded: boolean;
   /** The page closed and took its input state with it. */
@@ -252,7 +250,7 @@ export class InputAction {
     this.retained.add(release);
   }
   observe(session: Session): void {
-    this.behavior.coordinator?.assertSessionReady(session);
+    this.behavior.coordinator?.assertReady();
     this.use(session);
   }
   /** Records a session the action used, and its page while that is still known. */
@@ -401,26 +399,17 @@ export class InputAction {
         hooks.confirmed!();
       });
     const realConnection = session.connection instanceof Connection;
-    let acknowledged: (() => void) | undefined;
-    const track = () => {
-      acknowledged ??= this.behavior.coordinator?.trackCommand(session, method, params[0]);
-      hooks.onSent?.();
-    };
-    if (!realConnection) track();
+    if (!realConnection) hooks.onSent?.();
     const ledgerOptions = this.ledger(
       options,
       confirm,
-      realConnection ? track : undefined,
-      (late, succeeded) => {
-        if (succeeded) acknowledged?.();
-        hooks.onReplied?.(late, succeeded);
-      },
+      realConnection ? hooks.onSent : undefined,
+      hooks.onReplied,
     );
     if (hooks.onLateReply)
       ledgerOptions[ON_LATE_REPLY] = hooks.onLateReply as (result: unknown) => void;
     const result = await session.sendWith(method, ledgerOptions, ...params);
     confirm?.();
-    acknowledged?.();
     return result;
   }
   /**
@@ -460,12 +449,10 @@ export class InputAction {
   async sendRelease<M extends Command>(
     session: Session,
     method: M,
-    cleanup: boolean | { cleanup: boolean; composition?: boolean },
+    cleanup: boolean,
     ...params: Params<M>
   ): Promise<Result<M>> {
-    const isCleanup = typeof cleanup === 'boolean' ? cleanup : cleanup.cleanup;
-    const composition = typeof cleanup === 'boolean' ? false : !!cleanup.composition;
-    if (isCleanup || this.cleaning) return this.sendCleanup(session, method, ...params);
+    if (cleanup || this.cleaning) return this.sendCleanup(session, method, ...params);
     const options = this.commandOptions();
     this.use(session);
     let sent = false;
@@ -483,11 +470,7 @@ export class InputAction {
           onReplied: (late, succeeded) => {
             replied = true;
             if (!succeeded && late)
-              this.cleanupFailed(
-                new Error(`${method} failed after interruption`),
-                session,
-                composition,
-              );
+              this.cleanupFailed(new Error(`${method} failed after interruption`), session);
           },
         },
         ...params,
@@ -620,11 +603,11 @@ export class InputAction {
   }
   /**
    * Registers how to restore input state that `session` holds; a failed release is a cleanup
-   * failure. A composition release concerns only the page's composition.
+   * failure.
    */
   release(
     task: (cleanup: boolean) => Promise<void>,
-    options: { session?: Session; composition?: boolean } = {},
+    options: { session?: Session } = {},
   ): InputRelease {
     this.step();
     if (options.session) this.use(options.session);
@@ -648,7 +631,7 @@ export class InputAction {
                 !!error &&
                 typeof error === 'object' &&
                 this.pendingReleases.has(error);
-              if (!inFlight) this.cleanupFailed(error, options.session, options.composition);
+              if (!inFlight) this.cleanupFailed(error, options.session);
               if (inCleanup) return;
               throw error;
             }
@@ -666,9 +649,9 @@ export class InputAction {
    * replies have settled, as a closed page takes its input state with it; after the action has
    * finished, at once.
    */
-  private cleanupFailed(error: unknown, session?: Session, composition = false): void {
+  private cleanupFailed(error: unknown, session?: Session): void {
     const page = session && (this.sessions.get(session) ?? pages(session).pageFor(session));
-    const failure: CleanupFailure = { error, page, composition, sessionEnded: !!session?.closed };
+    const failure: CleanupFailure = { error, page, sessionEnded: !!session?.closed };
     this.failures.push(failure);
     if (!this.finished) this.report.cleanupErrors.push(String(error));
     else this.decide(failure, !!page?.destroyed);
@@ -682,8 +665,7 @@ export class InputAction {
     if (pageClosed) {
       if (failure.sessionEnded) failure.dropped = true;
       this.noteOnce('pageClosed');
-    } else if (failure.composition) coordinator?.blockComposition(failure.error, failure.page);
-    else coordinator?.block(failure.error);
+    } else coordinator?.block(failure.error);
   }
   /**
    * Whether the page closed. Once a session the action used on it has ended, the page's
@@ -890,7 +872,7 @@ export class InputAction {
           if (keep()) release.forget();
           else await release.run(true);
         }
-        // Holds are settled now, which composition blocks depend on.
+        // Decide connection blocks once all releases and replies have settled.
         for (const failure of this.failures)
           this.decide(failure, await this.pageClosed(failure.page, deadline));
       } finally {

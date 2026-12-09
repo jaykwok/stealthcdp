@@ -2,13 +2,7 @@
 import assert from 'node:assert/strict';
 import { ScriptedChrome, createInputReport } from 'stealthcdp/testing';
 import { InputActionError } from 'stealthcdp';
-import {
-  createInputScope,
-  InputScope,
-  Composition,
-  createPresentationLease,
-  PresentationLease,
-} from 'stealthcdp/raw';
+import { createInputScope, InputScope, Composition, PresentationLease } from 'stealthcdp/raw';
 
 const chrome = await ScriptedChrome.start();
 try {
@@ -47,7 +41,7 @@ try {
     });
     chrome.handle('Page.startScreencast', () => {});
     chrome.handle('Page.stopScreencast', () => {});
-    const presentation = createPresentationLease(session);
+    const presentation = new PresentationLease(session);
     assert.ok(presentation instanceof PresentationLease);
     assert.equal((await presentation.start()).state, 'active');
     assert.equal((await presentation.close()).cleanup, 'completed');

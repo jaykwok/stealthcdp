@@ -36,24 +36,20 @@ await tab.goto('https://example.com');
 
 ## Proxy Alignment, Native Environment, and Xvfb
 
-When routing traffic through an upstream HTTP/SOCKS proxy, `ProxyForwarder` handles authenticated upstream forwarding, and `resolveProxyEnvironment` / `tab.alignEnvironment` aligns timezone, locale, and geolocation with the egress IP using a caller-supplied `GeoIPResolver`:
+When routing traffic through an upstream HTTP/SOCKS proxy, `ProxyForwarder` handles authenticated upstream forwarding; resolve the proxy timezone beforehand into `nativeEnvironment`, and use `tab.alignEnvironment` to align timezone, locale, and geolocation with the egress IP using a caller-supplied `GeoIPResolver`:
 
 ```ts
-import { Browser, resolveProxyEnvironment, XvfbSession } from 'stealthcdp';
+import { Browser, XvfbSession } from 'stealthcdp';
 
 // Optional virtual X11 display on Linux servers for headed rendering without physical monitors
 await using xvfb =
   process.platform === 'linux' ? await XvfbSession.start({ screen: '1920x1080x24' }) : undefined;
 
 const proxyServer = 'http://127.0.0.1:8080';
-const nativeEnv = await resolveProxyEnvironment(proxyServer, {
-  endpoint: 'https://geo.example.internal/tz.json',
-  locale: 'en-GB',
-});
 
 await using browser = await Browser.launch({
   proxyServer,
-  nativeEnvironment: nativeEnv,
+  nativeEnvironment: { timezone: 'Europe/London', locale: 'en-GB' },
   headless: !xvfb,
   env: xvfb ? { ...process.env, ...xvfb.env } : undefined,
 });

@@ -1,7 +1,5 @@
 import assert from 'node:assert/strict';
-import inspector from 'node:inspector';
 import { test } from 'node:test';
-import vm from 'node:vm';
 import type { Protocol } from 'devtools-protocol';
 import {
   DisconnectedError,
@@ -11,12 +9,9 @@ import {
   TimeoutError,
 } from '../../src/index.ts';
 import {
+  IsolatedWorld,
   IsolatedWorldPool,
   ObjectGroupScope,
-  createIsolatedWorld,
-  createIsolatedWorldPool,
-  createObjectGroup,
-  evaluateAcrossFrames,
   getNodeEventListeners,
   parseDOMSnapshot,
   setWindowState,
@@ -29,7 +24,7 @@ function forbidEnable(method: string): void {
     throw new Error(`Forbidden CDP enable command: ${method}`);
 }
 
-test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup release reliably', async () => {
+test('1. ObjectGroupScope and IsolatedWorld.withObjectGroup release reliably', async () => {
   await using chrome = await ScriptedChrome.start({ pages: [{ url: 'https://raw.test/' }] });
   let nextContext = 10;
   let globalCounter = 0;
@@ -66,20 +61,19 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
   const session = await browser.attachSession(targetId);
 
   // Validation: empty group name throws TypeError.
-  assert.throws(() => createObjectGroup(session, ''), TypeError);
   assert.throws(() => new ObjectGroupScope(session, ''), TypeError);
 
   // await using releases automatically and release() is idempotent.
   let usedName = '';
   {
-    await using scope = createObjectGroup(session, 'custom-group-1');
+    await using scope = new ObjectGroupScope(session, 'custom-group-1');
     usedName = scope.name;
     assert.equal(scope.released, false);
     assert.equal(scope.name, 'custom-group-1');
   }
   assert.deepEqual(releasedGroups, [usedName]);
 
-  const manual = createObjectGroup(session);
+  const manual = new ObjectGroupScope(session);
   assert.ok(manual.name.startsWith('scdp-group-'));
   await manual.release();
   await manual.release();
@@ -88,7 +82,7 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
 
   // Regression (P2): pre-aborted release() rejects without marking released=true or sending CDP,
   // allowing a subsequent release() to send Runtime.releaseObjectGroup and confirm cleanup.
-  const preAborted = createObjectGroup(session, 'pre-abort-group');
+  const preAborted = new ObjectGroupScope(session, 'pre-abort-group');
   const sentBeforePreAbort = releasedGroups.length;
   await assert.rejects(
     preAborted.release({ signal: AbortSignal.abort(new Error('cancel release')) }),
@@ -105,7 +99,7 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
   releaseDelayGate = new Promise<void>((r) => {
     finishDelayedRelease = r;
   });
-  const delayed = createObjectGroup(session, 'delayed-group');
+  const delayed = new ObjectGroupScope(session, 'delayed-group');
   await assert.rejects(delayed.release({ timeout: 25 }), TimeoutError);
   assert.equal(delayed.released, false);
   finishDelayedRelease();
@@ -123,7 +117,7 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
   releaseDelayGate = new Promise<void>((r) => {
     finishSharedRelease = r;
   });
-  const sharedGroup = createObjectGroup(session, 'shared-release-group');
+  const sharedGroup = new ObjectGroupScope(session, 'shared-release-group');
   const acA = new AbortController();
   const waitA = sharedGroup.release({ signal: acA.signal }).catch((e: unknown) => e);
   const waitB = sharedGroup.release({ timeout: 500 });
@@ -140,7 +134,7 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
   assert.equal(releasedGroups.filter((g) => g === 'shared-release-group').length, 1);
 
   // IsolatedWorld.withObjectGroup: normal completion, error, context-gone retry, and hung timeout.
-  const world = createIsolatedWorld(session, {
+  const world = new IsolatedWorld(session, {
     worldName: 'wg-test',
     verification: 'none',
   });
@@ -208,7 +202,7 @@ test('1. ObjectGroupScope, createObjectGroup, and IsolatedWorld.withObjectGroup 
   // Release on already-closed session sends zero CDP commands.
   await session.detach();
   const countBefore = releasedGroups.length;
-  const afterClose = createObjectGroup(session, 'closed-group');
+  const afterClose = new ObjectGroupScope(session, 'closed-group');
   await afterClose.release();
   assert.equal(afterClose.released, true);
   assert.equal(releasedGroups.length, countBefore);
@@ -239,7 +233,7 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
     });
     await using browser = await chrome.connect({ attach: 'none', timeout: 300 });
     const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
-    const group = createObjectGroup(session, 'late-wake-group');
+    const group = new ObjectGroupScope(session, 'late-wake-group');
     // Attempt 1 times out at the connection's 300 ms command timeout.
     await assert.rejects(group.release({ timeout: 1200 }), TimeoutError);
     assert.equal(group.released, false);
@@ -264,7 +258,7 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
     });
     await using browser = await chrome.connect({ attach: 'none', timeout: 5000 });
     const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
-    const group = createObjectGroup(session, 'signal-only-group');
+    const group = new ObjectGroupScope(session, 'signal-only-group');
     const ac = new AbortController();
     const started = performance.now();
     await assert.rejects(group.release({ signal: ac.signal }), TimeoutError);
@@ -303,7 +297,7 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
       },
     });
     const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
-    reentrantScope = createObjectGroup(session, 'reentrant-group');
+    reentrantScope = new ObjectGroupScope(session, 'reentrant-group');
     await reentrantScope.release();
     assert.equal(reentered, true);
     assert.ok(reentrantPromise);
@@ -338,7 +332,7 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
       },
     });
     const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
-    const group = createObjectGroup(session, 'before-send-group');
+    const group = new ObjectGroupScope(session, 'before-send-group');
 
     // beforeSend throws DisconnectedError while session is open -> rejects, released stays false.
     await assert.rejects(group.release(), (error: unknown) => {
@@ -369,647 +363,6 @@ test('1b. ObjectGroupScope.release wakes active waiters on late confirmation, en
     await group.release();
     assert.equal(group.released, true);
     assert.equal(releaseSentCount, 1);
-  }
-});
-
-test('2. IsolatedWorld.callOnNodes handles strict/guard/none, chunking, missing/disconnected nodes, late cleanup, and V8 side-effect checks', async () => {
-  await using chrome = await ScriptedChrome.start({ pages: [{ url: 'https://nodes.test/' }] });
-  let nextContext = 100;
-  let seq = 0;
-  const worldTokens = new Map<number, string>();
-  const validContextIds = new Set<number>();
-  const fakeElements = new Map<
-    number,
-    { backendNodeId: number; tag: string; isConnected: boolean; missing?: boolean }
-  >([
-    [1, { backendNodeId: 1, tag: 'BUTTON', isConnected: true }],
-    [2, { backendNodeId: 2, tag: 'INPUT', isConnected: false }],
-    [3, { backendNodeId: 3, tag: 'A', isConnected: true, missing: true }],
-    [4, { backendNodeId: 4, tag: 'DIV', isConnected: true }],
-    [5, { backendNodeId: 5, tag: 'SPAN', isConnected: true }],
-  ]);
-
-  const objectsByGroup = new Map<string, Set<string>>();
-  const objectTable = new Map<string, { value: unknown; group: string; contextId: number }>();
-  const releasedGroups: string[] = [];
-  const releasedObjects: string[] = [];
-  const callFnParamsLog: Protocol.Runtime.CallFunctionOnRequest[] = [];
-
-  const bindObj = (contextId: number, group: string, value: unknown): string => {
-    const id = `1.${contextId}.${++seq}`;
-    objectTable.set(id, { value, group, contextId });
-    let set = objectsByGroup.get(group);
-    if (!set) objectsByGroup.set(group, (set = new Set()));
-    set.add(id);
-    return id;
-  };
-
-  const worldContexts = new Map<string, number>();
-  let currentWorldGlobal: Record<string, unknown> = {};
-  const createWorldGlobal = (_contextId: number) => {
-    const g: Record<string, unknown> = {
-      Object,
-      document: { __doc: true, frameId: targetId },
-    };
-    g.globalThis = g;
-    currentWorldGlobal = g;
-    return g;
-  };
-
-  let targetId = '';
-  let resolveGate: Promise<void> | undefined;
-  let resolveArrived: (() => void) | undefined;
-
-  chrome.handle('Page.createIsolatedWorld', (params) => {
-    const key = params.worldName ?? '';
-    const existing = worldContexts.get(key);
-    if (existing !== undefined) return { executionContextId: existing };
-    const ctx = ++nextContext;
-    worldContexts.set(key, ctx);
-    validContextIds.add(ctx);
-    createWorldGlobal(ctx);
-    return { executionContextId: ctx };
-  });
-  chrome.handle('Runtime.evaluate', (params) => {
-    const ctx = params.contextId!;
-    if (!validContextIds.has(ctx))
-      throw new ProtocolError('Runtime.evaluate', -32000, 'Cannot find context with specified id');
-    if (params.expression === 'globalThis') {
-      const id = bindObj(ctx, params.objectGroup ?? 'default', currentWorldGlobal);
-      return { result: { type: 'object', objectId: id } };
-    }
-    return { result: { type: 'undefined' } };
-  });
-  chrome.handle('DOM.describeNode', () => ({
-    node: {
-      nodeId: 1,
-      backendNodeId: 9001,
-      nodeType: 9,
-      nodeName: '#document',
-      localName: '',
-      nodeValue: '',
-      frameId: targetId,
-    },
-  }));
-  let destroyOnResolveNodeId: number | undefined;
-  let destroyAfterCallFnExec = false;
-  let stallCallFnAndRelease = false;
-  chrome.handle('DOM.resolveNode', async (params) => {
-    const p = params!;
-    if (p.backendNodeId === 9001) {
-      // Main world doc (ctx 1) vs isolated world doc (executionContextId)
-      const ctx = p.executionContextId ?? 1;
-      const id = bindObj(ctx, p.objectGroup ?? 'default', currentWorldGlobal.document);
-      return { object: { type: 'object', objectId: id } };
-    }
-    if (destroyOnResolveNodeId !== undefined && p.backendNodeId === destroyOnResolveNodeId) {
-      destroyOnResolveNodeId = undefined;
-      worldContexts.delete('none-world');
-      throw new ProtocolError('DOM.resolveNode', -32000, 'Execution context was destroyed');
-    }
-    const el = fakeElements.get(p.backendNodeId!);
-    if (resolveGate) {
-      resolveArrived?.();
-      await resolveGate;
-    }
-    if (!el || el.missing)
-      throw new ProtocolError('DOM.resolveNode', -32000, 'No node with given id found');
-    const ctx = p.executionContextId ?? 1;
-    const id = bindObj(ctx, p.objectGroup ?? 'default', el);
-    return { object: { type: 'object', objectId: id } };
-  });
-  chrome.handle('Runtime.releaseObjectGroup', (params) => {
-    releasedGroups.push(params.objectGroup);
-    if (stallCallFnAndRelease) return NO_REPLY;
-    const set = objectsByGroup.get(params.objectGroup);
-    if (set) {
-      for (const id of set) objectTable.delete(id);
-      objectsByGroup.delete(params.objectGroup);
-    }
-  });
-  chrome.handle('Runtime.releaseObject', (params) => {
-    releasedObjects.push(params.objectId);
-    objectTable.delete(params.objectId);
-  });
-  chrome.handle('Runtime.callFunctionOn', (params) => {
-    callFnParamsLog.push(params);
-    if (stallCallFnAndRelease) return NO_REPLY;
-    const code = params.functionDeclaration;
-    if (code === 'function(){return this.document}') {
-      const rec = objectTable.get(params.objectId!)!;
-      const id = bindObj(
-        rec.contextId,
-        params.objectGroup ?? rec.group,
-        currentWorldGlobal.document,
-      );
-      return { result: { type: 'object', objectId: id } };
-    }
-    if (code === 'function(other){return this === other}') {
-      return { result: { type: 'boolean', value: true } };
-    }
-    const ctx = params.objectId
-      ? objectTable.get(params.objectId)?.contextId
-      : params.executionContextId;
-    if (!ctx || !validContextIds.has(ctx))
-      throw new ProtocolError(
-        'Runtime.callFunctionOn',
-        -32000,
-        'Cannot find context with specified id',
-      );
-    const recv = params.objectId ? objectTable.get(params.objectId)?.value : currentWorldGlobal;
-    const args = (params.arguments ?? []).map((a) =>
-      a.objectId ? objectTable.get(a.objectId)?.value : a.value,
-    );
-    const sandbox = vm.createContext({
-      globalThis: currentWorldGlobal,
-      Object,
-      Promise,
-      TypeError,
-    });
-    let value: unknown;
-    try {
-      const fn = vm.runInContext(`(${code})`, sandbox) as (...a: unknown[]) => unknown;
-      value = fn.apply(recv, args);
-    } catch (error) {
-      const text = typeof error === 'string' ? error : String(error);
-      return {
-        result: { type: 'undefined' },
-        exceptionDetails: {
-          exceptionId: 1,
-          text: 'Uncaught',
-          lineNumber: 0,
-          columnNumber: 0,
-          exception: { type: 'string', value: text, description: text },
-        },
-      };
-    }
-    if (destroyAfterCallFnExec && code.includes('__scdp_fn')) {
-      destroyAfterCallFnExec = false;
-      worldContexts.delete('none-world');
-      throw new ProtocolError('Runtime.callFunctionOn', -32000, 'Execution context was destroyed');
-    }
-    if (typeof value === 'string' && value.startsWith('scdp:')) worldTokens.set(ctx, value);
-    return { result: { type: typeof value === 'object' ? 'object' : typeof value, value } };
-  });
-
-  await using browser = await chrome.connect({ attach: 'none', beforeSend: forbidEnable });
-  targetId = browser.pageTargets[0]!.targetId;
-  const session = await browser.attachSession(targetId);
-
-  // Strict verification mode + chunking (5 nodes, chunkSize: 2 -> 3 chunks) + options forwarding.
-  const strictWorld = createIsolatedWorld(session, {
-    worldName: 'strict-world',
-    verification: 'strict',
-  });
-  assert.deepEqual(await strictWorld.callOnNodes([], (el) => el.tagName), []);
-  await assert.rejects(
-    strictWorld.callOnNodes([0], (el) => el.tagName),
-    RangeError,
-  );
-  await assert.rejects(
-    strictWorld.callOnNodes([1], (el) => el.tagName, undefined, { chunkSize: 0 }),
-    RangeError,
-  );
-
-  const beforeStrictCalls = callFnParamsLog.length;
-  const beforeStrictGroups = releasedGroups.length;
-  const strictResults = await strictWorld.callOnNodes(
-    [1, 2, 3, 4, 5],
-    (el, prefix) => `${prefix}:${(el as unknown as { tag: string }).tag}`,
-    'strict',
-    { chunkSize: 2, silent: true, throwOnSideEffect: true, userGesture: false },
-  );
-  assert.deepEqual(strictResults, [
-    { ok: true, backendNodeId: 1, value: 'strict:BUTTON' },
-    { ok: false, backendNodeId: 2, stale: true },
-    { ok: false, backendNodeId: 3, stale: true },
-    { ok: true, backendNodeId: 4, value: 'strict:DIV' },
-    { ok: true, backendNodeId: 5, value: 'strict:SPAN' },
-  ]);
-  const batchCalls = callFnParamsLog
-    .slice(beforeStrictCalls)
-    .filter((p) => p.functionDeclaration.includes('__scdp_fn'));
-  assert.equal(batchCalls.length, 3);
-  for (const call of batchCalls) {
-    assert.ok(call.objectId, 'strict mode binds to globalThis objectId');
-    assert.ok(call.objectGroup?.startsWith('scdp-group-'), 'explicit chunk objectGroup');
-    assert.equal(call.silent, true);
-    assert.equal(call.throwOnSideEffect, true);
-    assert.equal(call.userGesture, false);
-  }
-  await browser.drain();
-  // All 3 chunk object groups were released.
-  assert.ok(releasedGroups.length - beforeStrictGroups >= 3);
-
-  // Regression (P2): async functions and Promise-returning callbacks are rejected at compile-time
-  // AND runtime with TypeError instead of silently returning `{ ok: true, value: {} }`.
-  const commandsBeforeAsync = chrome.commands.length;
-  await assert.rejects(
-    // @ts-expect-error callOnNodes rejects async callbacks at the type level too
-    strictWorld.callOnNodes([1], async (el) => (el as unknown as { tag: string }).tag),
-    TypeError,
-  );
-  assert.equal(chrome.commands.length, commandsBeforeAsync, 'async fn rejected before any CDP');
-  await assert.rejects(
-    // @ts-expect-error callOnNodes rejects Promise-returning callbacks at the type level too
-    strictWorld.callOnNodes([1], (el) => Promise.resolve((el as unknown as { tag: string }).tag)),
-    TypeError,
-  );
-
-  // requireConnected: false executes fn on disconnected node 2 as well.
-  const includeDisconnected = await strictWorld.callOnNodes(
-    [1, 2],
-    (el) => (el as unknown as { tag: string }).tag,
-    undefined,
-    { requireConnected: false },
-  );
-  assert.deepEqual(includeDisconnected, [
-    { ok: true, backendNodeId: 1, value: 'BUTTON' },
-    { ok: true, backendNodeId: 2, value: 'INPUT' },
-  ]);
-
-  // skipMissingNodes: false rejects with StaleElementError (ProtocolError cause).
-  await assert.rejects(
-    strictWorld.callOnNodes([1, 3], (el) => (el as unknown as { tag: string }).tag, undefined, {
-      skipMissingNodes: false,
-    }),
-    (error: unknown) => {
-      assert.ok(error instanceof StaleElementError);
-      assert.ok(error.cause instanceof ProtocolError);
-      return true;
-    },
-  );
-
-  // Guard verification mode: detects tampered/wrong-world guard token, rebuilds world & retries once.
-  const guardWorld = createIsolatedWorld(session, {
-    worldName: 'guard-world',
-    verification: 'guard',
-  });
-  const firstGuard = await guardWorld.callOnNodes(
-    [4],
-    (el) => (el as unknown as { tag: string }).tag,
-  );
-  assert.deepEqual(firstGuard, [{ ok: true, backendNodeId: 4, value: 'DIV' }]);
-  // Simulate cross-process contextId reuse with a fresh global missing our guard token.
-  worldContexts.delete('guard-world');
-  currentWorldGlobal = { Object };
-  currentWorldGlobal.globalThis = currentWorldGlobal;
-  const recoveredGuard = await guardWorld.callOnNodes(
-    [4],
-    (el) => (el as unknown as { tag: string }).tag,
-  );
-  assert.deepEqual(recoveredGuard, [{ ok: true, backendNodeId: 4, value: 'DIV' }]);
-
-  // Regression (P1): once chunk 0's user callback has executed, context loss on chunk 1 MUST NOT
-  // replay chunk 0 or mix results across documents; the next call still rebuilds cleanly.
-  const noneWorld = createIsolatedWorld(session, {
-    worldName: 'none-world',
-    verification: 'none',
-  });
-  await noneWorld.context();
-  const invokedLog: number[] = [];
-  currentWorldGlobal.__log = invokedLog;
-  destroyOnResolveNodeId = 4;
-  await assert.rejects(
-    noneWorld.callOnNodes(
-      [1, 4],
-      (el) => {
-        const id = (el as unknown as { backendNodeId: number }).backendNodeId;
-        ((globalThis as unknown as { __log?: number[] }).__log ?? []).push(id);
-        return id;
-      },
-      undefined,
-      { chunkSize: 1 },
-    ),
-    (error: unknown) =>
-      error instanceof ProtocolError && /Execution context was destroyed/.test(error.message),
-  );
-  assert.deepEqual(
-    invokedLog,
-    [1],
-    'chunk 0 callback must run only once, never replayed as [1, 1, 4]',
-  );
-  // Subsequent call rebuilds the invalidated world cleanly.
-  const afterRebuild = await noneWorld.callOnNodes(
-    [4],
-    (el) => (el as unknown as { tag: string }).tag,
-  );
-  assert.deepEqual(afterRebuild, [{ ok: true, backendNodeId: 4, value: 'DIV' }]);
-
-  // Regression (P1, direction 1): chunk 0 executes user callback then Runtime.callFunctionOn fails
-  // with `Execution context was destroyed` (uncertain outcome). MUST NOT replay chunk 0!
-  const firstChunkLog: number[] = [];
-  currentWorldGlobal.__log = firstChunkLog;
-  destroyAfterCallFnExec = true;
-  await assert.rejects(
-    noneWorld.callOnNodes(
-      [1],
-      (el) => {
-        const id = (el as unknown as { backendNodeId: number }).backendNodeId;
-        ((globalThis as unknown as { __log?: number[] }).__log ?? []).push(id);
-        return id;
-      },
-      undefined,
-      { chunkSize: 1 },
-    ),
-    (error: unknown) =>
-      error instanceof ProtocolError && /Execution context was destroyed/.test(error.message),
-  );
-  assert.deepEqual(
-    firstChunkLog,
-    [1],
-    'uncertain chunk 0 failure must NOT replay user callback as [1, 1]',
-  );
-
-  // Regression (P1, direction 2): chunk 0 contains only detached nodes (confirmed 0 callback runs),
-  // then chunk 1 hits `Execution context was destroyed` during DOM.resolveNode -> safe to rebuild
-  // and retry from chunk 0!
-  const detachedFirstLog: number[] = [];
-  await noneWorld.context();
-  currentWorldGlobal.__log = detachedFirstLog;
-  destroyOnResolveNodeId = 4;
-  const retriedAfterZeroRuns = await noneWorld.callOnNodes(
-    [2, 4],
-    (el) => {
-      const id = (el as unknown as { backendNodeId: number }).backendNodeId;
-      ((globalThis as unknown as { __log?: number[] }).__log ?? []).push(id);
-      return (el as unknown as { tag: string }).tag;
-    },
-    undefined,
-    { chunkSize: 1 },
-  );
-  assert.deepEqual(retriedAfterZeroRuns, [
-    { ok: false, backendNodeId: 2, stale: true },
-    { ok: true, backendNodeId: 4, value: 'DIV' },
-  ]);
-  assert.deepEqual(detachedFirstLog, []);
-
-  // Verify skipMissingNodes: false still returns stale: true for resolved-but-disconnected nodes.
-  const resolvedDisconnected = await noneWorld.callOnNodes(
-    [1, 2],
-    (el) => (el as unknown as { tag: string }).tag,
-    undefined,
-    { skipMissingNodes: false },
-  );
-  assert.deepEqual(resolvedDisconnected, [
-    { ok: true, backendNodeId: 1, value: 'BUTTON' },
-    { ok: false, backendNodeId: 2, stale: true },
-  ]);
-
-  // Late DOM.resolveNode reply after abort releases the late objectId before drain() resolves.
-  let releaseResolve!: () => void;
-  resolveGate = new Promise<void>((r) => {
-    releaseResolve = r;
-  });
-  const waitArrived = new Promise<void>((r) => {
-    resolveArrived = r;
-  });
-  const ac = new AbortController();
-  const pendingCall = noneWorld
-    .callOnNodes([1], (el) => (el as unknown as { tag: string }).tag, undefined, {
-      signal: ac.signal,
-    })
-    .catch((e: unknown) => e);
-  await waitArrived;
-  ac.abort(new Error('cancel resolve'));
-  const abortErr = await pendingCall;
-  assert.match(String(abortErr), /cancel resolve/);
-  const releasedBeforeLate = releasedObjects.length;
-  releaseResolve();
-  resolveGate = undefined;
-  await browser.drain();
-  assert.ok(
-    releasedObjects.length > releasedBeforeLate,
-    'late DOM.resolveNode objectId must be released via ON_LATE_REPLY',
-  );
-
-  // Regression (P2): callOnNodes chunk cleanup does NOT wait past caller timeout when
-  // Runtime.releaseObjectGroup stalls; release is queued on the connection for drain().
-  stallCallFnAndRelease = true;
-  const groupsBeforeTimeout = releasedGroups.length;
-  const timeoutStarted = performance.now();
-  await assert.rejects(
-    noneWorld.callOnNodes([1], (el) => (el as unknown as { tag: string }).tag, undefined, {
-      timeout: 50,
-    }),
-    TimeoutError,
-  );
-  const timeoutElapsed = performance.now() - timeoutStarted;
-  assert.ok(
-    timeoutElapsed < 700,
-    `expected timeout near 50ms without 1000ms releaseObjectGroup stall, got ${timeoutElapsed}ms`,
-  );
-  // Wait for the queued releaseObjectGroup frame to reach ScriptedChrome.
-  await poll(async () => (releasedGroups.length > groupsBeforeTimeout ? true : undefined), {
-    timeout: 2000,
-  });
-  assert.ok(
-    releasedGroups.length > groupsBeforeTimeout,
-    'chunk releaseObjectGroup must be registered on the wire even on timeout',
-  );
-  stallCallFnAndRelease = false;
-  await session.detach();
-
-  // Real V8 verification via node:inspector: throwOnSideEffect + zero lexical shadowing (including
-  // __scdp_a and __scdp_fn) + Promise return rejection.
-  const v8 = new inspector.Session();
-  v8.connect();
-  const v8Send = <T = unknown>(method: string, params?: Record<string, unknown>) =>
-    new Promise<T>((res, rej) =>
-      v8.post(method, params, (err, result) => (err ? rej(err) : res(result as T))),
-    );
-  try {
-    const savedGlobals = {
-      arg: (globalThis as Record<string, unknown>).arg,
-      els: (globalThis as Record<string, unknown>).els,
-      out: (globalThis as Record<string, unknown>).out,
-      __scdp_a: (globalThis as Record<string, unknown>).__scdp_a,
-      __scdp_fn: (globalThis as Record<string, unknown>).__scdp_fn,
-      __scdp_isolated_world_guard__: (globalThis as Record<string, unknown>)
-        .__scdp_isolated_world_guard__,
-    };
-    (globalThis as Record<string, unknown>).arg = 'BARE_GLOBAL_ARG';
-    (globalThis as Record<string, unknown>).els = 'BARE_GLOBAL_ELS';
-    (globalThis as Record<string, unknown>).out = 'BARE_GLOBAL_OUT';
-    (globalThis as Record<string, unknown>).__scdp_a = 23;
-    (globalThis as Record<string, unknown>).__scdp_fn = 99;
-    (globalThis as Record<string, unknown>).__scdp_isolated_world_guard__ = 'scdp:v8check';
-    try {
-      const g = await v8Send<Protocol.Runtime.EvaluateResponse>('Runtime.evaluate', {
-        expression: 'globalThis',
-        objectGroup: 'v8-g0',
-      });
-      const elA = await v8Send<Protocol.Runtime.EvaluateResponse>('Runtime.evaluate', {
-        expression: '({ isConnected: true, id: "ok-1" })',
-        objectGroup: 'v8-g1',
-      });
-      const elB = await v8Send<Protocol.Runtime.EvaluateResponse>('Runtime.evaluate', {
-        expression: '({ isConnected: false, id: "detached-2" })',
-        objectGroup: 'v8-g1',
-      });
-      // Capture the exact functionDeclaration generated by IsolatedWorld.callOnNodes for a function
-      // that reads bare global identifiers `__scdp_a`, `__scdp_fn`, `arg`, `els`, `out`.
-      const v8Session = await browser.attachSession(targetId);
-      const v8GuardWorld = createIsolatedWorld(v8Session, {
-        worldName: 'v8-guard-world',
-        verification: 'guard',
-      });
-      const bareGlobalFn = new Function(
-        'el',
-        'passed',
-        'return el.id + "|" + passed + "|" + __scdp_a + "|" + __scdp_fn + "|" + arg + "|" + els + "|" + out',
-      ) as (el: Element, passed: string) => string;
-      const beforeBare = callFnParamsLog.length;
-      await v8GuardWorld
-        .callOnNodes([1], bareGlobalFn, 'P1', { throwOnSideEffect: true })
-        .catch(() => {});
-      const bareDecl = callFnParamsLog
-        .slice(beforeBare)
-        .find((p) => p.functionDeclaration.includes('__scdp_fn'))?.functionDeclaration;
-      assert.ok(bareDecl);
-      const v8Decl = bareDecl.replace(/scdp:[^"]+/, 'scdp:v8check');
-      const pureRes = await v8Send<Protocol.Runtime.CallFunctionOnResponse>(
-        'Runtime.callFunctionOn',
-        {
-          objectId: g.result.objectId!,
-          objectGroup: 'v8-g1',
-          functionDeclaration: v8Decl,
-          arguments: [
-            { value: 'P1' },
-            { objectId: elA.result.objectId! },
-            { objectId: elB.result.objectId! },
-          ],
-          returnByValue: true,
-          throwOnSideEffect: true,
-        },
-      );
-      assert.equal(pureRes.exceptionDetails, undefined);
-      assert.deepEqual(pureRes.result.value, [
-        {
-          ok: true,
-          value: 'ok-1|P1|23|99|BARE_GLOBAL_ARG|BARE_GLOBAL_ELS|BARE_GLOBAL_OUT',
-        },
-        { ok: false, stale: true },
-      ]);
-
-      // Promise-returning callback is rejected in real V8 instead of returning `{ ok: true, value: {} }`.
-      const beforeAsync = callFnParamsLog.length;
-      const promiseFn = new Function('el', 'return Promise.resolve(el.id)') as (
-        el: Element,
-      ) => string;
-      await v8GuardWorld.callOnNodes([1], promiseFn, 'P1').catch(() => {});
-      const asyncDecl = callFnParamsLog
-        .slice(beforeAsync)
-        .find((p) => p.functionDeclaration.includes('Promise.resolve'))?.functionDeclaration;
-      assert.ok(asyncDecl);
-      const asyncRes = await v8Send<Protocol.Runtime.CallFunctionOnResponse>(
-        'Runtime.callFunctionOn',
-        {
-          objectId: g.result.objectId!,
-          objectGroup: 'v8-g1',
-          functionDeclaration: asyncDecl.replace(/scdp:[^"]+/, 'scdp:v8check'),
-          arguments: [{ value: 'P1' }, { objectId: elA.result.objectId! }],
-          returnByValue: true,
-        },
-      );
-      assert.ok(asyncRes.exceptionDetails);
-      assert.match(
-        String(
-          asyncRes.exceptionDetails.exception?.value ??
-            asyncRes.exceptionDetails.exception?.description ??
-            '',
-        ),
-        /__scdp_iso_async_/,
-      );
-
-      // Regression (P2): rejected Promise returned by a sync callback rejects with asyncSentinel
-      // AND leaves ZERO unhandledRejection events in real V8!
-      let unhandledCount = 0;
-      const onUnhandled = () => {
-        unhandledCount++;
-      };
-      process.on('unhandledRejection', onUnhandled);
-      try {
-        const beforeRejected = callFnParamsLog.length;
-        const rejectedFn = new Function(
-          'el',
-          'return Promise.reject(new Error("sync-rejected:" + el.id))',
-        ) as (el: Element) => string;
-        await v8GuardWorld.callOnNodes([1], rejectedFn, 'P1').catch(() => {});
-        const rejectedDecl = callFnParamsLog
-          .slice(beforeRejected)
-          .find((p) => p.functionDeclaration.includes('sync-rejected:'))?.functionDeclaration;
-        assert.ok(rejectedDecl);
-        const rejectedRes = await v8Send<Protocol.Runtime.CallFunctionOnResponse>(
-          'Runtime.callFunctionOn',
-          {
-            objectId: g.result.objectId!,
-            objectGroup: 'v8-g1',
-            functionDeclaration: rejectedDecl.replace(/scdp:[^"]+/, 'scdp:v8check'),
-            arguments: [{ value: 'P1' }, { objectId: elA.result.objectId! }],
-            returnByValue: true,
-          },
-        );
-        assert.ok(rejectedRes.exceptionDetails);
-        assert.match(
-          String(
-            rejectedRes.exceptionDetails.exception?.value ??
-              rejectedRes.exceptionDetails.exception?.description ??
-              '',
-          ),
-          /__scdp_iso_async_/,
-        );
-        await new Promise((r) => setTimeout(r, 30));
-        assert.equal(
-          unhandledCount,
-          0,
-          'rejected Promise returned by callOnNodes callback must not leak unhandledRejection',
-        );
-      } finally {
-        process.off('unhandledRejection', onUnhandled);
-      }
-
-      // Side-effectful fn generated through callOnNodes is rejected by real V8 under throwOnSideEffect: true.
-      const beforeImpure = callFnParamsLog.length;
-      await v8GuardWorld
-        .callOnNodes(
-          [1],
-          (el) => {
-            (globalThis as Record<string, unknown>).__v8SideEffect = 1;
-            return (el as unknown as { id: string }).id;
-          },
-          'P1',
-          { throwOnSideEffect: true },
-        )
-        .catch(() => {});
-      await v8Session.detach();
-      const impureDecl = callFnParamsLog
-        .slice(beforeImpure)
-        .find((p) => p.functionDeclaration.includes('__v8SideEffect'))?.functionDeclaration;
-      assert.ok(impureDecl);
-      const sideEffectDecl = impureDecl.replace(/scdp:[^"]+/, 'scdp:v8check');
-      const impureRes = await v8Send<Protocol.Runtime.CallFunctionOnResponse>(
-        'Runtime.callFunctionOn',
-        {
-          objectId: g.result.objectId!,
-          objectGroup: 'v8-g1',
-          functionDeclaration: sideEffectDecl,
-          arguments: [{ value: 'P1' }, { objectId: elA.result.objectId! }],
-          returnByValue: true,
-          throwOnSideEffect: true,
-        },
-      );
-      assert.ok(impureRes.exceptionDetails);
-      assert.match(impureRes.exceptionDetails.exception?.description ?? '', /Possible side-effect/);
-      assert.equal((globalThis as Record<string, unknown>).__v8SideEffect, undefined);
-    } finally {
-      for (const [k, v] of Object.entries(savedGlobals)) {
-        if (v === undefined) delete (globalThis as Record<string, unknown>)[k];
-        else (globalThis as Record<string, unknown>)[k] = v;
-      }
-    }
-  } finally {
-    v8.disconnect();
   }
 });
 
@@ -1263,7 +616,7 @@ test('3. parseDOMSnapshot decodes strings, multi-documents, rare fields, sparse 
   assert.equal(snap.findNodeByBackendId(999999), undefined);
 });
 
-test('4. IsolatedWorldPool and evaluateAcrossFrames fan out with concurrency, per-frame isolation, target cache reuse, and fatal abort/timeout', async () => {
+test('4. IsolatedWorldPool.evaluateAll fans out with concurrency, per-frame isolation, target cache reuse, and fatal abort/timeout', async () => {
   await using chrome = await ScriptedChrome.start({ pages: [{ url: 'https://frames.test/' }] });
   let nextContext = 50;
   const ctxToFrame = new Map<number, string>();
@@ -1312,30 +665,23 @@ test('4. IsolatedWorldPool and evaluateAcrossFrames fan out with concurrency, pe
   const session1 = await browser.attachSession(targetId);
 
   // Validation errors fail fast before any CDP work.
-  await assert.rejects(
-    evaluateAcrossFrames(session1, ['f1', ''], '1', undefined, { verification: 'none' }),
-    TypeError,
-  );
-  await assert.rejects(
-    evaluateAcrossFrames(session1, ['f1'], '1', undefined, {
-      verification: 'none',
-      concurrency: 0,
-    }),
-    RangeError,
-  );
-  assert.deepEqual(
-    await evaluateAcrossFrames(session1, [], '1', undefined, { verification: 'none' }),
-    [],
-  );
+  const pool1 = new IsolatedWorldPool(session1, {
+    scope: 'target',
+    verification: 'none',
+    worldName: 'pool-shared',
+  });
+  await assert.rejects(pool1.evaluateAll(['f1', ''], '1'), TypeError);
+  await assert.rejects(pool1.evaluateAll(['f1'], '1', undefined, { concurrency: 0 }), RangeError);
+  assert.deepEqual(await pool1.evaluateAll([], '1'), []);
 
   // Concurrency cap (max 2) + per-frame detached & script error isolation.
-  const outcomes = await evaluateAcrossFrames<string>(
-    session1,
+  const outcomes = await pool1.evaluateAll<string>(
     ['f1', 'frame-detached', 'f2', 'frame-throw', 'f3', 'f4'],
     'location.href',
     undefined,
-    { scope: 'target', verification: 'none', worldName: 'pool-shared', concurrency: 2 },
+    { concurrency: 2 },
   );
+  pool1.dispose();
   assert.ok(maxInFlight <= 2, `expected concurrency <= 2, got ${maxInFlight}`);
   assert.equal(outcomes.length, 6);
   assert.deepEqual(outcomes[0], { status: 'ok', frameId: 'f1', value: 'ok:f1' });
@@ -1351,14 +697,14 @@ test('4. IsolatedWorldPool and evaluateAcrossFrames fan out with concurrency, pe
   // Target-scoped cache reuse across a fresh detached/re-attached TargetSession: zero new createIsolatedWorld!
   await session1.detach();
   const session2 = await browser.attachSession(targetId);
+  const pool = new IsolatedWorldPool(session2, {
+    scope: 'target',
+    verification: 'none',
+    worldName: 'pool-shared',
+  });
+  assert.ok(pool instanceof IsolatedWorldPool);
   const createsBeforeReuse = worldCreates.length;
-  const reused = await evaluateAcrossFrames<string>(
-    session2,
-    ['f1', 'f2', 'f3'],
-    'location.href',
-    undefined,
-    { scope: 'target', verification: 'none', worldName: 'pool-shared' },
-  );
+  const reused = await pool.evaluateAll<string>(['f1', 'f2', 'f3'], 'location.href');
   assert.equal(worldCreates.length, createsBeforeReuse);
   assert.deepEqual(
     reused.map((o) => (o.status === 'ok' ? o.value : o.status)),
@@ -1366,12 +712,6 @@ test('4. IsolatedWorldPool and evaluateAcrossFrames fan out with concurrency, pe
   );
 
   // IsolatedWorldPool instance: evaluate, invalidate, dispose, and fatal timeout aborting siblings.
-  const pool = createIsolatedWorldPool(session2, {
-    scope: 'target',
-    verification: 'none',
-    worldName: 'pool-shared',
-  });
-  assert.ok(pool instanceof IsolatedWorldPool);
   assert.equal(await pool.evaluate('f1', '1'), 'ok:f1');
   pool.invalidate('f1');
   assert.equal(await pool.evaluate('f1', '1'), 'ok:f1');
@@ -1495,8 +835,8 @@ test('5. getNodeEventListeners works with zero *.enable, releases all handler ha
   const targetId = browser.pageTargets[0]!.targetId;
   const session = await browser.attachSession(targetId);
   const otherSession = await browser.attachSession(targetId);
-  const world = createIsolatedWorld(session, { worldName: 'ev-world', verification: 'none' });
-  const otherWorld = createIsolatedWorld(otherSession, {
+  const world = new IsolatedWorld(session, { worldName: 'ev-world', verification: 'none' });
+  const otherWorld = new IsolatedWorld(otherSession, {
     worldName: 'ev-world',
     verification: 'none',
   });

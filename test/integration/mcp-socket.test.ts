@@ -67,10 +67,13 @@ for (const version of ['2026-07-28']) {
       const found = await call(current, 'browser_observe', {
         action: 'find',
         tabId,
-        selector: '#name',
+        css: '#name',
       });
       const ref = (found.elements as { ref: string }[])[0]!.ref;
-      await call(current, 'browser_act', { action: 'fill', tabId, ref, text: 'socket 中文😀' });
+      await call(current, 'browser_act', {
+        tabId,
+        steps: [{ action: 'fill', ref, text: 'socket 中文😀' }],
+      });
       expect(
         await call(current, 'browser_evaluate', {
           tabId,
@@ -95,7 +98,10 @@ for (const version of ['2026-07-28']) {
       await current.close();
       const resumed = await clientFor(server, version, first.transport.leaseId);
       current = resumed.client;
-      await call(current, 'browser_act', { action: 'fill', tabId, ref, text: 'reconnected' });
+      await call(current, 'browser_act', {
+        tabId,
+        steps: [{ action: 'fill', ref, text: 'reconnected' }],
+      });
       expect(JSON.stringify(await current.readResource({ uri: 'browser://state' }))).toContain(
         String(tabId),
       );
@@ -108,7 +114,7 @@ for (const version of ['2026-07-28']) {
         (
           await current.callTool({
             name: 'browser_act',
-            arguments: { action: 'fill', tabId, ref, text: 'stale' },
+            arguments: { tabId, steps: [{ action: 'fill', ref, text: 'stale' }] },
           })
         ).isError,
       ).toBe(true);
@@ -150,7 +156,7 @@ for (const version of ['2026-07-28'])
       .callTool(
         {
           name: 'browser_observe',
-          arguments: { action: 'wait', tabId, selector: '#never', timeout: 10000 },
+          arguments: { action: 'wait', tabId, css: '#never', timeout: 10000 },
         },
         { signal: abort.signal },
       )
@@ -166,23 +172,21 @@ for (const version of ['2026-07-28'])
     const found = await call(client, 'browser_observe', {
       action: 'find',
       tabId,
-      selector: '#name',
+      css: '#name',
     });
     const ref = (found.elements as { ref: string }[])[0]!.ref;
     const pending = call(client, 'browser_observe', {
       action: 'wait',
       tabId,
-      selector: '#never',
+      css: '#never',
       timeout: 10000,
     }).catch((e) => e);
     await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
       timeout: 5000,
     });
     const queued = call(client, 'browser_act', {
-      action: 'fill',
       tabId,
-      ref,
-      text: 'must not run',
+      steps: [{ action: 'fill', ref, text: 'must not run' }],
     }).catch((e) => e);
     await poll(async () => (session.status().queuedOperations > 1 ? true : undefined), {
       timeout: 5000,
@@ -198,7 +202,10 @@ for (const version of ['2026-07-28'])
     expect(
       JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
     ).not.toContain('must not run');
-    await call(client, 'browser_act', { action: 'fill', tabId, ref, text: 'after cancel' });
+    await call(client, 'browser_act', {
+      tabId,
+      steps: [{ action: 'fill', ref, text: 'after cancel' }],
+    });
     expect(
       JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
     ).toContain('after cancel');
@@ -277,17 +284,15 @@ test('socket pending-request and output limits close the exchange without unboun
     const waiting = call(client, 'browser_observe', {
       action: 'wait',
       tabId,
-      selector: '#never',
+      css: '#never',
       timeout: 10000,
     }).catch((e) => e);
     await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
       timeout: 5000,
     });
     const failure = call(client, 'browser_act', {
-      action: 'fill',
       tabId,
-      ref: 'unused',
-      text: 'unused',
+      steps: [{ action: 'fill', ref: 'unused', text: 'unused' }],
     }).catch((e) => e);
     expect(await failure).toBeInstanceOf(Error);
     expect(await waiting).toBeInstanceOf(Error);

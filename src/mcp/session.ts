@@ -10,13 +10,14 @@ import type { Frame } from '../page/frames.ts';
 import type { NavigationOptions } from '../page/navigation.ts';
 import { batchEvaluateIsolated, Element } from '../dom/element.ts';
 import { query, queryByRole } from '../dom/query.ts';
-import { isElementEnabled, isElementVisible } from '../dom/browser-runtime.ts';
-import { decodeAttributes, hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
 import {
-  createIsolatedWorldPool,
-  createProbeWorld,
-  type IsolatedWorldPool,
-} from '../page/isolated-world.ts';
+  describeElement,
+  diagnoseObstructionInFrame,
+  observeSpaQuietWindow,
+  type SpaQuietOutcome,
+} from '../dom/browser-runtime.ts';
+import { decodeAttributes, hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
+import { createProbeWorld, IsolatedWorldPool } from '../page/isolated-world.ts';
 import {
   DisconnectedError,
   HandoffActiveError,
@@ -31,12 +32,15 @@ import { cloneInputPolicy, type InputPolicy } from '../input/behavior.ts';
 import type { DiagnoseEnvironmentOptions, GeoIPResolver } from '../page/diagnostics.ts';
 import {
   axProperty,
+  DIALOG_ROLES,
   diffSnapshots,
   frameGeometry,
   frameViewportClip,
   intersectBox,
+  isHiddenIgnored,
   LANDMARK_ROLES,
   scrollClipOrigins,
+  sliceWithFocus,
   inViewport,
   renderSnapshot,
   renderSnapshotDiff,
@@ -261,32 +265,12 @@ const STATES = [
 ];
 const VALUED = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider']);
 
-const DESCRIBE_ELEMENT_FN = `(el) => {
-  const isVisible = ${isElementVisible.toString()};
-  const isEnabled = ${isElementEnabled.toString()};
-  const normalize = ${normalizeText.toString()};
-  const r = el.getBoundingClientRect();
-  const password = el instanceof HTMLInputElement && el.type === 'password';
-  return {
-    tag: el.tagName.toLowerCase(),
-    text: password ? '' : normalize(el.innerText ?? el.textContent ?? '').slice(0, 160),
-    visible: isVisible(el),
-    enabled: isEnabled(el),
-    inViewport:
-      r.width > 0 &&
-      r.height > 0 &&
-      r.bottom > 0 &&
-      r.right > 0 &&
-      r.top < innerHeight &&
-      r.left < innerWidth,
-  };
-}` as unknown as (el: HTMLElement) => {
-  tag: string;
-  text: string;
-  visible: boolean;
-  enabled: boolean;
-  inViewport: boolean;
-};
+/** Context delivered to an `act()` finalize callback after post-action waits complete. */
+export interface ActFinalizeContext {
+  quiet?: SpaQuietOutcome;
+  summary: ReturnType<BrowserMcpSession['summary']> & { pending?: boolean };
+  pending: boolean;
+}
 
 /** One browser and short-ref registry per MCP connection or lease. */
 export class BrowserMcpSession {
@@ -962,7 +946,7 @@ export class BrowserMcpSession {
       try {
         probes = await batchEvaluateIsolated(
           group.map((g) => g.element),
-          DESCRIBE_ELEMENT_FN,
+          describeElement,
           undefined,
           step(),
         );
@@ -1069,76 +1053,7 @@ export class BrowserMcpSession {
       let info;
       try {
         info = await world.withClosedShadowRoots(
-          (shadow, arg: { sameFrame: boolean }, nodes) => {
-            const rawHit = nodes[0];
-            const target = arg.sameFrame ? nodes[1] : null;
-            if (!rawHit) return null;
-            const el = rawHit.nodeType === 1 ? rawHit : shadow.composedParent(rawHit);
-            if (!(el instanceof HTMLElement || el instanceof SVGElement)) return null;
-            if (target) {
-              for (let n: Node | null = rawHit; n; n = shadow.composedParent(n)) {
-                if (n === target) return null;
-              }
-            }
-            const interactiveTags = new Set([
-              'BUTTON',
-              'A',
-              'INPUT',
-              'SELECT',
-              'TEXTAREA',
-              'SUMMARY',
-              'DIALOG',
-            ]);
-            const interactiveRoles = new Set([
-              'button',
-              'link',
-              'dialog',
-              'alertdialog',
-              'menu',
-              'menuitem',
-              'tab',
-              'option',
-              'checkbox',
-              'radio',
-              'switch',
-            ]);
-            let subject: globalThis.Element = el;
-            for (
-              let n: Node | null = el;
-              n instanceof globalThis.Element &&
-              n !== document.body &&
-              n !== document.documentElement;
-              n = shadow.composedParent(n)
-            ) {
-              const role = (n.getAttribute('role') || '').toLowerCase();
-              const tabindex = n.getAttribute('tabindex');
-              if (
-                interactiveTags.has(n.tagName) ||
-                interactiveRoles.has(role) ||
-                (tabindex !== null && tabindex !== '' && tabindex !== '-1')
-              ) {
-                subject = n;
-                break;
-              }
-            }
-            const isPassword = subject instanceof HTMLInputElement && subject.type === 'password';
-            const role = (subject.getAttribute('role') || '').slice(0, 100);
-            const name = (
-              subject.getAttribute('aria-label') ||
-              subject.getAttribute('title') ||
-              subject.getAttribute('alt') ||
-              ''
-            )
-              .trim()
-              .slice(0, 200);
-            const text = isPassword
-              ? ''
-              : (subject instanceof HTMLElement ? subject.innerText : (subject.textContent ?? ''))
-                  .replace(/\s+/g, ' ')
-                  .trim()
-                  .slice(0, 160);
-            return { tag: subject.tagName.toLowerCase(), role, name, text };
-          },
+          diagnoseObstructionInFrame,
           { sameFrame },
           {
             nodeBackendIds: sameFrame
@@ -1231,7 +1146,12 @@ export class BrowserMcpSession {
       });
     }
     const offset = options.offset ?? 0;
-    const page = out.slice(offset, offset + options.limit);
+    const { page, nextOffset, pinnedTailStart, omittedBeforeTail } = sliceWithFocus(
+      out,
+      offset,
+      options.limit,
+      !options.root,
+    );
     const includeBoxes = options.includeBoxes !== false;
     const childFrames = frame.children;
     const items: SnapshotNode[] = await Promise.all(
@@ -1334,8 +1254,49 @@ export class BrowserMcpSession {
       throw new StaleElementError('Frame changed while taking snapshot', {
         reason: frame.detached ? 'frame-detached' : 'context-gone',
       });
-    const next = offset + page.length;
-    const truncated = next < out.length || capped;
+    const truncated = nextOffset !== null || capped;
+    const hasBoxes = geometry.boxes.size > 0;
+    let activeDialogNode: Protocol.Accessibility.AXNode | undefined;
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const candidate = nodes[i]!;
+      if (candidate.ignored || isHiddenIgnored(candidate)) continue;
+      const role = String(candidate.role?.value ?? '');
+      if (!DIALOG_ROLES.has(role)) continue;
+      if (hasBoxes && candidate.backendDOMNodeId !== undefined) {
+        const b = box(candidate);
+        if (!b || b.width <= 0 || b.height <= 0) {
+          activeDialogNode ??= candidate;
+          continue;
+        }
+      }
+      activeDialogNode = candidate;
+      break;
+    }
+    let activeDialog: SnapshotLandmark | undefined;
+    if (
+      activeDialogNode &&
+      (!rootElement || activeDialogNode.backendDOMNodeId !== rootElement.backendNodeId)
+    ) {
+      const role = String(activeDialogNode.role?.value ?? '');
+      const dlgName = String(activeDialogNode.name?.value ?? '').slice(0, 200);
+      const rawBox = box(activeDialogNode);
+      activeDialog = {
+        ref: activeDialogNode.backendDOMNodeId
+          ? this.addRef(
+              new Element(frame, activeDialogNode.backendDOMNodeId, generation, session),
+              {
+                role,
+                name: dlgName,
+              },
+            )
+          : null,
+        role,
+        name: dlgName,
+        ...(rawBox && geometry.viewport && !isBoxInViewport(rawBox, geometry.viewport)
+          ? { offscreen: true }
+          : {}),
+      };
+    }
     let landmarks: SnapshotLandmark[] | undefined;
     if (truncated && !options.root) {
       const foundLandmarks: SnapshotLandmark[] = [];
@@ -1374,11 +1335,13 @@ export class BrowserMcpSession {
         : {}),
       ...(geometry.scroll ? { scroll: geometry.scroll } : {}),
       ...(includeBoxes ? {} : { includeBoxes: false }),
+      ...(activeDialog ? { activeDialog } : {}),
+      ...(pinnedTailStart !== undefined ? { pinnedTailStart, omittedBeforeTail } : {}),
       ...(landmarks ? { landmarks } : {}),
       nodes: items,
       offset,
       truncated,
-      nextOffset: next < out.length ? next : null,
+      nextOffset,
       totalNodes: out.length,
       capped,
     };
@@ -1427,7 +1390,12 @@ export class BrowserMcpSession {
 
   async act<T>(
     tab: Tab,
-    options: { waitFor: WaitFor; timeout: number; signal: AbortSignal },
+    options: {
+      waitFor: WaitFor;
+      timeout: number;
+      signal: AbortSignal;
+      finalize?: (ctx: ActFinalizeContext) => Promise<void> | void;
+    },
     action: () => Promise<T>,
   ): Promise<{
     result?: T;
@@ -1481,8 +1449,11 @@ export class BrowserMcpSession {
       const finished = await Promise.race([running.then((result) => ({ result })), dialog]);
       if (!finished) {
         this.settleInBackground(tab.id, running);
-        return { summary: { ...this.summary(tab, before, started && !stopped), pending: true } };
+        const summary = { ...this.summary(tab, before, started && !stopped), pending: true };
+        await options.finalize?.({ summary, pending: true });
+        return { summary };
       }
+      let quiet: SpaQuietOutcome | undefined;
       if (options.waitFor !== 'none') {
         const begin = performance.now();
         const grace =
@@ -1522,18 +1493,24 @@ export class BrowserMcpSession {
         ) {
           const remaining = Math.max(0, Math.floor(end - performance.now()));
           if (remaining >= 40) {
-            await this.settleSpaQuietWindow(tab, Math.min(remaining, 1500), options.signal);
+            quiet = await this.settleSpaQuietWindow(tab, Math.min(remaining, 1500), options.signal);
             if (started && !stopped) await waitNav();
           }
         }
       }
-      return { ...finished, summary: this.summary(tab, before, started && !stopped) };
+      const summary = this.summary(tab, before, started && !stopped);
+      await options.finalize?.({ quiet, summary, pending: false });
+      return { ...finished, summary };
     } finally {
       for (const off of offs) off();
     }
   }
 
-  private async settleSpaQuietWindow(tab: Tab, maxMs: number, signal: AbortSignal): Promise<void> {
+  private async settleSpaQuietWindow(
+    tab: Tab,
+    maxMs: number,
+    signal: AbortSignal,
+  ): Promise<SpaQuietOutcome | undefined> {
     const interrupt = new AbortController();
     const offs = [
       tab.session.on('Page.javascriptDialogOpening', () => interrupt.abort()),
@@ -1543,58 +1520,16 @@ export class BrowserMcpSession {
     ];
     try {
       const combined = AbortSignal.any([signal, interrupt.signal]);
-      await tab.mainFrame
-        .evaluate(
-          `((capMs) => new Promise((resolve) => {
-            const quietMs = Math.min(120, Math.max(20, Math.floor(capMs / 2)));
-            let quietTimer = 0;
-            let hardTimer = 0;
-            let done = false;
-            let mo = null;
-            let po = null;
-            const finish = () => {
-              if (done) return;
-              done = true;
-              clearTimeout(quietTimer);
-              clearTimeout(hardTimer);
-              try { mo?.disconnect(); } catch {}
-              try { po?.disconnect(); } catch {}
-              if (typeof requestAnimationFrame === 'function' && document.visibilityState === 'visible') {
-                const t = setTimeout(resolve, 16);
-                requestAnimationFrame(() => { clearTimeout(t); resolve(true); });
-              } else {
-                resolve(true);
-              }
-            };
-            const bump = () => {
-              if (done) return;
-              clearTimeout(quietTimer);
-              quietTimer = setTimeout(finish, quietMs);
-            };
-            try {
-              if (typeof MutationObserver === 'function' && (document.documentElement || document.body)) {
-                mo = new MutationObserver(bump);
-                mo.observe(document.documentElement || document.body, {
-                  childList: true,
-                  subtree: true,
-                  attributes: true,
-                  characterData: true,
-                });
-              }
-            } catch {}
-            try {
-              if (typeof PerformanceObserver === 'function') {
-                po = new PerformanceObserver(bump);
-                po.observe({ type: 'resource', buffered: false });
-              }
-            } catch {}
-            bump();
-            hardTimer = setTimeout(finish, capMs);
-          }))(${Math.max(40, Math.floor(maxMs))})`,
-          undefined,
-          { world: 'isolated', timeout: maxMs + 250, signal: combined },
-        )
-        .catch(() => {});
+      const outcome = await tab.mainFrame
+        .evaluate(observeSpaQuietWindow, Math.max(40, Math.floor(maxMs)), {
+          world: 'isolated',
+          timeout: maxMs + 250,
+          signal: combined,
+        })
+        .catch(() => undefined);
+      return outcome && typeof outcome === 'object' && typeof outcome.mutated === 'boolean'
+        ? outcome
+        : undefined;
     } finally {
       interrupt.abort();
       for (const off of offs) off();
@@ -1780,7 +1715,7 @@ export class BrowserMcpSession {
   worldPoolFor(cdpSession: Session): IsolatedWorldPool {
     let pool = this.worldPools.get(cdpSession);
     if (!pool) {
-      pool = createIsolatedWorldPool(cdpSession);
+      pool = new IsolatedWorldPool(cdpSession);
       this.worldPools.set(cdpSession, pool);
       cdpSession.disconnected.on(() => {
         pool?.dispose();

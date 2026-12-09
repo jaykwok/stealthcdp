@@ -230,8 +230,8 @@ Server mode (when invoked without a subcommand):
   --queue-limit N --operation-timeout MS
 
 CLI thin-client subcommands (talks to local socket daemon, zero tool-schema tokens):
-  stealthcdp open [url] [--snap]    open a tab (auto-starts local daemon if needed)
-  stealthcdp goto <url> [--snap]    navigate active or --tab <t1> tab
+  stealthcdp open [url] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
+  stealthcdp goto <url> [--snap|--diff]  navigate active or --tab <t1> tab
   stealthcdp back | forward | reload | tabs | close [tabId|browser|--all]
   stealthcdp snap [--full|--viewport|--diff] [--root e12] [--frame f2]
   stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--all-frames]
@@ -240,7 +240,7 @@ CLI thin-client subcommands (talks to local socket daemon, zero tool-schema toke
   stealthcdp click <ref|x,y> | fill <ref> <text> [--submit] | type [ref] <text>
   stealthcdp press <key> | select <ref> <val...> | check <ref> [--uncheck]
   stealthcdp hover <ref|x,y> | drag <from> <to> | scroll [up|down|top|bottom]
-  stealthcdp dialog <accept|dismiss> [prompt] | batch '<jsonSteps>' | eval '<js>'
+  stealthcdp dialog <accept|dismiss> [prompt] | batch '<jsonSteps>'|--stdin [--snap|--diff] | eval '<js>'
   stealthcdp net [start|stop|read|clear|body] | console [start|stop|read|clear]
   stealthcdp daemon start|stop|status`;
 

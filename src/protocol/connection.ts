@@ -43,33 +43,7 @@ export interface ConnectionObserver {
   onSettle?(event: { seq: number; durationMs: number; error?: string }): void;
   /** Correlated wire response, including replies after caller settlement. No payloads are exposed. */
   onResponse?(event: ResponseObservation): void;
-  /** Opt-in phase timings and UTF-8 message sizes; no payload retention or extra JSON parse. */
-  onPerformance?(event: PerformanceObservation): void;
 }
-export type PerformanceObservation =
-  | {
-      direction: 'send';
-      seq: number;
-      method: string;
-      sessionId?: string;
-      at: number;
-      bytes: number;
-      queueMs: number;
-      serializationMs: number;
-    }
-  | {
-      direction: 'receive';
-      kind: 'response' | 'event' | 'invalid';
-      at: number;
-      bytes: number;
-      parseMs: number;
-      dispatchMs: number;
-      /** Present only for a correlated response (including late responses). */
-      seq?: number;
-      method?: string;
-      sessionId?: string;
-      responseWaitMs?: number;
-    };
 export interface ResponseObservation {
   /** The CDP request ID, identical to onSend/onSettle.seq, scoped to this connection. */
   seq: number;
@@ -141,40 +115,22 @@ interface Unanswered {
   method: string;
   sessionId?: string;
   at: number;
-  transportAt?: number;
   /** Whether a RequestRecorder (e.g. InputAction ledger) is tracking this request ID. */
   hasLedger?: boolean;
   /** Told when the reply arrives, and whether its caller had stopped waiting by then. */
   replied?: (late: boolean, succeeded: boolean) => void;
   /** Invoked synchronously if a successful CDP reply arrives after the caller stopped waiting. */
   onLateReply?: (result: unknown) => void;
-  /** For root `Target.setDiscoverTargets`, tracks the requested discovery state on the wire. */
-  discoverTargets?: boolean;
 }
 interface DetachedWire {
   method: string;
   sessionId: string;
   at: number;
-  transportAt?: number;
   ended: SessionEndedError;
   replied?: (late: boolean, succeeded: boolean) => void;
 }
 const ATTACH_CLEANUP_TIMEOUT = 5000;
 const MAX_DETACHED_WIRES = 512;
-function invalidMetric(
-  receivedAt: number,
-  parsedAt: number,
-  kind: 'response' | 'event' | 'invalid' = 'invalid',
-): Extract<PerformanceObservation, { direction: 'receive' }> {
-  return {
-    direction: 'receive',
-    kind,
-    at: receivedAt,
-    bytes: 0,
-    parseMs: parsedAt - receivedAt,
-    dispatchMs: 0,
-  };
-}
 /**
  * @internal Receives the ID and method of each request a connection creates for its owner, and
  * its session and parameters. Its listeners observe transport dispatch and the reply, including
@@ -219,37 +175,16 @@ export class Connection {
   /** Target type of each attachment, for errors. */
   private targetTypes = new Map<string, string>();
   /**
-   * Per-session crash generation tracking pairing Chrome's two independent crash channels
-   * (`Inspector.targetCrashed` on the page session and `Target.targetCrashed` on browser root).
-   * Each distinct crash advances `generation` once and records its pre-crash request watermark so a
-   * lagging second notification (even after recovery commits) never retires new requests or cancels
-   * a recovery navigation.
+   * Pending lagging-channel crash watermark per plain session so Chrome's two crash channels
+   * (`Inspector.targetCrashed` and root `Target.targetCrashed`) trigger retirement and
+   * `session.crashed` once without retiring requests started after the first notification.
    */
   private crashStates = new Map<
     string,
-    {
-      inspectorCount: number;
-      targetCount: number;
-      generation: number;
-      watermarks: Map<number, number>;
-    }
+    { waitingFor: 'inspector' | 'target'; watermark: number }
   >();
-  /** Last confirmed root `Target.setDiscoverTargets` state (`undefined` if never confirmed). */
+  /** Last resolved root `Target.setDiscoverTargets` state (`undefined` if never resolved). */
   private targetDiscovery?: boolean;
-  /** Request ID of the highest-seq confirmed root `Target.setDiscoverTargets` reply. */
-  private targetDiscoveryConfirmedSeq = 0;
-  /**
-   * In-flight root `Target.setDiscoverTargets({ discover: true })` request IDs mapped to an
-   * optional deferred disable boundary (`firstConfirmedEnableAfterThis`, or `undefined` when no
-   * confirmed disable is waiting on this candidate). Strictly 1 entry per unanswered enable.
-   */
-  private inFlightDiscoverEnables = new Map<number, number | undefined>();
-  /**
-   * In-flight root `Target.setDiscoverTargets({ discover: false })` commands mapped to the
-   * earliest confirmed `discover: true` request ID after each (`Infinity` if none yet).
-   * Strictly 1 entry per unanswered disable.
-   */
-  private inFlightDiscoverDisables = new Map<number, number>();
   private abandoned = new Map<
     number,
     { timer: ReturnType<typeof setTimeout>; recorder?: RequestRecorder }
@@ -639,8 +574,10 @@ export class Connection {
     const recorded = recorder?.(this, id, method, session, params[0]) ?? undefined;
     const trace = this.trace;
     const observer = this.options.observe;
-    const metrics = observer?.onPerformance;
-    const queuedAt = metrics ? performance.now() : 0;
+    const discoverTargets =
+      sessionId === undefined && method === 'Target.setDiscoverTargets'
+        ? Boolean((params[0] as { discover?: boolean } | undefined)?.discover)
+        : undefined;
     let started = performance.now();
     let sentOnWire = false;
     const record =
@@ -696,7 +633,6 @@ export class Connection {
       // Queue reentrant sends made by observers so seq also describes transport invocation order.
       this.sendQueue.push(() => {
         if (!this.pending.has(id) || this.closed) return;
-        const serializingAt = metrics ? performance.now() : 0;
         let message: string;
         try {
           message = JSON.stringify({ id, method, params: params[0], sessionId });
@@ -707,34 +643,27 @@ export class Connection {
         try {
           started = performance.now();
           sentOnWire = true;
-          const discoverTargets =
-            sessionId === undefined && method === 'Target.setDiscoverTargets'
-              ? Boolean((params[0] as { discover?: boolean } | undefined)?.discover)
-              : undefined;
-          if (discoverTargets === true) {
-            // Only confirmed disables (<= targetDiscoveryConfirmedSeq) cut off earlier enable
-            // candidates; a failed or still-in-flight disable must not clear an active enable's
-            // crash pairings.
-            const hasEarlierCandidate = [...this.inFlightDiscoverEnables.keys()].some(
-              (seq) => seq > this.targetDiscoveryConfirmedSeq,
-            );
-            if (this.targetDiscovery !== true && !hasEarlierCandidate) {
-              this.reconcileUnpairedRootCrashes(id);
-              this.inFlightDiscoverEnables.set(id, Infinity);
-            } else {
-              this.inFlightDiscoverEnables.set(id, undefined);
-            }
-          } else if (discoverTargets === false) {
-            this.inFlightDiscoverDisables.set(id, Infinity);
-          }
+          const replied =
+            discoverTargets !== undefined
+              ? (late: boolean, succeeded: boolean) => {
+                  if (succeeded) {
+                    this.targetDiscovery = discoverTargets;
+                    if (!discoverTargets) {
+                      for (const [sid, state] of this.crashStates) {
+                        if (state.waitingFor === 'target') this.crashStates.delete(sid);
+                      }
+                    }
+                  }
+                  recorded?.replied?.(late, succeeded);
+                }
+              : recorded?.replied;
           const wire: Unanswered = {
             method,
             sessionId,
             at: started,
             ...(recorder ? { hasLedger: true } : {}),
-            replied: recorded?.replied,
+            replied,
             ...(onLateReply ? { onLateReply } : {}),
-            ...(discoverTargets !== undefined ? { discoverTargets } : {}),
           };
           this.unanswered.set(id, wire);
           try {
@@ -744,24 +673,7 @@ export class Connection {
             observer?.onSend?.({ seq: id, method, sessionId, at: started });
           } catch {}
           // The observer describes this send attempt. Its cancellation cannot unsend it.
-          if (metrics) wire.transportAt = performance.now();
-          let sent: void | Promise<void>;
-          try {
-            sent = this.transport.send(message);
-          } finally {
-            try {
-              metrics?.({
-                direction: 'send',
-                seq: id,
-                method,
-                sessionId,
-                at: started,
-                bytes: Buffer.byteLength(message),
-                queueMs: serializingAt - queuedAt,
-                serializationMs: started - serializingAt,
-              });
-            } catch {}
-          }
+          const sent = this.transport.send(message);
           if (sent) void sent.catch((e) => this.failTransport(e));
         } catch (e) {
           this.failTransport(e);
@@ -814,10 +726,6 @@ export class Connection {
   }
   private receive(message: string): void {
     if (this.failure) return;
-    const metrics = this.options.observe?.onPerformance;
-    const receivedAt = metrics ? performance.now() : 0;
-    let parsedAt = receivedAt;
-    let metric: Extract<PerformanceObservation, { direction: 'receive' }> | undefined;
     try {
       const m = JSON.parse(message) as {
         id?: number;
@@ -827,28 +735,12 @@ export class Connection {
         method?: string;
         params?: unknown;
       };
-      if (metrics) {
-        parsedAt = performance.now();
-        metric = invalidMetric(
-          receivedAt,
-          parsedAt,
-          m.id !== undefined ? 'response' : typeof m.method === 'string' ? 'event' : 'invalid',
-        );
-      }
       if (m.id !== undefined) {
         const activeWire = this.unanswered.get(m.id);
         const detachedWire = activeWire ? undefined : this.detachedWires.get(m.id);
         const wire = activeWire ?? detachedWire;
         // Unknown IDs and duplicate responses cannot acknowledge another request.
         if (!wire) return;
-        if (metric)
-          Object.assign(metric, {
-            seq: m.id,
-            method: wire.method,
-            sessionId: wire.sessionId,
-            responseWaitMs:
-              wire.transportAt === undefined ? undefined : receivedAt - wire.transportAt,
-          });
         const p = this.pending.get(m.id);
         // Chrome may answer a detached session's command at browser level with an error.
         const detached = wire.sessionId !== undefined && m.sessionId === undefined && !!m.error;
@@ -870,51 +762,6 @@ export class Connection {
         if (activeWire) this.unanswered.delete(m.id);
         else this.detachedWires.delete(m.id);
         this.detachedLedger.delete(m.id);
-        if (activeWire?.discoverTargets !== undefined) {
-          if (activeWire.discoverTargets) {
-            const deferBoundary = this.inFlightDiscoverEnables.get(m.id);
-            this.inFlightDiscoverEnables.delete(m.id);
-            if (!m.error) {
-              if (m.id > this.targetDiscoveryConfirmedSeq) {
-                this.targetDiscoveryConfirmedSeq = m.id;
-                this.targetDiscovery = true;
-              }
-              for (const [disableSeq, firstConfirmed] of this.inFlightDiscoverDisables) {
-                if (m.id > disableSeq && m.id < firstConfirmed) {
-                  this.inFlightDiscoverDisables.set(disableSeq, m.id);
-                }
-              }
-              for (const [enableSeq, bound] of this.inFlightDiscoverEnables) {
-                if (bound !== undefined && m.id > enableSeq && m.id < bound) {
-                  this.inFlightDiscoverEnables.set(enableSeq, m.id);
-                }
-              }
-              if (deferBoundary !== undefined) {
-                this.reconcileUnpairedRootCrashes(m.id);
-              }
-            } else if (deferBoundary !== undefined) {
-              const nextPending = this.minPendingEnableAfter(m.id);
-              this.reconcileUnpairedRootCrashes(Math.min(deferBoundary, nextPending));
-              if (nextPending < deferBoundary) {
-                this.attachDeferredDisable(nextPending, deferBoundary);
-              }
-            }
-          } else {
-            const firstConfirmed = this.inFlightDiscoverDisables.get(m.id) ?? Infinity;
-            this.inFlightDiscoverDisables.delete(m.id);
-            if (!m.error) {
-              if (m.id > this.targetDiscoveryConfirmedSeq) {
-                this.targetDiscoveryConfirmedSeq = m.id;
-                this.targetDiscovery = false;
-              }
-              const minPending = this.minPendingEnableAfter(m.id);
-              this.reconcileUnpairedRootCrashes(Math.min(firstConfirmed, minPending));
-              if (minPending < firstConfirmed) {
-                this.attachDeferredDisable(minPending, firstConfirmed);
-              }
-            }
-          }
-        }
         if (activeWire && !p && !m.error && activeWire.onLateReply) {
           // Run synchronously before wire.replied so any cleanup commands started here are
           // tracked by Connection.drain() and InputAction cleanup before this reply settles.
@@ -973,7 +820,6 @@ export class Connection {
         this.pruneAttachingIds();
         this.observeResponse(response);
       } else if (typeof m.method === 'string') {
-        if (metric) Object.assign(metric, { method: m.method, sessionId: m.sessionId });
         if (m.method === 'Target.attachedToTarget') {
           const event = m.params as {
             sessionId: string;
@@ -1050,34 +896,17 @@ export class Connection {
             // cannot have a lagging `Inspector.targetCrashed` arrive later, whereas an unpaired
             // `Inspector.targetCrashed` may still receive a late root `Target.targetCrashed` and
             // must keep its watermark.
-            const state = this.crashStates.get(m.sessionId);
-            if (state && state.inspectorCount < state.targetCount) {
-              for (let gen = state.inspectorCount + 1; gen <= state.targetCount; gen++) {
-                state.watermarks.delete(gen);
-              }
-              state.inspectorCount = state.targetCount;
+            if (this.crashStates.get(m.sessionId)?.waitingFor === 'inspector') {
+              this.crashStates.delete(m.sessionId);
             }
           }
         }
         this.dispatch({ method: m.method, params: m.params ?? {}, sessionId: m.sessionId });
       } else throw new Error('Invalid CDP message');
     } catch (e) {
-      if (metrics && !metric) {
-        parsedAt = performance.now();
-        metric = invalidMetric(receivedAt, parsedAt);
-      }
       this.finish(new DisconnectedError(`Malformed CDP message: ${String(e)}`, { cause: e }));
       void this.transport.close();
     } finally {
-      if (metrics) {
-        const finishedAt = performance.now();
-        metric ??= invalidMetric(receivedAt, finishedAt);
-        metric.bytes = Buffer.byteLength(message);
-        metric.dispatchMs = finishedAt - parsedAt;
-        try {
-          metrics(metric);
-        } catch {}
-      }
       this.notifyDrain();
     }
   }
@@ -1087,77 +916,31 @@ export class Connection {
       this.options.observe?.onResponse?.(event);
     } catch {}
   }
-  private minPendingEnableAfter(seq: number): number {
-    let min = Infinity;
-    for (const enableSeq of this.inFlightDiscoverEnables.keys()) {
-      if (enableSeq > seq && enableSeq < min) min = enableSeq;
-    }
-    return min;
-  }
-  private attachDeferredDisable(enableSeq: number, firstConfirmed: number): void {
-    const prev = this.inFlightDiscoverEnables.get(enableSeq);
-    if (prev === undefined || firstConfirmed < prev) {
-      this.inFlightDiscoverEnables.set(enableSeq, firstConfirmed);
-    }
-  }
-  /**
-   * Closes unpaired `Inspector.targetCrashed` records whose watermark is strictly before
-   * `beforeSeq`, since root target discovery was disabled before that boundary and Chrome will
-   * never emit a paired root `Target.targetCrashed` for them.
-   */
-  private reconcileUnpairedRootCrashes(beforeSeq = Infinity): void {
-    for (const state of this.crashStates.values()) {
-      while (state.targetCount < state.inspectorCount) {
-        const nextGen = state.targetCount + 1;
-        const wm = state.watermarks.get(nextGen);
-        if (wm !== undefined && wm >= beforeSeq) break;
-        state.watermarks.delete(nextGen);
-        state.targetCount = nextGen;
-      }
-    }
-  }
   /**
    * Pairs the session-level (`Inspector.targetCrashed`) and browser-level (`Target.targetCrashed`)
-   * channels per crash generation:
-   * - The first notification of generation `k` advances `state.generation`, captures `watermark`,
-   *   retires requests `<= watermark`, and notifies `session.crashed` once.
-   * - The lagging second notification of generation `k` (even arriving after a recovery navigation
-   *   has committed) reuses generation `k`'s watermark and does not fire `session.crashed` again.
+   * channels using one pending lagging-channel watermark per plain session.
    */
   private onPlainSessionCrashed(
     id: string,
     targetId: string,
     source: 'inspector' | 'target',
   ): void {
-    let state = this.crashStates.get(id);
-    if (!state) {
-      state = { inspectorCount: 0, targetCount: 0, generation: 0, watermarks: new Map() };
-      this.crashStates.set(id, state);
-    }
-    const seq = source === 'inspector' ? ++state.inspectorCount : ++state.targetCount;
-    const isNewCrash = seq > state.generation;
+    const pending = this.crashStates.get(id);
+    const isNewCrash = pending?.waitingFor !== source;
     let watermark: number;
     if (isNewCrash) {
-      state.generation = seq;
       watermark = this.nextId;
-      const hasNewerEnableInFlight = [...this.inFlightDiscoverEnables.keys()].some(
-        (enableSeq) => enableSeq > this.targetDiscoveryConfirmedSeq,
-      );
-      if (source === 'inspector' && this.targetDiscovery === false && !hasNewerEnableInFlight) {
-        // Root discovery is confirmed off with no newer enable in flight, so no paired
-        // Target.targetCrashed will ever arrive.
-        state.targetCount = seq;
+      if (source === 'inspector' && this.targetDiscovery === false) {
+        this.crashStates.delete(id);
       } else {
-        state.watermarks.set(seq, watermark);
-        while (state.watermarks.size > 16) {
-          const oldest = state.watermarks.keys().next().value;
-          if (oldest === undefined) break;
-          state.watermarks.delete(oldest);
-        }
+        this.crashStates.set(id, {
+          waitingFor: source === 'inspector' ? 'target' : 'inspector',
+          watermark,
+        });
       }
     } else {
-      watermark = state.watermarks.get(seq) ?? 0;
-      state.watermarks.delete(seq);
+      watermark = pending.watermark;
+      this.crashStates.delete(id);
     }
     const ended = new SessionEndedError('target-crashed', targetId, { sessionId: id });
     this.retireCrashedSession(id, targetId, watermark, ended);
@@ -1178,7 +961,6 @@ export class Connection {
         method: wire.method,
         sessionId: id,
         at: wire.at,
-        transportAt: wire.transportAt,
         ended,
         replied: wire.replied,
       });
@@ -1258,9 +1040,6 @@ export class Connection {
     this.targetTypes.clear();
     this.crashStates.clear();
     this.targetDiscovery = undefined;
-    this.targetDiscoveryConfirmedSeq = 0;
-    this.inFlightDiscoverEnables.clear();
-    this.inFlightDiscoverDisables.clear();
     this.disconnected.emit(failure);
     this.disconnected.clear();
     this.events.clear();

@@ -473,10 +473,3 @@ export class PresentationLease {
     };
   }
 }
-
-export function createPresentationLease(
-  session: Session,
-  options: PresentationLeaseOptions = {},
-): PresentationLease {
-  return new PresentationLease(session, options);
-}

@@ -416,14 +416,18 @@ test('browser_act(dialog) with snapshot:true waits for pending queued action to 
   expect(pendingResult.summary.pending).toBe(true);
 
   const reply = await f.tool('browser_act', {
-    action: 'dialog',
     tabId,
-    accept: true,
+    steps: [{ action: 'dialog', accept: true }],
     snapshot: true,
   });
   expect(reply.isError).toBeFalsy();
   expect(handled).toBe(true);
-  expect(reported(reply)).toMatchObject({ handled: true, tabId: 't1' });
+  expect(reported(reply)).toMatchObject({
+    completedSteps: 1,
+    totalSteps: 1,
+    tabId: 't1',
+    stepResults: [expect.objectContaining({ index: 0, action: 'dialog', handled: true })],
+  });
   expect(reported(reply).snapshot.nodes[0].name).toBe('After Dialog');
   expect(order).toEqual(['dialog-handled', 'action-settled', 'snapshot-taken']);
 });
@@ -469,9 +473,8 @@ test('action snapshot follows child iframe and falls back to main frame when ifr
   // 1. Hover in child frame with snapshot:true follows the child frame!
   t.mock.method(Element.prototype, 'hover', async () => {});
   const inChild = await f.tool('browser_act', {
-    action: 'hover',
     tabId,
-    ref: childRef,
+    steps: [{ action: 'hover', ref: childRef }],
     snapshot: true,
     snapshotMode: 'interactive',
   });
@@ -486,9 +489,8 @@ test('action snapshot follows child iframe and falls back to main frame when ifr
     await f.browser.cdp.send('Browser.getVersion');
   });
   const afterDetach = await f.tool('browser_act', {
-    action: 'hover',
     tabId,
-    ref: childRef,
+    steps: [{ action: 'hover', ref: childRef }],
     snapshot: true,
   });
   expect(afterDetach.isError).toBeFalsy();
@@ -672,30 +674,30 @@ test('text waits execute the serialized probe and selector filtering precedes li
       await f.tool('browser_observe', {
         action: 'find',
         tabId,
-        selector: 'button',
+        css: 'button',
         visible: true,
         enabled: true,
         limit: 1,
       }),
     ).elements,
   ).toEqual([{ id: 501 }]);
-  expect(
-    reported(
-      await f.tool('browser_observe', {
-        action: 'wait',
-        tabId,
-        selector: 'button',
-        state: 'visible',
-      }),
-    ).id,
-  ).toBe(501);
+  const waitedBtn = reported(
+    await f.tool('browser_observe', {
+      action: 'wait',
+      tabId,
+      css: 'button',
+      state: 'visible',
+    }),
+  );
+  expect(waitedBtn.element.id).toBe(501);
+  expect(waitedBtn.id).toBeUndefined();
   // The last visible match prevents the hidden wait from reporting success.
   expect(
     (
       await f.tool('browser_observe', {
         action: 'wait',
         tabId,
-        selector: 'button',
+        css: 'button',
         state: 'hidden',
         timeout: 100,
       })
@@ -804,7 +806,8 @@ test('browser_observe(find) supports {role, name}, pre-limit visible/enabled fil
   const found = await f.tool('browser_observe', {
     action: 'find',
     tabId,
-    selector: { role: 'button', name: 'save' },
+    role: 'button',
+    name: 'save',
     visible: true,
     enabled: true,
     allFrames: true,
@@ -1056,10 +1059,8 @@ test('browser_act(scroll) supports container axis-aware traversal, offscreen ref
 
   // 1. Offscreen container is refused with ActionabilityError instead of scrolling outer page.
   const offscreen = await f.tool('browser_act', {
-    action: 'scroll',
     tabId,
-    ref: innerRef,
-    direction: 'down',
+    steps: [{ action: 'scroll', ref: innerRef, direction: 'down' }],
   });
   expect(offscreen.isError).toBe(true);
   expect(reported(offscreen)).toMatchObject({
@@ -1071,14 +1072,11 @@ test('browser_act(scroll) supports container axis-aware traversal, offscreen ref
   // 2. Visible container walks past horizontal-only 301 -> vertical 302, skips wheel-mutable hit 399, wheels, returns boundary receipt!
   offscreenMode = false;
   const ok = await f.tool('browser_act', {
-    action: 'scroll',
     tabId,
-    ref: innerRef,
-    direction: 'down',
-    pages: 0.8,
+    steps: [{ action: 'scroll', ref: innerRef, direction: 'down', pages: 0.8 }],
   });
   expect(ok.isError).toBeFalsy();
-  expect(reported(ok)).toMatchObject({
+  expect(reported(ok).stepResults[0]).toMatchObject({
     ref: innerRef,
     moved: true,
     scrollTop: 200,
@@ -1109,10 +1107,8 @@ test('browser_act(scroll) supports container axis-aware traversal, offscreen ref
     return { backendNodeId: 302, frameId: child.id };
   });
   const sameOrigin = await f.tool('browser_act', {
-    action: 'scroll',
     tabId,
-    ref: childRef(),
-    direction: 'down',
+    steps: [{ action: 'scroll', ref: childRef(), direction: 'down' }],
   });
   expect(sameOrigin.isError).toBeFalsy();
   expect(points[0]).toEqual([170, 165]); // Clip is already in the top viewport.
@@ -1150,24 +1146,33 @@ test('browser_act(scroll) supports container axis-aware traversal, offscreen ref
   });
   wheelSent = false;
   const blocked = await f.tool('browser_act', {
-    action: 'scroll',
     tabId,
-    ref: remoteRef,
-    direction: 'down',
+    steps: [{ action: 'scroll', ref: remoteRef, direction: 'down' }],
   });
   expect(blocked.isError).toBe(true);
   expect(wheelSent).toBe(false);
   covered = false;
   ownerChecks = 0;
   const clear = await f.tool('browser_act', {
-    action: 'scroll',
     tabId,
-    ref: remoteRef,
-    direction: 'down',
+    steps: [{ action: 'scroll', ref: remoteRef, direction: 'down' }],
   });
   expect(clear.isError).toBeFalsy();
   expect(ownerChecks).toBe(2);
   expect(wheelSent).toBe(true);
+
+  t.mock.method(Element.prototype, 'scrollIntoView', async () => {});
+  const intoView = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'scroll', ref: innerRef, to: 'intoView' }],
+  });
+  expect(intoView.isError).toBeFalsy();
+  expect(reported(intoView).stepResults[0]).toEqual({
+    index: 0,
+    action: 'scroll',
+    scrolledTo: innerRef,
+    scrolledIntoView: true,
+  });
 
   const start = f.chrome.commands.length;
   for (let i = 0; i < 3; i++) await waitForFrame(tab.session, { frameId: tab.mainFrame.id });
@@ -1210,10 +1215,8 @@ test('browser_act(click) modifiers release in reverse on failure, repeat reports
     text: 'Accept cookies',
   }));
   const failedClick = await f.tool('browser_act', {
-    action: 'click',
     tabId,
-    ref: elRef,
-    modifiers: ['Shift', 'Control'],
+    steps: [{ action: 'click', ref: elRef, modifiers: ['Shift', 'Control'] }],
   });
   expect(failedClick.isError).toBe(true);
   expect(keyLog).toEqual(['down:Shift', 'down:Control', 'click-throw', 'up:Control', 'up:Shift']);
@@ -1235,10 +1238,8 @@ test('browser_act(click) modifiers release in reverse on failure, repeat reports
     if (presses === 2) throw new TimeoutError('Key press timed out');
   });
   const partialRepeat = await f.tool('browser_act', {
-    action: 'press_key',
     tabId,
-    key: 'ArrowDown',
-    repeat: 3,
+    steps: [{ action: 'press_key', key: 'ArrowDown', repeat: 3 }],
     waitFor: 'none',
   });
   expect(partialRepeat.isError).toBe(true);
@@ -1261,28 +1262,21 @@ test('browser_act(click) modifiers release in reverse on failure, repeat reports
     return { action: 'type', status: 'completed', events: 2, completedSegments: 2 } as any;
   });
   const fillRes = await f.tool('browser_act', {
-    action: 'fill',
     tabId,
-    ref: elRef,
-    text: 'query',
-    submit: true,
+    steps: [{ action: 'fill', ref: elRef, text: 'query', submit: true }],
     waitFor: 'none',
   });
   expect(fillRes.isError).toBeFalsy();
-  expect(reported(fillRes)).toMatchObject({ filled: elRef, submitted: true });
+  expect(reported(fillRes).stepResults[0]).toMatchObject({ filled: elRef, submitted: true });
 
   const typeRes = await f.tool('browser_act', {
-    action: 'type',
     tabId,
-    ref: elRef,
-    text: 'updated',
-    replace: true,
-    submit: true,
+    steps: [{ action: 'type', ref: elRef, text: 'updated', replace: true, submit: true }],
     waitFor: 'none',
   });
   expect(typeRes.isError).toBeFalsy();
   expect(seenReplace).toBe(true);
-  expect(reported(typeRes)).toMatchObject({ submitted: true });
+  expect(reported(typeRes).stepResults[0]).toMatchObject({ submitted: true });
   expect(pressedKeys).toEqual(['Enter', 'Enter']);
 });
 
@@ -1310,18 +1304,23 @@ test('browser_act(upload) runs through action() and toolError classifies InputAc
     ],
   }));
   const uploaded = await f.tool('browser_act', {
-    action: 'upload',
     tabId,
-    ref: elRef,
-    files: ['doc.txt'],
+    steps: [{ action: 'upload', ref: elRef, files: ['doc.txt'] }],
     snapshot: true,
   });
   expect(uploaded.isError).toBeFalsy();
   expect(reported(uploaded)).toMatchObject({
-    uploaded: 1,
+    completedSteps: 1,
+    totalSteps: 1,
     tabId: 't1',
     navigated: false,
     dialog: null,
+  });
+  expect(reported(uploaded).stepResults[0]).toEqual({
+    index: 0,
+    action: 'upload',
+    ref: elRef,
+    uploaded: 1,
   });
   expect(replyText(uploaded)).toContain('Uploaded doc.txt');
 
@@ -1338,7 +1337,10 @@ test('browser_act(upload) runs through action() and toolError classifies InputAc
       new StaleElementError('gone', { reason: 'node-detached' }),
     );
   });
-  const zeroEvents = await f.tool('browser_act', { action: 'click', tabId, ref: elRef });
+  const zeroEvents = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click', ref: elRef }],
+  });
   expect(reported(zeroEvents)).toMatchObject({
     error: 'InputActionError',
     causeError: 'StaleElementError',
@@ -1352,7 +1354,10 @@ test('browser_act(upload) runs through action() and toolError classifies InputAc
       new TimeoutError('mid-click timeout'),
     );
   });
-  const partialEvents = await f.tool('browser_act', { action: 'click', tabId, ref: elRef });
+  const partialEvents = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click', ref: elRef }],
+  });
   expect(reported(partialEvents)).toMatchObject({
     error: 'InputActionError',
     causeError: 'TimeoutError',
@@ -1371,11 +1376,8 @@ test('MCP reports modifier release failures and unacknowledged input without inv
     }
   });
   const clicked = await f.tool('browser_act', {
-    action: 'click_at',
     tabId,
-    x: 8,
-    y: 8,
-    modifiers: ['Control', 'Shift'],
+    steps: [{ action: 'click_at', x: 8, y: 8, modifiers: ['Control', 'Shift'] }],
     waitFor: 'none',
   });
   expect(clicked.isError).toBe(true);
@@ -1402,9 +1404,8 @@ test('MCP reports modifier release failures and unacknowledged input without inv
   );
   try {
     const failed = await fresh.tool('browser_act', {
-      action: 'click',
       tabId: opened.tabId,
-      ref,
+      steps: [{ action: 'click', ref }],
       waitFor: 'none',
     });
     expect(reported(failed)).toMatchObject({
@@ -1534,7 +1535,8 @@ test('browser_observe(screenshot)(marks) caps HiDPI output, clips iframe marks, 
   expect(seenScales[0]).toBeCloseTo(0.5, 4);
   const data = reported(res);
   expect(data.tabId).toBe('t1');
-  expect(data.legend).toEqual([
+  expect(data.legend).toBeUndefined();
+  expect(data.marks).toEqual([
     {
       ref: 'e1',
       frameId: 'f1',

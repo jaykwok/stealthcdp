@@ -2,12 +2,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomInt } from 'node:crypto';
 import { abortReason, type WaitOptions } from '../utils.ts';
 import { StealthCdpError, TimeoutError } from '../errors.ts';
-import {
-  requestLedger,
-  type Command,
-  type Connection,
-  type Session,
-} from '../protocol/connection.ts';
+import { requestLedger, type Connection, type Session } from '../protocol/connection.ts';
 import type { Protocol } from 'devtools-protocol';
 import { InputTargets, type InputPage } from './targets.ts';
 import { InputAction } from './action.ts';
@@ -16,28 +11,8 @@ export { InputAction } from './action.ts';
 /** Computes the planned delay in milliseconds after typing `previous` before `next`. */
 export type KeyDelayFn = (previous: string, next: string, index: number) => number;
 
-export interface FillChunkOptions {
-  mode: 'chunked';
-  /** Code-point chunk length or `[min, max]` range (default `[12, 28]`, auto-scaled for long texts). */
-  chunkSize?: number | readonly [number, number];
-  /** Inter-chunk pause in ms or `[min, max]` range (default `[20, 60]`). */
-  delayMs?: number | readonly [number, number];
-  /** Extra pause in ms or `[min, max]` range after chunks containing a newline (default `[40, 110]`). */
-  linePauseMs?: number | readonly [number, number];
-  /**
-   * Soft cap in milliseconds on total inter-chunk pause time under automatic pacing (default `4500`).
-   * Raise this (for example `15000`) alongside a matching timeout for slower, human-paced long fills.
-   * Always bounded further by the remaining action timeout and live IPC latency reserve.
-   */
-  maxDurationMs?: number;
-  /**
-   * Target throughput in code points per second, or a `[min, max]` range (for example `[80, 140]`),
-   * used to derive natural inter-chunk pauses when explicit `delayMs` is omitted.
-   */
-  charsPerSecond?: number | readonly [number, number];
-}
-export type FillCadence = 'instant' | 'chunked' | FillChunkOptions;
-export type FillPolicyCadence = 'instant' | 'chunked' | 'auto' | FillChunkOptions;
+export type FillCadence = 'instant' | 'chunked';
+export type FillPolicyCadence = 'instant' | 'chunked' | 'auto';
 
 export interface InputPolicy {
   mode?: 'instant' | 'human';
@@ -112,8 +87,6 @@ export interface InputPolicy {
    * - `'chunked'`: progressive indent-safe `Input.insertText` chunks with seeded human-like jitter.
    * - `'auto'`: uses `'chunked'` when `mode === 'human'` and the text is multi-line or at least 80
    *   code points long, and `'instant'` otherwise.
-   * - `FillChunkOptions` (`{ mode: 'chunked', ... }`): always uses chunked insertion with custom
-   *   pacing parameters (`chunkSize`, `delayMs`, `linePauseMs`, `maxDurationMs`, `charsPerSecond`).
    */
   fillCadence?: FillPolicyCadence;
 }
@@ -215,8 +188,6 @@ export class InputCoordinator {
   private failure?: InputBlockedError;
   private cleaning = 0;
   private readonly targets?: InputTargets;
-  /** Managed holds by page, or by session when the page is unknown. */
-  private readonly held = new Map<string, InputPage | undefined>();
   constructor(connection?: Connection) {
     if (connection) this.targets = new InputTargets(connection);
   }
@@ -243,83 +214,6 @@ export class InputCoordinator {
   /** @internal Calls `listener` after a page closes, a dialog opens or closes, or the connection closes. */
   onPages(listener: () => void): () => void {
     return this.targets?.changes.on(listener) ?? (() => {});
-  }
-  assertSessionReady(session: Session): void {
-    this.assertReady();
-    const page = this.pageFor(session);
-    if (page?.failure) throw page.failure;
-    if (!page && this.targets?.hasBlockedPage)
-      throw new InputBlockedError(
-        'Input page ownership is unknown while a page is blocked; use a known page session',
-      );
-  }
-  /** Called only after all releases and late replies have settled. */
-  blockComposition(cause: unknown, page?: InputPage): void {
-    // A destroyed page takes its held keys and buttons with it.
-    for (const [key, owner] of this.held) if (owner?.destroyed) this.held.delete(key);
-    if (!page || this.held.size) {
-      this.block(cause);
-      return;
-    }
-    if (!page.destroyed)
-      page.failure ??= new InputBlockedError(
-        `Composition cleanup was not confirmed for page ${page.id}; inspect and restore its state, then call inputScope.recoverComposition(), or close this page`,
-        { cause },
-      );
-  }
-  /** @internal Explicit acknowledgement after the caller inspected/restored the page. */
-  recoverComposition(session: Session): Promise<boolean> {
-    // Capture the failure the caller inspected; never clear a newer failure queued ahead of us.
-    const page = this.pageFor(session),
-      failure = page?.failure;
-    return this.run(async () => {
-      if (session.closed)
-        throw new InputBlockedError('Cannot recover input on a closed session', {
-          cause: session.closeReason,
-        });
-      if (!page || page.destroyed || this.pageFor(session) !== page)
-        throw new InputBlockedError('Composition recovery requires a known live page');
-      if (!page.failure) return false;
-      if (page.failure !== failure)
-        throw new InputBlockedError('Composition failure changed; inspect the page again');
-      // The failed action drained its replies before blocking, and managed input on this page has
-      // been refused since; other pages' work and holds do not affect its composition.
-      for (const [key, owner] of this.held) if (owner?.destroyed) this.held.delete(key);
-      if ([...this.held.values()].some((owner) => !owner || owner === page))
-        throw new InputBlockedError(
-          'Release managed keys and buttons of this page before composition recovery',
-        );
-      page.failure = undefined;
-      return true;
-    });
-  }
-  /**
-   * Track managed holds before dispatch; only an acknowledged release clears a hold. Attachments
-   * of one page share its input state, so a release through any of them counts.
-   */
-  trackCommand(session: Session, method: Command, params: unknown): () => void {
-    let control: string | undefined;
-    let release = false;
-    if (method === 'Input.dispatchKeyEvent') {
-      const key = params as Protocol.Input.DispatchKeyEventRequest;
-      if (key.type === 'keyDown' || key.type === 'rawKeyDown' || key.type === 'keyUp') {
-        control = `key:${key.code ?? key.windowsVirtualKeyCode ?? key.key}`;
-        release = key.type === 'keyUp';
-      }
-    } else if (method === 'Input.dispatchMouseEvent') {
-      const mouse = params as Protocol.Input.DispatchMouseEventRequest;
-      if (mouse.type === 'mousePressed' || mouse.type === 'mouseReleased') {
-        control = `mouse:${mouse.button}`;
-        release = mouse.type === 'mouseReleased';
-      }
-    }
-    if (!control) return () => {};
-    const page = this.pageFor(session);
-    const key = `${page ? 'page:' + page.id : 'session:' + session.id}:${control}`;
-    if (!release) this.held.set(key, page);
-    return () => {
-      if (release) this.held.delete(key);
-    };
   }
   /** The connection-wide block, once cleanup could not be confirmed; managed input then fails. */
   get blocked(): InputBlockedError | undefined {
@@ -427,29 +321,19 @@ function assertOneOf<T extends string>(
 function validateRange(
   value: unknown,
   name: string,
-  bounds: {
-    min: number;
-    max?: number;
-    strictMin?: boolean;
-    integer?: boolean;
-    allowScalar?: boolean;
-    shapeError?: 'type' | 'range';
-  },
+  bounds: { min: number; max?: number; integer?: boolean },
 ): void {
-  const pair = bounds.allowScalar && typeof value === 'number' ? [value, value] : value;
-  if (!Array.isArray(pair) || pair.length !== 2) {
-    throw bounds.shapeError === 'type'
-      ? new TypeError(`${name} must be a number or [min, max] pair`)
-      : new RangeError(`Invalid ${name} range`);
+  if (!Array.isArray(value) || value.length !== 2) {
+    throw new RangeError(`Invalid ${name} range`);
   }
-  const [lo, hi] = pair;
+  const [lo, hi] = value;
   const max = bounds.max ?? Infinity;
   if (
     typeof lo !== 'number' ||
     typeof hi !== 'number' ||
     !Number.isFinite(lo) ||
     !Number.isFinite(hi) ||
-    (bounds.strictMin ? lo <= bounds.min : lo < bounds.min) ||
+    lo < bounds.min ||
     hi > max ||
     hi < lo ||
     (bounds.integer && (!Number.isInteger(lo) || !Number.isInteger(hi)))
@@ -457,40 +341,10 @@ function validateRange(
     throw new RangeError(`Invalid ${name} range`);
   }
 }
-function validateCadenceRange(
-  value: number | readonly [number, number] | undefined,
-  min: number,
-  strictMin: boolean,
-  integer: boolean,
-  name: string,
-): void {
-  if (value !== undefined)
-    validateRange(value, name, { min, strictMin, integer, allowScalar: true, shapeError: 'type' });
-}
 /** @internal Validates a `FillCadence` or `FillPolicyCadence` value. */
 export function validateFillCadence(value: unknown, allowAuto = false): void {
   if (value === 'instant' || value === 'chunked') return;
   if (allowAuto && value === 'auto') return;
-  if (
-    typeof value === 'object' &&
-    value !== null &&
-    (value as FillChunkOptions).mode === 'chunked'
-  ) {
-    const opts = value as FillChunkOptions;
-    validateCadenceRange(opts.chunkSize, 1, false, true, 'chunkSize');
-    validateCadenceRange(opts.delayMs, 0, false, false, 'delayMs');
-    validateCadenceRange(opts.linePauseMs, 0, false, false, 'linePauseMs');
-    if (
-      opts.maxDurationMs !== undefined &&
-      (typeof opts.maxDurationMs !== 'number' ||
-        !Number.isFinite(opts.maxDurationMs) ||
-        opts.maxDurationMs < 0)
-    ) {
-      throw new RangeError('Invalid maxDurationMs');
-    }
-    validateCadenceRange(opts.charsPerSecond, 0, true, false, 'charsPerSecond');
-    return;
-  }
   throw new TypeError('Invalid fillCadence');
 }
 /** @internal Resolves effective `FillCadence` from policy + per-call override + text shape. */

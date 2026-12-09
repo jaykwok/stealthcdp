@@ -472,13 +472,50 @@ function parseEndpointArg(raw: string): { ref: string } | { x: number; y: number
   throw new TypeError(`Expected element ref (e.g. e12) or x,y coordinates, got: ${raw}`);
 }
 
+const MAX_STDIN_BATCH_BYTES = 1_048_576;
+
+async function readBatchStepsFromStdin(
+  source: AsyncIterable<Uint8Array | string> | string,
+): Promise<unknown[]> {
+  let raw: string;
+  if (typeof source === 'string') {
+    if (Buffer.byteLength(source, 'utf8') > MAX_STDIN_BATCH_BYTES)
+      throw new RangeError(`batch --stdin input exceeds ${MAX_STDIN_BATCH_BYTES} bytes`);
+    raw = source;
+  } else {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of source) {
+      const buf = typeof chunk === 'string' ? Buffer.from(chunk, 'utf8') : Buffer.from(chunk);
+      total += buf.length;
+      if (total > MAX_STDIN_BATCH_BYTES)
+        throw new RangeError(`batch --stdin input exceeds ${MAX_STDIN_BATCH_BYTES} bytes`);
+      chunks.push(buf);
+    }
+    raw = Buffer.concat(chunks).toString('utf8');
+  }
+  const trimmed = raw.replace(/^\uFEFF/, '').trim();
+  if (!trimmed) throw new TypeError('No JSON steps received on stdin');
+  return parseBatchStepsJson(trimmed);
+}
+
+function parseBatchStepsJson(raw: string): unknown[] {
+  const parsed: unknown = JSON.parse(raw);
+  if (Array.isArray(parsed)) return parsed;
+  if (parsed && typeof parsed === 'object' && Array.isArray((parsed as { steps?: unknown }).steps))
+    return (parsed as { steps: unknown[] }).steps;
+  throw new TypeError('Expected a JSON array of steps (or { "steps": [...] })');
+}
+
 /**
  * Executes a thin-client CLI subcommand over the authenticated local socket MCP transport.
- * Pass `connection` in unit tests to run against an in-process `startBrowserMcpSocketServer`.
+ * Pass `connection` (and optional `stdin`) in unit tests to run against an in-process
+ * `startBrowserMcpSocketServer`.
  */
 export async function runCliSubcommand(
   rawArgs: readonly string[],
   connection?: CliConnectionOverride,
+  stdin: AsyncIterable<Uint8Array | string> | string = process.stdin,
 ): Promise<CliOutput> {
   const cmd = rawArgs[0]!;
   const rest = rawArgs.slice(1);
@@ -576,6 +613,7 @@ export async function runCliSubcommand(
     '--replace',
     '--uncheck',
     '--main',
+    '--stdin',
     '--errors',
     '--runtime',
   ]);
@@ -627,6 +665,10 @@ export async function runCliSubcommand(
       positionals.push(arg);
     }
   }
+  if (flags.get('--stdin') && cmd !== 'batch')
+    throw new TypeError('--stdin is only supported with stealthcdp batch');
+  if (flags.get('--diff') && cmd !== 'snap' && !SNAP_COMMANDS.has(cmd))
+    throw new TypeError('--diff is only supported on snap, navigation, and interaction commands');
 
   let resolvedConn: CliConnectionOverride;
   if (connection) {
@@ -646,6 +688,11 @@ export async function runCliSubcommand(
   if (tabId !== undefined) toolArgs.tabId = tabId;
   if (timeout !== undefined) toolArgs.timeout = timeout;
   let shotOutputPath: string | undefined;
+
+  const actStep = (step: Record<string, unknown>): string => {
+    toolArgs.steps = [step];
+    return 'browser_act';
+  };
 
   switch (cmd) {
     case 'open':
@@ -753,99 +800,102 @@ export async function runCliSubcommand(
       break;
     case 'click': {
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp click <ref|x,y>');
-      toolName = 'browser_act';
       const target = parseEndpointArg(positionals[0]);
-      if ('ref' in target) {
-        toolArgs.action = 'click';
-        toolArgs.ref = target.ref;
-      } else {
-        toolArgs.action = 'click_at';
-        toolArgs.x = target.x;
-        toolArgs.y = target.y;
-      }
-      if (flags.get('--right')) toolArgs.button = 'right';
-      if (flags.get('--double')) toolArgs.clickCount = 2;
+      const step: Record<string, unknown> =
+        'ref' in target
+          ? { action: 'click', ref: target.ref }
+          : { action: 'click_at', x: target.x, y: target.y };
+      if (flags.get('--right')) step.button = 'right';
+      if (flags.get('--double')) step.clickCount = 2;
+      toolName = actStep(step);
       break;
     }
-    case 'fill':
+    case 'fill': {
       if (positionals.length < 2) throw new TypeError('Usage: stealthcdp fill <ref> <text>');
-      toolName = 'browser_act';
-      toolArgs.action = 'fill';
-      toolArgs.ref = positionals[0];
-      toolArgs.text = positionals.slice(1).join(' ');
-      pickFlags(flags, toolArgs, { '--submit': ['submit', 'bool'] });
+      const step: Record<string, unknown> = {
+        action: 'fill',
+        ref: positionals[0],
+        text: positionals.slice(1).join(' '),
+      };
+      pickFlags(flags, step, { '--submit': ['submit', 'bool'] });
+      toolName = actStep(step);
       break;
-    case 'type':
+    }
+    case 'type': {
       if (!positionals.length) throw new TypeError('Usage: stealthcdp type [ref] <text>');
-      toolName = 'browser_act';
-      toolArgs.action = 'type';
-      if (positionals.length >= 2 && /^e\d+$/.test(positionals[0]!)) {
-        toolArgs.ref = positionals[0];
-        toolArgs.text = positionals.slice(1).join(' ');
-      } else {
-        toolArgs.text = positionals.join(' ');
-      }
-      pickFlags(flags, toolArgs, {
+      const step: Record<string, unknown> =
+        positionals.length >= 2 && /^e\d+$/.test(positionals[0]!)
+          ? { action: 'type', ref: positionals[0], text: positionals.slice(1).join(' ') }
+          : { action: 'type', text: positionals.join(' ') };
+      pickFlags(flags, step, {
         '--replace': ['replace', 'bool'],
         '--submit': ['submit', 'bool'],
       });
+      toolName = actStep(step);
       break;
+    }
     case 'press':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp press <key>');
-      toolName = 'browser_act';
-      toolArgs.action = 'press_key';
-      toolArgs.key = positionals[0];
+      toolName = actStep({ action: 'press_key', key: positionals[0] });
       break;
     case 'select':
       if (positionals.length < 2) throw new TypeError('Usage: stealthcdp select <ref> <value...>');
-      toolName = 'browser_act';
-      toolArgs.action = 'select';
-      toolArgs.ref = positionals[0];
-      toolArgs.values = positionals.slice(1);
+      toolName = actStep({ action: 'select', ref: positionals[0], values: positionals.slice(1) });
       break;
     case 'check':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp check <ref> [--uncheck]');
-      toolName = 'browser_act';
-      toolArgs.action = 'check';
-      toolArgs.ref = positionals[0];
-      toolArgs.checked = !flags.get('--uncheck');
+      toolName = actStep({
+        action: 'check',
+        ref: positionals[0],
+        checked: !flags.get('--uncheck'),
+      });
       break;
-    case 'hover': {
+    case 'hover':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp hover <ref|x,y>');
-      toolName = 'browser_act';
-      toolArgs.action = 'hover';
-      Object.assign(toolArgs, parseEndpointArg(positionals[0]));
+      toolName = actStep({ action: 'hover', ...parseEndpointArg(positionals[0]) });
       break;
-    }
-    case 'drag':
+    case 'drag': {
       if (positionals.length < 2)
         throw new TypeError('Usage: stealthcdp drag <fromRef|x,y> <toRef|x,y>');
-      toolName = 'browser_act';
-      toolArgs.action = 'drag';
-      toolArgs.from = parseEndpointArg(positionals[0]!);
-      toolArgs.to = parseEndpointArg(positionals[1]!);
-      pickFlags(flags, toolArgs, { '--mode': 'mode' });
-      break;
-    case 'scroll': {
-      toolName = 'browser_act';
-      toolArgs.action = 'scroll';
-      const dir = positionals[0] ?? 'down';
-      if (['top', 'bottom', 'intoView'].includes(dir)) toolArgs.to = dir;
-      else toolArgs.direction = dir;
-      pickFlags(flags, toolArgs, { '--ref': 'ref', '--amount': ['amount', 'number'] });
+      const step: Record<string, unknown> = {
+        action: 'drag',
+        from: parseEndpointArg(positionals[0]!),
+        to: parseEndpointArg(positionals[1]!),
+      };
+      pickFlags(flags, step, { '--mode': 'mode' });
+      toolName = actStep(step);
       break;
     }
-    case 'dialog':
-      toolName = 'browser_act';
-      toolArgs.action = 'dialog';
-      toolArgs.accept = (positionals[0] ?? 'accept') !== 'dismiss';
-      if (positionals[1] !== undefined) toolArgs.promptText = positionals[1];
+    case 'scroll': {
+      const dir = positionals[0] ?? 'down';
+      const step: Record<string, unknown> = ['top', 'bottom', 'intoView'].includes(dir)
+        ? { action: 'scroll', to: dir }
+        : { action: 'scroll', direction: dir };
+      pickFlags(flags, step, { '--ref': 'ref', '--amount': ['amount', 'number'] });
+      toolName = actStep(step);
       break;
-    case 'batch':
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp batch <jsonStepsArray>');
-      toolName = 'browser_act';
-      toolArgs.steps = JSON.parse(positionals[0]) as unknown[];
+    }
+    case 'dialog': {
+      const step: Record<string, unknown> = {
+        action: 'dialog',
+        accept: (positionals[0] ?? 'accept') !== 'dismiss',
+      };
+      if (positionals[1] !== undefined) step.promptText = positionals[1];
+      toolName = actStep(step);
       break;
+    }
+    case 'batch': {
+      const fromStdin = flags.get('--stdin') === true;
+      if (fromStdin && positionals[0] !== undefined)
+        throw new TypeError('Pass either a JSON steps argument or --stdin, not both');
+      if (!fromStdin && !positionals[0])
+        throw new TypeError('Usage: stealthcdp batch <jsonStepsArray> | --stdin');
+      toolName = 'browser_act';
+      toolArgs.steps = fromStdin
+        ? await readBatchStepsFromStdin(stdin)
+        : parseBatchStepsJson(positionals[0]!);
+      break;
+    }
     case 'eval':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp eval <script>');
       toolName = 'browser_evaluate';
@@ -876,7 +926,12 @@ export async function runCliSubcommand(
     default:
       throw new TypeError(`Unknown CLI subcommand: ${cmd}`);
   }
-  if (snapAfter && SNAP_COMMANDS.has(cmd)) toolArgs.snapshot = true;
+  if (flags.get('--diff') && cmd !== 'snap') {
+    toolArgs.snapshot = true;
+    toolArgs.snapshotMode = 'diff';
+  } else if (snapAfter && SNAP_COMMANDS.has(cmd)) {
+    toolArgs.snapshot = true;
+  }
 
   const transport = new BrowserMcpSocketClientTransport({
     path: resolvedConn.path,

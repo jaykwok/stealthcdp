@@ -367,20 +367,15 @@ export class Composition {
         this.release = action.release(
           async (cleanup) => {
             if (cleanup) await this.checkCancel(true);
-            await action.sendRelease(
-              this.session,
-              'Input.imeSetComposition',
-              { cleanup, composition: true },
-              {
-                text: '',
-                selectionStart: 0,
-                selectionEnd: 0,
-              },
-            );
+            await action.sendRelease(this.session, 'Input.imeSetComposition', cleanup, {
+              text: '',
+              selectionStart: 0,
+              selectionEnd: 0,
+            });
             this.state = 'cancelled';
             action.record('compositionCancel');
           },
-          { session: this.session, composition: true },
+          { session: this.session },
         );
       }
       this.state = 'composing';

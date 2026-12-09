@@ -2,11 +2,11 @@
 import assert from 'node:assert/strict';
 import { rm } from 'node:fs/promises';
 import { Browser, SessionEndedError } from 'stealthcdp';
-import { createInputScope, createIsolatedWorld } from 'stealthcdp/raw';
+import { createInputScope, IsolatedWorld } from 'stealthcdp/raw';
 import { ScriptedChrome } from 'stealthcdp/testing';
 
 assert.equal(typeof createInputScope, 'function');
-assert.equal(typeof createIsolatedWorld, 'function');
+assert.equal(typeof IsolatedWorld, 'function');
 
 const chrome = await ScriptedChrome.start();
 try {

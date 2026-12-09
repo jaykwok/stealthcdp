@@ -5,14 +5,11 @@ import type { Protocol } from 'devtools-protocol';
 import { Element, isFrameGone, ProtocolError, StaleElementError } from '../../src/index.ts';
 import {
   createCommandGuard,
-  createIsolatedWorld,
-  createIsolatedWorldPool,
-  discoverClosedShadowRoots,
   hitTestPoint,
   inspectScrollContext,
+  IsolatedWorld,
+  IsolatedWorldPool,
   waitForFrame,
-  withClosedShadowRoots,
-  withClosedShadowRootsAcrossFrames,
 } from '../../src/raw/index.ts';
 import { collectShadowRootEntries } from '../../src/dom/closed-shadow.ts';
 import { INSPECT_SCROLL_CONTEXT_FN } from '../../src/dom/hit-test.ts';
@@ -146,14 +143,14 @@ test('discoverClosedShadowRoots and withClosedShadowRoots run with zero *.enable
       };
     });
 
-    const world = createIsolatedWorld(session, {
+    const world = new IsolatedWorld(session, {
       scope: 'target',
       verification: 'none',
       worldName: 'closed-shadow-test',
     });
 
     // 1) discoverClosedShadowRoots (closed only): finds 11, 13 (nested), 23 (inside open); skips 21 (open), 25 (UA), 33 (iframe).
-    const discovery = await discoverClosedShadowRoots(world);
+    const discovery = await world.discoverClosedShadowRoots();
     assert.equal(discovery.frameId, targetId);
     assert.deepEqual(
       discovery.entries.map((e) => [
@@ -186,8 +183,7 @@ test('discoverClosedShadowRoots and withClosedShadowRoots run with zero *.enable
     // 3) withClosedShadowRoots reusing `{ discovered }` skips redundant DOM.describeNode,
     // tolerates a missing shadow root (13) gracefully, and passes the 2 resolved handles.
     const describesBefore = chrome.commands.filter((c) => c.method === 'DOM.describeNode').length;
-    const out = await withClosedShadowRoots(
-      world,
+    const out = await world.withClosedShadowRoots(
       (shadow, label) => ({ label, count: shadow.roots.length }),
       'reuse-check',
       { discovered: discovery },
@@ -239,7 +235,7 @@ test('withClosedShadowRoots retries on pre-call context loss but never replays a
     });
     chrome.handle('DOM.describeNode', () => ({ node: domNode(1, 1, 'html') }));
 
-    const world = createIsolatedWorld(session, { verification: 'none' });
+    const world = new IsolatedWorld(session, { verification: 'none' });
     assert.equal(await world.withClosedShadowRoots(() => 'ok'), 'recovered');
     assert.equal(callCount, 2);
 
@@ -360,7 +356,7 @@ test('hitTestPoint converts visualViewport + scale, flags opaqueHost/wheelMutabl
       },
     }));
 
-    const pool = createIsolatedWorldPool(session, { verification: 'none' });
+    const pool = new IsolatedWorldPool(session, { verification: 'none' });
     nextHit = { backendNodeId: 777, frameId: childFrameId };
     nextNode = domNode(777, 1, 'div');
     const childHit = await hitTestPoint(session, 65, 75, {
@@ -525,7 +521,7 @@ test('hitTestPoint converts visualViewport + scale, flags opaqueHost/wheelMutabl
     assert.deepEqual(callArgs.at(-1), [{ objectId: 'node-779' }, { value: true }, { value: true }]);
 
     // Bare ClosedShadowRootEntry[] WITH `options.world` whose frameId matches hit.frameId IS reused.
-    const mainWorld = createIsolatedWorld(session, { frameId: mainFrameId, verification: 'none' });
+    const mainWorld = new IsolatedWorld(session, { frameId: mainFrameId, verification: 'none' });
     const deepBeforeWorldMatched = deepDescribes();
     nextHit = { backendNodeId: 556, frameId: mainFrameId };
     await hitTestPoint(session, 20, 20, {
@@ -1329,7 +1325,7 @@ test('inspectScrollContext resolves scrollContainer.backendNodeId inside the sam
   }
 });
 
-test('withClosedShadowRoots({ nodeBackendIds }) and callOnNodes({ includeClosedShadow }) resolve target nodes + closed shadow lookup in one call with zero globalThis writes', async () => {
+test('withClosedShadowRoots({ nodeBackendIds }) resolves target nodes + closed shadow lookup in one call with zero globalThis writes', async () => {
   const chrome = await ScriptedChrome.start();
   const browser = await chrome.connect({
     attach: 'none',
@@ -1429,7 +1425,7 @@ test('withClosedShadowRoots({ nodeBackendIds }) and callOnNodes({ includeClosedS
       return { result: { type: 'object', value } };
     });
 
-    const world = createIsolatedWorld(session, { verification: 'none' });
+    const world = new IsolatedWorld(session, { verification: 'none' });
     const discovery = await world.discoverClosedShadowRoots();
     await session.drain();
 
@@ -1469,56 +1465,7 @@ test('withClosedShadowRoots({ nodeBackendIds }) and callOnNodes({ includeClosedS
       groupsBeforeWith + 1,
     );
 
-    // 2) callOnNodes single chunk + includeClosedShadow: true shares one ObjectGroupScope.
-    const groupsBeforeSingle = chrome.commands.filter(
-      (c) => c.method === 'Runtime.releaseObjectGroup',
-    ).length;
-    const singleChunkRes = await world.callOnNodes(
-      [101, 102, 103],
-      (el, prefix, shadow) =>
-        `${prefix}:${(el as unknown as { id: string }).id}:${shadow.assignedSlotOf(el)?.tagName ?? 'none'}`,
-      'p',
-      { includeClosedShadow: true, discovered: discovery },
-    );
-    await session.drain();
-    assert.deepEqual(singleChunkRes, [
-      { ok: true, backendNodeId: 101, value: 'p:s101:SLOT' },
-      { ok: false, backendNodeId: 102, stale: true },
-      { ok: true, backendNodeId: 103, value: 'p:s103:SLOT' },
-    ]);
-    assert.equal(
-      chrome.commands.filter((c) => c.method === 'Runtime.releaseObjectGroup').length,
-      groupsBeforeSingle + 1,
-    );
-
-    // 3) callOnNodes multi-chunk (chunkSize: 2 across 4 nodes): discovers & resolves shadow root 11
-    // ONLY ONCE across both chunks!
-    const describesBeforeMulti = chrome.commands.filter(
-      (c) => c.method === 'DOM.describeNode',
-    ).length;
-    resolvedIds.length = 0;
-    const multiChunkRes = await world.callOnNodes(
-      [101, 103, 104, 105],
-      (el, _arg, shadow) => shadow.assignedSlotOf(el)?.tagName ?? 'none',
-      undefined,
-      { includeClosedShadow: true, chunkSize: 2 },
-    );
-    assert.deepEqual(
-      multiChunkRes.map((r) => (r.ok ? r.value : 'stale')),
-      ['SLOT', 'SLOT', 'SLOT', 'SLOT'],
-    );
-    assert.equal(
-      chrome.commands.filter((c) => c.method === 'DOM.describeNode').length,
-      describesBeforeMulti + 1,
-      'multi-chunk callOnNodes discovers closed shadow roots once per attempt',
-    );
-    assert.equal(
-      resolvedIds.filter((id) => id === 11).length,
-      1,
-      'multi-chunk callOnNodes resolves each closed shadow root once across chunks',
-    );
-
-    // 4) Eager validation on invalid nodeBackendIds / includeClosedShadow.
+    // 2) Eager validation on invalid nodeBackendIds.
     await assert.rejects(
       world.withClosedShadowRoots(() => 1, undefined, {
         nodeBackendIds: [0],
@@ -1531,12 +1478,6 @@ test('withClosedShadowRoots({ nodeBackendIds }) and callOnNodes({ includeClosedS
       }),
       TypeError,
     );
-    await assert.rejects(
-      world.callOnNodes([], (el) => el.tagName, undefined, {
-        includeClosedShadow: 'yes' as unknown as boolean,
-      }),
-      TypeError,
-    );
     await session.drain();
     assert.equal(chrome.commands.filter((c) => c.method === 'Runtime.releaseObject').length, 0);
   } finally {
@@ -1545,7 +1486,7 @@ test('withClosedShadowRoots({ nodeBackendIds }) and callOnNodes({ includeClosedS
   }
 });
 
-test('withClosedShadowRootsAcrossFrames fans out across frames with discoveredByFrame, nodeBackendIdsByFrame, and detached isolation', async () => {
+test('IsolatedWorldPool.withClosedShadowRootsAll fans out across frames with discoveredByFrame, nodeBackendIdsByFrame, and detached isolation', async () => {
   const chrome = await ScriptedChrome.start();
   const browser = await chrome.connect({
     attach: 'none',
@@ -1580,18 +1521,17 @@ test('withClosedShadowRootsAcrossFrames fans out across frames with discoveredBy
       };
     });
 
-    const outcomes = await withClosedShadowRootsAcrossFrames<{
+    const pool = new IsolatedWorldPool(session, { verification: 'none' });
+    const outcomes = await pool.withClosedShadowRootsAll<{
       ctx: number;
       argCount: number;
       args: Protocol.Runtime.CallArgument[];
     }>(
-      session,
       [mainFrameId, 'child-frame', 'gone-frame'],
       (shadow, arg, nodes) =>
         ({ ctx: 0, argCount: shadow.roots.length + nodes.length, args: [arg] }) as never,
       'tag',
       {
-        verification: 'none',
         concurrency: 2,
         discoveredByFrame: new Map([
           [
@@ -1638,14 +1578,14 @@ test('withClosedShadowRootsAcrossFrames fans out across frames with discoveredBy
 
     // Eager validation on mismatched discoveredByFrame.frameId.
     await assert.rejects(
-      withClosedShadowRootsAcrossFrames(session, [mainFrameId], () => 1, undefined, {
-        verification: 'none',
+      pool.withClosedShadowRootsAll([mainFrameId], () => 1, undefined, {
         discoveredByFrame: {
           [mainFrameId]: { frameId: 'wrong-frame', entries: [] },
         },
       }),
       TypeError,
     );
+    pool.dispose();
   } finally {
     await browser.close();
     await chrome.close();
@@ -1750,7 +1690,7 @@ test('waitForFrame runs zero *.enable / zero globalThis writes and settles clean
       };
     });
 
-    const world = createIsolatedWorld(session, { verification: 'none' });
+    const world = new IsolatedWorld(session, { verification: 'none' });
     const res = await waitForFrame(session, { world, frames: 2 });
     assert.deepEqual(res, { mode: 'raf', frames: 2, visibilityState: 'visible', elapsedMs: 16 });
     assert.deepEqual(receivedArgs[0], { frames: 2, rafTimeoutMs: 80, hiddenDelayMs: 16 });

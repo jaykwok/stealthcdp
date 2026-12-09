@@ -2,15 +2,47 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
-## 0.1.4 — 2026-12-09
+## 0.2.0 — 2026-12-09
+
+### Breaking Changes
+
+- **MCP `browser_act` requires `steps: [...]` and returns a unified step envelope**: Removed the 29 flat single-step mirror fields and `dragSteps` from `browser_act`. Wrap single actions in a 1-element `steps` array; every call now returns `{ completedSteps, totalSteps, stepResults, ...summary }` (plus `stoppedEarly: true`, `stopReason`, and `remainingSteps` when halting early).
+  ```json
+  // Before (0.1.x)
+  { "action": "click", "ref": "e5" }
+  // After (0.2.0)
+  { "steps": [{ "action": "click", "ref": "e5" }] }
+  ```
+- **Flat MCP selectors only**: Removed the nested `selector` object from `browser_observe` and `browser_act` `wait` steps. Pass flat fields directly (`css`, `xpath`, `text`, `role`, `name`, `exact`).
+- **Canonical MCP response keys (duplicate aliases removed)** and **leaner diff `structuredContent`**:
+  - Dropped duplicate aliases in favor of their canonical keys: `marks` (dropped `legend`), `failedStepIndex` (dropped `failedStep`), `diagnostic` (dropped `diagnostics`), `alignment` (dropped `aligned`), `element` on `wait` output (dropped top-level spread), `clicked` (dropped `ref`), `pressed` (dropped `key`), `scrolledTo` (dropped `ref`), and `uploaded` + `ref` (dropped `count`).
+  - Incremental `diff` responses omit the duplicate full `snapshot` from `structuredContent` (`attachSnapshot` emits `{ snapshotDiff }`; `browser_observe` emits `{ diff }`).
+- **`stealthcdp/raw` surface trim**:
+  - Removed the 8 single-line forwarding wrapper exports (`createObjectGroup`, `createIsolatedWorld`, `discoverClosedShadowRoots`, `withClosedShadowRoots`, `createIsolatedWorldPool`, `evaluateAcrossFrames`, `withClosedShadowRootsAcrossFrames`, and `createPresentationLease`) along with `EvaluateAcrossFramesOptions` and `WithClosedShadowRootsAcrossFramesOptions`. Construct `new ObjectGroupScope(session)`, `new IsolatedWorld(session, opts)`, `new IsolatedWorldPool(session, opts)`, and `new PresentationLease(session)` directly and invoke their instance methods (`world.discoverClosedShadowRoots()`, `world.withClosedShadowRoots()`, `pool.evaluateAll()`, `pool.withClosedShadowRootsAll()`).
+  - Removed `IsolatedWorld.callOnNodes()` (`IsolatedCallOnNodesOptions`, `SyncNodeCallResult`, `NodeCallResult`).
+  - Narrowed `IsolatedWorldVerification` from `'strict' | 'guard' | 'none'` to `'guard' | 'none'` (default `'guard'`; passing `'strict'` throws `TypeError`).
+  - Removed `ConnectionObserver.onPerformance` (`PerformanceObservation`).
+  - Removed the non-numeric `RemoteObjectId` main-world fallback in `Frame.execute()` (now fails closed with `UnsupportedError`).
+  - Simplified `Target.setDiscoverTargets` tracking in `Connection` to sequential calls (removed pipelined out-of-order boundary tracking) and replaced the full ECMA-262 strict-directive lexer in `src/page/isolated-world.ts` with a compact directive-prologue helper.
+- **Per-page composition recovery removed**: Kept `Composition` and `Keyboard.compose()`, while removing `InputScope.recoverComposition()` and per-page block tracking; unconfirmed composition cancellation now escalates to connection-wide `coordinator.block()`.
+- **Narrowed `FillCadence`**: Narrowed `FillCadence` to `'instant' | 'chunked'` and `FillPolicyCadence` to `'instant' | 'chunked' | 'auto'`, removing `FillChunkOptions` custom numeric pacing overrides while preserving grapheme/delimiter-aware default chunked insertion (`splitFillChunks()`) and full `InputPolicy.mode: 'human'` pacing.
+- **Removed proxy auto-alignment helpers**: Removed `LaunchOptions.autoAlignEnv`, `resolveProxyEnvironment()`, and `ProxyEnvironmentOptions` (Linux `nativeEnvironment` support remains unchanged).
+
+### Added
+
+- **Agent-native focus, honest receipts, and recovery context**:
+  - **Focus**: `Snapshot` and `SnapshotDiff` now surface `activeDialog` (`{ ref, role, name, offscreen? }`, also hoisted onto top-level `attachSnapshot` payloads and rendered with a `root="<ref>"` scoping hint). When an unscoped first snapshot (`offset === 0`) exceeds `limit`, `sliceWithFocus()` reserves up to 30% (max 48 nodes) to pin trailing `dialog`/`alertdialog` (then `contentinfo` footer) nodes in document order with an explicit omitted-count gap marker while keeping `nextOffset` unbroken for contiguous pagination. `SnapshotDiff` headers also retain scroll position summaries so compact diffs stay oriented.
+  - **Honest receipts**: `browser_act` `click` steps observe DOM mutations, control-state transitions, URL/navigation changes, dialogs, tab changes, downloads, settle resource loads, and deep focus shifts in an isolated world (flushing pending `MutationObserver` records via `takeRecords()`) and emit `observedChange` (`'navigation' | 'dialog' | 'tab' | 'download' | 'state' | 'dom' | 'resource' | 'focus-only' | 'none'`), separating input delivery and focus blur from stronger page changes. Unmoved `scroll` receipts (`moved: false`) now emit `noMoveReason` (`'not-scrollable' | 'at-boundary' | 'obscured-or-wrong-target' | 'blocked-or-intercepted'`).
+  - **Recovery & guidance**: Early-halted `browser_act` calls include `remainingSteps`, and `browser_observe` / `browser_act` tool descriptions guide agents toward an initial `interactive` snapshot followed by `snapshotMode: "diff"`.
+- **Zero-token CLI batch ergonomics**: Added `stealthcdp batch --stdin` (reads UTF-8 JSON arrays or `{ "steps": [...] }` up to 1 MiB with BOM stripping) and enabled `--diff` as a `snapshot: true, snapshotMode: "diff"` shortcut across all navigation and interaction CLI subcommands, rejecting incompatible flag combinations before launching the daemon.
 
 ### Fixed
 
 - **MCP snapshot diff value arrows**: Fixed `diffSnapshots()` repeating `old.value` on both sides of value transitions (`old -> old` is now `old -> new`).
 - **MCP `clear_site_data` reachability without `stateDir`**: Kept `storage_state` in non-read-only `browser_devtools` actions when `stateDir` is omitted so `subAction: "clear_site_data"` is callable while `save`/`restore` remain gated on `stateDir`.
 - **MCP screenshot `saveAs` path containment**: Hardened both screenshot save branches through a shared helper reusing `sanitizeDownloadFilename()` strict identity checking, canonical `realpath()` containment, and exclusive-temp atomic writes (`writeFileAtomic`).
-- **Standalone stdio lease retention & batch `browser_act` polish**: Retained and released the bound lease inside `serveBrowserMcpStdio()`, unified single-step and batch `browser_act` execution so batch mode also applies the opener-snapshot fallback on `tabClosed`, included `ms` in the `browser_observe` `wait` error message, and routed `resumeCondition` validation through `toolError()`.
-- **Eliminated full-tree `DOM.getDocument` in `query()`**: Replaced the session-wide `DOM.getDocument({ depth: -1, pierce: true })` scan in `src/dom/query.ts` with a shared frame-scoped `discoverFrameClosedShadowRoots()` helper (`Runtime.callFunctionOn` + `DOM.describeNode`), and expired cached positive scans against `CLOSED_SHADOW_SCAN_TTL` when `DOM.enable` revision stays `0`.
+- **Standalone stdio lease retention & batch `browser_act` polish**: Retained and released the bound lease inside `serveBrowserMcpStdio()`, unified single-step and batch `browser_act` execution so opener-snapshot fallback on `tabClosed` applies consistently, included `ms` in the `browser_observe` `wait` error message, and routed `resumeCondition` validation through `toolError()`.
+- **Eliminated full-tree `DOM.getDocument` in `query()`**: Replaced the session-wide `DOM.getDocument({ depth: -1, pierce: true })` scan in `src/dom/query.ts` with a shared frame-scoped `discoverFrameClosedShadowRoots()` helper (`Runtime.callFunctionOn` + `DOM.describeNode`), expiring cached scans against `CLOSED_SHADOW_SCAN_TTL` and forcing a single refresh when `domRevision` stays `0` and a cached root fails to resolve or returns zero matches.
 - **Process exit, proxy close retry & Windows guardian compilation isolation**:
   - Updated `BrowserProcess.endBound` to terminate disposable temporary-profile process groups with `SIGKILL` during Node.js's synchronous `exit` hook while keeping `SIGTERM` for persistent `userDataDir` profiles.
   - Reset `ProxyForwarder.close()`'s cached promise on rejection so failed teardown can be retried.
@@ -19,11 +51,16 @@ All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The proj
 
 ### Changed
 
-- **Internal deduplication and shared primitives (`src/` reduced from 38,828 to 37,517 lines, no breaking API changes)**:
+- **Low-trace hygiene & hot-path trimming**:
+  - Switched `browser_evaluate` when combining `world: 'main'` and `ref` to bind `el` directly via `Runtime.callFunctionOn`, avoiding transient `Object.defineProperty(globalThis, ...)` writes in the page's main world (`world: 'isolated'` retains the `Runtime.evaluate` path with renderer `executionTimeout`).
+  - Changed child-target `Target.setAutoAttach` in `FrameManager` to leave `waitForDebuggerOnStart: false` on clean tabs and dynamically enable pausing via `syncAutoAttach()` only when init scripts, environment overrides, or network listeners/interception are configured.
+  - Consolidated remaining page-injected browser functions (`describeElement`, `checkRefState`, `diagnoseObstructionInFrame` reusing `shadow.isInComposedTree`, `observeSpaQuietWindow`, `startClickEffectProbe`, `finishClickEffectProbe`, `pageFetch`, `abortPageFetch`, and `waitForFrameInPage`) into `src/dom/browser-runtime.ts` under the isolated `vm.runInContext` gate in `scripts/check-browser-runtime.ts`.
+  - Removed the redundant pre-call `function(){return this.isConnected}` round-trip in `Element.withWorldObject()` for internal callers that already verify connectivity inline (`evaluateDeclaration`, `waitForFrameBeforeNextNotch`, `readWheelBox`, and `checkWheelTargetSafe`).
+- **Internal deduplication & codebase slimming (`src/` reduced from 38,828 to 36,476 lines across 80 files, −2,352 net lines vs `0.1.3`)**:
   - Consolidated `IsolatedWorld` singleflight slot creation, retry loops, guard checks, `evaluate()` dispatch tails, option normalization, `ObjectGroupScope` confirmation wait state, and `execution-context.ts` `isNodeGone` mapping; removed obsolete `syncAutoAttach`/`needsPreScriptPause` toggle remnants; unified probe/navigation/attachment helpers across `src/page/`, `src/protocol/connection.ts`, and `src/transport/`.
   - Added shared `lateGroupRelease` / `resolveBackendNode(s)` helpers in `src/page/runtime.ts`, `src/fs-utils.ts` (`isPidAlive`, `createExclusiveFile`, `writeExclusiveFile`, `writeFileAtomic`, `removeIfUnchanged`), `asDisconnected` in `src/protocol/errors.ts`, `applyWorkerEnvironmentOverrides` in `src/page/environment.ts`, and `nonNegativeInt`, `positiveTimeout`, `matchGlob`, `GRAPHEME_SEGMENTER`, and optional `poll()` interval in `src/utils.ts`.
   - Removed unused `mayContainClosedShadowHost()`, deduplicated `isProxyBufferTextarea()`, `checkComposedHit()`, quad homography / OOPIF viewport projection, `Element` editable-prep / polling helpers, scroll-geometry browser snippets (`SCROLL_GEOMETRY_HELPERS_BODY`), and `locator.ts` single-element filter branching across `src/dom/`.
-  - Factored `input.ts` / `behavior.ts` / `action.ts` / `composition.ts` wrappers, `launcher.ts` channel table and lock helpers, `browser.ts` / `context.ts` / `tab-scope.ts` lifecycle helpers, and direct execution of the content-addressed cached Windows guardian executable (removing obsolete per-launch temp copying and directory sweep).
+  - Factored `input.ts` / `behavior.ts` / `action.ts` / `composition.ts` wrappers, `launcher.ts` channel table and lock helpers, `browser.ts` / `context.ts` / `tab-scope.ts` lifecycle helpers, and direct execution of the content-addressed cached Windows guardian executable.
   - Hoisted shared `browser_act` Zod schemas with `z.infer<>` types, deduplicated `step-executor.ts` scroll/text-edit/guard wrappers, routed MCP ARIA role queries through `BrowserMcpSession.findByRole()` backed by `queryByRole(..., axOut)`, and shared socket auth exchange, `isOwnerOnlyRealDir()`, `readJsonBody()`, `observeStream()`, and dual-era stdio wiring across `src/mcp/`.
 
 ## 0.1.3 — 2026-12-09

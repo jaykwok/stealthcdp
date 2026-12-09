@@ -53,13 +53,13 @@ test('a click that opens a dialog returns at once, holds the queues and input re
   const { url, connect } = await fixture(t);
   const { call, tool, session } = await connect();
   const { tabId } = await call('browser_navigate', { action: 'open', url });
-  const ref = async (selector: string) =>
-    (await call('browser_observe', { action: 'find', tabId, selector })).elements[0].ref as string;
+  const ref = async (css: string) =>
+    (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref as string;
   const ask = await ref('#ask'),
     ok = await ref('#ok');
 
   const begin = performance.now();
-  const reply = await call('browser_act', { action: 'click', tabId, ref: ask });
+  const reply = await call('browser_act', { tabId, steps: [{ action: 'click', ref: ask }] });
   expect(performance.now() - begin).toBeLessThan(5000);
   expect(reply).toMatchObject({
     tabId,
@@ -67,7 +67,7 @@ test('a click that opens a dialog returns at once, holds the queues and input re
     tabClosed: false,
     dialog: { type: 'confirm', message: 'Proceed?' },
   });
-  expect(reply.clicked).toBeUndefined();
+  expect(reply.stepResults[0].clicked).toBeUndefined();
 
   // Tools that answer dialogs bypass the queue; others wait their turn and may give up.
   const status = await call('browser_navigate', { action: 'tabs' });
@@ -90,9 +90,11 @@ test('a click that opens a dialog returns at once, holds the queues and input re
   await sleep(PAST_CLEANUP_BUDGET);
   expect(opened).toBe(false);
 
-  await call('browser_act', { action: 'dialog', tabId, accept: true });
+  await call('browser_act', { tabId, steps: [{ action: 'dialog', accept: true }] });
   await second;
-  expect(await call('browser_act', { action: 'click', tabId, ref: ok })).toMatchObject({
+  expect(
+    (await call('browser_act', { tabId, steps: [{ action: 'click', ref: ok }] })).stepResults[0],
+  ).toMatchObject({
     clicked: ok,
   });
   expect(
@@ -118,11 +120,15 @@ test('a pending click whose deadline passes fails in the background, and input r
   const { url, connect } = await fixture(t);
   const { call, session } = await connect();
   const { tabId } = await call('browser_navigate', { action: 'open', url });
-  const ref = async (selector: string) =>
-    (await call('browser_observe', { action: 'find', tabId, selector })).elements[0].ref as string;
+  const ref = async (css: string) =>
+    (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref as string;
   const ask = await ref('#ask'),
     ok = await ref('#ok');
-  const reply = await call('browser_act', { action: 'click', tabId, ref: ask, timeout: 1000 });
+  const reply = await call('browser_act', {
+    tabId,
+    steps: [{ action: 'click', ref: ask }],
+    timeout: 1000,
+  });
   expect(reply).toMatchObject({ pending: true, dialog: { type: 'confirm' } });
   const failed = await poll(
     async () => session.eventLog().events.find((event) => event.type === 'action-failed'),
@@ -133,8 +139,10 @@ test('a pending click whose deadline passes fails in the background, and input r
   // The queues are free again, so the agent can still close what it cannot answer.
   expect((await call('browser_navigate', { action: 'tabs' })).queuedOperations).toBe(0);
   await sleep(PAST_CLEANUP_BUDGET);
-  await call('browser_act', { action: 'dialog', tabId, accept: false });
-  expect(await call('browser_act', { action: 'click', tabId, ref: ok })).toMatchObject({
+  await call('browser_act', { tabId, steps: [{ action: 'dialog', accept: false }] });
+  expect(
+    (await call('browser_act', { tabId, steps: [{ action: 'click', ref: ok }] })).stepResults[0],
+  ).toMatchObject({
     clicked: ok,
   });
   expect(
@@ -147,7 +155,7 @@ test('an action on a tab whose dialog is already open returns at once and closin
   const { url, connect } = await fixture(t);
   const { call, session } = await connect();
   const { tabId } = await call('browser_navigate', { action: 'open', url });
-  const ok = (await call('browser_observe', { action: 'find', tabId, selector: '#ok' })).elements[0]
+  const ok = (await call('browser_observe', { action: 'find', tabId, css: '#ok' })).elements[0]
     .ref as string;
   await call('browser_evaluate', {
     tabId,
@@ -165,7 +173,11 @@ test('an action on a tab whose dialog is already open returns at once and closin
   expect(status.queuedOperations).toBe(0);
   expect(status.tabs[0].dialog).toMatchObject({ type: 'alert' });
   const begin = performance.now();
-  const reply = await call('browser_act', { action: 'click', tabId, ref: ok, timeout: 2000 });
+  const reply = await call('browser_act', {
+    tabId,
+    steps: [{ action: 'click', ref: ok }],
+    timeout: 2000,
+  });
   expect(performance.now() - begin).toBeLessThan(1500);
   expect(reply).toMatchObject({ pending: true, dialog: { type: 'alert' } });
   await poll(
@@ -174,9 +186,12 @@ test('an action on a tab whose dialog is already open returns at once and closin
   );
   await call('browser_navigate', { action: 'close_tab', tabId });
   const { tabId: next } = await call('browser_navigate', { action: 'open', url });
-  const again = (await call('browser_observe', { action: 'find', tabId: next, selector: '#ok' }))
+  const again = (await call('browser_observe', { action: 'find', tabId: next, css: '#ok' }))
     .elements[0].ref as string;
-  expect(await call('browser_act', { action: 'click', tabId: next, ref: again })).toMatchObject({
+  expect(
+    (await call('browser_act', { tabId: next, steps: [{ action: 'click', ref: again }] }))
+      .stepResults[0],
+  ).toMatchObject({
     clicked: again,
   });
 });
