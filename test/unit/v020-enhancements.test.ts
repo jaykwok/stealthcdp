@@ -132,36 +132,6 @@ test('evaluateScript(world="main", element) uses Runtime.callFunctionOn with zer
   }
 });
 
-test('FrameManager excludes Dedicated Workers from Target.setAutoAttach until worker environment overrides are configured', async () => {
-  const chrome = await ScriptedChrome.start();
-  try {
-    chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 5 }));
-    chrome.handle('Runtime.evaluate', () => ({ result: { type: 'object', value: {} } }));
-    chrome.handle('Runtime.callFunctionOn', () => ({
-      result: { type: 'object', value: { width: 1280, height: 720, deviceScaleFactor: 1 } },
-    }));
-    chrome.handle('Emulation.setTimezoneOverride', () => {});
-    const browser = await chrome.connect();
-    try {
-      const tab = browser.tabs[0]!;
-      const lastAutoAttach = () =>
-        chrome.commands
-          .filter((c) => c.method === 'Target.setAutoAttach' && c.sessionId === tab.session.id)
-          .at(-1)?.params as Protocol.Target.SetAutoAttachRequest | undefined;
-      const excludesWorker = (req: Protocol.Target.SetAutoAttachRequest | undefined) =>
-        req?.filter?.some((f) => f.type === 'worker' && f.exclude === true) === true;
-      assert.equal(lastAutoAttach()?.waitForDebuggerOnStart, true);
-      assert.equal(excludesWorker(lastAutoAttach()), true);
-      await tab.setEnvironment({ timezone: 'UTC' });
-      assert.equal(excludesWorker(lastAutoAttach()), false);
-    } finally {
-      await browser.close();
-    }
-  } finally {
-    await chrome.close();
-  }
-});
-
 test('Element.evaluate skips separate isConnected RTT while preserving detached StaleElementError', async () => {
   const chrome = await ScriptedChrome.start();
   try {

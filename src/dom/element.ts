@@ -1752,7 +1752,7 @@ export class Element {
       // The pause between rounds spends the same budget; the next read fails once it is spent.
       if (!notchStoppedUnsafe) {
         const { timeout = Infinity, signal } = this.step();
-        await delay(Math.min(40 + 60 * random(), timeout), signal);
+        await delay(Math.min(40 + 60 * random(), timeout + 1), signal);
       }
       if (!probeUnsupported) closedEntries = await this.discoverClosedShadowForWheel();
       const next = await this.readWheelBox(closedEntries);

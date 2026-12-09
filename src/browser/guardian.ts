@@ -101,9 +101,10 @@ async function resolveCachedWindowsGuardian(
       }
     })();
     compiledWindowsHelpers.set(hash, inflight);
-    void inflight.finally(() => {
+    const clear = () => {
       if (compiledWindowsHelpers.get(hash) === inflight) compiledWindowsHelpers.delete(hash);
-    });
+    };
+    void inflight.then(clear, clear);
   }
   return bounded(inflight, options, 'Windows guardian compilation');
 }

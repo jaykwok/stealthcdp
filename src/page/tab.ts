@@ -594,7 +594,6 @@ export class Tab {
       if (given.userAgent === '' && given.userAgentMetadata === undefined)
         delete merged.userAgentMetadata;
       this.environment = merged;
-      await this.framesManager.syncAutoAttach();
       this.environmentApplications = [];
       try {
         if (this.hasWorkerEnvironmentOverrides) {
