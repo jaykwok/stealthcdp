@@ -9,9 +9,9 @@ import type { Tab } from '../page/tab.ts';
 import type { Frame } from '../page/frames.ts';
 import type { NavigationOptions } from '../page/navigation.ts';
 import { batchEvaluateIsolated, Element } from '../dom/element.ts';
-import { query } from '../dom/query.ts';
+import { query, queryByRole } from '../dom/query.ts';
 import { isElementEnabled, isElementVisible } from '../dom/browser-runtime.ts';
-import { hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
+import { decodeAttributes, hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
 import {
   createIsolatedWorldPool,
   createProbeWorld,
@@ -259,10 +259,6 @@ const STATES = [
   'multiselectable',
   'level',
 ];
-const ROLE_SYNONYMS: Record<string, readonly string[]> = {
-  option: ['option', 'listboxoption', 'menulistoption'],
-  combobox: ['combobox', 'popupbutton'],
-};
 const VALUED = new Set(['textbox', 'searchbox', 'combobox', 'spinbutton', 'slider']);
 
 const DESCRIBE_ELEMENT_FN = `(el) => {
@@ -352,17 +348,17 @@ export class BrowserMcpSession {
     return this.registry.tabAlias(rawId);
   }
 
+  private fallbackActiveTab(candidates: readonly Tab[]): Tab | undefined {
+    const front = this.browser?.frontTab;
+    return (
+      (front && candidates.includes(front) ? front : undefined) ??
+      (this.lastActiveTabId ? candidates.find((t) => t.id === this.lastActiveTabId) : undefined) ??
+      candidates.at(-1)
+    );
+  }
+
   resolveTabId(id: string): string {
-    if (id === 'active') {
-      const liveTabs = this.tabs();
-      const chosen =
-        (this.browser?.frontTab && liveTabs.includes(this.browser.frontTab)
-          ? this.browser.frontTab
-          : undefined) ??
-        (this.lastActiveTabId ? liveTabs.find((t) => t.id === this.lastActiveTabId) : undefined) ??
-        liveTabs.at(-1);
-      return chosen?.id ?? id;
-    }
+    if (id === 'active') return this.fallbackActiveTab(this.tabs())?.id ?? id;
     return this.registry.resolveTabAlias(id);
   }
 
@@ -631,19 +627,9 @@ export class BrowserMcpSession {
     if (!activeTab && visibleTabs.length === 1) {
       activeTab = visibleTabs[0];
     } else if (!activeTab && visibleTabs.length > 1) {
-      activeTab =
-        visibleTabs.find((t) => t === this.browser?.frontTab) ??
-        visibleTabs.find((t) => t.id === this.lastActiveTabId) ??
-        visibleTabs.at(-1);
+      activeTab = this.fallbackActiveTab(visibleTabs);
     }
-    if (!activeTab) {
-      activeTab =
-        (this.browser?.frontTab && liveTabs.includes(this.browser.frontTab)
-          ? this.browser.frontTab
-          : undefined) ??
-        (this.lastActiveTabId ? liveTabs.find((t) => t.id === this.lastActiveTabId) : undefined) ??
-        liveTabs.at(-1);
-    }
+    activeTab ??= this.fallbackActiveTab(liveTabs);
     if (focusedTab || visibleTabs.length > 0) {
       this.lastActiveTabId = activeTab?.id;
     } else if (activeTab && !this.lastActiveTabId) {
@@ -811,9 +797,17 @@ export class BrowserMcpSession {
     if (handled && this.dialogs.get(rawId) === handled) this.dialogs.delete(rawId);
   }
 
+  private rawOpenerId(tab: Tab): string | undefined {
+    return this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
+  }
+
+  private openerAlias(tab: Tab): string | undefined {
+    const openerRaw = this.rawOpenerId(tab);
+    return openerRaw && this.registry.hasTabAlias(openerRaw) ? this.tabAlias(openerRaw) : undefined;
+  }
+
   openerTab(tab: Tab): Tab | undefined {
-    const openerRaw =
-      this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
+    const openerRaw = this.rawOpenerId(tab);
     if (!openerRaw) return undefined;
     return this.tabs().find((t) => t.id === openerRaw && !t.closed);
   }
@@ -821,10 +815,7 @@ export class BrowserMcpSession {
   tabInfo(tab: Tab, detail: TabInfoDetail = 'full'): TabInfo {
     const input = tab.inputBehavior.lastReport;
     const title = this.registry.tabTitle(tab);
-    const openerRaw =
-      this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
-    const openerTabId =
-      openerRaw && this.registry.hasTabAlias(openerRaw) ? this.tabAlias(openerRaw) : undefined;
+    const openerTabId = this.openerAlias(tab);
     return {
       tabId: this.tabAlias(tab.id),
       url: tab.url,
@@ -939,28 +930,12 @@ export class BrowserMcpSession {
     wait: WaitOptions = {},
     preKnownAx?: { role: string; name: string },
   ): Promise<ElementDescription> {
-    const [dom, ax] = await Promise.all([
-      element.evaluate(DESCRIBE_ELEMENT_FN, undefined, wait),
-      preKnownAx
-        ? Promise.resolve(undefined)
-        : element.session
-            .sendWith('Accessibility.getPartialAXTree', wait, {
-              backendNodeId: element.backendNodeId,
-              fetchRelatives: false,
-            })
-            .catch(() => undefined),
-    ]);
-    const node =
-      ax?.nodes.find((n) => n.backendDOMNodeId === element.backendNodeId) ?? ax?.nodes[0];
-    const role = (preKnownAx?.role ?? String(node?.role?.value ?? '')).slice(0, 100);
-    const name = (preKnownAx?.name ?? String(node?.name?.value ?? '')).slice(0, 300);
-    return {
-      ref: this.addRef(element, { role, name, tag: dom.tag }),
-      frameId: this.frameAlias(element.frame.id),
-      role,
-      name,
-      ...dom,
-    };
+    const preKnown = preKnownAx ? new Map([[element, preKnownAx]]) : undefined;
+    const [described] = await this.describeMany([element], wait, preKnown);
+    if (!described) {
+      throw new StaleElementError('Element is no longer available', { reason: 'node-detached' });
+    }
+    return described;
   }
 
   async describeMany(
@@ -1047,44 +1022,19 @@ export class BrowserMcpSession {
     frame: Frame,
     roleQuery: RoleQuery,
     wait: WaitOptions = {},
+    options: { limit?: number; visible?: boolean; enabled?: boolean } = {},
   ): Promise<Array<{ element: Element; role: string; name: string }>> {
-    const session = frame.session;
-    const generation = frame.generation;
-    const { nodes } = await session.sendWith('Accessibility.getFullAXTree', wait, {
-      frameId: frame.id,
+    const axOut = new Map<Element, { role: string; name: string }>();
+    const step = budget(wait, 'Querying role');
+    const elements = await queryByRole(frame, roleQuery, options, step, undefined, options, axOut);
+    return elements.map((element) => {
+      const meta = axOut.get(element);
+      return {
+        element,
+        role: (meta?.role ?? '').slice(0, 100),
+        name: (meta?.name ?? '').slice(0, 300),
+      };
     });
-    if (frame.detached || frame.session !== session || frame.generation !== generation)
-      throw new StaleElementError('Frame changed while querying role', {
-        reason: frame.detached ? 'frame-detached' : 'context-gone',
-      });
-    const wantedRole = roleQuery.role.trim().toLowerCase();
-    const acceptedRoles = new Set(ROLE_SYNONYMS[wantedRole] ?? [wantedRole]);
-    const wantedName = roleQuery.name !== undefined ? normalizeText(roleQuery.name) : undefined;
-    const wantedNameLower = wantedName?.toLowerCase();
-    const seen = new Set<number>();
-    const matches: Array<{ element: Element; role: string; name: string }> = [];
-    for (const node of nodes) {
-      if (node.ignored || !node.backendDOMNodeId || seen.has(node.backendDOMNodeId)) continue;
-      const role = String(node.role?.value ?? '');
-      if (!acceptedRoles.has(role.toLowerCase())) continue;
-      const rawName = String(node.name?.value ?? '');
-      if (wantedName !== undefined) {
-        const normalized = normalizeText(rawName);
-        if (
-          roleQuery.exact
-            ? normalized !== wantedName
-            : !normalized.toLowerCase().includes(wantedNameLower!)
-        )
-          continue;
-      }
-      seen.add(node.backendDOMNodeId);
-      matches.push({
-        element: new Element(frame, node.backendDOMNodeId, generation, session),
-        role: role.slice(0, 100),
-        name: rawName.slice(0, 300),
-      });
-    }
-    return matches;
   }
 
   async diagnoseObstruction(
@@ -1362,10 +1312,7 @@ export class BrowserMcpSession {
               const { node: dom } = await session
                 .send('DOM.describeNode', { backendNodeId: backendId })
                 .catch(() => ({ node: undefined }));
-              const attributes = dom?.attributes ?? [];
-              let type: string | undefined;
-              for (let i = 0; i < attributes.length && type === undefined; i += 2)
-                if (attributes[i] === 'type') type = attributes[i + 1]?.toLowerCase();
+              const type = decodeAttributes(dom?.attributes).type?.toLowerCase();
               secret = !dom || type === 'password';
             }
             item.value = secret ? '••••' : String(value).slice(0, 500);
@@ -1486,14 +1433,9 @@ export class BrowserMcpSession {
     result?: T;
     summary: ReturnType<BrowserMcpSession['summary']> & { pending?: boolean };
   }> {
-    const openerBeforeRaw =
-      this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
     const before = {
       tabAlias: this.tabAlias(tab.id),
-      openerTabId:
-        openerBeforeRaw && this.registry.hasTabAlias(openerBeforeRaw)
-          ? this.tabAlias(openerBeforeRaw)
-          : undefined,
+      openerTabId: this.openerAlias(tab),
       url: tab.url,
       generation: tab.mainFrame.generation,
       frame: tab.mainFrame,
@@ -1694,11 +1636,7 @@ export class BrowserMcpSession {
     loading: boolean,
   ) {
     const closed = tab.closed;
-    const openerRaw =
-      this.registry.openers.get(tab.id) ?? tab.browser?.targetInfo?.get(tab.id)?.openerId;
-    const openerTabId =
-      (openerRaw && this.registry.hasTabAlias(openerRaw) ? this.tabAlias(openerRaw) : undefined) ??
-      before.openerTabId;
+    const openerTabId = this.openerAlias(tab) ?? before.openerTabId;
     const displayTabId = closed ? before.tabAlias : this.tabAlias(tab.id);
     const newDownloads = this.downloads
       .filter((d) => d.sequence > before.downloadSeq && d.tabId === tab.id)

@@ -13,9 +13,11 @@ import { attachStartupTracker, StartupTracker } from './startup.ts';
 import { BrowserContext, type ContextOptions } from './context.ts';
 import type { TabScope } from './tab-scope.ts';
 import { Tab, type Environment, type TabNavigationEvent } from '../page/tab.ts';
+import { applyWorkerEnvironmentOverrides } from '../page/environment.ts';
 import { Download } from './download.ts';
 import { ProxyForwarder } from '../optional/proxy.ts';
 import { verifyNativeEnvironment } from '../optional/native-verification.ts';
+import type { Transport } from '../transport/transport.ts';
 import { WebSocketTransport } from '../transport/websocket.ts';
 import {
   abortReason,
@@ -27,6 +29,7 @@ import {
   poll,
   timeoutValue,
   within,
+  withSignal,
   type WaitOptions,
 } from '../utils.ts';
 import { DisconnectedError, StealthCdpError, TimeoutError } from '../errors.ts';
@@ -147,18 +150,27 @@ export class Browser {
       for (const context of this.contexts) void context.proxy?.close().catch(() => {});
     });
   }
-  static async launch(options: LaunchOptions = {}): Promise<Browser> {
+  private static open(
+    options: ConnectionOptions & WaitOptions & { attach?: AttachPolicy; inputPolicy?: InputPolicy },
+    setup: (
+      step: () => WaitOptions,
+      startup: StartupTracker,
+    ) => Promise<{
+      transport: Transport;
+      process?: BrowserProcess;
+      endpoint?: string;
+      beforeInitialize?: (browser: Browser) => void;
+      afterInitialize?: (
+        browser: Browser,
+        step: () => WaitOptions,
+        startup: StartupTracker,
+      ) => Promise<void>;
+    }>,
+  ): Promise<Browser> {
     return initializeWithin(options, async (step, startup) => {
-      if (options.attach === 'none' && options.maskHeadless === true)
-        throw new TypeError(
-          "attach: 'none' does not support maskHeadless; configure raw sessions explicitly",
-        );
       const inputPolicy = options.inputPolicy && checkedInputPolicy(options.inputPolicy);
-      const startOptions = { ...options, ...step() };
-      attachStartupTracker(startOptions, startup);
-      const launched = await BrowserProcess.start(startOptions);
-      startup.process = () => launched.process.diagnostics;
-      const connection = new Connection(launched.transport, {
+      const opened = await setup(step, startup);
+      const connection = new Connection(opened.transport, {
         timeout: options.timeout,
         onError: options.onError,
         trace: options.trace,
@@ -171,61 +183,83 @@ export class Browser {
         const browser = new Browser(
           connection,
           version,
-          launched.process,
-          launched.endpoint,
+          opened.process,
+          opened.endpoint,
           options.attach,
         );
         browser.inputDefault = inputPolicy;
-        browser.networkPolicy = {
-          proxyConfigured: !!(
-            options.proxyServer || options.args?.some((a) => a.startsWith('--proxy-server'))
-          ),
-          webRtcIPHandlingPolicy: options.webRtcIPHandlingPolicy ?? 'native',
-        };
+        opened.beforeInitialize?.(browser);
         startup.enter('target-initialization');
         const initializing = step();
         await bounded(browser.initialize(step), initializing, 'Browser initialization');
-        // With Pipe, CDP can answer before Chrome has created its startup window.
-        // Let the command-line about:blank target finish attaching before callers
-        // create another tab, otherwise late startup work can abort its navigation.
-        if (browser.attachPolicy === 'all')
-          await poll(
-            async () => {
-              const tab = browser.tabs.find((t) => t.mainFrame.url === 'about:blank');
-              return tab && !tab.closed ? true : undefined;
-            },
-            step(),
-            'Chrome startup tab',
-          );
-        if (
-          browser.attachPolicy !== 'none' &&
-          options.maskHeadless === true &&
-          !options.userAgent
-        ) {
-          startup.enter('environment-configuration');
-          const configuring = step();
-          await bounded(browser.maskHeadless(), configuring, 'Headless configuration');
-        }
+        await opened.afterInitialize?.(browser, step, startup);
         step();
-        if (launched.nativeEnvironment) {
-          startup.enter('environment-configuration');
-          await verifyNativeEnvironment(browser, launched.nativeEnvironment, step);
-          step();
-        }
         return browser;
       } catch (e) {
-        await launched.process.captureDiagnostics();
+        await opened.process?.captureDiagnostics();
         startup.fail(e);
         // Cleanup failures must not replace the startup error and its diagnostics.
         await connection.close().catch(() => {});
-        await launched.process.close().catch(() => {});
+        await opened.process?.close().catch(() => {});
         throw e;
       }
     });
   }
-  static async connect(options: ConnectOptions): Promise<Browser> {
-    return initializeWithin(options, async (step, startup) => {
-      const inputPolicy = options.inputPolicy && checkedInputPolicy(options.inputPolicy);
+  static launch(options: LaunchOptions = {}): Promise<Browser> {
+    return Browser.open(options, async (step, startup) => {
+      if (options.attach === 'none' && options.maskHeadless === true)
+        throw new TypeError(
+          "attach: 'none' does not support maskHeadless; configure raw sessions explicitly",
+        );
+      const startOptions = { ...options, ...step() };
+      attachStartupTracker(startOptions, startup);
+      const launched = await BrowserProcess.start(startOptions);
+      startup.process = () => launched.process.diagnostics;
+      return {
+        transport: launched.transport,
+        process: launched.process,
+        endpoint: launched.endpoint,
+        beforeInitialize: (browser) => {
+          browser.networkPolicy = {
+            proxyConfigured: !!(
+              options.proxyServer || options.args?.some((a) => a.startsWith('--proxy-server'))
+            ),
+            webRtcIPHandlingPolicy: options.webRtcIPHandlingPolicy ?? 'native',
+          };
+        },
+        afterInitialize: async (browser, step, startup) => {
+          // With Pipe, CDP can answer before Chrome has created its startup window.
+          // Let the command-line about:blank target finish attaching before callers
+          // create another tab, otherwise late startup work can abort its navigation.
+          if (browser.attachPolicy === 'all')
+            await poll(
+              async () => {
+                const tab = browser.tabs.find((t) => t.mainFrame.url === 'about:blank');
+                return tab && !tab.closed ? true : undefined;
+              },
+              step(),
+              'Chrome startup tab',
+            );
+          if (
+            browser.attachPolicy !== 'none' &&
+            options.maskHeadless === true &&
+            !options.userAgent
+          ) {
+            startup.enter('environment-configuration');
+            const configuring = step();
+            await bounded(browser.maskHeadless(), configuring, 'Headless configuration');
+          }
+          if (launched.nativeEnvironment) {
+            step();
+            startup.enter('environment-configuration');
+            await verifyNativeEnvironment(browser, launched.nativeEnvironment, step);
+          }
+        },
+      };
+    });
+  }
+  static connect(options: ConnectOptions): Promise<Browser> {
+    return Browser.open(options, async (step, startup) => {
       let endpoint = options.endpoint;
       if (/^https?:/.test(endpoint)) {
         startup.enter('endpoint-discovery');
@@ -238,28 +272,7 @@ export class Browser {
       }
       startup.enter('websocket-connect');
       const transport = await WebSocketTransport.connect(endpoint, step());
-      const connection = new Connection(transport, {
-        timeout: options.timeout,
-        onError: options.onError,
-        trace: options.trace,
-        observe: options.observe,
-        beforeSend: options.beforeSend,
-      });
-      try {
-        startup.enter('protocol-handshake');
-        const version = await connection.root.sendWith('Browser.getVersion', step());
-        const browser = new Browser(connection, version, undefined, endpoint, options.attach);
-        browser.inputDefault = inputPolicy;
-        startup.enter('target-initialization');
-        const initializing = step();
-        await bounded(browser.initialize(step), initializing, 'Browser initialization');
-        step();
-        return browser;
-      } catch (e) {
-        startup.fail(e);
-        await connection.close().catch(() => {});
-        throw e;
-      }
+      return { transport, endpoint };
     });
   }
   /**
@@ -278,13 +291,10 @@ export class Browser {
         : undefined;
     // UA-CH is SecureContext-only and about:blank is not secure; read the native values from
     // a short-lived WebUI tab so the override keeps client hints consistent with the browser.
-    const probe = await this.newTab('chrome://version');
-    let ch: Record<string, unknown> | undefined;
-    try {
-      ch = (await probe.inspectEnvironment()).document.userAgentData;
-    } finally {
-      await probe.close();
-    }
+    const ch = await this.defaultContext.withTempTab(
+      async (probe) => (await probe.inspectEnvironment()).document.userAgentData,
+      'chrome://version',
+    );
     if (!ch || !Array.isArray(ch.brands))
       throw new StealthCdpError('Cannot read native UA client hints to mask headless Chrome');
     const userAgentMetadata = {
@@ -319,28 +329,7 @@ export class Browser {
         const env = this.resolveWorkerEnvironment(event.targetInfo);
         void (async () => {
           try {
-            if (env.userAgent || env.acceptLanguage) {
-              await workerSession
-                .sendWith(
-                  'Emulation.setUserAgentOverride',
-                  { timeout: 2000 },
-                  {
-                    userAgent: env.userAgent ?? '',
-                    ...(env.userAgent ? { userAgentMetadata: env.userAgentMetadata } : {}),
-                    ...(env.acceptLanguage ? { acceptLanguage: env.acceptLanguage } : {}),
-                  },
-                )
-                .catch(() => {});
-            }
-            if (env.timezone) {
-              await workerSession
-                .sendWith(
-                  'Emulation.setTimezoneOverride',
-                  { timeout: 2000 },
-                  { timezoneId: env.timezone },
-                )
-                .catch(() => {});
-            }
+            await applyWorkerEnvironmentOverrides(workerSession, env);
           } finally {
             await workerSession
               .sendWith('Runtime.runIfWaitingForDebugger', { timeout: 2000 })
@@ -431,6 +420,35 @@ export class Browser {
     } catch {}
     this.errors.emit(error);
   }
+  /** @internal Finds the open tab containing `frameId`. */
+  tabForFrame(frameId: string, tabs: readonly Tab[] = this.tabs): Tab | undefined {
+    return tabs.find((tab) => tab.frames.some((frame) => frame.id === frameId));
+  }
+  /** @internal Resolves `browserContextId` to its `BrowserContext`, querying CDP when unknown. */
+  async resolveContext(
+    id: string | undefined,
+    wait: WaitOptions,
+    refresh = false,
+  ): Promise<BrowserContext> {
+    const key = id ?? '';
+    if (!refresh) {
+      const cached = this.contextMap.get(key);
+      if (cached) return cached;
+    }
+    // Chrome reports an internal ID even for the default context, although
+    // getBrowserContexts intentionally lists only non-default contexts.
+    const { browserContextIds, defaultBrowserContextId } = await this.cdp.sendWith(
+      'Target.getBrowserContexts',
+      wait,
+    );
+    if (defaultBrowserContextId) this.contextMap.set(defaultBrowserContextId, this.defaultContext);
+    for (const contextId of browserContextIds)
+      if (!this.contextMap.has(contextId))
+        this.contextMap.set(contextId, new BrowserContext(this, contextId));
+    const resolved = this.contextMap.get(key) ?? this.defaultContext;
+    if (id) this.contextMap.set(key, resolved);
+    return resolved;
+  }
   private async initialize(step: () => WaitOptions): Promise<void> {
     let initializing = true;
     this.cdp.on('Target.targetCreated', (e) => {
@@ -451,7 +469,7 @@ export class Browser {
       tab?.dispose();
     });
     this.cdp.on('Browser.downloadWillBegin', (e) => {
-      const tab = this.tabs.find((t) => t.frames.some((f) => f.id === e.frameId));
+      const tab = this.tabForFrame(e.frameId);
       if (!tab?.context.downloadDirectory) return;
       const download = new Download(
         tab.context,
@@ -468,12 +486,7 @@ export class Browser {
       download?.progress(e.state);
       if (e.state !== 'inProgress') this.downloads.delete(e.guid);
     });
-    const { browserContextIds, defaultBrowserContextId } = await this.cdp.sendWith(
-      'Target.getBrowserContexts',
-      step(),
-    );
-    if (defaultBrowserContextId) this.contextMap.set(defaultBrowserContextId, this.defaultContext);
-    for (const id of browserContextIds) this.contextMap.set(id, new BrowserContext(this, id));
+    await this.resolveContext(undefined, step(), true);
     await this.cdp.sendWith('Target.setDiscoverTargets', step(), { discover: true });
     const { targetInfos } = await this.cdp.sendWith('Target.getTargets', step());
     for (const info of targetInfos) {
@@ -494,10 +507,7 @@ export class Browser {
     if (this.attachPolicy === 'none') return false;
     if (this.attachPolicy === 'all') return true;
     if (info.openerId && this.tabMap.has(info.openerId)) return true;
-    return (
-      !!info.openerFrameId &&
-      this.tabs.some((t) => t.frames.some((f) => f.id === info.openerFrameId))
-    );
+    return !!info.openerFrameId && !!this.tabForFrame(info.openerFrameId);
   }
   /** Page targets known to the browser, including ones not attached under the "created" policy. */
   get pageTargets(): Protocol.Target.TargetInfo[] {
@@ -607,13 +617,7 @@ export class Browser {
     };
     const sharedWait = (): WaitOptions => {
       if (abort.signal.aborted) throw abortReason(abort.signal);
-      if (browserStep) {
-        const w = browserStep();
-        return {
-          ...w,
-          signal: w.signal ? AbortSignal.any([w.signal, abort.signal]) : abort.signal,
-        };
-      }
+      if (browserStep) return withSignal(browserStep(), abort.signal);
       // Explicit waiter-owned attaches are bounded by each waiter's own deadline (which may be
       // shorter OR longer than connection.timeout) and aborted when the last waiter exits.
       return {
@@ -626,27 +630,7 @@ export class Browser {
       const sessionId = session.id!;
       let tab: Tab | undefined;
       try {
-        const contextKey = info.browserContextId ?? '';
-        let context = this.contextMap.get(contextKey);
-        if (!context) {
-          // Chrome reports an internal ID even for the default context, although
-          // getBrowserContexts intentionally lists only non-default contexts.
-          const { browserContextIds, defaultBrowserContextId } = await this.cdp.sendWith(
-            'Target.getBrowserContexts',
-            sharedWait(),
-          );
-          if (defaultBrowserContextId)
-            this.contextMap.set(defaultBrowserContextId, this.defaultContext);
-          // Another attach can have added the context meanwhile.
-          context =
-            this.contextMap.get(contextKey) ??
-            (info.browserContextId &&
-            info.browserContextId !== defaultBrowserContextId &&
-            browserContextIds.includes(info.browserContextId)
-              ? new BrowserContext(this, info.browserContextId)
-              : this.defaultContext);
-          this.contextMap.set(contextKey, context);
-        }
+        const context = await this.resolveContext(info.browserContextId, sharedWait());
         tab = new Tab(this, context, info.targetId, session);
         await bounded(tab.initialize(), sharedWait(), 'Tab initialization');
         sharedWait();
@@ -682,35 +666,69 @@ export class Browser {
    * one Chrome creates after the caller stopped waiting; once the deadline has passed or the signal
    * has aborted, the call does not wait for that.
    */
-  async newTab(
+  newTab(
     url = 'about:blank',
     context = this.defaultContext,
     options: NavigationOptions = {},
   ): Promise<Tab> {
+    return this.createAndOpenTab(context, url, options);
+  }
+  /** @internal Creates a blank page in `context`, attaches it, and loads `url` with failure/cancellation cleanup. */
+  async createAndOpenTab(
+    context: BrowserContext,
+    url: string,
+    options: NavigationOptions,
+    hooks: {
+      onCreated?: (targetId: string) => void;
+      track?: (task: Promise<unknown>) => void;
+      isCancelled?: () => boolean;
+      cancelledError?: (cause: unknown) => Error;
+      close?: (targetId: string) => Promise<void>;
+    } = {},
+  ): Promise<Tab> {
     this.requireHighLevel();
     const step = budget(options, 'Opening a tab');
     const wait = { timeout: this.connection.timeout, ...step() };
-    const created = this.createPage(context);
+    const created = this.createPage(context).then((targetId) => {
+      hooks.onCreated?.(targetId);
+      return targetId;
+    });
+    hooks.track?.(created);
     let targetId: string;
     try {
       targetId = await bounded(created, wait, 'Opening a tab');
     } catch (error) {
-      void created.then(
-        (targetId) =>
-          this.closeCreated(targetId).catch((failure: unknown) =>
-            this.reportCloseFailure(targetId, failure),
-          ),
+      const late = created.then(
+        (id) =>
+          hooks.close
+            ? hooks.close(id)
+            : this.closeCreated(id).catch((failure: unknown) =>
+                this.reportCloseFailure(id, failure),
+              ),
         () => {},
       );
+      if (hooks.track) hooks.track(late);
+      else void late;
       throw error;
     }
+    let tab: Tab | undefined;
+    let failure: unknown;
     try {
-      return await this.openPage(targetId, url, options, step);
+      if (!hooks.isCancelled?.()) tab = await this.openPage(targetId, url, options, step);
     } catch (error) {
-      const report = (failure: unknown) => this.reportCloseFailure(targetId, failure);
-      await within(this.closeCreated(targetId), step, report).catch(report);
-      throw error;
+      failure = error;
     }
+    if (tab && !hooks.isCancelled?.()) return tab;
+    if (hooks.close) {
+      const closing = hooks.close(targetId);
+      hooks.track?.(closing);
+      await within(closing, step).catch(() => {});
+    } else {
+      const report = (closeError: unknown) => this.reportCloseFailure(targetId, closeError);
+      await within(this.closeCreated(targetId), step, report).catch(report);
+    }
+    if (hooks.isCancelled?.() && hooks.cancelledError) throw hooks.cancelledError(failure);
+    throw failure;
   }
   /**
    * @internal Reports a failure to close a page that no caller hears of, as the caller has an error
@@ -804,18 +822,8 @@ export class Browser {
     if (session.closed)
       return Promise.reject(session.closeReason ?? new DisconnectedError('Session closed'));
     if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
-    const timeout = timeoutValue(options.timeout ?? this.connection.timeout);
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        off();
-        offClose();
-        options.signal?.removeEventListener('abort', abort);
-      };
-      const fail = (error: Error) => {
-        cleanup();
-        reject(error);
-      };
+    let cleanup = () => {};
+    const event = new Promise<T>((resolve, reject) => {
       const off = hub.on((e) => {
         try {
           if (predicate(e)) {
@@ -823,17 +831,30 @@ export class Browser {
             resolve(e);
           }
         } catch (error) {
-          fail(error as Error);
+          cleanup();
+          reject(error);
         }
       });
-      const offClose = session.disconnected.on(fail);
-      const timer = setTimeout(
-        () => fail(new TimeoutError(`Timed out waiting for ${label}`)),
-        timeout,
-      );
-      const abort = () => fail(abortReason(options.signal!));
-      options.signal?.addEventListener('abort', abort, { once: true });
+      const offClose = session.disconnected.on((error) => {
+        cleanup();
+        reject(error);
+      });
+      cleanup = () => {
+        off();
+        offClose();
+      };
     });
+    return bounded(
+      event,
+      { timeout: options.timeout ?? this.connection.timeout, signal: options.signal },
+      label,
+    )
+      .catch((error: unknown) => {
+        if (!options.signal?.aborted && error instanceof TimeoutError)
+          throw new TimeoutError(`Timed out waiting for ${label}`);
+        throw error;
+      })
+      .finally(cleanup);
   }
   /** Wait for wire replies and library attachment cleanup; see Connection.drain(). */
   drain(options: DrainOptions = {}): Promise<void> {
@@ -857,16 +878,11 @@ export class Browser {
           'release() requires WebSocket transport; Chrome exits when CDP pipes close',
         ),
       );
-    if (this.process && !this.process.detached)
-      return Promise.reject(new StealthCdpError('release() requires launch({ detached: true })'));
-    if (this.process?.virtualDisplay)
-      return Promise.reject(
-        new StealthCdpError(
-          'release() cannot hand off a virtual display; launch with the env of your own XvfbSession',
-        ),
-      );
-    if (this.process?.diagnostics.exited)
-      return Promise.reject(new StealthCdpError('Chrome has exited; there is nothing to release'));
+    try {
+      if (this.process) BrowserProcess.prototype.assertReleasable.call(this.process);
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (this.contexts.some((context) => context.proxy))
       return Promise.reject(
         new StealthCdpError(
@@ -947,9 +963,7 @@ async function initializeWithin<T>(
   const startup = new StartupTracker(options.signal);
   const timeout = timeoutValue(options.timeout ?? CONNECT_TIMEOUT);
   const controller = new AbortController();
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, controller.signal])
-    : controller.signal;
+  const { signal } = withSignal(options, controller.signal);
   const timer = setTimeout(
     () => controller.abort(new TimeoutError('Browser initialization timed out')),
     timeout,

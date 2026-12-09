@@ -12,12 +12,13 @@ function stalled(answers: Record<string, unknown> = {}) {
   const sent: string[] = [];
   const transport: Transport = {
     send(message) {
-      const { id, method, sessionId } = JSON.parse(message);
+      const { id, method, params, sessionId } = JSON.parse(message);
       sent.push(method);
-      if (method in answers)
-        queueMicrotask(() =>
-          transport.onmessage?.(JSON.stringify({ id, sessionId, result: answers[method] })),
-        );
+      if (method in answers) {
+        const entry = answers[method];
+        const result = typeof entry === 'function' ? entry(params) : entry;
+        queueMicrotask(() => transport.onmessage?.(JSON.stringify({ id, sessionId, result })));
+      }
     },
     close() {},
   };
@@ -46,6 +47,7 @@ test('waitForSelector timeout bounds the execution-context lookup', async () => 
 test('an abort signal ends a query stalled inside a DOM request', async () => {
   const { connection, manager, frame, sent } = stalled({
     'Page.createIsolatedWorld': { executionContextId: 7 },
+    'Runtime.callFunctionOn': { result: { type: 'object', objectId: 'doc-1' } },
   });
   try {
     const controller = new AbortController();
@@ -55,7 +57,7 @@ test('an abort signal ends a query stalled inside a DOM request', async () => {
       frame.waitForSelector('#missing', { timeout: 4_000, signal: controller.signal }),
     ).rejects.toThrow('caller cancelled');
     expect(performance.now() - started).toBeLessThan(1_000);
-    expect(sent).toContain('DOM.getDocument');
+    expect(sent).toContain('DOM.describeNode');
   } finally {
     manager.dispose();
     await connection.close();
@@ -65,12 +67,13 @@ test('an abort signal ends a query stalled inside a DOM request', async () => {
 test('later query steps get only the remaining budget', async () => {
   const { connection, manager, frame, sent } = stalled({
     'Page.createIsolatedWorld': { executionContextId: 7 },
+    'Runtime.callFunctionOn': { result: { type: 'object', objectId: 'doc-1' } },
   });
   try {
     const started = performance.now();
     await expect(frame.queryAll('#missing', { timeout: 80 })).rejects.toThrow(TimeoutError);
     expect(performance.now() - started).toBeLessThan(1_000);
-    expect(sent).toContain('DOM.getDocument');
+    expect(sent).toContain('DOM.describeNode');
     // Object cleanup is still attempted, on its own deadline.
     expect(sent).toContain('Runtime.releaseObjectGroup');
   } finally {
@@ -95,18 +98,21 @@ test('closed shadow roots found by one DOM scan serve later queries until the DO
   });
   const { connection, manager, frame, sent } = stalled({
     'Page.createIsolatedWorld': { executionContextId: 7 },
-    'DOM.getDocument': { root: document },
+    'DOM.describeNode': { node: document },
     'DOM.resolveNode': { object: { type: 'object', objectId: 'root' } },
-    'Runtime.callFunctionOn': { result: { type: 'undefined' } },
+    'Runtime.callFunctionOn': (params: { functionDeclaration?: string }) =>
+      params?.functionDeclaration?.includes('document.documentElement||document')
+        ? { result: { type: 'object', objectId: 'doc-1' } }
+        : { result: { type: 'undefined' } },
     'Runtime.releaseObjectGroup': {},
   });
-  const scans = () => sent.filter((method) => method === 'DOM.getDocument').length;
+  const scans = () => sent.filter((method) => method === 'DOM.describeNode').length;
   try {
     await frame.queryAll('#missing');
     await frame.queryAll('#missing');
     expect(scans()).toBe(1);
-    // Both queries searched the document and its closed root.
-    expect(sent.filter((method) => method === 'DOM.resolveNode').length).toBe(4);
+    // Both queries resolved the cached closed shadow root alongside document.
+    expect(sent.filter((method) => method === 'DOM.resolveNode').length).toBe(2);
     connection.transport.onmessage?.(
       JSON.stringify({
         method: 'DOM.childNodeInserted',

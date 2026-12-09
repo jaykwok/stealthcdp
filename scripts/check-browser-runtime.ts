@@ -180,15 +180,24 @@ for (const [name, fn] of exportedEntries) {
   } else if (name === 'hasVisibleTextInTree') {
     assert.equal(compiled(null, 'Visible sample'), true);
     assert.equal(compiled(null, 'Missing needle'), false);
-  } else if (name === 'mayContainClosedShadowHost') {
-    assert.equal(
-      compiled({ nodeType: 1, tagName: 'SPAN', shadowRoot: null, querySelectorAll: () => [] }),
-      true,
-    );
-    assert.equal(
-      compiled({ nodeType: 9, querySelectorAll: () => [{ tagName: 'BUTTON', shadowRoot: null }] }),
-      false,
-    );
+  } else if (name === 'isProxyBufferTextarea') {
+    const normalTa = new MockHTMLTextAreaElement();
+    assert.equal(compiled(normalTa), false);
+    const tinyTa = Object.assign(new MockHTMLTextAreaElement(), {
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 }),
+    });
+    assert.equal(compiled(tinyTa), true);
+  } else if (name === 'checkComposedHit') {
+    assert.equal(compiled(mockEl, mockEl), true);
+    const textNode = { nodeType: 3, parentElement: mockEl };
+    assert.equal(compiled(mockEl, textNode), true);
+    const other = Object.assign(new MockHTMLInputElement(), {
+      getRootNode: () => ({ nodeType: 9 }),
+    });
+    const closedTarget = Object.assign(new MockHTMLInputElement(), {
+      getRootNode: () => ({ nodeType: 11, mode: 'closed', host: null }),
+    });
+    assert.equal(compiled(other, closedTarget), 'closed-shadow');
   }
 }
 

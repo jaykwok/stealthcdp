@@ -68,3 +68,17 @@ test('an unknown upstream scheme is refused before anything listens', async () =
     'Unsupported upstream proxy protocol',
   );
 });
+
+test('ProxyForwarder.close() clears cached promise after a rejection so retries succeed', async () => {
+  let attempts = 0;
+  const fake = Object.create(ProxyForwarder.prototype) as ProxyForwarder;
+  (fake as unknown as { server: { close(force: boolean): Promise<void> } }).server = {
+    async close() {
+      attempts++;
+      if (attempts === 1) throw new Error('transient close failure');
+    },
+  };
+  await expect(fake.close()).rejects.toThrow('transient close failure');
+  await fake.close();
+  expect(attempts).toBe(2);
+});

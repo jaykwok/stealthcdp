@@ -1,7 +1,7 @@
 // Internal executable. It outlives the original host after release, draining Chrome stderr.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
+import { isGroupGone, XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
 
 const CAPACITY = 16384;
 let tail = Buffer.alloc(0);
@@ -39,10 +39,7 @@ function stop(): void {
     try {
       process.kill(-child.pid, 'SIGKILL');
     } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      // macOS reports EPERM when only zombies remain in our own process group.
-      if (code !== 'ESRCH' && !(code === 'EPERM' && process.platform === 'darwin'))
-        send({ type: 'error', error: String(error) });
+      if (!isGroupGone(error)) send({ type: 'error', error: String(error) });
     }
   }
 }

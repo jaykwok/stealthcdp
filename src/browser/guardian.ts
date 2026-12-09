@@ -1,25 +1,14 @@
 import { spawn, execFile, type ChildProcess } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import type { XvfbOptions } from '../optional/xvfb.ts';
-import {
-  access,
-  copyFile,
-  lstat,
-  mkdir,
-  mkdtemp,
-  open,
-  readFile,
-  readdir,
-  rename,
-  rm,
-} from 'node:fs/promises';
+import { access, mkdir, readFile, rename, rm } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DisconnectedError, StealthCdpError, TimeoutError } from '../errors.ts';
-import { abortReason, bounded, removeTree, type WaitOptions } from '../utils.ts';
+import { abortReason, bounded, type WaitOptions } from '../utils.ts';
 import type { StartupProcessDiagnostics } from './startup.ts';
 
 /** Release may have committed even though its acknowledgement was lost. Never retry by killing. */
@@ -40,9 +29,6 @@ function isCommandNotPerformed(error: unknown): boolean {
   );
 }
 
-const HELPER_PREFIX = 'stealthcdp-guardian-';
-/** Older than any launch that could still be compiling into its directory. */
-const STALE_HELPER_MS = 60 * 60 * 1000;
 const compiledWindowsHelpers = new Map<string, Promise<string>>();
 
 async function resolveCachedWindowsGuardian(
@@ -84,8 +70,7 @@ async function resolveCachedWindowsGuardian(
           ],
           {
             windowsHide: true,
-            timeout: Math.ceil(Math.min(options.timeout ?? 15000, 15000)),
-            signal: options.signal,
+            timeout: 15000,
             encoding: 'utf8',
             maxBuffer: 16384,
             env: {
@@ -106,7 +91,6 @@ async function resolveCachedWindowsGuardian(
         return cachedExe;
       } catch (error) {
         await rm(tempExe, { force: true }).catch(() => {});
-        if (options.signal?.aborted) throw abortReason(options.signal);
         const execError = error as NodeJS.ErrnoException & { killed?: boolean };
         if (execError.killed)
           throw new TimeoutError('Compiling Windows guardian timed out', { cause: error });
@@ -123,33 +107,6 @@ async function resolveCachedWindowsGuardian(
   }
   return bounded(inflight, options, 'Windows guardian compilation');
 }
-/**
- * @internal Removes helper directories that earlier launches left behind: a released helper keeps
- * its directory while it runs, and a host that dies cannot remove it. Windows refuses to open the
- * executable of a running helper for writing, so a directory still in use stays.
- */
-export async function sweepHelperDirectories(root = tmpdir(), now = Date.now()): Promise<void> {
-  let names: string[];
-  try {
-    names = await readdir(root);
-  } catch {
-    return;
-  }
-  for (const name of names) {
-    if (!name.startsWith(HELPER_PREFIX)) continue;
-    const directory = join(root, name);
-    try {
-      const info = await lstat(directory);
-      if (!info.isDirectory() || now - info.mtimeMs < STALE_HELPER_MS) continue;
-      await (await open(join(directory, 'guardian.exe'), 'r+')).close();
-    } catch (error) {
-      // Without an executable, compilation failed. Any other error, such as a running helper: keep.
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') continue;
-    }
-    await rm(directory, { recursive: true, force: true }).catch(() => {});
-  }
-}
-
 /** @internal Chrome never inherits the host's private control pipes. */
 export class Guardian {
   readonly child: ChildProcess;
@@ -167,8 +124,6 @@ export class Guardian {
   private failure?: Error;
   private released = false;
   private closing?: Promise<void>;
-  /** Removal of the compiled helper, once it has exited. */
-  private removed: Promise<void> = Promise.resolve();
   static async create(
     executable: string,
     args: string[],
@@ -188,25 +143,10 @@ export class Guardian {
         import.meta.url,
       ),
     );
-    let executableHelper = process.execPath;
-    let buildDirectory: string | undefined;
-    if (windows) {
-      // Never awaited: cleaning up after earlier launches must not delay or fail this one.
-      void sweepHelperDirectories();
-      const cachedExe = await resolveCachedWindowsGuardian(helper, options);
-      buildDirectory = await mkdtemp(join(tmpdir(), HELPER_PREFIX));
-      executableHelper = join(buildDirectory, 'guardian.exe');
-      try {
-        await copyFile(cachedExe, executableHelper);
-      } catch (error) {
-        await removeTree(buildDirectory).catch(() => {});
-        throw error;
-      }
-    }
-    if (options.signal?.aborted) {
-      if (buildDirectory) await removeTree(buildDirectory).catch(() => {});
-      throw abortReason(options.signal);
-    }
+    const executableHelper = windows
+      ? await resolveCachedWindowsGuardian(helper, options)
+      : process.execPath;
+    if (options.signal?.aborted) throw abortReason(options.signal);
     // Chrome-specific env overrides must not change helper compilation/runtime configuration,
     // and modules preloaded into the helper must not write into its protocol on stdout.
     const helperEnv = { ...process.env };
@@ -217,14 +157,13 @@ export class Guardian {
       stdio: ['pipe', 'pipe', 'pipe'],
       env: helperEnv,
     });
-    return new Guardian(child, executable, args, env, buildDirectory, virtualDisplay);
+    return new Guardian(child, executable, args, env, virtualDisplay);
   }
   private constructor(
     child: ChildProcess,
     executable: string,
     args: string[],
     env: NodeJS.ProcessEnv,
-    buildDirectory?: string,
     virtualDisplay?: XvfbOptions,
   ) {
     this.child = child;
@@ -252,8 +191,6 @@ export class Guardian {
     this.child.on('error', fail);
     this.stopped = new Promise<void>((resolve) => {
       this.child.once('close', (code) => {
-        // Windows can keep the helper executable locked for a moment after it exits.
-        if (buildDirectory) this.removed = removeTree(buildDirectory).catch(() => {});
         if (this.released && code === 0) this.state.exited = true;
         const detail = this.state.stderr || helperStderr;
         if (!this.state.stderr && helperStderr) this.state.stderr = helperStderr;
@@ -362,7 +299,6 @@ export class Guardian {
       // EOF is the cleanup command, including during helper compilation or Chrome spawn.
       this.child.stdin?.end();
       await bounded(this.stopped, { timeout: 15000 }, 'Browser guardian cleanup');
-      await this.removed;
       if (!this.state.exited && this.state.pid) {
         throw new DisconnectedError('Guardian stopped without confirming browser exit');
       }

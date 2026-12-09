@@ -1,12 +1,44 @@
 import { Agent as HttpAgent, request as httpRequest } from 'node:http';
 import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
-import { abortReason, bounded, timeoutValue, type WaitOptions } from '../utils.ts';
+import { abortReason, bounded, timeoutValue, withSignal, type WaitOptions } from '../utils.ts';
 import { StealthCdpError, TimeoutError, UnsupportedError } from '../errors.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { access } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { Duplex } from 'node:stream';
+import type { Duplex, Readable } from 'node:stream';
+
+/** @internal Buffers a UTF-8 JSON stream up to `maxBytes`, rejecting with `onOverflow()` if exceeded. */
+export function readJsonStream(
+  stream: Readable,
+  maxBytes: number,
+  onOverflow: () => Error,
+): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const chunks: Buffer[] = [];
+    let bytes = 0;
+    let overflow = false;
+    stream.on('data', (chunk: Buffer) => {
+      if (overflow) return;
+      bytes += chunk.length;
+      if (bytes > maxBytes) {
+        overflow = true;
+        reject(onOverflow());
+      } else chunks.push(chunk);
+    });
+    stream.on('error', (error) => {
+      if (!overflow) reject(error);
+    });
+    stream.on('end', () => {
+      if (overflow) return;
+      try {
+        resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+      } catch (error) {
+        reject(error);
+      }
+    });
+  });
+}
 
 /** Process-wide Linux defaults, inherited by renderers and all Worker processes at startup. */
 export interface NativeEnvironment {
@@ -63,7 +95,7 @@ export async function checkNativeHost(value: NativeEnvironment, wait: WaitOption
   const deadline = AbortSignal.timeout(Math.ceil(timeout));
   try {
     ({ stdout } = await promisify(execFile)('locale', ['-a'], {
-      signal: wait.signal ? AbortSignal.any([wait.signal, deadline]) : deadline,
+      signal: withSignal(wait, deadline).signal,
       maxBuffer: 1024 * 1024,
     }));
   } catch (error) {
@@ -128,23 +160,11 @@ export async function resolveProxyEnvironment(
               reject(new StealthCdpError(`Environment probe returned HTTP ${response.statusCode}`));
               return;
             }
-            const chunks: Buffer[] = [];
-            let bytes = 0;
-            let overflow = false;
-            response.on('data', (chunk: Buffer) => {
-              if (overflow) return;
-              bytes += chunk.length;
-              if (bytes > 65536) {
-                overflow = true;
-                reject(new RangeError('Environment probe exceeds 64 KiB'));
-                req.destroy();
-              } else chunks.push(chunk);
-            });
-            response.on('error', reject);
-            response.on('end', () => {
-              if (overflow) return;
-              try {
-                const value: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            void readJsonStream(response, 65536, () => {
+              req.destroy();
+              return new RangeError('Environment probe exceeds 64 KiB');
+            })
+              .then((value) => {
                 if (
                   !value ||
                   typeof value !== 'object' ||
@@ -156,10 +176,8 @@ export async function resolveProxyEnvironment(
                 resolve(
                   nativeEnvironment({ timezone: value.timezone, locale: options.locale }, 'linux'),
                 );
-              } catch (error) {
-                reject(error);
-              }
-            });
+              })
+              .catch(reject);
           },
         );
         req.on('error', reject);

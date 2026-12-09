@@ -288,18 +288,6 @@ function makeFakeDom() {
       return id;
     };
     chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
-    chrome.handle('DOM.getDocument', () => ({
-      root: {
-        nodeId: 1,
-        backendNodeId: 1,
-        nodeType: 9,
-        nodeName: '#document',
-        localName: '',
-        nodeValue: '',
-        frameId: 'page-1',
-        children: [],
-      },
-    }));
     chrome.handle('DOM.resolveNode', (params) => {
       if (hooks.onResolve?.(params!.backendNodeId!) === NO_REPLY) return NO_REPLY;
       const node = byId.get(params!.backendNodeId!);
@@ -307,7 +295,21 @@ function makeFakeDom() {
       return { object: { type: 'object', objectId: store(wrap(node)) } };
     });
     chrome.handle('DOM.describeNode', (params) => {
-      const wrapped = objects.get(params!.objectId!) as { __node: FakeNode } | undefined;
+      const wrapped = objects.get(params!.objectId!) as { __node?: FakeNode } | undefined;
+      if (wrapped === docWrapper) {
+        return {
+          node: {
+            nodeId: 1,
+            backendNodeId: 1,
+            nodeType: 9,
+            nodeName: '#document',
+            localName: '',
+            nodeValue: '',
+            frameId: 'page-1',
+            children: [],
+          },
+        };
+      }
       if (!wrapped?.__node)
         throw new ProtocolError('DOM.describeNode', -32000, 'Could not find node with given id');
       return {
@@ -1463,14 +1465,15 @@ test('5b. Batched filter({ hasText }).first() returns a stable match even when a
   const loc = tab.locator('.vrow').filter({ hasText: 'Stable Target' }).first();
 
   // Case 1: trailing node detaches (`!el.isConnected`) after DOM.resolveNode; first item still
-  // resolves immediately in 2 Runtime.callFunctionOn calls (1 query + 1 batched text probe).
+  // resolves immediately in 3 Runtime.callFunctionOn calls (1 cold closed-shadow root lookup +
+  // 1 query + 1 batched text probe).
   const beforeDetach = chrome.commands.filter((c) => c.method === 'Runtime.callFunctionOn').length;
   const el1 = await loc.element({ timeout: 500 });
   const callsDetach =
     chrome.commands.filter((c) => c.method === 'Runtime.callFunctionOn').length - beforeDetach;
   assert.equal(el1.backendNodeId, stableFirst.backendNodeId);
   assert.equal(tailResolveHits, 1);
-  assert.equal(callsDetach, 2);
+  assert.equal(callsDetach, 3);
 
   // Case 2: trailing node disappears before DOM.resolveNode (`No node with given id found`);
   // stable first item still succeeds on attempt #1.

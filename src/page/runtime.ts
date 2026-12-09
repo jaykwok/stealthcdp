@@ -1,6 +1,8 @@
 import type { Protocol } from 'devtools-protocol';
-import type { Session } from '../protocol/connection.ts';
-import { EvaluationError } from '../errors.ts';
+import { ON_LATE_REPLY, type LedgerOptions, type Session } from '../protocol/connection.ts';
+import { isNodeGone } from '../protocol/errors.ts';
+import { EvaluationError, StaleElementError } from '../errors.ts';
+import type { WaitOptions } from '../utils.ts';
 
 /** @internal Default short timeout for fire-and-forget CDP object/group releases. */
 const RELEASE_TIMEOUT = 1000;
@@ -83,4 +85,102 @@ export function throwEvaluationException(
     releaseRemoteObjects(session, [details.exception?.objectId, response.result?.objectId]);
   }
   throw new EvaluationError(formatExceptionDetails(details));
+}
+
+/** @internal Minimal release-state shape for attaching late-reply `objectGroup` cleanup. */
+export interface ReleaseGroupRef {
+  readonly name: string;
+  readonly released: boolean;
+  readonly releasing?: boolean;
+}
+
+const defaultHasObjectId = (result: unknown): boolean =>
+  Boolean((result as { object?: { objectId?: string } } | undefined)?.object?.objectId);
+
+/**
+ * @internal Copies `wait` with an `ON_LATE_REPLY` hook that re-releases `group.name` if a CDP
+ * reply carrying a remote object arrives after `group` has already begun or finished releasing.
+ */
+export function lateGroupRelease(
+  wait: WaitOptions,
+  session: Session,
+  group: ReleaseGroupRef,
+  hasHandle: (result: unknown) => boolean = defaultHasObjectId,
+): LedgerOptions {
+  return {
+    ...wait,
+    [ON_LATE_REPLY]: (result: unknown) => {
+      if ((group.released || group.releasing) && !session.closed && hasHandle(result)) {
+        void releaseObjectGroup(session, group.name);
+      }
+    },
+  };
+}
+
+/** @internal Send callback compatible with `session.sendWith` and `Element.send`. */
+export type ResolveNodeSend = (
+  params: Protocol.DOM.ResolveNodeRequest,
+  options: LedgerOptions,
+) => Promise<Protocol.DOM.ResolveNodeResponse>;
+
+/** @internal Options for `resolveBackendNode` / `resolveBackendNodes`. */
+export interface ResolveBackendNodeOptions {
+  session: Session;
+  wait: WaitOptions;
+  group?: ReleaseGroupRef;
+  objectGroup: string;
+  executionContextId?: number;
+  required?: boolean;
+  missingMessage?: string;
+}
+
+/**
+ * @internal Resolves a DOM `backendNodeId` into a remote `objectId`, attaching late-reply group
+ * release when `group` is given. Returns `undefined` when detached/unresolved unless `required`.
+ */
+export async function resolveBackendNode(
+  send: ResolveNodeSend,
+  backendNodeId: number,
+  options: ResolveBackendNodeOptions,
+): Promise<string | undefined> {
+  const sendOpts: LedgerOptions = options.group
+    ? lateGroupRelease(options.wait, options.session, options.group)
+    : { ...options.wait };
+  const params: Protocol.DOM.ResolveNodeRequest = {
+    backendNodeId,
+    objectGroup: options.objectGroup,
+    ...(options.executionContextId !== undefined
+      ? { executionContextId: options.executionContextId }
+      : {}),
+  };
+  try {
+    const { object } = await send(params, sendOpts);
+    if (object.objectId) return object.objectId;
+    if (options.required) {
+      throw new StaleElementError(options.missingMessage ?? 'Node is no longer attached', {
+        reason: 'node-detached',
+      });
+    }
+    return undefined;
+  } catch (error) {
+    if (isNodeGone(error)) {
+      if (options.required) {
+        throw new StaleElementError(options.missingMessage ?? 'Node is no longer attached', {
+          cause: error,
+          reason: 'node-detached',
+        });
+      }
+      return undefined;
+    }
+    throw error;
+  }
+}
+
+/** @internal Resolves multiple DOM `backendNodeId`s in parallel, preserving order (`undefined` if gone). */
+export function resolveBackendNodes(
+  send: ResolveNodeSend,
+  backendNodeIds: readonly number[],
+  options: ResolveBackendNodeOptions,
+): Promise<Array<string | undefined>> {
+  return Promise.all(backendNodeIds.map((id) => resolveBackendNode(send, id, options)));
 }

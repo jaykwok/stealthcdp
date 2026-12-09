@@ -1,13 +1,8 @@
-import type { Frame, LoadState } from '../page/frames.ts';
+import { z } from 'zod';
+import type { Frame } from '../page/frames.ts';
 import { waitForFrame } from '../page/wait-for-frame.ts';
 import type { Tab } from '../page/tab.ts';
-import {
-  batchProbeFilterChunks,
-  Element,
-  type ClearStrategy,
-  type DragMode,
-  type FillCadence,
-} from '../dom/element.ts';
+import { Element } from '../dom/element.ts';
 import { query, type Selector } from '../dom/query.ts';
 import {
   hasVisibleTextInTree,
@@ -18,7 +13,15 @@ import { hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
 import { ActionabilityError, StealthCdpError, StaleElementError, TimeoutError } from '../errors.ts';
 import { isContextGone, isFrameGone, isNodeGone } from '../protocol/errors.ts';
 import { InputActionError } from '../input/behavior.ts';
-import { bounded, budget, normalizeText, poll, type WaitOptions } from '../utils.ts';
+import {
+  bounded,
+  budget,
+  delay,
+  matchGlob,
+  normalizeText,
+  poll,
+  type WaitOptions,
+} from '../utils.ts';
 import { hitsFrameOwners, scrollClipOrigins } from './snapshot.ts';
 import type {
   BrowserActionContext,
@@ -98,19 +101,218 @@ async function readDocumentScrollMetrics(
 
 /** Linear non-backtracking `*` glob match, or plain substring match when no `*` is given. */
 export function urlPatternMatches(pattern: string, actual: string): boolean {
-  if (!pattern.includes('*')) return actual.includes(pattern);
-  const parts = pattern.split('*');
-  const first = parts[0]!;
-  const last = parts.at(-1)!;
-  const end = actual.length - last.length;
-  if (end < first.length || !actual.startsWith(first) || !actual.endsWith(last)) return false;
-  let at = first.length;
-  for (const part of parts.slice(1, -1)) {
-    const found = actual.indexOf(part, at);
-    if (found < 0 || found + part.length > end) return false;
-    at = found + part.length;
+  return matchGlob(pattern, actual, false);
+}
+
+const numberPair = (item: z.ZodNumber) =>
+  z.array(item).min(2).max(2) as unknown as z.ZodType<[number, number]>;
+const numberOrPair = (item: z.ZodNumber) => z.union([item, numberPair(item)]);
+
+export const frameIdSchema = z
+  .string()
+  .min(1)
+  .max(200)
+  .optional()
+  .describe('Omit for main frame; use a frameId such as "f2" for iframes');
+export const refSchema = z
+  .string()
+  .regex(/^e\d{1,9}$/)
+  .describe('Element ref such as "e12" from browser_observe snapshot/find');
+export const selectorSchema = z.union([
+  z.string().min(1).max(2000),
+  z.strictObject({ css: z.string().min(1).max(2000) }),
+  z.strictObject({ xpath: z.string().min(1).max(2000) }),
+  z.strictObject({ text: z.string().min(1).max(1000), exact: z.boolean().optional() }),
+  z.strictObject({
+    role: z.string().min(1).max(100),
+    name: z.string().max(1000).optional(),
+    exact: z.boolean().optional(),
+  }),
+]);
+export const modifierKeySchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
+export const modifiersSchema = z.array(modifierKeySchema).max(4).optional();
+export const delayPairSchema = numberPair(z.number().min(0).max(3000));
+export const stepsPairSchema = numberPair(z.number().int().min(1).max(120));
+export const fillChunkObjectSchema = z.strictObject({
+  mode: z.literal('chunked'),
+  chunkSize: numberOrPair(z.number().int().min(1)).optional(),
+  delayMs: numberOrPair(z.number().min(0)).optional(),
+  linePauseMs: numberOrPair(z.number().min(0)).optional(),
+  maxDurationMs: z.number().min(0).optional(),
+  charsPerSecond: numberOrPair(z.number().min(1)).optional(),
+});
+export const endpointSchema = z.union([
+  refSchema,
+  z.strictObject({ ref: refSchema }),
+  z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
+]);
+export const cadenceSchema = z.union([z.enum(['instant', 'chunked']), fillChunkObjectSchema]);
+
+export const locatorFields = {
+  selector: selectorSchema.optional(),
+  css: z.string().min(1).max(2000).optional(),
+  xpath: z.string().min(1).max(2000).optional(),
+  role: z.string().min(1).max(100).optional(),
+  name: z.string().max(1000).optional(),
+  exact: z.boolean().optional(),
+};
+
+export const waitConditionFields = {
+  frameId: frameIdSchema,
+  ms: z.number().int().min(1).max(30_000).optional(),
+  ...locatorFields,
+  ref: refSchema.optional(),
+  state: z.enum(['attached', 'visible', 'enabled', 'hidden', 'detached']).optional(),
+  visible: z.boolean().optional(),
+  text: z.string().min(1).max(1000).optional(),
+  textGone: z.string().min(1).max(1000).optional(),
+  url: z.string().min(1).max(8192).optional(),
+  loadState: z
+    .enum(['interactive', 'complete', 'domcontentloaded', 'load', 'networkidle'])
+    .optional(),
+};
+
+export const waitConditionSchema = z.strictObject(waitConditionFields);
+export type WaitConditionArgs = z.infer<typeof waitConditionSchema>;
+export type ActEndpoint = z.infer<typeof endpointSchema>;
+
+export const singleStepSchema = z.discriminatedUnion('action', [
+  z.strictObject({
+    action: z.literal('click'),
+    ref: refSchema,
+    button: z.enum(['left', 'right', 'middle']).optional(),
+    clickCount: z.number().int().min(1).max(3).optional(),
+    modifiers: modifiersSchema,
+  }),
+  z.strictObject({
+    action: z.literal('click_at'),
+    x: z.number().finite(),
+    y: z.number().finite(),
+    button: z.enum(['left', 'right', 'middle']).optional(),
+    clickCount: z.number().int().min(1).max(3).optional(),
+    modifiers: modifiersSchema,
+  }),
+  z.strictObject({
+    action: z.literal('hover'),
+    ref: refSchema.optional(),
+    x: z.number().finite().optional(),
+    y: z.number().finite().optional(),
+  }),
+  z.strictObject({
+    action: z.literal('drag'),
+    from: endpointSchema,
+    to: endpointSchema,
+    mode: z.enum(['auto', 'pointer', 'html5']).optional(),
+    steps: z.number().int().min(1).max(240).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('fill'),
+    ref: refSchema,
+    text: z.string().max(100_000),
+    clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
+    cadence: cadenceSchema.optional(),
+    submit: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal('type'),
+    ref: refSchema.optional(),
+    text: z.string().max(100_000),
+    replace: z.boolean().optional(),
+    clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
+    keyDelay: delayPairSchema.optional(),
+    submit: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal('press_key'),
+    key: z.string().min(1).max(100),
+    repeat: z.number().int().min(1).max(20).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('select'),
+    ref: refSchema,
+    values: z.array(z.string().max(1000)).min(1).max(50),
+  }),
+  z.strictObject({
+    action: z.literal('check'),
+    ref: refSchema,
+    checked: z.boolean().optional(),
+  }),
+  z.strictObject({
+    action: z.literal('scroll'),
+    ref: refSchema.optional(),
+    direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+    pages: z.number().min(0.1).max(10).optional(),
+    amount: z.number().min(1).max(50_000).optional(),
+    deltaX: z.number().min(-100_000).max(100_000).optional(),
+    deltaY: z.number().min(-100_000).max(100_000).optional(),
+    x: z.number().finite().optional(),
+    y: z.number().finite().optional(),
+    to: z.enum(['top', 'bottom', 'intoView']).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('upload'),
+    ref: refSchema,
+    files: z.array(z.string().min(1).max(500)).min(1).max(20),
+  }),
+  z.strictObject({
+    action: z.literal('dialog'),
+    accept: z.boolean(),
+    promptText: z.string().max(10_000).optional(),
+  }),
+  z.strictObject({
+    action: z.literal('wait'),
+    ...waitConditionFields,
+  }),
+]);
+
+export type ExecutableStep = z.infer<typeof singleStepSchema>;
+
+/** Normalizes flat locator arguments into a `Selector`. Pass `includeText = true` for `find`. */
+export function resolveSelector(
+  args: Pick<WaitConditionArgs, 'selector' | 'css' | 'xpath' | 'role' | 'name' | 'exact'> & {
+    text?: string;
+  },
+  includeText = false,
+): Selector | undefined {
+  if (args.selector !== undefined) return args.selector;
+  if (args.css !== undefined) return { css: args.css };
+  if (args.xpath !== undefined) return { xpath: args.xpath };
+  if (includeText && args.text !== undefined) {
+    return { text: args.text, ...(args.exact !== undefined ? { exact: args.exact } : {}) };
   }
-  return true;
+  if (args.role !== undefined) {
+    return {
+      role: args.role,
+      ...(args.name !== undefined ? { name: args.name } : {}),
+      ...(args.exact !== undefined ? { exact: args.exact } : {}),
+    };
+  }
+  return undefined;
+}
+
+function computeScrollDelta(
+  step: Extract<ExecutableStep, { action: 'scroll' }>,
+  before: ScrollMetrics | undefined,
+  useDefaultViewport: boolean,
+): { dx: number; dy: number } {
+  const rawDx = step.deltaX ?? 0;
+  const rawDy = step.deltaY ?? 0;
+  const hasDeltas = rawDx !== 0 || rawDy !== 0;
+  if (step.to === 'top') return { dx: rawDx, dy: -Math.max(1, before?.scrollHeight ?? 10_000) };
+  if (step.to === 'bottom') return { dx: rawDx, dy: Math.max(1, before?.scrollHeight ?? 10_000) };
+  if (step.direction) {
+    const pages = step.pages ?? 0.8;
+    const clientH = useDefaultViewport ? before?.clientHeight || 600 : (before?.clientHeight ?? 0);
+    const clientW = useDefaultViewport ? before?.clientWidth || 800 : (before?.clientWidth ?? 0);
+    const stepY = step.amount ?? Math.max(1, Math.round(clientH * pages));
+    const stepX = step.amount ?? Math.max(1, Math.round(clientW * pages));
+    return {
+      dx: step.direction === 'right' ? stepX : step.direction === 'left' ? -stepX : 0,
+      dy: step.direction === 'down' ? stepY : step.direction === 'up' ? -stepY : 0,
+    };
+  }
+  if (step.amount !== undefined && !hasDeltas) return { dx: rawDx, dy: step.amount };
+  return { dx: rawDx, dy: rawDy };
 }
 
 const CHECK_REF_STATE_FN = `(el, state) => {
@@ -122,24 +324,6 @@ const CHECK_REF_STATE_FN = `(el, state) => {
   if (state === 'hidden') return !isVisible(el);
   return false;
 }` as unknown as (el: HTMLElement, state: string) => boolean;
-
-export interface WaitConditionArgs {
-  frameId?: string;
-  ms?: number;
-  selector?: Selector;
-  css?: string;
-  xpath?: string;
-  role?: string;
-  name?: string;
-  exact?: boolean;
-  ref?: string;
-  state?: 'attached' | 'visible' | 'enabled' | 'hidden' | 'detached';
-  visible?: boolean;
-  text?: string;
-  textGone?: string;
-  url?: string;
-  loadState?: LoadState | 'networkidle';
-}
 
 /**
  * Shared wait-condition evaluator for both `browser_observe({ action: 'wait' })` and `browser_act`
@@ -182,22 +366,7 @@ export async function executeWaitCondition(
 
   try {
     if (args.ms !== undefined) {
-      const ms = Math.min(args.ms, waitOptions.timeout);
-      await new Promise<void>((resolve, reject) => {
-        if (waitSignal.aborted) {
-          reject(waitSignal.reason ?? new Error('Aborted'));
-          return;
-        }
-        const onAbort = () => {
-          clearTimeout(timer);
-          reject(waitSignal.reason ?? new Error('Aborted'));
-        };
-        const timer = setTimeout(() => {
-          waitSignal.removeEventListener('abort', onAbort);
-          resolve();
-        }, ms);
-        waitSignal.addEventListener('abort', onAbort, { once: true });
-      });
+      await delay(Math.min(args.ms, waitOptions.timeout), waitSignal);
     }
 
     const resolveFrame = async (): Promise<Frame> => {
@@ -301,19 +470,7 @@ export async function executeWaitCondition(
       out.loadState = wanted;
     }
 
-    const resolvedSelector: Selector | undefined =
-      args.selector ??
-      (args.css !== undefined
-        ? { css: args.css }
-        : args.xpath !== undefined
-          ? { xpath: args.xpath }
-          : args.role !== undefined
-            ? {
-                role: args.role,
-                ...(args.name !== undefined ? { name: args.name } : {}),
-                ...(args.exact !== undefined ? { exact: args.exact } : {}),
-              }
-            : undefined);
+    const resolvedSelector = resolveSelector(args);
 
     if (args.ref !== undefined) {
       const { element } = session.lookupRef(tab.id, args.ref);
@@ -379,70 +536,44 @@ export async function executeWaitCondition(
     } else if (resolvedSelector !== undefined) {
       const desiredState = args.state ?? (args.visible ? 'visible' : 'attached');
       const isRole = typeof resolvedSelector === 'object' && 'role' in resolvedSelector;
+      const visibilityFilter =
+        desiredState === 'attached' || desiredState === 'detached'
+          ? undefined
+          : { visible: true, enabled: desiredState === 'enabled' ? true : undefined };
       let matchedElement: Element | undefined;
       let matchedAx: { role: string; name: string } | undefined;
-      const queryCandidates = async (frame: Frame, tickWait: WaitOptions) => {
-        if (isRole) {
-          const matches = await session.findByRole(
-            frame,
-            resolvedSelector as { role: string; name?: string; exact?: boolean },
-            tickWait,
-          );
-          const ax = new Map(matches.map((m) => [m.element, { role: m.role, name: m.name }]));
-          return { elements: matches.map((m) => m.element), ax };
-        }
-        const selector = resolvedSelector as Exclude<Selector, { role: string }>;
-        const opts = { limit: 1, ...tickWait };
-        const elements =
-          desiredState === 'attached' || desiredState === 'detached'
-            ? await query(frame, selector, opts)
-            : await query(frame, selector, opts, undefined, {
-                visible: true,
-                enabled: desiredState === 'enabled' ? true : undefined,
-              });
-        return { elements, ax: undefined };
-      };
       await poll(
         async (pollStep) => {
           try {
             const frame = await resolveFrame();
-            const { elements, ax } = await queryCandidates(frame, pollStep);
-            if (desiredState === 'detached') {
+            if (isRole) {
+              const matches = await session.findByRole(frame, resolvedSelector, pollStep, {
+                limit: 1,
+                ...visibilityFilter,
+              });
+              if (desiredState === 'detached' || desiredState === 'hidden') {
+                return matches.length === 0 ? true : undefined;
+              }
+              if (!matches.length) return undefined;
+              const first = matches[0]!;
+              matchedElement = first.element;
+              matchedAx = { role: first.role, name: first.name };
+              return true;
+            }
+            const elements = await query(
+              frame,
+              resolvedSelector as Exclude<Selector, { role: string }>,
+              { limit: 1, ...pollStep },
+              undefined,
+              visibilityFilter,
+            );
+            if (desiredState === 'detached' || desiredState === 'hidden') {
               return elements.length === 0 ? true : undefined;
             }
-            if (desiredState === 'hidden') {
-              if (!elements.length) return true;
-              if (!isRole) return undefined;
-              for await (const chunk of batchProbeFilterChunks(
-                elements,
-                { text: false, visible: true, enabled: false },
-                pollStep,
-              )) {
-                if (chunk.results.some((r) => r.ok && r.value.visible)) return undefined;
-              }
-              return true;
-            }
             if (!elements.length) return undefined;
-            if (desiredState === 'attached' || !isRole) {
-              matchedElement = elements[0]!;
-              matchedAx = ax?.get(matchedElement);
-              return true;
-            }
-            for await (const chunk of batchProbeFilterChunks(
-              elements,
-              { text: false, visible: true, enabled: desiredState === 'enabled' },
-              pollStep,
-            )) {
-              for (let i = 0; i < chunk.results.length; i++) {
-                const r = chunk.results[i];
-                if (r?.ok && r.value.visible && (desiredState !== 'enabled' || r.value.enabled)) {
-                  matchedElement = elements[chunk.offset + i]!;
-                  matchedAx = ax?.get(matchedElement);
-                  return true;
-                }
-              }
-            }
-            return undefined;
+            matchedElement = elements[0]!;
+            matchedAx = undefined;
+            return true;
           } catch (error) {
             if (error instanceof StaleElementError || isFrameGone(error) || isContextGone(error))
               return undefined;
@@ -476,11 +607,11 @@ export async function executeWaitCondition(
         .catch(() => false);
     };
 
-    if (args.text !== undefined) {
-      await poll(
+    const waitForText = (needle: string, expectPresent: boolean) =>
+      poll(
         async (pollStep) => {
           try {
-            return (await checkVisibleText(args.text!, pollStep)) ? true : undefined;
+            return (await checkVisibleText(needle, pollStep)) === expectPresent ? true : undefined;
           } catch (error) {
             if (error instanceof StaleElementError || isFrameGone(error) || isContextGone(error))
               return undefined;
@@ -488,25 +619,18 @@ export async function executeWaitCondition(
           }
         },
         step(),
-        `visible text ${JSON.stringify(args.text)}`,
+        expectPresent
+          ? `visible text ${JSON.stringify(needle)}`
+          : `text ${JSON.stringify(needle)} to disappear`,
       );
+
+    if (args.text !== undefined) {
+      await waitForText(args.text, true);
       out.text = args.text;
     }
 
     if (args.textGone !== undefined) {
-      await poll(
-        async (pollStep) => {
-          try {
-            return !(await checkVisibleText(args.textGone!, pollStep)) ? true : undefined;
-          } catch (error) {
-            if (error instanceof StaleElementError || isFrameGone(error) || isContextGone(error))
-              return undefined;
-            throw error;
-          }
-        },
-        step(),
-        `text ${JSON.stringify(args.textGone)} to disappear`,
-      );
+      await waitForText(args.textGone, false);
       out.textGone = args.textGone;
     }
 
@@ -527,93 +651,6 @@ export async function executeWaitCondition(
     offDialog();
   }
 }
-
-export type ActEndpoint = string | { ref: string } | { x: number; y: number };
-
-export type ExecutableStep =
-  | {
-      action: 'click';
-      ref: string;
-      button?: 'left' | 'right' | 'middle';
-      clickCount?: number;
-      modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>;
-    }
-  | {
-      action: 'click_at';
-      x: number;
-      y: number;
-      button?: 'left' | 'right' | 'middle';
-      clickCount?: number;
-      modifiers?: Array<'Alt' | 'Control' | 'Meta' | 'Shift'>;
-    }
-  | {
-      action: 'hover';
-      ref?: string;
-      x?: number;
-      y?: number;
-    }
-  | {
-      action: 'drag';
-      from: ActEndpoint;
-      to: ActEndpoint;
-      mode?: DragMode;
-      steps?: number;
-    }
-  | {
-      action: 'fill';
-      ref: string;
-      text: string;
-      clearStrategy?: ClearStrategy;
-      cadence?: FillCadence;
-      submit?: boolean;
-    }
-  | {
-      action: 'type';
-      ref?: string;
-      text: string;
-      replace?: boolean;
-      clearStrategy?: ClearStrategy;
-      keyDelay?: [number, number];
-      submit?: boolean;
-    }
-  | {
-      action: 'press_key';
-      key: string;
-      repeat?: number;
-    }
-  | {
-      action: 'select';
-      ref: string;
-      values: string[];
-    }
-  | {
-      action: 'check';
-      ref: string;
-      checked?: boolean;
-    }
-  | {
-      action: 'scroll';
-      ref?: string;
-      direction?: 'up' | 'down' | 'left' | 'right';
-      pages?: number;
-      amount?: number;
-      deltaX?: number;
-      deltaY?: number;
-      x?: number;
-      y?: number;
-      to?: 'top' | 'bottom' | 'intoView';
-    }
-  | {
-      action: 'upload';
-      ref: string;
-      files: string[];
-    }
-  | {
-      action: 'dialog';
-      accept: boolean;
-      promptText?: string;
-    }
-  | ({ action: 'wait' } & WaitConditionArgs);
 
 async function withModifiers<T>(
   tab: Tab,
@@ -705,33 +742,111 @@ export async function executeInteractionStep(options: {
   const displayTabId = session.tabAlias(tab.id);
   const wait: WaitOptions = { timeout, signal };
 
+  const guard = (extra?: Partial<Pick<BrowserActionContext, 'element' | 'toElement' | 'dialog'>>) =>
+    guardAction({
+      action: step.action,
+      tabId: displayTabId,
+      tab,
+      ...extra,
+      args: step,
+      ...(batch ? { batch } : {}),
+      signal,
+    });
+
+  const withRefDiag = async <T>(
+    resolved: { element?: Element; meta?: RefMeta } | undefined,
+    fn: () => Promise<T>,
+  ): Promise<T> => {
+    try {
+      return await fn();
+    } catch (error) {
+      return enrichErrorWithDiagnostics(
+        session,
+        tab,
+        error,
+        { element: resolved?.element, refMeta: resolved?.meta },
+        signal,
+      );
+    }
+  };
+
+  const interruptionReason = (
+    mainGenBefore: number,
+    frame?: Frame,
+    frameGenBefore?: number,
+  ): 'tabClosed' | 'dialog' | 'navigated' | undefined => {
+    if (tab.closed) return 'tabClosed';
+    if (session.dialog(tab.id)) return 'dialog';
+    if (
+      tab.mainFrame.generation !== mainGenBefore ||
+      (frame !== undefined && frame.generation !== frameGenBefore)
+    ) {
+      return 'navigated';
+    }
+    return undefined;
+  };
+
+  const finishTextEdit = async (edit: {
+    baseReceipt: Record<string, unknown>;
+    mainGenBefore: number;
+    element?: Element;
+    frameGenBefore?: number;
+    submit?: boolean;
+    fillRef?: string;
+  }): Promise<{ receipt: Record<string, unknown>; preferredFrame?: Frame }> => {
+    const { baseReceipt, mainGenBefore, element, frameGenBefore, submit, fillRef } = edit;
+    let interrupted = interruptionReason(mainGenBefore, element?.frame, frameGenBefore);
+    let value: unknown = null;
+    let valueReadOk = false;
+    if (element && !interrupted) {
+      value = await element
+        .readPostEditControlValue({ timeout: 1000, signal })
+        .then((v) => {
+          valueReadOk = true;
+          return v;
+        })
+        .catch(() => null);
+      interrupted = interruptionReason(mainGenBefore, element.frame, frameGenBefore);
+    }
+    const stillSameDoc = !interrupted;
+    const valueOmitted =
+      element && stillSameDoc && valueReadOk && value === null && element.lastEditableWasProxy
+        ? 'proxy-textarea'
+        : undefined;
+    if (submit && stillSameDoc) await tab.keyboard.press('Enter', wait);
+    return {
+      receipt: {
+        ...baseReceipt,
+        ...(fillRef !== undefined
+          ? { filled: submit && !stillSameDoc ? true : fillRef, ref: fillRef }
+          : {}),
+        ...(element
+          ? stillSameDoc && value !== null
+            ? { value }
+            : valueOmitted
+              ? { valueOmitted }
+              : {}
+          : {}),
+        ...(submit ? (stillSameDoc ? { submitted: true } : { interruptedBy: interrupted }) : {}),
+      },
+      ...(element ? { preferredFrame: element.frame } : {}),
+    };
+  };
+
   const resolveRefWithCandidates = async (
     ref: string,
   ): Promise<{ element: Element; meta?: RefMeta }> => {
     const meta = session.refMeta(ref);
-    try {
-      const element = session.element(tab.id, ref);
-      return { element, meta };
-    } catch (error) {
-      return enrichErrorWithDiagnostics(session, tab, error, { refMeta: meta }, signal);
-    }
+    return withRefDiag({ meta }, async () => ({ element: session.element(tab.id, ref), meta }));
   };
 
   switch (step.action) {
     case 'click': {
-      const { element, meta } = await resolveRefWithCandidates(step.ref);
-      await guardAction({
-        action: 'click',
-        tabId: displayTabId,
-        tab,
-        element,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
-      try {
+      const resolved = await resolveRefWithCandidates(step.ref);
+      await guard({ element: resolved.element });
+      return withRefDiag(resolved, async () => {
         const point = await withModifiers(tab, step.modifiers, wait, () =>
-          element.click({
+          resolved.element.click({
             button: step.button ?? 'left',
             clickCount: step.clickCount ?? 1,
             ...wait,
@@ -739,22 +854,13 @@ export async function executeInteractionStep(options: {
         );
         return {
           receipt: { action: 'click', clicked: step.ref, ref: step.ref, point },
-          preferredFrame: element.frame,
+          preferredFrame: resolved.element.frame,
         };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(session, tab, error, { element, refMeta: meta }, signal);
-      }
+      });
     }
 
     case 'click_at': {
-      await guardAction({
-        action: 'click_at',
-        tabId: displayTabId,
-        tab,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
+      await guard();
       await tab.activate();
       await withModifiers(tab, step.modifiers, wait, () =>
         tab.mouse.click(step.x, step.y, {
@@ -768,42 +874,19 @@ export async function executeInteractionStep(options: {
 
     case 'hover': {
       if (step.ref !== undefined) {
-        const { element, meta } = await resolveRefWithCandidates(step.ref);
-        await guardAction({
-          action: 'hover',
-          tabId: displayTabId,
-          tab,
-          element,
-          args: step as unknown as Record<string, unknown>,
-          ...(batch ? { batch } : {}),
-          signal,
-        });
-        try {
-          const point = await element.hover(wait);
+        const resolved = await resolveRefWithCandidates(step.ref);
+        await guard({ element: resolved.element });
+        return withRefDiag(resolved, async () => {
+          const point = await resolved.element.hover(wait);
           return {
             receipt: { action: 'hover', ref: step.ref, point },
-            preferredFrame: element.frame,
+            preferredFrame: resolved.element.frame,
           };
-        } catch (error) {
-          return enrichErrorWithDiagnostics(
-            session,
-            tab,
-            error,
-            { element, refMeta: meta },
-            signal,
-          );
-        }
+        });
       }
       if (step.x === undefined || step.y === undefined)
         throw new TypeError('hover requires either ref or both x and y coordinates');
-      await guardAction({
-        action: 'hover',
-        tabId: displayTabId,
-        tab,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
+      await guard();
       await tab.activate();
       await tab.mouse.move(step.x, step.y, wait);
       return { receipt: { action: 'hover', point: { x: step.x, y: step.y } } };
@@ -816,17 +899,11 @@ export async function executeInteractionStep(options: {
         typeof step.to === 'string' ? step.to : 'ref' in step.to ? step.to.ref : undefined;
       const fromResolved = fromRef ? await resolveRefWithCandidates(fromRef) : undefined;
       const toResolved = toRef ? await resolveRefWithCandidates(toRef) : undefined;
-      await guardAction({
-        action: 'drag',
-        tabId: displayTabId,
-        tab,
+      await guard({
         ...(fromResolved ? { element: fromResolved.element } : {}),
         ...(toResolved ? { toElement: toResolved.element } : {}),
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
       });
-      try {
+      return withRefDiag(fromResolved, async () => {
         if (fromResolved) {
           const target = toResolved ? toResolved.element : (step.to as { x: number; y: number });
           const dragged = await fromResolved.element.dragTo(target, {
@@ -853,99 +930,37 @@ export async function executeInteractionStep(options: {
           receipt: { action: 'drag', from: fromPt, to: toPt, html5: false },
           preferredFrame: toResolved?.element.frame,
         };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(
-          session,
-          tab,
-          error,
-          { element: fromResolved?.element, refMeta: fromResolved?.meta },
-          signal,
-        );
-      }
+      });
     }
 
     case 'fill': {
-      const { element, meta } = await resolveRefWithCandidates(step.ref);
-      const frameGenBefore = element.frame.generation;
+      const resolved = await resolveRefWithCandidates(step.ref);
+      const frameGenBefore = resolved.element.frame.generation;
       const mainGenBefore = tab.mainFrame.generation;
-      await guardAction({
-        action: 'fill',
-        tabId: displayTabId,
-        tab,
-        element,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
-      try {
-        await element.fill(step.text, {
+      await guard({ element: resolved.element });
+      return withRefDiag(resolved, async () => {
+        await resolved.element.fill(step.text, {
           ...(step.clearStrategy ? { clearStrategy: step.clearStrategy } : {}),
           ...(step.cadence ? { cadence: step.cadence } : {}),
           ...wait,
         });
-        const isSameDoc = () =>
-          !tab.closed &&
-          !session.dialog(tab.id) &&
-          element.frame.generation === frameGenBefore &&
-          tab.mainFrame.generation === mainGenBefore;
-        const stillSameDocBeforeRead = isSameDoc();
-        let valueReadOk = false;
-        const value = stillSameDocBeforeRead
-          ? await element
-              .readPostEditControlValue({ timeout: 1000, signal })
-              .then((v) => {
-                valueReadOk = true;
-                return v;
-              })
-              .catch(() => null)
-          : null;
-        const stillSameDoc = stillSameDocBeforeRead && isSameDoc();
-        const valueOmitted =
-          stillSameDoc && valueReadOk && value === null && element.lastEditableWasProxy
-            ? 'proxy-textarea'
-            : undefined;
-        if (step.submit && stillSameDoc) {
-          await tab.keyboard.press('Enter', wait);
-        }
-        return {
-          receipt: {
-            action: 'fill',
-            filled: step.submit && !stillSameDoc ? true : step.ref,
-            ref: step.ref,
-            ...(stillSameDoc && value !== null ? { value } : valueOmitted ? { valueOmitted } : {}),
-            ...(step.submit
-              ? stillSameDoc
-                ? { submitted: true }
-                : {
-                    interruptedBy: tab.closed
-                      ? 'tabClosed'
-                      : session.dialog(tab.id)
-                        ? 'dialog'
-                        : 'navigated',
-                  }
-              : {}),
-          },
-          preferredFrame: element.frame,
-        };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(session, tab, error, { element, refMeta: meta }, signal);
-      }
+        return finishTextEdit({
+          baseReceipt: { action: 'fill' },
+          fillRef: step.ref,
+          element: resolved.element,
+          frameGenBefore,
+          mainGenBefore,
+          submit: step.submit,
+        });
+      });
     }
 
     case 'type': {
       const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
       const frameGenBefore = resolved?.element.frame.generation;
       const mainGenBefore = tab.mainFrame.generation;
-      await guardAction({
-        action: 'type',
-        tabId: displayTabId,
-        tab,
-        ...(resolved ? { element: resolved.element } : {}),
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
-      try {
+      await guard(resolved ? { element: resolved.element } : undefined);
+      return withRefDiag(resolved, async () => {
         if (resolved) {
           const input = await resolved.element.type(step.text, {
             replace: step.replace,
@@ -953,136 +968,46 @@ export async function executeInteractionStep(options: {
             ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
             ...wait,
           });
-          const isSameDoc = () =>
-            !tab.closed &&
-            !session.dialog(tab.id) &&
-            resolved.element.frame.generation === frameGenBefore &&
-            tab.mainFrame.generation === mainGenBefore;
-          const stillSameDocBeforeRead = isSameDoc();
-          let valueReadOk = false;
-          const value = stillSameDocBeforeRead
-            ? await resolved.element
-                .readPostEditControlValue({ timeout: 1000, signal })
-                .then((v) => {
-                  valueReadOk = true;
-                  return v;
-                })
-                .catch(() => null)
-            : null;
-          const stillSameDoc = stillSameDocBeforeRead && isSameDoc();
-          const valueOmitted =
-            stillSameDoc && valueReadOk && value === null && resolved.element.lastEditableWasProxy
-              ? 'proxy-textarea'
-              : undefined;
-          if (step.submit && stillSameDoc) await tab.keyboard.press('Enter', wait);
-          return {
-            receipt: {
-              action: 'type',
-              typed: true,
-              ref: step.ref,
-              input,
-              ...(stillSameDoc && value !== null
-                ? { value }
-                : valueOmitted
-                  ? { valueOmitted }
-                  : {}),
-              ...(step.submit
-                ? stillSameDoc
-                  ? { submitted: true }
-                  : {
-                      interruptedBy: tab.closed
-                        ? 'tabClosed'
-                        : session.dialog(tab.id)
-                          ? 'dialog'
-                          : 'navigated',
-                    }
-                : {}),
-            },
-            preferredFrame: resolved.element.frame,
-          };
+          return finishTextEdit({
+            baseReceipt: { action: 'type', typed: true, ref: step.ref, input },
+            element: resolved.element,
+            frameGenBefore,
+            mainGenBefore,
+            submit: step.submit,
+          });
         }
         await tab.activate();
         await tab.keyboard.type(step.text, {
           ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
           ...wait,
         });
-        const stillSameMain =
-          !tab.closed && !session.dialog(tab.id) && tab.mainFrame.generation === mainGenBefore;
-        if (step.submit && stillSameMain) await tab.keyboard.press('Enter', wait);
-        return {
-          receipt: {
-            action: 'type',
-            typed: true,
-            ...(step.submit
-              ? stillSameMain
-                ? { submitted: true }
-                : {
-                    interruptedBy: tab.closed
-                      ? 'tabClosed'
-                      : session.dialog(tab.id)
-                        ? 'dialog'
-                        : 'navigated',
-                  }
-              : {}),
-          },
-        };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(
-          session,
-          tab,
-          error,
-          { element: resolved?.element, refMeta: resolved?.meta },
-          signal,
-        );
-      }
+        return finishTextEdit({
+          baseReceipt: { action: 'type', typed: true },
+          mainGenBefore,
+          submit: step.submit,
+        });
+      });
     }
 
     case 'press_key': {
-      await guardAction({
-        action: 'press_key',
-        tabId: displayTabId,
-        tab,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
+      await guard();
       await tab.activate();
       const repeat = step.repeat ?? 1;
       const mainGenBefore = tab.mainFrame.generation;
       let completedRepeats = 0;
       try {
         for (let i = 0; i < repeat; i++) {
-          if (i > 0) {
-            if (tab.closed)
-              return {
-                receipt: {
-                  action: 'press_key',
-                  key: step.key,
-                  pressed: step.key,
-                  completedRepeats,
-                  interruptedBy: 'tabClosed',
-                },
-              };
-            if (session.dialog(tab.id))
-              return {
-                receipt: {
-                  action: 'press_key',
-                  key: step.key,
-                  pressed: step.key,
-                  completedRepeats,
-                  interruptedBy: 'dialog',
-                },
-              };
-            if (tab.mainFrame.generation !== mainGenBefore)
-              return {
-                receipt: {
-                  action: 'press_key',
-                  key: step.key,
-                  pressed: step.key,
-                  completedRepeats,
-                  interruptedBy: 'navigated',
-                },
-              };
+          const interrupted = i > 0 ? interruptionReason(mainGenBefore) : undefined;
+          if (interrupted) {
+            return {
+              receipt: {
+                action: 'press_key',
+                key: step.key,
+                pressed: step.key,
+                completedRepeats,
+                interruptedBy: interrupted,
+              },
+            };
           }
           await tab.keyboard.press(step.key, wait);
           completedRepeats++;
@@ -1108,42 +1033,24 @@ export async function executeInteractionStep(options: {
     }
 
     case 'select': {
-      const { element, meta } = await resolveRefWithCandidates(step.ref);
-      await guardAction({
-        action: 'select',
-        tabId: displayTabId,
-        tab,
-        element,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
-      try {
-        const selected = await element.select(step.values, wait);
+      const resolved = await resolveRefWithCandidates(step.ref);
+      await guard({ element: resolved.element });
+      return withRefDiag(resolved, async () => {
+        const selected = await resolved.element.select(step.values, wait);
         return {
           receipt: { action: 'select', ref: step.ref, values: selected },
-          preferredFrame: element.frame,
+          preferredFrame: resolved.element.frame,
         };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(session, tab, error, { element, refMeta: meta }, signal);
-      }
+      });
     }
 
     case 'check': {
-      const { element, meta } = await resolveRefWithCandidates(step.ref);
+      const resolved = await resolveRefWithCandidates(step.ref);
       const desired = step.checked ?? true;
-      await guardAction({
-        action: 'check',
-        tabId: displayTabId,
-        tab,
-        element,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
-      try {
-        const res = await element.setChecked(desired, wait);
-        const verified = await element
+      await guard({ element: resolved.element });
+      return withRefDiag(resolved, async () => {
+        const res = await resolved.element.setChecked(desired, wait);
+        const verified = await resolved.element
           .readControlValue({ timeout: 1000, signal })
           .catch(() => null);
         return {
@@ -1153,11 +1060,9 @@ export async function executeInteractionStep(options: {
             checked: typeof verified === 'boolean' ? verified : desired,
             ...res,
           },
-          preferredFrame: element.frame,
+          preferredFrame: resolved.element.frame,
         };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(session, tab, error, { element, refMeta: meta }, signal);
-      }
+      });
     }
 
     case 'scroll': {
@@ -1175,15 +1080,7 @@ export async function executeInteractionStep(options: {
         throw new TypeError('"pages" requires "direction"');
 
       const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
-      await guardAction({
-        action: 'scroll',
-        tabId: displayTabId,
-        tab,
-        ...(resolved ? { element: resolved.element } : {}),
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
+      await guard(resolved ? { element: resolved.element } : undefined);
 
       const stepBudget = budget(wait, 'Scroll');
       const onlyIntoView =
@@ -1209,6 +1106,31 @@ export async function executeInteractionStep(options: {
           preferredFrame: resolved.element.frame,
         };
       }
+
+      const inspectContainer = (
+        targetSession: Tab['session'],
+        backendNodeId: number,
+        frameId: string,
+      ) =>
+        inspectScrollContext(
+          targetSession,
+          { backendNodeId, frameId },
+          { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
+        )
+          .then((res) => res.scrollContainer)
+          .catch(() => undefined);
+
+      let frame: Frame;
+      let targetSession: Tab['session'];
+      let waitFrameId: string;
+      let scrollerNodeId: number | undefined;
+      let before: ScrollMetrics | undefined;
+      let readAfter: () => Promise<ScrollMetrics | undefined>;
+      let dispatchWheel: (dx: number, dy: number) => Promise<unknown>;
+      const baseReceipt: Record<string, unknown> = resolved
+        ? { action: 'scroll', ref: step.ref }
+        : { action: 'scroll' };
+      const preferredFrame = resolved?.element.frame;
 
       if (resolved) {
         const element = resolved.element;
@@ -1243,183 +1165,114 @@ export async function executeInteractionStep(options: {
             'Scroll container is outside the viewport; scroll it into view first with browser_act({ action: "scroll", ref })',
           );
         }
-        let dx = rawDx;
-        let dy = rawDy;
-        if (step.to === 'top') {
-          dy = -Math.max(1, ctx.scrollContainer.scrollHeight);
-        } else if (step.to === 'bottom') {
-          dy = Math.max(1, ctx.scrollContainer.scrollHeight);
-        } else if (step.direction) {
-          const pages = step.pages ?? 0.8;
-          const stepY =
-            step.amount ?? Math.max(1, Math.round(ctx.scrollContainer.clientHeight * pages));
-          const stepX =
-            step.amount ?? Math.max(1, Math.round(ctx.scrollContainer.clientWidth * pages));
-          dx = step.direction === 'right' ? stepX : step.direction === 'left' ? -stepX : 0;
-          dy = step.direction === 'down' ? stepY : step.direction === 'up' ? -stepY : 0;
-        } else if (step.amount !== undefined && !hasDeltas) {
-          dy = step.amount;
-        }
-
-        if (tab.inputBehavior.policy.scroll === 'dom') {
-          const scrollerNodeId = ctx.scrollContainer.backendNodeId;
-          if (scrollerNodeId !== undefined) {
-            const scrollerEl = new Element(
-              element.frame,
-              scrollerNodeId,
-              element.frame.generation,
+        frame = element.frame;
+        targetSession = element.session;
+        waitFrameId = ctx.frameId;
+        scrollerNodeId = ctx.scrollContainer.backendNodeId;
+        before = ctx.scrollContainer;
+        const targetNodeId = scrollerNodeId ?? element.backendNodeId;
+        readAfter = () => inspectContainer(element.session, targetNodeId, ctx.frameId);
+        dispatchWheel = async (dx, dy) => {
+          const { sessionOffset, tabOffset } = await scrollClipOrigins(
+            element.frame,
+            ctx,
+            stepBudget,
+          );
+          const candidates: Array<[number, number]> = [
+            [0.5, 0.5],
+            [0.25, 0.25],
+            [0.75, 0.25],
+            [0.25, 0.75],
+            [0.75, 0.75],
+          ];
+          let anchor: { x: number; y: number } | undefined;
+          for (const [rx, ry] of candidates) {
+            const lx = clip.x + clip.width * rx;
+            const ly = clip.y + clip.height * ry;
+            const hit = await hitTestPoint(
               element.session,
-            );
-            await scrollerEl.evaluate(
-              (el, delta) => {
-                el.scrollBy(delta.dx, delta.dy);
+              sessionOffset.x + lx,
+              sessionOffset.y + ly,
+              {
+                includeScrollContext: true,
+                includeClosedShadow: true,
+                ...stepBudget(),
               },
-              { dx, dy },
-              { world: 'isolated', ...stepBudget() },
             );
-          } else {
-            await element.frame.evaluate(
-              `((dx, dy) => { (document.scrollingElement || document.documentElement || window).scrollBy(dx, dy); })(${dx}, ${dy})`,
-              undefined,
-              { world: 'isolated', ...stepBudget() },
+            if (!hit || hit.opaqueHost || hit.wheelMutable || hit.frameId !== ctx.frameId) continue;
+            if (
+              scrollerNodeId !== undefined &&
+              hit.scrollContext?.scrollContainer.backendNodeId !== scrollerNodeId
+            )
+              continue;
+            const point = { x: tabOffset.x + lx, y: tabOffset.y + ly };
+            if (!(await hitsFrameOwners(element.frame, point, stepBudget))) continue;
+            anchor = point;
+            break;
+          }
+          if (!anchor) {
+            throw new ActionabilityError(
+              'No unobstructed wheel anchor found inside the scroll container',
             );
           }
-          const afterDom = await inspectScrollContext(
-            element.session,
-            {
-              backendNodeId: ctx.scrollContainer.backendNodeId ?? element.backendNodeId,
-              frameId: ctx.frameId,
-            },
-            { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
-          ).catch(() => undefined);
-          return {
-            receipt: {
-              action: 'scroll',
-              ref: step.ref,
-              ...(afterDom ? scrollReceipt(ctx.scrollContainer, afterDom.scrollContainer) : {}),
-            },
-            preferredFrame: element.frame,
-          };
-        }
-
-        const { sessionOffset, tabOffset } = await scrollClipOrigins(
-          element.frame,
-          ctx,
-          stepBudget,
-        );
-        const candidates: Array<[number, number]> = [
-          [0.5, 0.5],
-          [0.25, 0.25],
-          [0.75, 0.25],
-          [0.25, 0.75],
-          [0.75, 0.75],
-        ];
-        let anchor: { x: number; y: number } | undefined;
-        for (const [rx, ry] of candidates) {
-          const lx = clip.x + clip.width * rx;
-          const ly = clip.y + clip.height * ry;
-          const hit = await hitTestPoint(
-            element.session,
-            sessionOffset.x + lx,
-            sessionOffset.y + ly,
-            {
-              includeScrollContext: true,
-              includeClosedShadow: true,
+          return tab.withInput(async () => {
+            await bounded(tab.activate(), stepBudget(), 'Activating tab');
+            await tab.mouse.move(anchor.x, anchor.y, stepBudget());
+            return tab.mouse.wheel(dx, dy, {
               ...stepBudget(),
-            },
-          );
-          if (!hit || hit.opaqueHost || hit.wheelMutable || hit.frameId !== ctx.frameId) continue;
-          if (
-            ctx.scrollContainer.backendNodeId !== undefined &&
-            hit.scrollContext?.scrollContainer.backendNodeId !== ctx.scrollContainer.backendNodeId
-          )
-            continue;
-          const point = { x: tabOffset.x + lx, y: tabOffset.y + ly };
-          if (!(await hitsFrameOwners(element.frame, point, stepBudget))) continue;
-          anchor = point;
-          break;
-        }
-        if (!anchor) {
-          throw new ActionabilityError(
-            'No unobstructed wheel anchor found inside the scroll container',
-          );
-        }
-        const input = await tab.withInput(async () => {
-          await bounded(tab.activate(), stepBudget(), 'Activating tab');
-          await tab.mouse.move(anchor.x, anchor.y, stepBudget());
-          return tab.mouse.wheel(dx, dy, {
-            ...stepBudget(),
-            guard: async (checkpoint) => {
-              if (checkpoint.type !== 'wheel') return;
-              element.assertValid();
-              if (!(await hitsFrameOwners(element.frame, checkpoint, stepBudget)))
-                throw new ActionabilityError('Frame was obscured before wheel dispatch');
-            },
+              guard: async (checkpoint) => {
+                if (checkpoint.type !== 'wheel') return;
+                element.assertValid();
+                if (!(await hitsFrameOwners(element.frame, checkpoint, stepBudget)))
+                  throw new ActionabilityError('Frame was obscured before wheel dispatch');
+              },
+            });
           });
-        });
-        await waitForFrame(element.session, {
-          frameId: ctx.frameId,
-          timeout: Math.min(250, stepBudget().timeout ?? 250),
-          signal: stepBudget().signal,
-        }).catch(() => {});
-        const afterCtx = await inspectScrollContext(
-          element.session,
-          {
-            backendNodeId: ctx.scrollContainer.backendNodeId ?? element.backendNodeId,
-            frameId: ctx.frameId,
-          },
-          { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
-        ).catch(() => undefined);
-        return {
-          receipt: {
-            action: 'scroll',
-            ref: step.ref,
-            input,
-            ...(afterCtx ? scrollReceipt(ctx.scrollContainer, afterCtx.scrollContainer) : {}),
-          },
-          preferredFrame: element.frame,
         };
+      } else {
+        const docBefore = await readDocumentScrollMetrics(tab, stepBudget());
+        const probeX =
+          step.x ?? (tab.mouse.placed ? tab.mouse.position.x : (docBefore?.clientWidth ?? 800) / 2);
+        const probeY =
+          step.y ??
+          (tab.mouse.placed ? tab.mouse.position.y : (docBefore?.clientHeight ?? 600) / 2);
+        const hitBefore = await hitTestPoint(tab.session, probeX, probeY, {
+          includeScrollContext: true,
+          includeClosedShadow: true,
+          ...stepBudget(),
+        }).catch(() => undefined);
+        const innerBefore =
+          hitBefore?.scrollContext && !hitBefore.scrollContext.scrollContainer.isDocument
+            ? hitBefore.scrollContext
+            : undefined;
+        frame = tab.mainFrame;
+        targetSession = tab.session;
+        waitFrameId = tab.mainFrame.id;
+        scrollerNodeId = innerBefore?.scrollContainer.backendNodeId;
+        before = innerBefore?.scrollContainer ?? docBefore;
+        readAfter = () =>
+          scrollerNodeId !== undefined
+            ? inspectContainer(tab.session, scrollerNodeId, innerBefore!.frameId)
+            : readDocumentScrollMetrics(tab, stepBudget());
+        dispatchWheel = (dx, dy) =>
+          tab.withInput(async () => {
+            await bounded(tab.activate(), stepBudget(), 'Activating tab');
+            if (step.x !== undefined || step.y !== undefined)
+              await tab.mouse.move(
+                step.x ?? tab.mouse.position.x,
+                step.y ?? tab.mouse.position.y,
+                stepBudget(),
+              );
+            else if (!tab.mouse.placed && innerBefore)
+              await tab.mouse.move(probeX, probeY, stepBudget());
+            return tab.mouse.wheel(dx, dy, stepBudget());
+          });
       }
 
-      const docBefore = await readDocumentScrollMetrics(tab, stepBudget());
-      const probeX =
-        step.x ?? (tab.mouse.placed ? tab.mouse.position.x : (docBefore?.clientWidth ?? 800) / 2);
-      const probeY =
-        step.y ?? (tab.mouse.placed ? tab.mouse.position.y : (docBefore?.clientHeight ?? 600) / 2);
-      const hitBefore = await hitTestPoint(tab.session, probeX, probeY, {
-        includeScrollContext: true,
-        includeClosedShadow: true,
-        ...stepBudget(),
-      }).catch(() => undefined);
-      const innerBefore =
-        hitBefore?.scrollContext && !hitBefore.scrollContext.scrollContainer.isDocument
-          ? hitBefore.scrollContext
-          : undefined;
-      const before: ScrollMetrics | undefined = innerBefore?.scrollContainer ?? docBefore;
-      let dx = rawDx;
-      let dy = rawDy;
-      if (step.to === 'top') {
-        dy = -Math.max(1, before?.scrollHeight ?? 10_000);
-      } else if (step.to === 'bottom') {
-        dy = Math.max(1, before?.scrollHeight ?? 10_000);
-      } else if (step.direction) {
-        const pages = step.pages ?? 0.8;
-        const stepY = step.amount ?? Math.max(1, Math.round((before?.clientHeight || 600) * pages));
-        const stepX = step.amount ?? Math.max(1, Math.round((before?.clientWidth || 800) * pages));
-        dx = step.direction === 'right' ? stepX : step.direction === 'left' ? -stepX : 0;
-        dy = step.direction === 'down' ? stepY : step.direction === 'up' ? -stepY : 0;
-      } else if (step.amount !== undefined && !hasDeltas) {
-        dy = step.amount;
-      }
-
-      if (tab.inputBehavior.policy.scroll === 'dom') {
-        if (innerBefore?.scrollContainer.backendNodeId !== undefined) {
-          const scrollerEl = new Element(
-            tab.mainFrame,
-            innerBefore.scrollContainer.backendNodeId,
-            tab.mainFrame.generation,
-            tab.session,
-          );
+      const { dx, dy } = computeScrollDelta(step, before, !resolved);
+      const runDomScroll = async () => {
+        if (scrollerNodeId !== undefined) {
+          const scrollerEl = new Element(frame, scrollerNodeId, frame.generation, targetSession);
           await scrollerEl.evaluate(
             (el, delta) => {
               el.scrollBy(delta.dx, delta.dy);
@@ -1428,81 +1281,43 @@ export async function executeInteractionStep(options: {
             { world: 'isolated', ...stepBudget() },
           );
         } else {
-          await tab.mainFrame.evaluate(
+          await frame.evaluate(
             `((dx, dy) => { (document.scrollingElement || document.documentElement || window).scrollBy(dx, dy); })(${dx}, ${dy})`,
             undefined,
             { world: 'isolated', ...stepBudget() },
           );
         }
-        if (!before) return { receipt: { action: 'scroll' } };
-        const afterDom =
-          innerBefore?.scrollContainer.backendNodeId !== undefined
-            ? (
-                await inspectScrollContext(
-                  tab.session,
-                  {
-                    backendNodeId: innerBefore.scrollContainer.backendNodeId,
-                    frameId: innerBefore.frameId,
-                  },
-                  { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
-                ).catch(() => undefined)
-              )?.scrollContainer
-            : await readDocumentScrollMetrics(tab, stepBudget());
-        return {
-          receipt: { action: 'scroll', ...(afterDom ? scrollReceipt(before, afterDom) : {}) },
-        };
-      }
+      };
 
-      const input = await tab.withInput(async () => {
-        await bounded(tab.activate(), stepBudget(), 'Activating tab');
-        if (step.x !== undefined || step.y !== undefined)
-          await tab.mouse.move(
-            step.x ?? tab.mouse.position.x,
-            step.y ?? tab.mouse.position.y,
-            stepBudget(),
-          );
-        else if (!tab.mouse.placed && innerBefore)
-          await tab.mouse.move(probeX, probeY, stepBudget());
-        return tab.mouse.wheel(dx, dy, stepBudget());
+      const finishScroll = (after: ScrollMetrics | undefined, input?: unknown) => ({
+        receipt: {
+          ...baseReceipt,
+          ...(input !== undefined ? { input } : {}),
+          ...(before && after ? scrollReceipt(before, after) : {}),
+        },
+        ...(preferredFrame ? { preferredFrame } : {}),
       });
-      if (!before) return { receipt: { action: 'scroll', input } };
-      await waitForFrame(tab.session, {
-        frameId: tab.mainFrame.id,
+
+      if (tab.inputBehavior.policy.scroll === 'dom') {
+        await runDomScroll();
+        return finishScroll(before ? await readAfter() : undefined);
+      }
+      const input = await dispatchWheel(dx, dy);
+      if (!before) return finishScroll(undefined, input);
+      await waitForFrame(targetSession, {
+        frameId: waitFrameId,
         timeout: Math.min(250, stepBudget().timeout ?? 250),
         signal: stepBudget().signal,
       }).catch(() => {});
-      const after =
-        innerBefore?.scrollContainer.backendNodeId !== undefined
-          ? (
-              await inspectScrollContext(
-                tab.session,
-                {
-                  backendNodeId: innerBefore.scrollContainer.backendNodeId,
-                  frameId: innerBefore.frameId,
-                },
-                { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
-              ).catch(() => undefined)
-            )?.scrollContainer
-          : await readDocumentScrollMetrics(tab, stepBudget());
-      return {
-        receipt: { action: 'scroll', input, ...(after ? scrollReceipt(before, after) : {}) },
-      };
+      return finishScroll(await readAfter(), input);
     }
 
     case 'upload': {
-      const { element, meta } = await resolveRefWithCandidates(step.ref);
+      const resolved = await resolveRefWithCandidates(step.ref);
       const paths = await bounded(session.uploadPaths(step.files), wait, 'Resolving upload files');
-      await guardAction({
-        action: 'upload',
-        tabId: displayTabId,
-        tab,
-        element,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
-      try {
-        await bounded(element.upload(paths, wait), wait, 'Uploading files');
+      await guard({ element: resolved.element });
+      return withRefDiag(resolved, async () => {
+        await bounded(resolved.element.upload(paths, wait), wait, 'Uploading files');
         return {
           receipt: {
             action: 'upload',
@@ -1510,24 +1325,14 @@ export async function executeInteractionStep(options: {
             uploaded: paths.length,
             count: paths.length,
           },
-          preferredFrame: element.frame,
+          preferredFrame: resolved.element.frame,
         };
-      } catch (error) {
-        return enrichErrorWithDiagnostics(session, tab, error, { element, refMeta: meta }, signal);
-      }
+      });
     }
 
     case 'dialog': {
       const current = session.dialog(tab.id);
-      await guardAction({
-        action: 'dialog',
-        tabId: displayTabId,
-        tab,
-        dialog: current,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
+      await guard({ dialog: current });
       await tab.handleDialog(step.accept, step.promptText, wait);
       session.clearHandledDialog(tab.id, current);
       return {
@@ -1541,14 +1346,7 @@ export async function executeInteractionStep(options: {
     }
 
     case 'wait': {
-      await guardAction({
-        action: 'wait',
-        tabId: displayTabId,
-        tab,
-        args: step as unknown as Record<string, unknown>,
-        ...(batch ? { batch } : {}),
-        signal,
-      });
+      await guard();
       const waited = await executeWaitCondition(session, tab, step, {
         timeout: timeout ?? 10_000,
         signal,

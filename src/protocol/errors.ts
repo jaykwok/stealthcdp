@@ -87,6 +87,17 @@ export function isNoLayoutObject(error: unknown): boolean {
   );
 }
 
+/** @internal Wraps an arbitrary transport error in `DisconnectedError` without double-wrapping. */
+export function asDisconnected(error: unknown, prefix: string): DisconnectedError {
+  return error instanceof DisconnectedError
+    ? error
+    : new DisconnectedError(
+        `${prefix}: ${error instanceof Error ? error.message : String(error)}`,
+        {
+          cause: error,
+        },
+      );
+}
 /** @internal Chrome's reply when an intercepted Fetch request is already gone or Fetch was disabled. */
 export function isRequestGone(error: unknown): boolean {
   return (

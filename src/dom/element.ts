@@ -16,28 +16,44 @@ import {
   formatExceptionDetails,
   releaseObjectGroup,
   releaseRemoteObjects,
+  resolveBackendNode,
+  resolveBackendNodes,
+  type ReleaseGroupRef,
+  type ResolveNodeSend,
 } from '../page/runtime.ts';
 import { isContextGone, isNodeGone, isNoLayoutObject } from '../protocol/errors.ts';
 import { ActionabilityError, ProtocolError, StaleElementError } from '../errors.ts';
 import {
   BUILD_CLOSED_SHADOW_LOOKUP_BODY,
-  collectShadowRootEntries,
+  discoverFrameClosedShadowRoots,
   type ClosedShadowRootEntry,
 } from './closed-shadow.ts';
 import {
   decodeAttributes,
   isOpaqueFrameHostTag,
   isWheelMutableTag,
+  SCROLL_GEOMETRY_HELPERS_BODY,
   viewportPointToPage,
 } from './hit-test.ts';
-import { abortReason, bounded, budget, delay, narrower, poll, type WaitOptions } from '../utils.ts';
 import {
+  abortReason,
+  bounded,
+  budget,
+  delay,
+  GRAPHEME_SEGMENTER,
+  narrower,
+  poll,
+  type WaitOptions,
+} from '../utils.ts';
+import {
+  checkComposedHit,
   inspectCheckableElement,
   isElementEnabled,
   isElementVisible,
   isInComposedTree,
   prepareEditableElement,
   readElementControlValue,
+  type CheckableInspection,
   type EditableChildTarget,
 } from './browser-runtime.ts';
 import { query, type QueryOptions, type Selector } from './query.ts';
@@ -45,6 +61,7 @@ import {
   resolveEffectiveFillCadence,
   validateFillCadence,
   type FillCadence,
+  type FillChunkOptions,
   type InputCheckpoint,
   type InputOptions,
   type InputReport,
@@ -128,36 +145,22 @@ function toNumberPair(
 function normalizeFillCadence(cadence: FillCadence | undefined): NormalizedChunkCadence | null {
   if (cadence === undefined || cadence === 'instant') return null;
   validateFillCadence(cadence, false);
-  if (cadence === 'chunked') {
-    return {
-      chunkSize: [12, 28],
-      delayMs: [20, 60],
-      linePauseMs: [40, 110],
-      maxDurationMs: 4500,
-      charsPerSecond: undefined,
-      autoChunkSize: true,
-      autoScale: true,
-      explicitDelay: false,
-      explicitLinePause: false,
-    };
-  }
-  const cps = cadence.charsPerSecond;
+  const opts: Partial<FillChunkOptions> = cadence === 'chunked' ? {} : cadence;
+  const cps = opts.charsPerSecond;
   return {
-    chunkSize: toNumberPair(cadence.chunkSize, [12, 28]),
-    delayMs: toNumberPair(cadence.delayMs, [20, 60]),
-    linePauseMs: toNumberPair(cadence.linePauseMs, [40, 110]),
-    maxDurationMs: cadence.maxDurationMs ?? (cps !== undefined ? undefined : 4500),
-    charsPerSecond:
-      cps === undefined ? undefined : typeof cps === 'number' ? [cps, cps] : [cps[0], cps[1]],
-    autoChunkSize: cadence.chunkSize === undefined,
-    autoScale: cadence.delayMs === undefined && cadence.linePauseMs === undefined,
-    explicitDelay: cadence.delayMs !== undefined,
-    explicitLinePause: cadence.linePauseMs !== undefined,
+    chunkSize: toNumberPair(opts.chunkSize, [12, 28]),
+    delayMs: toNumberPair(opts.delayMs, [20, 60]),
+    linePauseMs: toNumberPair(opts.linePauseMs, [40, 110]),
+    maxDurationMs: opts.maxDurationMs ?? (cps !== undefined ? undefined : 4500),
+    charsPerSecond: cps === undefined ? undefined : toNumberPair(cps, [0, 0]),
+    autoChunkSize: opts.chunkSize === undefined,
+    autoScale: opts.delayMs === undefined && opts.linePauseMs === undefined,
+    explicitDelay: opts.delayMs !== undefined,
+    explicitLinePause: opts.linePauseMs !== undefined,
   };
 }
 const INTRA_LINE_BREAK_RE = /^[ \t,;)}\].]$/;
 const OPEN_DELIMITER_RE = /^[({["'`]$/;
-const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
 const isLineBreakCluster = (cluster: string): boolean =>
   cluster === '\n' || cluster === '\r' || cluster === '\r\n';
 const DEFAULT_MAX_AUTO_CHUNKS = 45;
@@ -282,6 +285,112 @@ interface ElementFilterProbe {
   enabled?: boolean;
 }
 const PROBE_FILTER_DECLARATION = `function(spec,...els){const isVisible=(${isElementVisible.toString()});const isEnabled=(${isElementEnabled.toString()});return els.map(el=>{if(!el||!el.isConnected)return{ok:false,stale:true};const value={};if(spec.text)value.text=el.textContent??'';if(spec.visible)value.visible=isVisible(el);if(spec.enabled)value.enabled=isEnabled(el);return{ok:true,value}})}`;
+const HIT_POINT_FAST_DECLARATION = `function(el, { x, y }) { const target = el.nodeType === 3 ? (el.parentElement ?? (el.parentNode && el.parentNode.nodeType === 11 ? el.parentNode.host : null)) : el; if (!target) return false; const hit = target.getRootNode().elementFromPoint(x, y); return (${checkComposedHit.toString()})(hit, el); }`;
+const HIT_OBJECT_FAST_DECLARATION = `function(hit){const check=(${checkComposedHit.toString()});const res=check(hit,this);if(res==="closed-shadow")return "closed-shadow";return res===true}`;
+const LOCAL_POINT_DECLARATION = `function(el, { u, v, requireEnabled, requireHit }) {
+  const isText = el.nodeType === 3;
+  const target = isText
+    ? (el.parentElement ?? (el.parentNode && el.parentNode.nodeType === 11 ? el.parentNode.host : null))
+    : el;
+  if (!target || (target.nodeType !== undefined && target.nodeType !== 1)) {
+    return { valid: false, closedShadowHitCheck: false, fragmentIndex: 0, hitX: 0, hitY: 0, u: 0.5, v: 0.5 };
+  }
+  const style = getComputedStyle(target);
+  const visible =
+    style.display !== 'none' &&
+    style.visibility !== 'hidden' &&
+    (typeof target.checkVisibility !== 'function' || target.checkVisibility({ visibilityProperty: true }));
+  let rect = target.getBoundingClientRect();
+  let fragmentIndex = 0;
+  if (isText && typeof document !== 'undefined' && typeof document.createRange === 'function') {
+    const range = document.createRange();
+    range.selectNodeContents(el);
+    const rects = range.getClientRects();
+    for (let i = 0; i < rects.length; i++) {
+      const candidate = rects[i];
+      if (candidate.width > 0 && candidate.height > 0) {
+        rect = candidate;
+        fragmentIndex = i;
+        break;
+      }
+    }
+  } else if (typeof target.getClientRects === 'function') {
+    const rects = target.getClientRects();
+    if (rects.length > 1) {
+      for (let i = 0; i < rects.length; i++) {
+        const candidate = rects[i];
+        if (
+          candidate.width > 0 &&
+          candidate.height > 0 &&
+          candidate.right > 0 &&
+          candidate.bottom > 0 &&
+          candidate.left < innerWidth &&
+          candidate.top < innerHeight
+        ) {
+          rect = candidate;
+          fragmentIndex = i;
+          break;
+        }
+      }
+    }
+  }
+  const x = Math.max(0, rect.left) + (Math.min(innerWidth, rect.right) - Math.max(0, rect.left)) * u;
+  const y = Math.max(0, rect.top) + (Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top)) * v;
+  let reaches = !requireHit;
+  let closedShadowHitCheck = false;
+  if (requireHit) {
+    const checkHit = (${checkComposedHit.toString()});
+    const hit = target.getRootNode().elementFromPoint(x, y);
+    const verdict = checkHit(hit, el);
+    reaches = verdict === true;
+    closedShadowHitCheck = verdict === 'closed-shadow';
+  }
+  const enabled = !requireEnabled || (!target.matches(':disabled') && target.getAttribute('aria-disabled') !== 'true');
+  return {
+    valid:
+      rect.width > 0 &&
+      rect.height > 0 &&
+      x >= rect.left &&
+      y >= rect.top &&
+      x < rect.right &&
+      y < rect.bottom &&
+      x >= 0 &&
+      y >= 0 &&
+      x < innerWidth &&
+      y < innerHeight &&
+      visible &&
+      enabled &&
+      (reaches || closedShadowHitCheck),
+    closedShadowHitCheck,
+    fragmentIndex,
+    hitX: x,
+    hitY: y,
+    u: (x - rect.left) / rect.width,
+    v: (y - rect.top) / rect.height,
+  };
+}`;
+const READ_WHEEL_BOX_DECLARATION = `function(...__scdp_a){if(!this.isConnected)return null;const __scdp_start=0;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}${SCROLL_GEOMETRY_HELPERS_BODY}const el=this;const r=el.getBoundingClientRect();const doc=el.ownerDocument||document;const scrollingEl=doc.scrollingElement||doc.documentElement||doc.body;const isViewportProp=n=>n===scrollingEl||__scdp_isViewportPropagated(n,doc);let scrollEl=null;let canScrollX=false,canScrollY=false;let escapingFixed=getComputedStyle(el).position==='fixed';for(let n=__scdp_composedParent(el);n;n=__scdp_composedParent(n)){if(n.nodeType!==1)continue;const s=getComputedStyle(n);if(escapingFixed){if(!__scdp_isFixedContainingBlock(s))continue;escapingFixed=false;}if(!isViewportProp(n)){const ox=s.overflowX||s.overflow||'visible';const oy=s.overflowY||s.overflow||'visible';const sx=__scdp_scrollOverflow(ox)&&n.scrollWidth>n.clientWidth+1;const sy=__scdp_scrollOverflow(oy)&&n.scrollHeight>n.clientHeight+1;if(sx||sy){scrollEl=n;canScrollX=sx;canScrollY=sy;break;}}if(s.position==='fixed')escapingFixed=true;}if(!scrollEl){canScrollX=Boolean(scrollingEl&&scrollingEl.scrollWidth>innerWidth+1);canScrollY=Boolean(scrollingEl&&scrollingEl.scrollHeight>innerHeight+1);}let left=0,top=0,right=innerWidth,bottom=innerHeight;if(scrollEl){const cr=scrollEl.getBoundingClientRect();left=Math.max(0,cr.left+(scrollEl.clientLeft||0));top=Math.max(0,cr.top+(scrollEl.clientTop||0));right=Math.min(innerWidth,cr.left+(scrollEl.clientLeft||0)+(scrollEl.clientWidth>0?scrollEl.clientWidth:cr.width));bottom=Math.min(innerHeight,cr.top+(scrollEl.clientTop||0)+(scrollEl.clientHeight>0?scrollEl.clientHeight:cr.height));let clipEscaping=getComputedStyle(scrollEl).position==='fixed';for(let n=__scdp_composedParent(scrollEl);n;n=__scdp_composedParent(n)){if(n.nodeType!==1||isViewportProp(n))continue;const s=getComputedStyle(n);if(clipEscaping){if(!__scdp_isFixedContainingBlock(s))continue;clipEscaping=false;}const ox=s.overflowX||s.overflow||'visible';const oy=s.overflowY||s.overflow||'visible';if(__scdp_clipOverflow(ox)||__scdp_clipOverflow(oy)){const nr=n.getBoundingClientRect();if(__scdp_clipOverflow(ox)){left=Math.max(left,nr.left+(n.clientLeft||0));right=Math.min(right,nr.left+(n.clientLeft||0)+(n.clientWidth>0?n.clientWidth:nr.width));}if(__scdp_clipOverflow(oy)){top=Math.max(top,nr.top+(n.clientTop||0));bottom=Math.min(bottom,nr.top+(n.clientTop||0)+(n.clientHeight>0?n.clientHeight:nr.height));}}if(s.position==='fixed')clipEscaping=true;}}const scrollerClippedOut=Boolean(scrollEl&&(right<=left||bottom<=top));return {x:r.left+r.width/2,y:r.top+r.height/2,w: innerWidth,h: innerHeight,hasBox:r.width>0||r.height>0||el.getClientRects().length>0,canScrollX,canScrollY,scrollerClippedOut,scrollArea:right>left&&bottom>top?{x:left,y:top,w:right-left,h:bottom-top}:{x:0,y:0,w:innerWidth,h:innerHeight}};}`;
+const CHECK_WHEEL_TARGET_SAFE_DECLARATION = `function(...__scdp_a){const hit=__scdp_a[0],dx=__scdp_a[1],dy=__scdp_a[2];const __scdp_start=3;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}${SCROLL_GEOMETRY_HELPERS_BODY}if(!this.isConnected||!hit||!hit.isConnected)return false;const doc=this.ownerDocument||document;const root=doc.scrollingElement||doc.documentElement||doc.body;const canScrollAxis=(el,delta,horizontal)=>{if(!delta)return false;if(el===root){return horizontal?(el.scrollWidth>innerWidth+1):(el.scrollHeight>innerHeight+1);}const s=getComputedStyle(el);const o=horizontal?(s.overflowX||s.overflow||"visible"):(s.overflowY||s.overflow||"visible");if(!__scdp_scrollOverflow(o))return false;const max=horizontal?(el.scrollWidth-el.clientWidth):(el.scrollHeight-el.clientHeight);if(max<=1)return false;const pos=horizontal?el.scrollLeft:el.scrollTop;return delta>0?(pos<max-1):(pos>1);};const scrollerFor=(start,initialEscaping)=>{let escaping=initialEscaping;for(let n=start;n;n=__scdp_composedParent(n)){if(n.nodeType!==1)continue;const s=getComputedStyle(n);if(escaping){if(!__scdp_isFixedContainingBlock(s))continue;escaping=false;}if(n===root)return root;if(canScrollAxis(n,dx,true)||canScrollAxis(n,dy,false))return n;if(s.position==="fixed")escaping=true;}return root;};const targetScroller=scrollerFor(__scdp_composedParent(this),getComputedStyle(this).position==="fixed");const hitStart=hit.nodeType===1?hit:__scdp_composedParent(hit);const hitScroller=scrollerFor(hitStart,false);return hitScroller===targetScroller;}`;
+interface WheelBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  hasBox?: boolean;
+  canScrollX?: boolean;
+  canScrollY?: boolean;
+  scrollerClippedOut?: boolean;
+  scrollArea?: { x: number; y: number; w: number; h: number };
+}
+interface LocalPointState {
+  valid: boolean;
+  closedShadowHitCheck: boolean;
+  fragmentIndex?: number;
+  hitX: number;
+  hitY: number;
+  u: number;
+  v: number;
+}
 async function* batchEvaluateDeclarationChunks<T, A>(
   elements: readonly Element[],
   functionDeclaration: string,
@@ -301,26 +410,20 @@ async function* batchEvaluateDeclarationChunks<T, A>(
   }
   const step = budget(options, 'batch element probe');
   const context = await frame.context('isolated', step());
+  const resolveSend: ResolveNodeSend = (params, opts) =>
+    session.sendWith('DOM.resolveNode', opts, params);
   for (let offset = 0; offset < elements.length; offset += chunkSize) {
     const chunk = elements.slice(offset, offset + chunkSize);
-    const group = `scdp-batch-${++objectGroupId}`;
+    const group: ReleaseGroupRef & { released: boolean } = {
+      name: `scdp-batch-${++objectGroupId}`,
+      released: false,
+    };
     let chunkResults: Array<BatchProbeResult<T>>;
     try {
-      const wait = step();
-      const resolved = await Promise.all(
-        chunk.map(async (el) => {
-          try {
-            const { object } = await session.sendWith('DOM.resolveNode', wait, {
-              backendNodeId: el.backendNodeId,
-              executionContextId: context,
-              objectGroup: group,
-            });
-            return object.objectId;
-          } catch (error) {
-            if (isNodeGone(error)) return undefined;
-            throw error;
-          }
-        }),
+      const resolved = await resolveBackendNodes(
+        resolveSend,
+        chunk.map((el) => el.backendNodeId),
+        { session, wait: step(), group, objectGroup: group.name, executionContextId: context },
       );
       const validIndices: number[] = [];
       const objectIds: string[] = [];
@@ -339,7 +442,7 @@ async function* batchEvaluateDeclarationChunks<T, A>(
         first.assertValid();
         const call = await session.sendWith('Runtime.callFunctionOn', step(), {
           executionContextId: context,
-          objectGroup: group,
+          objectGroup: group.name,
           functionDeclaration,
           arguments: [argument(arg), ...objectIds.map((objectId) => ({ objectId }))],
           returnByValue: true,
@@ -351,14 +454,15 @@ async function* batchEvaluateDeclarationChunks<T, A>(
           chunkResults[validIndices[j]!] = values[j] ?? { ok: false, stale: true };
       }
     } finally {
-      void releaseObjectGroup(session, group);
+      group.released = true;
+      void releaseObjectGroup(session, group.name);
     }
     yield { offset, results: chunkResults };
   }
 }
 /**
  * @internal Streams per-chunk isolated-world filter probes (`text`, `visible`, `enabled`) using
- * the single-source-of-truth predicates in `predicates.ts`.
+ * the single-source-of-truth predicates in `browser-runtime.ts`.
  */
 export function batchProbeFilterChunks(
   elements: readonly Element[],
@@ -414,10 +518,22 @@ export async function batchEvaluateIsolated<T, A = undefined>(
     results.push(...chunk.results);
   return results;
 }
-/** Maps viewport coordinates through a perspective transformed iframe content quad. */
-export function project(point: Point, width: number, height: number, q: number[]): Point {
-  if (q.length !== 8 || width <= 0 || height <= 0)
-    throw new ActionabilityError('Invalid frame geometry');
+interface QuadHomography {
+  x0: number;
+  y0: number;
+  a: number;
+  b: number;
+  d: number;
+  e: number;
+  g: number;
+  h: number;
+}
+function quadHomography(
+  q: number[],
+  width: number,
+  height: number,
+): QuadHomography | 'invalid' | 'degenerate' {
+  if (q.length !== 8 || width <= 0 || height <= 0) return 'invalid';
   const [x0, y0, x1, y1, x2, y2, x3, y3] = q as [
     number,
     number,
@@ -435,16 +551,38 @@ export function project(point: Point, width: number, height: number, q: number[]
     dy2 = y3 - y2,
     dy3 = y0 - y1 + y2 - y3;
   const det = dx1 * dy2 - dx2 * dy1;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-12)
-    throw new ActionabilityError('Degenerate frame transform');
-  const g = Math.abs(dx3) + Math.abs(dy3) < 1e-8 ? 0 : (dx3 * dy2 - dx2 * dy3) / det;
-  const h = Math.abs(dx3) + Math.abs(dy3) < 1e-8 ? 0 : (dx1 * dy3 - dx3 * dy1) / det;
+  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return 'degenerate';
+  const affine = Math.abs(dx3) + Math.abs(dy3) < 1e-8;
+  const g = affine ? 0 : (dx3 * dy2 - dx2 * dy3) / det;
+  const h = affine ? 0 : (dx1 * dy3 - dx3 * dy1) / det;
+  return {
+    x0,
+    y0,
+    a: x1 - x0 + g * x1,
+    b: x3 - x0 + h * x3,
+    d: y1 - y0 + g * y1,
+    e: y3 - y0 + h * y3,
+    g,
+    h,
+  };
+}
+/** @internal Walks up in-process ancestors to the root frame sharing `frame.session`. */
+export function sessionRoot(frame: Frame): Frame {
+  let current = frame;
+  while (current.parent?.session === current.session) current = current.parent;
+  return current;
+}
+/** Maps viewport coordinates through a perspective transformed iframe content quad. */
+export function project(point: Point, width: number, height: number, q: number[]): Point {
+  const m = quadHomography(q, width, height);
+  if (m === 'invalid') throw new ActionabilityError('Invalid frame geometry');
+  if (m === 'degenerate') throw new ActionabilityError('Degenerate frame transform');
   const u = point.x / width,
     v = point.y / height,
-    z = g * u + h * v + 1;
+    z = m.g * u + m.h * v + 1;
   const result = {
-    x: ((x1 - x0 + g * x1) * u + (x3 - x0 + h * x3) * v + x0) / z,
-    y: ((y1 - y0 + g * y1) * u + (y3 - y0 + h * y3) * v + y0) / z,
+    x: (m.a * u + m.b * v + m.x0) / z,
+    y: (m.d * u + m.e * v + m.y0) / z,
   };
   if (!Number.isFinite(result.x) || !Number.isFinite(result.y))
     throw new ActionabilityError('Degenerate frame transform');
@@ -452,39 +590,16 @@ export function project(point: Point, width: number, height: number, q: number[]
 }
 /** Inverse of `project()`: maps parent viewport coordinates back into an iframe's viewport. */
 function unproject(point: Point, width: number, height: number, q: number[]): Point | undefined {
-  if (q.length !== 8 || width <= 0 || height <= 0) return undefined;
-  const [x0, y0, x1, y1, x2, y2, x3, y3] = q as [
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-  ];
-  const dx1 = x1 - x2,
-    dx2 = x3 - x2,
-    dx3 = x0 - x1 + x2 - x3,
-    dy1 = y1 - y2,
-    dy2 = y3 - y2,
-    dy3 = y0 - y1 + y2 - y3;
-  const det = dx1 * dy2 - dx2 * dy1;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return undefined;
-  const g = Math.abs(dx3) + Math.abs(dy3) < 1e-8 ? 0 : (dx3 * dy2 - dx2 * dy3) / det;
-  const h = Math.abs(dx3) + Math.abs(dy3) < 1e-8 ? 0 : (dx1 * dy3 - dx3 * dy1) / det;
-  const a = x1 - x0 + g * x1,
-    b = x3 - x0 + h * x3,
-    d = y1 - y0 + g * y1,
-    e = y3 - y0 + h * y3;
-  const m00 = a - g * point.x,
-    m01 = b - h * point.x,
-    m10 = d - g * point.y,
-    m11 = e - h * point.y;
+  const m = quadHomography(q, width, height);
+  if (typeof m === 'string') return undefined;
+  const m00 = m.a - m.g * point.x,
+    m01 = m.b - m.h * point.x,
+    m10 = m.d - m.g * point.y,
+    m11 = m.e - m.h * point.y;
   const invDet = m00 * m11 - m01 * m10;
   if (!Number.isFinite(invDet) || Math.abs(invDet) < 1e-12) return undefined;
-  const rx = point.x - x0,
-    ry = point.y - y0;
+  const rx = point.x - m.x0,
+    ry = point.y - m.y0;
   const u = (rx * m11 - m01 * ry) / invDet,
     v = (m00 * ry - rx * m10) / invDet;
   if (!Number.isFinite(u) || !Number.isFinite(v)) return undefined;
@@ -502,6 +617,7 @@ export class Element {
   readonly backendNodeId: Protocol.DOM.BackendNodeId;
   readonly generation: number;
   readonly session: Session;
+  private readonly activeGroups = new Map<string, ReleaseGroupRef>();
   /** @internal True when the most recent `fill()` / `type()` targeted a virtualized proxy `<textarea>`. */
   lastEditableWasProxy = false;
   /** @internal Exact DOM path to the child control when the most recent `fill()` / `type()` resolved a wrapper. */
@@ -544,6 +660,45 @@ export class Element {
     const sending = action.send(session, method, ...params);
     return own ? bounded(sending, own, 'Element read') : sending;
   }
+  private async sendNode<M extends Command>(
+    method: M,
+    params: Params<M>[0],
+    opts: {
+      session?: Session;
+      noLayoutMessage?: string;
+      staleMessage?: string;
+      staleReason?: 'node-detached' | 'frame-detached';
+    } = {},
+  ): Promise<Result<M>> {
+    try {
+      return await this.send(
+        opts.session ?? this.session,
+        method,
+        ...([params] as unknown as Params<M>),
+      );
+    } catch (error) {
+      if (opts.noLayoutMessage && isNoLayoutObject(error))
+        throw new ActionabilityError(opts.noLayoutMessage, { cause: error });
+      if (isNodeGone(error))
+        throw new StaleElementError(opts.staleMessage ?? 'Node no longer exists', {
+          cause: error,
+          reason: opts.staleReason ?? 'node-detached',
+        });
+      throw error;
+    }
+  }
+  private sendResolve(session: Session): ResolveNodeSend {
+    return (params, opts) => {
+      const action = this.frame.tab.inputBehavior.current;
+      if (!action) return session.sendWith('DOM.resolveNode', opts, params);
+      const onLateReply = opts[ON_LATE_REPLY];
+      const own = operation.getStore()?.();
+      const sending = onLateReply
+        ? action.sendObserved(session, 'DOM.resolveNode', { onLateReply }, params)
+        : action.send(session, 'DOM.resolveNode', params);
+      return own ? bounded(sending, own, 'Element read') : sending;
+    };
+  }
   private async releaseGroup(objectGroup: string): Promise<void> {
     const action = this.frame.tab.inputBehavior.current;
     if (action) await action.releaseReadObjects(this.session, { objectGroup });
@@ -581,41 +736,43 @@ export class Element {
     if (options.world !== undefined && !['main', 'isolated'].includes(options.world))
       throw new TypeError('Invalid execution world');
     return this.read('element handle', options, () =>
-      this.withWorldObject(options.world ?? 'isolated', fn),
+      this.withWorldObject(options.world ?? 'isolated', (objectId, group) => fn(objectId, group)),
     );
   }
   /** Internal probes never inherit the world selected by a public evaluation. */
-  private withIsolatedObject<T>(fn: (objectId: string, group: string) => Promise<T>): Promise<T> {
+  private withIsolatedObject<T>(
+    fn: (objectId: string, group: string, context: number) => Promise<T>,
+  ): Promise<T> {
     return this.withWorldObject('isolated', fn);
   }
   private async withWorldObject<T>(
     world: World,
-    fn: (objectId: string, group: string) => Promise<T>,
+    fn: (objectId: string, group: string, context: number) => Promise<T>,
   ): Promise<T> {
     this.assertValid();
     const context = await this.frame.context(world, this.step());
-    const group = `scdp-element-${++objectGroupId}`;
+    const group: ReleaseGroupRef & { released: boolean } = {
+      name: `scdp-element-${++objectGroupId}`,
+      released: false,
+    };
+    this.activeGroups.set(group.name, group);
     try {
-      let object: Protocol.Runtime.RemoteObject;
-      try {
-        ({ object } = await this.send(this.session, 'DOM.resolveNode', {
-          backendNodeId: this.backendNodeId,
+      const objectId = (await resolveBackendNode(
+        this.sendResolve(this.session),
+        this.backendNodeId,
+        {
+          session: this.session,
+          wait: operation.getStore()?.() ?? {},
+          group,
+          objectGroup: group.name,
           executionContextId: context,
-          objectGroup: group,
-        }));
-      } catch (error) {
-        if (isNodeGone(error))
-          throw new StaleElementError('Node no longer exists', {
-            cause: error,
-            reason: 'node-detached',
-          });
-        throw error;
-      }
-      if (!object.objectId)
-        throw new StaleElementError('Node no longer exists', { reason: 'node-detached' });
+          required: true,
+          missingMessage: 'Node no longer exists',
+        },
+      ))!;
       this.assertValid();
       const connected = await this.send(this.session, 'Runtime.callFunctionOn', {
-        objectId: object.objectId,
+        objectId,
         functionDeclaration: 'function(){return this.isConnected}',
         returnByValue: true,
       });
@@ -624,13 +781,15 @@ export class Element {
           reason: 'node-detached',
         });
       const wait = this.step();
-      return await bounded(fn(object.objectId, group), wait, 'Element callback');
+      return await bounded(fn(objectId, group.name, context), wait, 'Element callback');
     } finally {
-      await this.releaseGroup(group);
+      group.released = true;
+      this.activeGroups.delete(group.name);
+      await this.releaseGroup(group.name);
     }
   }
-  async evaluate<T = unknown, A = unknown>(
-    fn: (element: HTMLElement, arg: A) => T | Promise<T>,
+  private evaluateDeclaration<T = unknown, A = unknown>(
+    declaration: string,
     arg?: A,
     options: ElementEvaluateOptions = {},
   ): Promise<T> {
@@ -639,7 +798,7 @@ export class Element {
       const result = await this.send(this.session, 'Runtime.callFunctionOn', {
         objectId,
         objectGroup,
-        functionDeclaration: `function(arg){if(!this.isConnected)throw ${JSON.stringify(detachedSentinel)};return (${fn.toString()})(this,arg)}`,
+        functionDeclaration: `function(arg){if(!this.isConnected)throw ${JSON.stringify(detachedSentinel)};return (${declaration})(this,arg)}`,
         arguments: [argument(arg)],
         returnByValue: true,
         awaitPromise: true,
@@ -657,6 +816,13 @@ export class Element {
       this.assertValid();
       return valueOf(result.result) as T;
     }, options);
+  }
+  async evaluate<T = unknown, A = unknown>(
+    fn: (element: HTMLElement, arg: A) => T | Promise<T>,
+    arg?: A,
+    options: ElementEvaluateOptions = {},
+  ): Promise<T> {
+    return this.evaluateDeclaration(fn.toString(), arg, options);
   }
   private evaluateIsolated<T = unknown, A = unknown>(
     fn: (element: HTMLElement, arg: A) => T | Promise<T>,
@@ -696,20 +862,26 @@ export class Element {
   async isEnabled(options: WaitOptions = {}): Promise<boolean> {
     return this.read('isEnabled', options, () => this.evaluateIsolated(isElementEnabled));
   }
+  private async inspectCheckable(message: string): Promise<CheckableInspection> {
+    const result = await this.evaluateIsolated(inspectCheckableElement);
+    if (!result.ok) throw new ActionabilityError(message);
+    return result;
+  }
   /**
    * Read-only checked probe for native checkboxes/radios and ARIA checkable elements
    * (`role="checkbox"|"radio"|"switch"|"menuitemcheckbox"|"menuitemradio"` or explicit
    * `aria-checked`). Throws `ActionabilityError` for non-checkable elements.
    */
   async isChecked(options: WaitOptions = {}): Promise<boolean> {
-    return this.read('isChecked', options, async () => {
-      const result = await this.evaluateIsolated(inspectCheckableElement);
-      if (!result.ok)
-        throw new ActionabilityError(
-          'isChecked() requires a checkbox, radio, or element with aria-checked',
-        );
-      return Boolean(result.checked);
-    });
+    return this.read('isChecked', options, async () =>
+      Boolean(
+        (
+          await this.inspectCheckable(
+            'isChecked() requires a checkbox, radio, or element with aria-checked',
+          )
+        ).checked,
+      ),
+    );
   }
   /** Reads the current masked/typed value of a form or editable element in one isolated-world call. */
   async readControlValue(options: WaitOptions = {}): Promise<string | boolean | string[] | null> {
@@ -728,22 +900,13 @@ export class Element {
   async describe(options: WaitOptions = {}): Promise<Protocol.DOM.Node> {
     return this.read('describe', options, async () => {
       this.assertValid();
-      try {
-        return (
-          await this.send(this.session, 'DOM.describeNode', {
-            backendNodeId: this.backendNodeId,
-            depth: 1,
-            pierce: true,
-          })
-        ).node;
-      } catch (error) {
-        if (isNodeGone(error))
-          throw new StaleElementError('Node no longer exists', {
-            cause: error,
-            reason: 'node-detached',
-          });
-        throw error;
-      }
+      return (
+        await this.sendNode('DOM.describeNode', {
+          backendNodeId: this.backendNodeId,
+          depth: 1,
+          pierce: true,
+        })
+      ).node;
     });
   }
   async queryAll(selector: Selector, options?: QueryOptions): Promise<Element[]> {
@@ -763,14 +926,8 @@ export class Element {
    */
   async setChecked(checked: boolean, options: InputOptions = {}): Promise<SetCheckedResult> {
     return this.input('setChecked', options, async () => {
-      const read = async () => {
-        const result = await this.evaluateIsolated(inspectCheckableElement);
-        if (!result.ok)
-          throw new ActionabilityError(
-            'setChecked() requires a checkbox, radio, or ARIA checkable element',
-          );
-        return result;
-      };
+      const read = () =>
+        this.inspectCheckable('setChecked() requires a checkbox, radio, or ARIA checkable element');
       let state = await read();
       if (state.checked === checked) return { changed: false };
       if (state.radio && !checked)
@@ -850,70 +1007,37 @@ export class Element {
         throw new ActionabilityError('Element is not visible');
       let quad: number[] | undefined;
       try {
-        const { model } = await this.send(this.session, 'DOM.getBoxModel', {
-          backendNodeId: this.backendNodeId,
-        });
+        const { model } = await this.sendNode(
+          'DOM.getBoxModel',
+          { backendNodeId: this.backendNodeId },
+          { noLayoutMessage: 'Element is not visible' },
+        );
         quad = model.border;
       } catch (error) {
         if (error instanceof ProtocolError && error.code === -32601) {
           // Fallback for minimal CDP mocks that only implement DOM.getContentQuads.
-          const { quads } = await this.send(this.session, 'DOM.getContentQuads', {
-            backendNodeId: this.backendNodeId,
-          });
+          const { quads } = await this.sendNode(
+            'DOM.getContentQuads',
+            { backendNodeId: this.backendNodeId },
+            { noLayoutMessage: 'Element is not visible' },
+          );
           quad = quads[0];
-        } else if (isNoLayoutObject(error)) {
-          throw new ActionabilityError('Element is not visible', { cause: error });
-        } else if (isNodeGone(error)) {
-          throw new StaleElementError('Node no longer exists', {
-            cause: error,
-            reason: 'node-detached',
-          });
         } else {
           throw error;
         }
       }
       if (!quad || quad.length !== 8) throw new ActionabilityError('Element is not visible');
-      let corners: Point[] = [
-        { x: quad[0]!, y: quad[1]! },
-        { x: quad[2]!, y: quad[3]! },
-        { x: quad[4]!, y: quad[5]! },
-        { x: quad[6]!, y: quad[7]! },
-      ];
-      let session = this.session;
-      const seen = new Set<string>();
-      while (session !== this.frame.tab.session) {
-        const root = [...this.frame.manager.frames.values()].find(
-          (f) => !f.detached && f.session === session && f.parent && f.parent.session !== session,
-        );
-        if (!root?.parent || seen.has(root.id))
-          throw new ActionabilityError('Element is not visible');
-        seen.add(root.id);
-        const parent = root.parent;
-        let ownerQuad: number[];
-        try {
-          const { backendNodeId } = await this.send(parent.session, 'DOM.getFrameOwner', {
-            frameId: root.id,
-          });
-          const { model } = await this.send(parent.session, 'DOM.getBoxModel', { backendNodeId });
-          ownerQuad = model.content;
-        } catch (error) {
-          if (isNoLayoutObject(error))
-            throw new ActionabilityError('Element is not visible', { cause: error });
-          if (isNodeGone(error))
-            throw new StaleElementError('Frame owner no longer exists', {
-              cause: error,
-              reason: 'frame-detached',
-            });
-          throw error;
-        }
-        const size = await root.evaluate<{ width: number; height: number }>(
-          '({width: innerWidth,height: innerHeight})',
-          undefined,
-          { world: 'isolated', ...this.step() },
-        );
-        corners = corners.map((pt) => project(pt, size.width, size.height, ownerQuad));
-        session = parent.session;
-      }
+      const projected = await this.projectToTabViewport(
+        [
+          { x: quad[0]!, y: quad[1]! },
+          { x: quad[2]!, y: quad[3]! },
+          { x: quad[4]!, y: quad[5]! },
+          { x: quad[6]!, y: quad[7]! },
+        ],
+        { throwNoLayout: true },
+      );
+      if (!projected) throw new ActionabilityError('Element is not visible');
+      const corners = projected.points;
       const minX = Math.min(...corners.map((c) => c.x));
       const minY = Math.min(...corners.map((c) => c.y));
       const maxX = Math.max(...corners.map((c) => c.x));
@@ -937,19 +1061,62 @@ export class Element {
       });
     });
   }
+  private async projectToTabViewport(
+    points: Point[],
+    opts: { checkBoundsIndex?: number; requireHit?: boolean; throwNoLayout?: boolean } = {},
+  ): Promise<{ points: Point[]; layers: AncestorLayer[] } | undefined> {
+    let current = points;
+    let frame = this.frame;
+    const seen = new Set<string>();
+    const layers: AncestorLayer[] = [];
+    while (frame.session !== this.frame.tab.session) {
+      const root = sessionRoot(frame);
+      if (root.detached || !root.parent || seen.has(root.id)) return undefined;
+      seen.add(root.id);
+      const parent = root.parent;
+      let backendNodeId: Protocol.DOM.BackendNodeId;
+      let ownerQuad: number[];
+      const ownerOpts = {
+        session: parent.session,
+        noLayoutMessage: 'Element is not visible',
+        staleMessage: 'Frame owner no longer exists',
+        staleReason: 'frame-detached' as const,
+      };
+      try {
+        ({ backendNodeId } = await this.sendNode(
+          'DOM.getFrameOwner',
+          { frameId: root.id },
+          ownerOpts,
+        ));
+        const { model } = await this.sendNode('DOM.getBoxModel', { backendNodeId }, ownerOpts);
+        ownerQuad = model.content;
+      } catch (error) {
+        if (!opts.throwNoLayout && isNoLayoutActionability(error)) return undefined;
+        throw error;
+      }
+      const size = await root.evaluate<{ width: number; height: number }>(
+        '({width: innerWidth,height: innerHeight})',
+        undefined,
+        { world: 'isolated', ...this.step() },
+      );
+      if (opts.checkBoundsIndex !== undefined) {
+        const pt = current[opts.checkBoundsIndex]!;
+        if (pt.x < 0 || pt.y < 0 || pt.x >= size.width || pt.y >= size.height) return undefined;
+      }
+      current = current.map((pt) => project(pt, size.width, size.height, ownerQuad));
+      if (opts.requireHit && opts.checkBoundsIndex !== undefined) {
+        const hit = await this.hitTest(parent.session, current[opts.checkBoundsIndex]!);
+        if (hit?.backendNodeId !== backendNodeId && hit?.frameId !== root.id) return undefined;
+      }
+      layers.push({ root, parent, backendNodeId, ownerQuad, size });
+      frame = parent;
+    }
+    return { points: current, layers };
+  }
   async focus(options: WaitOptions = {}): Promise<void> {
     await this.read('focus', options, async () => {
       this.assertValid();
-      try {
-        await this.send(this.session, 'DOM.focus', { backendNodeId: this.backendNodeId });
-      } catch (error) {
-        if (isNodeGone(error))
-          throw new StaleElementError('Node no longer exists', {
-            cause: error,
-            reason: 'node-detached',
-          });
-        throw error;
-      }
+      await this.sendNode('DOM.focus', { backendNodeId: this.backendNodeId });
     });
   }
   async upload(files: string[], options: WaitOptions = {}): Promise<void> {
@@ -961,19 +1128,10 @@ export class Element {
         if (options.signal?.aborted) throw abortReason(options.signal);
         await access(path);
       }
-      try {
-        await this.send(this.session, 'DOM.setFileInputFiles', {
-          backendNodeId: this.backendNodeId,
-          files: paths,
-        });
-      } catch (error) {
-        if (isNodeGone(error))
-          throw new StaleElementError('Node no longer exists', {
-            cause: error,
-            reason: 'node-detached',
-          });
-        throw error;
-      }
+      await this.sendNode('DOM.setFileInputFiles', {
+        backendNodeId: this.backendNodeId,
+        files: paths,
+      });
     });
   }
   private async localPoint(
@@ -985,131 +1143,10 @@ export class Element {
     }: { requireEnabled?: boolean; requireHit?: boolean } = {},
   ): Promise<(Point & { targetWidth: number; layers: AncestorLayer[] }) | undefined> {
     this.assertValid();
-    const state = await this.evaluateIsolated(
-      (el, { u, v, requireEnabled, requireHit }) => {
-        const raw = el as HTMLElement & { parentNode?: Node | null };
-        const isText = raw.nodeType === 3;
-        const target = (
-          isText
-            ? (raw.parentElement ??
-              (raw.parentNode && raw.parentNode.nodeType === 11
-                ? (raw.parentNode as unknown as ShadowRoot).host
-                : null))
-            : raw
-        ) as HTMLElement | null;
-        if (!target || (target.nodeType !== undefined && target.nodeType !== 1)) {
-          return {
-            valid: false,
-            closedShadowHitCheck: false,
-            fragmentIndex: 0,
-            hitX: 0,
-            hitY: 0,
-            u: 0.5,
-            v: 0.5,
-          };
-        }
-        const style = getComputedStyle(target);
-        const visible =
-          style.display !== 'none' &&
-          style.visibility !== 'hidden' &&
-          (typeof target.checkVisibility !== 'function' ||
-            target.checkVisibility({ visibilityProperty: true }));
-        let rect = target.getBoundingClientRect();
-        let fragmentIndex = 0;
-        if (
-          isText &&
-          typeof document !== 'undefined' &&
-          typeof document.createRange === 'function'
-        ) {
-          const range = document.createRange();
-          range.selectNodeContents(raw);
-          const rects = range.getClientRects();
-          for (let i = 0; i < rects.length; i++) {
-            const candidate = rects[i]!;
-            if (candidate.width > 0 && candidate.height > 0) {
-              rect = candidate;
-              fragmentIndex = i;
-              break;
-            }
-          }
-        } else if (typeof target.getClientRects === 'function') {
-          const rects = target.getClientRects();
-          if (rects.length > 1) {
-            for (let i = 0; i < rects.length; i++) {
-              const candidate = rects[i]!;
-              if (
-                candidate.width > 0 &&
-                candidate.height > 0 &&
-                candidate.right > 0 &&
-                candidate.bottom > 0 &&
-                candidate.left < innerWidth &&
-                candidate.top < innerHeight
-              ) {
-                rect = candidate;
-                fragmentIndex = i;
-                break;
-              }
-            }
-          }
-        }
-        const x =
-          Math.max(0, rect.left) + (Math.min(innerWidth, rect.right) - Math.max(0, rect.left)) * u;
-        const y =
-          Math.max(0, rect.top) + (Math.min(innerHeight, rect.bottom) - Math.max(0, rect.top)) * v;
-        let reaches = !requireHit;
-        let closedShadowHitCheck = false;
-        if (requireHit) {
-          const hit = (target.getRootNode() as Document | ShadowRoot).elementFromPoint(x, y);
-          for (
-            let n: Node | null = hit;
-            n && !reaches;
-            n =
-              (n as globalThis.Element | Text).assignedSlot ??
-              n.parentNode ??
-              (n as ShadowRoot).host ??
-              null
-          )
-            reaches = n === target || n === el;
-          if (!reaches && hit) {
-            for (
-              let r: Node | null = target.getRootNode();
-              r && r.nodeType === 11;
-              r = (r as ShadowRoot).host ? (r as ShadowRoot).host.getRootNode() : null
-            ) {
-              if ((r as ShadowRoot).mode === 'closed') {
-                closedShadowHitCheck = true;
-                break;
-              }
-            }
-          }
-        }
-        const enabled =
-          !requireEnabled ||
-          (!target.matches(':disabled') && target.getAttribute('aria-disabled') !== 'true');
-        return {
-          valid:
-            rect.width > 0 &&
-            rect.height > 0 &&
-            x >= rect.left &&
-            y >= rect.top &&
-            x < rect.right &&
-            y < rect.bottom &&
-            x >= 0 &&
-            y >= 0 &&
-            x < innerWidth &&
-            y < innerHeight &&
-            visible &&
-            enabled &&
-            (reaches || closedShadowHitCheck),
-          closedShadowHitCheck,
-          fragmentIndex,
-          hitX: x,
-          hitY: y,
-          u: (x - rect.left) / rect.width,
-          v: (y - rect.top) / rect.height,
-        };
-      },
+    const state = await this.evaluateDeclaration<LocalPointState>(
+      LOCAL_POINT_DECLARATION,
       { u, v, requireEnabled, requireHit },
+      { world: 'isolated' },
     );
     if (!state.valid) return undefined;
     if (
@@ -1119,73 +1156,32 @@ export class Element {
       return undefined;
     let quads: Protocol.DOM.Quad[];
     try {
-      ({ quads } = await this.send(this.session, 'DOM.getContentQuads', {
-        backendNodeId: this.backendNodeId,
-      }));
+      ({ quads } = await this.sendNode(
+        'DOM.getContentQuads',
+        { backendNodeId: this.backendNodeId },
+        { noLayoutMessage: 'Element does not have a layout object' },
+      ));
     } catch (error) {
-      if (isNoLayoutObject(error)) return undefined;
-      if (isNodeGone(error))
-        throw new StaleElementError('Node no longer exists', {
-          cause: error,
-          reason: 'node-detached',
-        });
+      if (isNoLayoutActionability(error)) return undefined;
       throw error;
     }
     const quad = quads[state.fragmentIndex ?? 0] ?? quads[0];
     if (!quad) return undefined;
     // CDP returns coordinates in the viewport of the session root, including in-process frame offsets.
-    let point = project({ x: state.u, y: state.v }, 1, 1, quad);
-    let edgeX = project({ x: 1, y: 0 }, 1, 1, quad);
-    let edgeY = project({ x: 0, y: 1 }, 1, 1, quad);
-    let corner = project({ x: 0, y: 0 }, 1, 1, quad);
-    let session = this.session;
-    const seen = new Set<string>();
-    const layers: AncestorLayer[] = [];
-    while (session !== this.frame.tab.session) {
-      const root = [...this.frame.manager.frames.values()].find(
-        (f) => !f.detached && f.session === session && f.parent && f.parent.session !== session,
-      );
-      if (!root?.parent || seen.has(root.id)) return undefined;
-      seen.add(root.id);
-      const parent = root.parent;
-      let backendNodeId: Protocol.DOM.BackendNodeId;
-      let ownerQuad: number[];
-      try {
-        ({ backendNodeId } = await this.send(parent.session, 'DOM.getFrameOwner', {
-          frameId: root.id,
-        }));
-        const { model } = await this.send(parent.session, 'DOM.getBoxModel', { backendNodeId });
-        ownerQuad = model.content;
-      } catch (error) {
-        if (isNoLayoutObject(error)) return undefined;
-        if (isNodeGone(error))
-          throw new StaleElementError('Frame owner no longer exists', {
-            cause: error,
-            reason: 'frame-detached',
-          });
-        throw error;
-      }
-      const size = await root.evaluate<{ width: number; height: number }>(
-        '({width: innerWidth,height: innerHeight})',
-        undefined,
-        { world: 'isolated', ...this.step() },
-      );
-      if (point.x < 0 || point.y < 0 || point.x >= size.width || point.y >= size.height)
-        return undefined;
-      point = project(point, size.width, size.height, ownerQuad);
-      edgeX = project(edgeX, size.width, size.height, ownerQuad);
-      edgeY = project(edgeY, size.width, size.height, ownerQuad);
-      corner = project(corner, size.width, size.height, ownerQuad);
-      if (requireHit) {
-        const hit = await this.hitTest(parent.session, point);
-        if (hit?.backendNodeId !== backendNodeId && hit?.frameId !== root.id) return undefined;
-      }
-      layers.push({ root, parent, backendNodeId, ownerQuad, size });
-      session = parent.session;
-    }
+    const projected = await this.projectToTabViewport(
+      [
+        project({ x: state.u, y: state.v }, 1, 1, quad),
+        project({ x: 1, y: 0 }, 1, 1, quad),
+        project({ x: 0, y: 1 }, 1, 1, quad),
+        project({ x: 0, y: 0 }, 1, 1, quad),
+      ],
+      { checkBoundsIndex: 0, requireHit },
+    );
+    if (!projected) return undefined;
+    const [point, edgeX, edgeY, corner] = projected.points as [Point, Point, Point, Point];
     return {
       ...point,
-      layers,
+      layers: projected.layers,
       targetWidth: Math.max(
         1,
         Math.min(
@@ -1231,10 +1227,12 @@ export class Element {
   private async hitTest(
     session: Session,
     point: Point,
+    preFetchedMetrics?: Protocol.Page.GetLayoutMetricsResponse,
   ): Promise<Protocol.DOM.GetNodeForLocationResponse | undefined> {
     // DOM hit testing uses page coordinates; Input dispatch uses visual-viewport coordinates.
-    const metrics = await this.send(session, 'Page.getLayoutMetrics');
-    if (session === this.frame.tab.session) this.frame.tab.mouse.noteLayoutMetrics(metrics);
+    const metrics = preFetchedMetrics ?? (await this.send(session, 'Page.getLayoutMetrics'));
+    if (!preFetchedMetrics && session === this.frame.tab.session)
+      this.frame.tab.mouse.noteLayoutMetrics(metrics);
     const { pageX, pageY } = viewportPointToPage(metrics, point.x, point.y);
     try {
       return await this.send(session, 'DOM.getNodeForLocation', {
@@ -1246,6 +1244,20 @@ export class Element {
       if (isNodeGone(error)) return undefined;
       throw error;
     }
+  }
+  private async readViewportMetrics(fallback: { w: number; h: number }): Promise<{
+    metrics: Protocol.Page.GetLayoutMetricsResponse;
+    vw: number;
+    vh: number;
+  }> {
+    const tab = this.frame.tab;
+    const metrics = await this.send(tab.session, 'Page.getLayoutMetrics');
+    tab.mouse.noteLayoutMetrics(metrics);
+    return {
+      metrics,
+      vw: metrics.cssVisualViewport?.clientWidth || fallback.w,
+      vh: metrics.cssVisualViewport?.clientHeight || fallback.h,
+    };
   }
   private async receivesPointer(
     point: Point & { targetWidth?: number },
@@ -1371,38 +1383,24 @@ export class Element {
     objectId: string,
     hitObjectId: string,
     group: string,
+    skipFastPath = false,
   ): Promise<boolean> {
-    const result = await this.send(session, 'Runtime.callFunctionOn', {
-      objectId,
-      functionDeclaration:
-        'function(hit){const self=this.nodeType===3?(this.parentElement||(this.parentNode&&this.parentNode.nodeType===11?this.parentNode.host:null)):this;if(!self)return false;for(let n=hit;n;n=n.assignedSlot??n.parentNode??n.host)if(n===self||n===this)return true;for(let r=self.getRootNode();r&&r.nodeType===11;r=r.host?r.host.getRootNode():null)if(r.mode==="closed")return "closed-shadow";return false}',
-      arguments: [{ objectId: hitObjectId }],
-      returnByValue: true,
-    });
-    checkException(result);
-    if (result.result.value === true) return true;
-    if (result.result.value !== 'closed-shadow') return false;
-    const docRes = await this.send(session, 'Runtime.callFunctionOn', {
-      executionContextId: contextId,
-      objectGroup: group,
-      functionDeclaration: 'function(){return document.documentElement||document}',
-      returnByValue: false,
-    });
-    checkException(docRes);
-    if (!docRes.result.objectId) return false;
-    let docNode: Protocol.DOM.Node;
-    try {
-      ({ node: docNode } = await this.send(session, 'DOM.describeNode', {
-        objectId: docRes.result.objectId,
-        depth: -1,
-        pierce: true,
-      }));
-    } catch (error) {
-      if ((error instanceof ProtocolError && error.code === -32601) || isNodeGone(error))
-        return false;
-      throw error;
+    if (!skipFastPath) {
+      const result = await this.send(session, 'Runtime.callFunctionOn', {
+        objectId,
+        functionDeclaration: HIT_OBJECT_FAST_DECLARATION,
+        arguments: [{ objectId: hitObjectId }],
+        returnByValue: true,
+      });
+      checkException(result);
+      if (result.result.value === true) return true;
+      if (result.result.value !== 'closed-shadow') return false;
     }
-    const closedEntries = collectShadowRootEntries(docNode, false);
+    const closedEntries = await discoverFrameClosedShadowRoots(
+      (method, ...params) => this.send(session, method, ...params),
+      { executionContextId: contextId, objectGroup: group },
+      { includeOpen: false, ignoreUnsupported: true },
+    );
     if (!closedEntries.length) return false;
     const shadowIds = await this.resolveClosedShadowIds(contextId, group, closedEntries);
     if (!shadowIds.length) return false;
@@ -1422,32 +1420,15 @@ export class Element {
     skipFastPath = false,
   ): Promise<boolean> {
     if (!skipFastPath) {
-      const fast = await this.evaluateIsolated((el, { x, y }) => {
-        const hit = (el.getRootNode() as Document | ShadowRoot).elementFromPoint(x, y);
-        for (
-          let n: Node | null = hit;
-          n;
-          n =
-            (n as globalThis.Element | Text).assignedSlot ??
-            n.parentNode ??
-            (n as ShadowRoot).host ??
-            null
-        )
-          if (n === el) return true;
-        if (!hit) return false;
-        for (
-          let r: Node | null = el.getRootNode();
-          r && r.nodeType === 11;
-          r = (r as ShadowRoot).host ? (r as ShadowRoot).host.getRootNode() : null
-        )
-          if ((r as ShadowRoot).mode === 'closed') return 'closed-shadow';
-        return false;
-      }, point);
+      const fast = await this.evaluateDeclaration<boolean | 'closed-shadow'>(
+        HIT_POINT_FAST_DECLARATION,
+        point,
+        { world: 'isolated' },
+      );
       if (fast === true) return true;
       if (fast !== 'closed-shadow') return false;
     }
-    return this.withIsolatedObject(async (objectId, group) => {
-      const contextId = await this.frame.context('isolated', this.step());
+    return this.withIsolatedObject(async (objectId, group, contextId) => {
       const hitRes = await this.send(session, 'Runtime.callFunctionOn', {
         objectId,
         objectGroup: group,
@@ -1457,7 +1438,14 @@ export class Element {
       });
       checkException(hitRes);
       if (!hitRes.result.objectId) return false;
-      return this.isHitObjectInside(session, contextId, objectId, hitRes.result.objectId, group);
+      return this.isHitObjectInside(
+        session,
+        contextId,
+        objectId,
+        hitRes.result.objectId,
+        group,
+        skipFastPath,
+      );
     });
   }
   private async unobscuredInSession(session: Session, point: Point): Promise<boolean> {
@@ -1480,38 +1468,24 @@ export class Element {
         throw error;
       }
     }
-    return this.withIsolatedObject(async (objectId, group) => {
-      const contextId = await this.frame.context('isolated', this.step());
-      let object: Protocol.Runtime.RemoteObject;
-      try {
-        ({ object } = await this.send(session, 'DOM.resolveNode', {
-          backendNodeId: node,
-          executionContextId: contextId,
-          objectGroup: group,
-        }));
-      } catch (error) {
-        if (isNodeGone(error)) return false;
-        throw error;
-      }
-      if (!object.objectId) return false;
-      return this.isHitObjectInside(session, contextId, objectId, object.objectId, group);
+    return this.withIsolatedObject(async (objectId, group, contextId) => {
+      const hitObjectId = await resolveBackendNode(this.sendResolve(session), node, {
+        session,
+        wait: operation.getStore()?.() ?? {},
+        group: this.activeGroups.get(group),
+        objectGroup: group,
+        executionContextId: contextId,
+      });
+      if (!hitObjectId) return false;
+      return this.isHitObjectInside(session, contextId, objectId, hitObjectId, group);
     });
   }
   private async scrollNodeIntoView(): Promise<void> {
-    try {
-      await this.send(this.session, 'DOM.scrollIntoViewIfNeeded', {
-        backendNodeId: this.backendNodeId,
-      });
-    } catch (error) {
-      if (isNodeGone(error))
-        throw new StaleElementError('Node no longer exists', {
-          cause: error,
-          reason: 'node-detached',
-        });
-      if (isNoLayoutObject(error))
-        throw new ActionabilityError('Element does not have a layout object', { cause: error });
-      throw error;
-    }
+    await this.sendNode(
+      'DOM.scrollIntoViewIfNeeded',
+      { backendNodeId: this.backendNodeId },
+      { noLayoutMessage: 'Element does not have a layout object' },
+    );
   }
   /**
    * Scrolls like a user (wheel at the pointer) in human mode when the element is in the main
@@ -1529,29 +1503,13 @@ export class Element {
     });
   }
   private async discoverClosedShadowForWheel(): Promise<readonly ClosedShadowRootEntry[]> {
-    return this.withIsolatedObject(async (objectId, group) => {
-      const docRes = await this.send(this.session, 'Runtime.callFunctionOn', {
-        objectId,
-        objectGroup: group,
-        functionDeclaration:
-          'function(){if(!this.isConnected)return null;return (this.ownerDocument||document).documentElement||document}',
-        returnByValue: false,
-      });
-      checkException(docRes);
-      if (!docRes.result.objectId) return [];
-      try {
-        const { node } = await this.send(this.session, 'DOM.describeNode', {
-          objectId: docRes.result.objectId,
-          depth: -1,
-          pierce: true,
-        });
-        return collectShadowRootEntries(node, false);
-      } catch (error) {
-        if ((error instanceof ProtocolError && error.code === -32601) || isNodeGone(error))
-          return [];
-        throw error;
-      }
-    });
+    return this.withIsolatedObject((objectId, group) =>
+      discoverFrameClosedShadowRoots(
+        (method, ...params) => this.send(this.session, method, ...params),
+        { objectId, objectGroup: group },
+        { includeOpen: false, ignoreUnsupported: true },
+      ),
+    );
   }
   private async resolveClosedShadowIds(
     contextId: number,
@@ -1559,20 +1517,16 @@ export class Element {
     entries: readonly ClosedShadowRootEntry[],
   ): Promise<Protocol.Runtime.RemoteObjectId[]> {
     if (!entries.length) return [];
-    const resolved = await Promise.all(
-      entries.map(async (entry) => {
-        try {
-          const { object } = await this.send(this.session, 'DOM.resolveNode', {
-            backendNodeId: entry.shadowRootBackendNodeId,
-            executionContextId: contextId,
-            objectGroup: group,
-          });
-          return object.objectId;
-        } catch (error) {
-          if (isNodeGone(error)) return undefined;
-          throw error;
-        }
-      }),
+    const resolved = await resolveBackendNodes(
+      this.sendResolve(this.session),
+      entries.map((entry) => entry.shadowRootBackendNodeId),
+      {
+        session: this.session,
+        wait: operation.getStore()?.() ?? {},
+        group: this.activeGroups.get(group),
+        objectGroup: group,
+        executionContextId: contextId,
+      },
     );
     return resolved.filter((id): id is Protocol.Runtime.RemoteObjectId => Boolean(id));
   }
@@ -1599,47 +1553,20 @@ export class Element {
       throw error;
     }
   }
-  private async readWheelBox(closedEntries: readonly ClosedShadowRootEntry[]): Promise<{
-    x: number;
-    y: number;
-    w: number;
-    h: number;
-    hasBox?: boolean;
-    canScrollX?: boolean;
-    canScrollY?: boolean;
-    scrollerClippedOut?: boolean;
-    scrollArea?: { x: number; y: number; w: number; h: number };
-  }> {
-    return this.withIsolatedObject(async (objectId, group) => {
+  private async readWheelBox(closedEntries: readonly ClosedShadowRootEntry[]): Promise<WheelBox> {
+    return this.withIsolatedObject(async (objectId, group, contextId) => {
       const shadowIds = closedEntries.length
-        ? await this.resolveClosedShadowIds(
-            await this.frame.context('isolated', this.step()),
-            group,
-            closedEntries,
-          )
+        ? await this.resolveClosedShadowIds(contextId, group, closedEntries)
         : [];
       const res = await this.send(this.session, 'Runtime.callFunctionOn', {
         objectId,
         objectGroup: group,
-        functionDeclaration: `function(...__scdp_a){if(!this.isConnected)return null;const __scdp_start=0;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}const el=this;const r=el.getBoundingClientRect();const doc=el.ownerDocument||document;const scrollingEl=doc.scrollingElement||doc.documentElement||doc.body;const isScroll=o=>o==='auto'||o==='scroll'||o==='overlay';const clipX=o=>o==='hidden'||o==='clip'||o==='scroll'||o==='auto'||o==='overlay';const isViewportProp=n=>{if(n===scrollingEl||n===doc.documentElement)return true;if(n===doc.body&&doc.documentElement){const ds=getComputedStyle(doc.documentElement);return (ds.overflowX||ds.overflow||'visible')==='visible'&&(ds.overflowY||ds.overflow||'visible')==='visible';}return false;};const isFixedCb=s=>Boolean((s.transform&&s.transform!=='none')||(s.perspective&&s.perspective!=='none')||(s.filter&&s.filter!=='none')||(s.backdropFilter&&s.backdropFilter!=='none')||/\\b(layout|paint|strict|content)\\b/.test(s.contain||'')||/\\b(transform|perspective|filter|backdrop-filter)\\b/.test(s.willChange||''));let scrollEl=null;let canScrollX=false,canScrollY=false;let escapingFixed=getComputedStyle(el).position==='fixed';for(let n=__scdp_composedParent(el);n;n=__scdp_composedParent(n)){if(n.nodeType!==1)continue;const s=getComputedStyle(n);if(escapingFixed){if(!isFixedCb(s))continue;escapingFixed=false;}if(!isViewportProp(n)){const ox=s.overflowX||s.overflow||'visible';const oy=s.overflowY||s.overflow||'visible';const sx=isScroll(ox)&&n.scrollWidth>n.clientWidth+1;const sy=isScroll(oy)&&n.scrollHeight>n.clientHeight+1;if(sx||sy){scrollEl=n;canScrollX=sx;canScrollY=sy;break;}}if(s.position==='fixed')escapingFixed=true;}if(!scrollEl){canScrollX=Boolean(scrollingEl&&scrollingEl.scrollWidth>innerWidth+1);canScrollY=Boolean(scrollingEl&&scrollingEl.scrollHeight>innerHeight+1);}let left=0,top=0,right=innerWidth,bottom=innerHeight;if(scrollEl){const cr=scrollEl.getBoundingClientRect();left=Math.max(0,cr.left+(scrollEl.clientLeft||0));top=Math.max(0,cr.top+(scrollEl.clientTop||0));right=Math.min(innerWidth,cr.left+(scrollEl.clientLeft||0)+(scrollEl.clientWidth>0?scrollEl.clientWidth:cr.width));bottom=Math.min(innerHeight,cr.top+(scrollEl.clientTop||0)+(scrollEl.clientHeight>0?scrollEl.clientHeight:cr.height));let clipEscaping=getComputedStyle(scrollEl).position==='fixed';for(let n=__scdp_composedParent(scrollEl);n;n=__scdp_composedParent(n)){if(n.nodeType!==1||isViewportProp(n))continue;const s=getComputedStyle(n);if(clipEscaping){if(!isFixedCb(s))continue;clipEscaping=false;}const ox=s.overflowX||s.overflow||'visible';const oy=s.overflowY||s.overflow||'visible';if(clipX(ox)||clipX(oy)){const nr=n.getBoundingClientRect();if(clipX(ox)){left=Math.max(left,nr.left+(n.clientLeft||0));right=Math.min(right,nr.left+(n.clientLeft||0)+(n.clientWidth>0?n.clientWidth:nr.width));}if(clipX(oy)){top=Math.max(top,nr.top+(n.clientTop||0));bottom=Math.min(bottom,nr.top+(n.clientTop||0)+(n.clientHeight>0?n.clientHeight:nr.height));}}if(s.position==='fixed')clipEscaping=true;}}const scrollerClippedOut=Boolean(scrollEl&&(right<=left||bottom<=top));return {x:r.left+r.width/2,y:r.top+r.height/2,w: innerWidth,h: innerHeight,hasBox:r.width>0||r.height>0||el.getClientRects().length>0,canScrollX,canScrollY,scrollerClippedOut,scrollArea:right>left&&bottom>top?{x:left,y:top,w:right-left,h:bottom-top}:{x:0,y:0,w:innerWidth,h:innerHeight}};}`,
+        functionDeclaration: READ_WHEEL_BOX_DECLARATION,
         arguments: shadowIds.map((id) => ({ objectId: id })),
         returnByValue: true,
       });
       checkException(res);
-      const val = valueOf(res.result) as
-        | {
-            x: number;
-            y: number;
-            w: number;
-            h: number;
-            hasBox?: boolean;
-            canScrollX?: boolean;
-            canScrollY?: boolean;
-            scrollerClippedOut?: boolean;
-            scrollArea?: { x: number; y: number; w: number; h: number };
-          }
-        | null
-        | undefined;
+      const val = valueOf(res.result) as WheelBox | null | undefined;
       if (!val) throw new StaleElementError('Node is disconnected', { reason: 'node-detached' });
       return val;
     });
@@ -1650,29 +1577,22 @@ export class Element {
     dy: number,
     closedEntries: readonly ClosedShadowRootEntry[],
   ): Promise<boolean> {
-    return this.withIsolatedObject(async (objectId, group) => {
-      const contextId = await this.frame.context('isolated', this.step());
+    return this.withIsolatedObject(async (objectId, group, contextId) => {
       const [hitObjectId, shadowIds] = await Promise.all([
-        (async () => {
-          try {
-            const { object } = await this.send(this.session, 'DOM.resolveNode', {
-              backendNodeId: hitBackendNodeId,
-              executionContextId: contextId,
-              objectGroup: group,
-            });
-            return object.objectId;
-          } catch (error) {
-            if (isNodeGone(error)) return undefined;
-            throw error;
-          }
-        })(),
+        resolveBackendNode(this.sendResolve(this.session), hitBackendNodeId, {
+          session: this.session,
+          wait: operation.getStore()?.() ?? {},
+          group: this.activeGroups.get(group),
+          objectGroup: group,
+          executionContextId: contextId,
+        }),
         this.resolveClosedShadowIds(contextId, group, closedEntries),
       ]);
       if (!hitObjectId) return false;
       const res = await this.send(this.session, 'Runtime.callFunctionOn', {
         objectId,
         objectGroup: group,
-        functionDeclaration: `function(...__scdp_a){const hit=__scdp_a[0],dx=__scdp_a[1],dy=__scdp_a[2];const __scdp_start=3;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}if(!this.isConnected||!hit||!hit.isConnected)return false;const doc=this.ownerDocument||document;const root=doc.scrollingElement||doc.documentElement||doc.body;const isScroll=o=>o==="auto"||o==="scroll"||o==="overlay";const isFixedCb=s=>Boolean((s.transform&&s.transform!=="none")||(s.perspective&&s.perspective!=="none")||(s.filter&&s.filter!=="none")||(s.backdropFilter&&s.backdropFilter!=="none")||/\\b(layout|paint|strict|content)\\b/.test(s.contain||"")||/\\b(transform|perspective|filter|backdrop-filter)\\b/.test(s.willChange||""));const canScrollAxis=(el,delta,horizontal)=>{if(!delta)return false;if(el===root){return horizontal?(el.scrollWidth>innerWidth+1):(el.scrollHeight>innerHeight+1);}const s=getComputedStyle(el);const o=horizontal?(s.overflowX||s.overflow||"visible"):(s.overflowY||s.overflow||"visible");if(!isScroll(o))return false;const max=horizontal?(el.scrollWidth-el.clientWidth):(el.scrollHeight-el.clientHeight);if(max<=1)return false;const pos=horizontal?el.scrollLeft:el.scrollTop;return delta>0?(pos<max-1):(pos>1);};const scrollerFor=(start,initialEscaping)=>{let escaping=initialEscaping;for(let n=start;n;n=__scdp_composedParent(n)){if(n.nodeType!==1)continue;const s=getComputedStyle(n);if(escaping){if(!isFixedCb(s))continue;escaping=false;}if(n===root)return root;if(canScrollAxis(n,dx,true)||canScrollAxis(n,dy,false))return n;if(s.position==="fixed")escaping=true;}return root;};const targetScroller=scrollerFor(__scdp_composedParent(this),getComputedStyle(this).position==="fixed");const hitStart=hit.nodeType===1?hit:__scdp_composedParent(hit);const hitScroller=scrollerFor(hitStart,false);return hitScroller===targetScroller;}`,
+        functionDeclaration: CHECK_WHEEL_TARGET_SAFE_DECLARATION,
         arguments: [
           { objectId: hitObjectId },
           { value: dx },
@@ -1696,20 +1616,14 @@ export class Element {
   ): Promise<'safe' | 'unsafe' | 'unsupported'> {
     if (pt.x < 0 || pt.y < 0 || pt.x >= vw || pt.y >= vh) return 'unsafe';
     const tab = this.frame.tab;
-    const { pageX, pageY } = viewportPointToPage(metrics, pt.x, pt.y);
-    let hit: Protocol.DOM.GetNodeForLocationResponse;
+    let hit: Protocol.DOM.GetNodeForLocationResponse | undefined;
     try {
-      hit = await this.send(tab.session, 'DOM.getNodeForLocation', {
-        x: Math.floor(pageX + 1e-9),
-        y: Math.floor(pageY + 1e-9),
-        includeUserAgentShadowDOM: false,
-      });
+      hit = await this.hitTest(tab.session, pt, metrics);
     } catch (error) {
       if (error instanceof ProtocolError && error.code === -32601) return 'unsupported';
-      if (isNodeGone(error)) return 'unsafe';
       throw error;
     }
-    if (hit.frameId !== this.frame.id) return 'unsafe';
+    if (!hit || hit.frameId !== this.frame.id) return 'unsafe';
     let node: Protocol.DOM.Node;
     try {
       ({ node } = await this.send(tab.session, 'DOM.describeNode', {
@@ -1735,10 +1649,7 @@ export class Element {
     closedEntries: readonly ClosedShadowRootEntry[],
   ): Promise<'safe' | 'unsafe' | 'unsupported'> {
     const tab = this.frame.tab;
-    const metrics = await this.send(tab.session, 'Page.getLayoutMetrics');
-    tab.mouse.noteLayoutMetrics(metrics);
-    const vw = metrics.cssVisualViewport?.clientWidth || viewport.w;
-    const vh = metrics.cssVisualViewport?.clientHeight || viewport.h;
+    const { metrics, vw, vh } = await this.readViewportMetrics(viewport);
     const probePoint = (pt: Point) =>
       this.probeWheelPoint(pt, dx, dy, metrics, vw, vh, closedEntries);
 
@@ -1837,10 +1748,7 @@ export class Element {
                   }
                   throw error;
                 }
-                const metrics = await this.send(tab.session, 'Page.getLayoutMetrics');
-                tab.mouse.noteLayoutMetrics(metrics);
-                const vw = metrics.cssVisualViewport?.clientWidth || current.w;
-                const vh = metrics.cssVisualViewport?.clientHeight || current.h;
+                const { metrics, vw, vh } = await this.readViewportMetrics(current);
                 const pos = tab.mouse.position;
                 const verdict = await this.probeWheelPoint(
                   { x: pos.x, y: pos.y },
@@ -1884,6 +1792,87 @@ export class Element {
   ): Promise<void> {
     await this.clickElement(options);
   }
+  private pickTargetUV(): { u: number; v: number } {
+    const behavior = this.frame.tab.inputBehavior;
+    if (behavior.policy.mode !== 'human') return { u: 0.5, v: 0.5 };
+    const inset = behavior.policy.targetInset;
+    const rand = () => behavior.random();
+    return {
+      u: targetCoordinate(rand, inset, 0.5),
+      v: targetCoordinate(rand, inset, 0.45),
+    };
+  }
+  private scrollOnce(): (step: WaitOptions) => Promise<boolean> {
+    let scrolled = false;
+    return async (step: WaitOptions) => {
+      if (scrolled) return true;
+      try {
+        await this.scrollIntoView(step);
+      } catch (error) {
+        if (isNoLayoutActionability(error)) return false;
+        throw error;
+      }
+      scrolled = true;
+      return true;
+    };
+  }
+  private async prepareEditable(
+    op: 'fill' | 'type',
+    selectContent: boolean,
+    strategy: ClearStrategy,
+  ): Promise<{
+    mode: 'none' | 'dom' | 'shortcut';
+    hadSelection: boolean;
+    resolvedToChild: boolean;
+  }> {
+    this.lastEditableWasProxy = false;
+    this.lastEditableChildTarget = undefined;
+    const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
+      op,
+      selectContent,
+      strategy,
+    })) as unknown;
+    if (typeof rawOutcome === 'string') throw new ActionabilityError(rawOutcome);
+    const parsed =
+      rawOutcome && typeof rawOutcome === 'object'
+        ? (rawOutcome as Record<string, unknown>)
+        : undefined;
+    if (parsed && (parsed.ok === false || typeof parsed.error === 'string'))
+      throw new ActionabilityError(String(parsed.error));
+    const mode =
+      parsed?.mode === 'shortcut' || parsed?.mode === 'dom' || parsed?.mode === 'none'
+        ? parsed.mode
+        : selectContent
+          ? 'dom'
+          : 'none';
+    const hadSelection =
+      typeof parsed?.hadSelection === 'boolean'
+        ? parsed.hadSelection
+        : typeof parsed?.selected === 'boolean'
+          ? parsed.selected
+          : op === 'fill'
+            ? Boolean(rawOutcome)
+            : rawOutcome === true && selectContent;
+    const resolvedToChild = parsed?.resolvedToChild === true;
+    this.lastEditableChildTarget =
+      resolvedToChild && parsed?.childTarget && typeof parsed.childTarget === 'object'
+        ? (parsed.childTarget as EditableChildTarget)
+        : undefined;
+    this.lastEditableWasProxy = parsed?.proxyTextarea === true;
+    return { mode, hadSelection, resolvedToChild };
+  }
+  private async assertFocused(resolvedToChild: boolean, message: string): Promise<void> {
+    const focused = await this.evaluateIsolated((el, childAllowed) => {
+      const active = (el.getRootNode() as Document | ShadowRoot).activeElement;
+      return active === el || (childAllowed && active !== null && el.contains(active));
+    }, resolvedToChild);
+    if (!focused) throw new ActionabilityError(message);
+  }
+  private async clearWithShortcut(options: InputOptions): Promise<void> {
+    const selectAll = this.frame.tab.keyboard.mac ? 'Meta+a' : 'Control+a';
+    await this.frame.tab.keyboard.press(selectAll, options);
+    await this.frame.tab.keyboard.press('Backspace', options);
+  }
   /** click(), with `check` run again right before the press. */
   private async clickElement(
     options: InputOptions & { button?: Protocol.Input.MouseButton; clickCount?: number },
@@ -1891,32 +1880,15 @@ export class Element {
   ): Promise<void> {
     await this.input('click', options, async () => {
       this.assertValid();
-      const behavior = this.frame.tab.inputBehavior;
-      const inset = behavior.policy.targetInset;
-      const u =
-        behavior.policy.mode === 'human'
-          ? targetCoordinate(() => behavior.random(), inset, 0.5)
-          : 0.5;
-      const v =
-        behavior.policy.mode === 'human'
-          ? targetCoordinate(() => behavior.random(), inset, 0.45)
-          : 0.5;
+      const { u, v } = this.pickTargetUV();
       const oopif = this.session !== this.frame.tab.session;
       const pollBudget =
         options.timeout === undefined ? narrower(this.step(), { timeout: 10_000 }) : this.step();
-      let scrolled = false;
+      const ensureScrolled = this.scrollOnce();
       let confirmedPointer: Point | undefined;
       const point = await poll(
         async (step) => {
-          if (!scrolled) {
-            try {
-              await this.scrollIntoView(step);
-            } catch (error) {
-              if (isNoLayoutActionability(error)) return undefined;
-              throw error;
-            }
-            scrolled = true;
-          }
+          if (!(await ensureScrolled(step))) return undefined;
           const first = await this.localPoint(u, v);
           if (!first) return undefined;
           await delay(32, step.signal);
@@ -1980,29 +1952,14 @@ export class Element {
   async hover(options: InputOptions = {}): Promise<Point> {
     return this.input('hover', options, async () => {
       this.assertValid();
-      const behavior = this.frame.tab.inputBehavior;
-      const inset = behavior.policy.targetInset;
-      const pick = (mean: number) =>
-        behavior.policy.mode === 'human'
-          ? targetCoordinate(() => behavior.random(), inset, mean)
-          : 0.5;
-      const u = pick(0.5),
-        v = pick(0.45);
+      const { u, v } = this.pickTargetUV();
       const oopif = this.session !== this.frame.tab.session;
       const pollBudget =
         options.timeout === undefined ? narrower(this.step(), { timeout: 10_000 }) : this.step();
-      let scrolled = false;
+      const ensureScrolled = this.scrollOnce();
       const point = await poll(
         async (step) => {
-          if (!scrolled) {
-            try {
-              await this.scrollIntoView(step);
-            } catch (error) {
-              if (isNoLayoutActionability(error)) return undefined;
-              throw error;
-            }
-            scrolled = true;
-          }
+          if (!(await ensureScrolled(step))) return undefined;
           const local = await this.localPoint(u, v, { requireEnabled: false, requireHit: true });
           return local && (await this.unobscured(local, step)) ? local : undefined;
         },
@@ -2021,18 +1978,10 @@ export class Element {
   async clickablePoint(options: WaitOptions = {}): Promise<Point> {
     const step = budget({ ...options, timeout: options.timeout ?? 10_000 }, 'clickablePoint');
     return operation.run(step, async () => {
-      let scrolled = false;
+      const ensureScrolled = this.scrollOnce();
       const point = await poll(
         async (remaining) => {
-          if (!scrolled) {
-            try {
-              await this.scrollIntoView(remaining);
-            } catch (error) {
-              if (isNoLayoutActionability(error)) return undefined;
-              throw error;
-            }
-            scrolled = true;
-          }
+          if (!(await ensureScrolled(remaining))) return undefined;
           return this.localPoint();
         },
         step(),
@@ -2055,42 +2004,15 @@ export class Element {
       this.lastEditableWasProxy = false;
       this.lastEditableChildTarget = undefined;
       if (input.signal?.aborted) throw abortReason(input.signal);
-      const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
-        op: 'fill',
-        selectContent: true,
-        strategy: clearStrategy,
-      })) as unknown;
-      if (typeof rawOutcome === 'string') throw new ActionabilityError(rawOutcome);
-      if (rawOutcome && typeof rawOutcome === 'object') {
-        const obj = rawOutcome as Record<string, unknown>;
-        if (obj.ok === false || typeof obj.error === 'string')
-          throw new ActionabilityError(String(obj.error));
-      }
+      const { mode, hadSelection, resolvedToChild } = await this.prepareEditable(
+        'fill',
+        true,
+        clearStrategy,
+      );
       this.assertValid();
       if (input.signal?.aborted) throw abortReason(input.signal);
-      const parsed =
-        rawOutcome && typeof rawOutcome === 'object'
-          ? (rawOutcome as Record<string, unknown>)
-          : undefined;
-      const mode =
-        parsed?.mode === 'shortcut' || parsed?.mode === 'dom' || parsed?.mode === 'none'
-          ? parsed.mode
-          : 'dom';
-      const resolvedToChild = parsed?.resolvedToChild === true;
-      this.lastEditableChildTarget =
-        resolvedToChild && parsed?.childTarget && typeof parsed.childTarget === 'object'
-          ? (parsed.childTarget as EditableChildTarget)
-          : undefined;
-      this.lastEditableWasProxy = parsed?.proxyTextarea === true;
-      const hadSelection =
-        typeof parsed?.hadSelection === 'boolean' ? parsed.hadSelection : Boolean(rawOutcome);
-      const checkFocus = async () => {
-        const focused = await this.evaluateIsolated((el, childAllowed) => {
-          const active = (el.getRootNode() as Document | ShadowRoot).activeElement;
-          return active === el || (childAllowed && active !== null && el.contains(active));
-        }, resolvedToChild);
-        if (!focused) throw new ActionabilityError('Fill target lost focus before insertion');
-      };
+      const checkFocus = () =>
+        this.assertFocused(resolvedToChild, 'Fill target lost focus before insertion');
       const insertContent = async () => {
         if (!chunkCadence) {
           await this.frame.tab.keyboard.insertText(text, {
@@ -2233,15 +2155,7 @@ export class Element {
       };
       await checkFocus();
       if (mode === 'shortcut') {
-        const selectAll = this.frame.tab.keyboard.mac ? 'Meta+a' : 'Control+a';
-        await this.frame.tab.keyboard.press(selectAll, {
-          ...input,
-          guard: () => this.assertValid(),
-        });
-        await this.frame.tab.keyboard.press('Backspace', {
-          ...input,
-          guard: () => this.assertValid(),
-        });
+        await this.clearWithShortcut({ ...input, guard: () => this.assertValid() });
         if (text !== '') {
           await checkFocus();
           await insertContent();
@@ -2276,57 +2190,25 @@ export class Element {
       this.lastEditableChildTarget = undefined;
       if (input.signal?.aborted) throw abortReason(input.signal);
       this.assertValid();
-      const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
-        op: 'type',
-        selectContent: replace === true,
-        strategy: clearStrategy,
-      })) as unknown;
-      if (typeof rawOutcome === 'string') throw new ActionabilityError(rawOutcome);
-      if (rawOutcome && typeof rawOutcome === 'object') {
-        const obj = rawOutcome as Record<string, unknown>;
-        if (obj.ok === false || typeof obj.error === 'string')
-          throw new ActionabilityError(String(obj.error));
-      }
-      const parsed =
-        rawOutcome && typeof rawOutcome === 'object'
-          ? (rawOutcome as Record<string, unknown>)
-          : undefined;
-      const mode =
-        parsed?.mode === 'shortcut' || parsed?.mode === 'dom' || parsed?.mode === 'none'
-          ? parsed.mode
-          : replace
-            ? 'dom'
-            : 'none';
-      const selected =
-        typeof parsed?.hadSelection === 'boolean'
-          ? parsed.hadSelection
-          : typeof parsed?.selected === 'boolean'
-            ? parsed.selected
-            : rawOutcome === true && replace === true;
-      const resolvedToChild = parsed?.resolvedToChild === true;
-      this.lastEditableChildTarget =
-        resolvedToChild && parsed?.childTarget && typeof parsed.childTarget === 'object'
-          ? (parsed.childTarget as EditableChildTarget)
-          : undefined;
-      this.lastEditableWasProxy = parsed?.proxyTextarea === true;
+      const {
+        mode,
+        hadSelection: selected,
+        resolvedToChild,
+      } = await this.prepareEditable('type', replace === true, clearStrategy);
       const guarded = {
         ...input,
         guard: async (checkpoint: InputCheckpoint) => {
           this.assertValid();
           if (!['keyDown', 'char', 'text'].includes(checkpoint.type)) return;
-          const focused = await this.evaluateIsolated((el, childAllowed) => {
-            const active = (el.getRootNode() as Document | ShadowRoot).activeElement;
-            return active === el || (childAllowed && active !== null && el.contains(active));
-          }, resolvedToChild);
-          if (!focused)
-            throw new ActionabilityError('Typing target lost focus; no further text inserted');
+          await this.assertFocused(
+            resolvedToChild,
+            'Typing target lost focus; no further text inserted',
+          );
         },
       };
       const isEmpty = (typeof text === 'string' ? text : text.join('')) === '';
       if (mode === 'shortcut') {
-        const selectAll = this.frame.tab.keyboard.mac ? 'Meta+a' : 'Control+a';
-        await this.frame.tab.keyboard.press(selectAll, guarded);
-        await this.frame.tab.keyboard.press('Backspace', guarded);
+        await this.clearWithShortcut(guarded);
         if (isEmpty) return this.frame.tab.keyboard.type('', guarded);
       } else if (selected && isEmpty) {
         await this.frame.tab.keyboard.press('Backspace', guarded);

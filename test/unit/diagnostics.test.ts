@@ -233,8 +233,9 @@ async function fontTab() {
   chrome.handle('CSS.enable', () => undefined);
   chrome.handle('Runtime.releaseObjectGroup', () => undefined);
   // The temporary probe session answers; the query on the frame's own session never does.
-  chrome.handle('DOM.getDocument', (_, command) =>
-    command.sessionId === tab.session.id ? NO_REPLY : { root: {} as never },
+  chrome.handle('DOM.getDocument', () => ({ root: {} as never }));
+  chrome.handle('Runtime.callFunctionOn', (_, command) =>
+    command.sessionId === tab.session.id ? NO_REPLY : { result: { type: 'undefined' } },
   );
   const dispose = async () => {
     await browser.close();
@@ -267,7 +268,7 @@ test('font probes stop at the caller signal', async () => {
     await poll(
       async () =>
         chrome.commands.some(
-          (c) => c.method === 'DOM.getDocument' && c.sessionId === tab.session.id,
+          (c) => c.method === 'Runtime.callFunctionOn' && c.sessionId === tab.session.id,
         ) || undefined,
       { timeout: 2000 },
       'font query',

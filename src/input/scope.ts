@@ -1,13 +1,12 @@
 import type { Session } from '../protocol/connection.ts';
-import { DisconnectedError } from '../errors.ts';
 import {
-  InputBehavior,
   inputCoordinator,
+  type InputBehavior,
   type InputOptions,
   type InputPolicy,
   type InputReport,
 } from './behavior.ts';
-import { Keyboard, Mouse, type PointerState } from './input.ts';
+import { createSessionBehavior, Keyboard, Mouse, type PointerState } from './input.ts';
 import { Composition, type CompositionOptions } from './composition.ts';
 export interface InputScopeOptions {
   policy?: InputPolicy;
@@ -53,15 +52,7 @@ export class InputScope {
     this.session = session;
     this.mac = options.mac ?? false;
     this.pageEvents = options.pageEvents ?? true;
-    const coordinator = inputCoordinator(session.connection);
-    this.behavior = new InputBehavior(
-      (task) => coordinator.run(task),
-      () => {
-        if (session.closed)
-          throw session.closeReason ?? new DisconnectedError('Input target closed');
-      },
-    );
-    this.behavior.coordinator = coordinator;
+    this.behavior = createSessionBehavior(session);
     this.behavior.pointer = this.pointer;
     if (options.policy) this.behavior.configure(options.policy);
   }

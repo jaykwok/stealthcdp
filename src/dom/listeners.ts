@@ -1,10 +1,15 @@
 import type { Protocol } from 'devtools-protocol';
 import { ON_LATE_REPLY, type LedgerOptions, type Session } from '../protocol/connection.ts';
 import { StaleElementError } from '../errors.ts';
-import { isNodeGone } from '../protocol/errors.ts';
-import { budget, type WaitOptions } from '../utils.ts';
+import { budget, positiveInt, type WaitOptions } from '../utils.ts';
 import { createObjectGroup, type IsolatedWorld } from '../page/isolated-world.ts';
-import { releaseObjectGroup, releaseRemoteObjects } from '../page/runtime.ts';
+import {
+  lateGroupRelease,
+  releaseObjectGroup,
+  releaseRemoteObjects,
+  resolveBackendNode,
+  type ReleaseGroupRef,
+} from '../page/runtime.ts';
 
 /** Target node for `getNodeEventListeners()`: either a resolved `objectId` or a `backendNodeId`. */
 export type NodeEventListenerTarget =
@@ -112,13 +117,13 @@ async function queryByObjectId(
   params: { depth?: number; pierce?: boolean },
   wait: WaitOptions,
   releaseMode: 'each' | 'group' | 'none',
-  group?: { readonly name: string; readonly released: boolean },
+  group?: ReleaseGroupRef,
   types?: ReadonlySet<string>,
 ): Promise<NodeEventListener[]> {
-  const options: LedgerOptions = {
-    ...wait,
-    ...(releaseMode === 'each'
+  const options: LedgerOptions =
+    releaseMode === 'each'
       ? {
+          ...wait,
           [ON_LATE_REPLY]: (reply: unknown) =>
             releaseListenerHandles(
               reply as Protocol.DOMDebugger.GetEventListenersResponse | undefined,
@@ -126,15 +131,10 @@ async function queryByObjectId(
             ),
         }
       : releaseMode === 'group' && group
-        ? {
-            [ON_LATE_REPLY]: () => {
-              // On an out-of-order peer where group release already completed before this late
-              // reply arrived, issue a single O(1) group release rather than N releaseObject calls.
-              if (group.released && !session.closed) void releaseObjectGroup(session, group.name);
-            },
-          }
-        : {}),
-  };
+        ? // On an out-of-order peer where group release already started/completed before this late
+          // reply arrived, issue a single O(1) group release rather than N releaseObject calls.
+          lateGroupRelease(wait, session, group, () => true)
+        : { ...wait };
   const response = await session.sendWith('DOMDebugger.getEventListeners', options, {
     objectId,
     ...(params.depth !== undefined ? { depth: params.depth } : {}),
@@ -206,54 +206,36 @@ export async function getNodeEventListeners(
     );
   }
 
-  const backendNodeId = 'backendNodeId' in target ? target.backendNodeId : undefined;
-  if (typeof backendNodeId !== 'number' || !Number.isInteger(backendNodeId) || backendNodeId <= 0)
-    throw new RangeError('backendNodeId must be a positive integer');
+  const backendNodeId = positiveInt(
+    ('backendNodeId' in target ? target.backendNodeId : undefined) as number,
+    'backendNodeId',
+  );
 
   const resolveAndQuery = async (
     group: { readonly name: string; readonly releasing: boolean; readonly released: boolean },
     executionContextId: number | undefined,
     nextStep: () => WaitOptions,
   ): Promise<NodeEventListener[]> => {
-    let object: Protocol.Runtime.RemoteObject;
-    try {
-      const resolveOptions: LedgerOptions = {
-        ...nextStep(),
-        [ON_LATE_REPLY]: (reply) => {
-          const lateId = (reply as Protocol.DOM.ResolveNodeResponse | undefined)?.object?.objectId;
-          if (lateId && !session.closed) void releaseObjectGroup(session, group.name);
-        },
-      };
-      ({ object } = await session.sendWith('DOM.resolveNode', resolveOptions, {
-        backendNodeId,
-        ...(executionContextId !== undefined ? { executionContextId } : {}),
+    const objectId = (await resolveBackendNode(
+      (params, opts) => session.sendWith('DOM.resolveNode', opts, params),
+      backendNodeId,
+      {
+        session,
+        wait: nextStep(),
+        group,
         objectGroup: group.name,
-      }));
-    } catch (error) {
-      if (isNodeGone(error))
-        throw new StaleElementError('Node no longer exists', {
-          cause: error,
-          reason: 'node-detached',
-        });
-      throw error;
-    }
-    if (!object.objectId)
-      throw new StaleElementError('Node no longer exists', { reason: 'node-detached' });
+        executionContextId,
+        required: true,
+        missingMessage: 'Node no longer exists',
+      },
+    ))!;
     if (group.releasing) {
       if (!session.closed) void releaseObjectGroup(session, group.name);
       throw new StaleElementError('Node object group was released before query completed', {
         reason: 'disposed',
       });
     }
-    return queryByObjectId(
-      session,
-      object.objectId,
-      queryParams,
-      nextStep(),
-      'group',
-      group,
-      typeFilter,
-    );
+    return queryByObjectId(session, objectId, queryParams, nextStep(), 'group', group, typeFilter);
   };
 
   if (options.world) {

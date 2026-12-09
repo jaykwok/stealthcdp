@@ -34,7 +34,13 @@ export class ProxyForwarder {
     return new ProxyForwarder(server, `http://127.0.0.1:${server.port}`);
   }
   close(): Promise<void> {
-    return (this.closing ??= this.server.close(true));
+    if (this.closing) return this.closing;
+    const task = this.server.close(true).catch((error) => {
+      if (this.closing === task) this.closing = undefined;
+      throw error;
+    });
+    this.closing = task;
+    return task;
   }
   async [Symbol.asyncDispose](): Promise<void> {
     await this.close();

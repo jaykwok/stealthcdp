@@ -13,8 +13,8 @@ import {
   budget,
   EventHub,
   httpOrigin,
-  MAX_TIMEOUT,
   poll,
+  positiveTimeout,
   type WaitOptions,
 } from '../utils.ts';
 import { query, type Selector, type QueryOptions } from '../dom/query.ts';
@@ -128,6 +128,33 @@ export class JSHandle<T = unknown> {
   }
 }
 const LOAD_STATES = new Set<LoadState>(['interactive', 'complete', 'domcontentloaded', 'load']);
+/** Serialized into the frame's isolated world for atomic origin-checked storage reads/writes. */
+function runStorage({
+  kind,
+  origin,
+  values,
+  clear,
+}: {
+  kind: 'local' | 'session';
+  origin?: string;
+  values?: Record<string, string>;
+  clear?: boolean;
+}): Record<string, string> | undefined {
+  if (origin !== undefined && location.origin !== origin)
+    throw new Error(`Storage belongs to ${location.origin}, expected ${origin}`);
+  const s = kind === 'local' ? localStorage : sessionStorage;
+  if (values !== undefined) {
+    if (clear) s.clear();
+    for (const [key, value] of Object.entries(values)) s.setItem(key, value);
+    return undefined;
+  }
+  return Object.fromEntries(
+    Array.from({ length: s.length }, (_, i) => {
+      const key = s.key(i)!;
+      return [key, s.getItem(key)!];
+    }),
+  );
+}
 export class Frame {
   generation = 0;
   detached = false;
@@ -229,16 +256,17 @@ export class Frame {
     }
     return this.isolated.promise;
   }
-  private assertDocument(generation: number, session: Session): void {
+  /** @internal Ensures the frame stays attached to the given live session and document generation. */
+  assertDocument(
+    generation: number,
+    session: Session,
+    context = 'while resolving execution context',
+  ): void {
     if (session.closed) throw session.closedError();
     if (this.detached)
-      throw new StaleElementError('Frame detached while resolving execution context', {
-        reason: 'frame-detached',
-      });
+      throw new StaleElementError(`Frame detached ${context}`, { reason: 'frame-detached' });
     if (generation !== this.generation || session !== this.session)
-      throw new StaleElementError('Frame changed while resolving execution context', {
-        reason: 'context-gone',
-      });
+      throw new StaleElementError(`Frame changed ${context}`, { reason: 'context-gone' });
   }
   private async execute<T, A>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
@@ -251,14 +279,7 @@ export class Frame {
     if (options.executionTimeout !== undefined) {
       if (typeof fn !== 'string')
         throw new TypeError('executionTimeout is supported only for string expressions');
-      if (
-        !Number.isFinite(options.executionTimeout) ||
-        options.executionTimeout <= 0 ||
-        options.executionTimeout > MAX_TIMEOUT
-      )
-        throw new RangeError(
-          `executionTimeout must be a positive finite number up to ${MAX_TIMEOUT} ms`,
-        );
+      positiveTimeout(options.executionTimeout, 'executionTimeout');
     }
     const generation = this.generation;
     const session = this.session;
@@ -379,46 +400,51 @@ export class Frame {
   async query(selector: Selector, options: QueryOptions = {}): Promise<Element | undefined> {
     return (await this.queryAll(selector, { ...options, limit: 1 }))[0];
   }
-  async waitForSelector(
-    selector: Selector,
-    options: QueryOptions & WaitOptions = {},
-  ): Promise<Element> {
+  /** Polls across document replacements while the frame remains attached. */
+  private pollDocument<T>(
+    fn: (step: WaitOptions) => Promise<T | undefined>,
+    options: WaitOptions,
+    label: string,
+    onError?: (error: unknown) => void,
+  ): Promise<T> {
     return poll(
       async (step) => {
         try {
-          return await this.query(selector, { ...options, ...step });
+          return await fn(step);
         } catch (e) {
-          if (this.pending(e)) return undefined;
+          onError?.(e);
+          if ((e instanceof StaleElementError || isContextGone(e)) && !this.detached)
+            return undefined;
           throw e;
         }
       },
       options,
-      `selector ${JSON.stringify(selector)}`,
+      label,
     );
   }
-  /** A document that is being replaced: a wait polls the next one while the frame lives. */
-  private pending(error: unknown): boolean {
-    return (error instanceof StaleElementError || isContextGone(error)) && !this.detached;
+  async waitForSelector(
+    selector: Selector,
+    options: QueryOptions & WaitOptions = {},
+  ): Promise<Element> {
+    return this.pollDocument(
+      (step) => this.query(selector, { ...options, ...step }),
+      options,
+      `selector ${JSON.stringify(selector)}`,
+    );
   }
   async waitForFunction<T, A = unknown>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
     arg?: A,
     options: EvaluateOptions = {},
   ): Promise<T> {
-    return poll(
-      async (step) => {
-        try {
-          const result = await this.evaluate(fn, arg, { ...options, ...step });
-          return result ? result : undefined;
-        } catch (e) {
-          // A handle into a replaced document never becomes valid again.
-          if (arg instanceof JSHandle && e instanceof StaleElementError) arg.assertValid();
-          if (this.pending(e)) return undefined;
-          throw e;
-        }
-      },
+    return this.pollDocument(
+      async (step) => (await this.evaluate(fn, arg, { ...options, ...step })) || undefined,
       options,
       'page function',
+      (e) => {
+        // A handle into a replaced document never becomes valid again.
+        if (arg instanceof JSHandle && e instanceof StaleElementError) arg.assertValid();
+      },
     );
   }
   /**
@@ -430,22 +456,17 @@ export class Frame {
   async waitForLoadState(state: LoadState = 'load', options: WaitOptions = {}): Promise<void> {
     if (!LOAD_STATES.has(state)) throw new TypeError(`Invalid load state: ${String(state)}`);
     const requireComplete = state === 'complete' || state === 'load';
-    await poll(
+    await this.pollDocument(
       async (step) => {
-        try {
-          const ready = await this.evaluate(
-            (needComplete) => {
-              const s = document.readyState;
-              return needComplete ? s === 'complete' : s === 'interactive' || s === 'complete';
-            },
-            requireComplete,
-            { world: 'isolated', ...step },
-          );
-          return ready ? true : undefined;
-        } catch (e) {
-          if (this.pending(e)) return undefined;
-          throw e;
-        }
+        const ready = await this.evaluate(
+          (needComplete) => {
+            const s = document.readyState;
+            return needComplete ? s === 'complete' : s === 'interactive' || s === 'complete';
+          },
+          requireComplete,
+          { world: 'isolated', ...step },
+        );
+        return ready ? true : undefined;
       },
       options,
       `load state "${state}"`,
@@ -454,27 +475,23 @@ export class Frame {
   async content(): Promise<string> {
     return this.evaluate('document.documentElement.outerHTML', undefined, { world: 'isolated' });
   }
+  private storageContext(
+    kind: 'local' | 'session',
+    origin?: string,
+    values?: Record<string, string>,
+    clear?: boolean,
+  ): Promise<Record<string, string> | undefined> {
+    const expected = origin === undefined ? undefined : (httpOrigin(origin) ?? origin);
+    const arg =
+      values === undefined ? { kind, origin: expected } : { values, kind, clear, origin: expected };
+    return this.evaluate(runStorage, arg, { world: 'isolated' });
+  }
   /** With `origin`, throws instead of reading when the document belongs to another origin. */
   async storage(
     kind: 'local' | 'session' = 'local',
     origin?: string,
   ): Promise<Record<string, string>> {
-    const expected = origin === undefined ? undefined : (httpOrigin(origin) ?? origin);
-    return this.evaluate(
-      ({ kind, origin }) => {
-        if (origin !== undefined && location.origin !== origin)
-          throw new Error(`Storage belongs to ${location.origin}, expected ${origin}`);
-        const s = kind === 'local' ? localStorage : sessionStorage;
-        return Object.fromEntries(
-          Array.from({ length: s.length }, (_, i) => {
-            const key = s.key(i)!;
-            return [key, s.getItem(key)!];
-          }),
-        );
-      },
-      { kind, origin: expected },
-      { world: 'isolated' },
-    );
+    return (await this.storageContext(kind, origin))!;
   }
   /**
    * With `origin`, the check runs in the same synchronous script as the writes, so a navigation
@@ -486,18 +503,7 @@ export class Frame {
     clear = false,
     origin?: string,
   ): Promise<void> {
-    const expected = origin === undefined ? undefined : (httpOrigin(origin) ?? origin);
-    await this.evaluate(
-      ({ values, kind, clear, origin }) => {
-        if (origin !== undefined && location.origin !== origin)
-          throw new Error(`Storage belongs to ${location.origin}, expected ${origin}`);
-        const s = kind === 'local' ? localStorage : sessionStorage;
-        if (clear) s.clear();
-        for (const [key, value] of Object.entries(values)) s.setItem(key, value);
-      },
-      { values, kind, clear, origin: expected },
-      { world: 'isolated' },
-    );
+    await this.storageContext(kind, origin, values, clear);
   }
 }
 export class FrameManager {
@@ -511,7 +517,6 @@ export class FrameManager {
   readonly worldName = randomUUID();
   private disposed = false;
   private subscriptions = new Map<Session, () => void>();
-  private pausedAutoAttach = new Set<Session>();
   mainFrame!: Frame;
   readonly tab: Tab;
   readonly session: Session;
@@ -541,7 +546,6 @@ export class FrameManager {
   private untrack(session: Session): void {
     this.sessions.delete(session);
     this.sessionFrames.delete(session);
-    this.pausedAutoAttach.delete(session);
     this.subscriptions.get(session)?.();
     this.subscriptions.delete(session);
   }
@@ -635,15 +639,6 @@ export class FrameManager {
         {},
       ],
     });
-    this.pausedAutoAttach.add(session);
-  }
-  /** @internal Ensures auto-attach is active on live page/OOPIF sessions. */
-  async syncAutoAttach(): Promise<void> {
-    for (const s of [...this.sessions]) {
-      if (!s.closed && !this.pausedAutoAttach.has(s)) {
-        await this.applyAutoAttach(s);
-      }
-    }
   }
   async initialize(session = this.session, frameId?: string): Promise<void> {
     await session.send('Page.enable');
@@ -775,7 +770,6 @@ export class FrameManager {
     this.frames.clear();
     this.sessions.clear();
     this.sessionFrames.clear();
-    this.pausedAutoAttach.clear();
     this.setup.clear();
   }
 }

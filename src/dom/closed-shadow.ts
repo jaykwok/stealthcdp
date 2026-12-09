@@ -1,4 +1,8 @@
 import type { Protocol } from 'devtools-protocol';
+import type { Params, Result } from '../protocol/connection.ts';
+import { ProtocolError } from '../errors.ts';
+import { isNodeGone } from '../protocol/errors.ts';
+import { throwEvaluationException } from '../page/runtime.ts';
 import { positiveInt } from '../utils.ts';
 
 /** One discovered author shadow root inside a single frame (never user-agent shadow DOM). */
@@ -54,36 +58,37 @@ export function collectShadowRootEntries(
 ): ClosedShadowRootEntry[] {
   if (!root) return [];
   const entries: ClosedShadowRootEntry[] = [];
-  type StackFrame =
-    | {
-        readonly kind: 'node';
-        readonly node: Protocol.DOM.Node;
-        readonly parentShadowRoot: Protocol.DOM.BackendNodeId | undefined;
-        readonly depth: number;
-      }
-    | {
-        readonly kind: 'shadow';
-        readonly hostId: Protocol.DOM.BackendNodeId;
-        readonly hostTag: string;
-        readonly shadow: Protocol.DOM.Node;
-        readonly parentShadowRoot: Protocol.DOM.BackendNodeId | undefined;
-        readonly depth: number;
-      };
-  const stack: StackFrame[] = [{ kind: 'node', node: root, parentShadowRoot: undefined, depth: 0 }];
+  interface StackFrame {
+    readonly node: Protocol.DOM.Node;
+    readonly parentShadowRoot: Protocol.DOM.BackendNodeId | undefined;
+    readonly depth: number;
+    readonly hostId?: Protocol.DOM.BackendNodeId;
+    readonly hostTag?: string;
+  }
+  const stack: StackFrame[] = [{ node: root, parentShadowRoot: undefined, depth: 0 }];
+  const pushChildren = (
+    children: readonly Protocol.DOM.Node[] | undefined,
+    parentShadowRoot: Protocol.DOM.BackendNodeId | undefined,
+    depth: number,
+  ) => {
+    if (!children?.length) return;
+    for (let i = children.length - 1; i >= 0; i--) {
+      stack.push({ node: children[i]!, parentShadowRoot, depth });
+    }
+  };
   while (stack.length > 0) {
-    const frame = stack.pop()!;
-    if (frame.kind === 'shadow') {
-      const { hostId, hostTag, shadow, parentShadowRoot, depth } = frame;
+    const { node, parentShadowRoot, depth, hostId, hostTag } = stack.pop()!;
+    if (hostTag !== undefined && hostId !== undefined) {
       const type =
-        shadow.shadowRootType === 'closed'
+        node.shadowRootType === 'closed'
           ? 'closed'
-          : shadow.shadowRootType === 'open'
+          : node.shadowRootType === 'open'
             ? 'open'
             : undefined;
-      if (type && (type === 'closed' || includeOpen) && hostId > 0 && shadow.backendNodeId > 0) {
+      if (type && (type === 'closed' || includeOpen) && hostId > 0 && node.backendNodeId > 0) {
         entries.push({
           hostBackendNodeId: hostId,
-          shadowRootBackendNodeId: shadow.backendNodeId,
+          shadowRootBackendNodeId: node.backendNodeId,
           shadowRootType: type,
           hostTag,
           ...(parentShadowRoot !== undefined
@@ -92,39 +97,94 @@ export function collectShadowRootEntries(
           depth,
         });
       }
-      const shadowChildren = shadow.children;
-      if (shadowChildren?.length) {
-        const nextParent = shadow.backendNodeId > 0 ? shadow.backendNodeId : parentShadowRoot;
-        for (let i = shadowChildren.length - 1; i >= 0; i--) {
-          stack.push({
-            kind: 'node',
-            node: shadowChildren[i]!,
-            parentShadowRoot: nextParent,
-            depth: depth + 1,
-          });
-        }
-      }
+      const nextParent = node.backendNodeId > 0 ? node.backendNodeId : parentShadowRoot;
+      pushChildren(node.children, nextParent, depth + 1);
       continue;
     }
-    const { node, parentShadowRoot, depth } = frame;
-    const children = node.children;
-    if (children?.length) {
-      for (let i = children.length - 1; i >= 0; i--) {
-        stack.push({ kind: 'node', node: children[i]!, parentShadowRoot, depth });
-      }
-    }
+    pushChildren(node.children, parentShadowRoot, depth);
     const shadowRoots = node.shadowRoots;
     if (shadowRoots?.length) {
-      const hostId = node.backendNodeId;
-      const hostTag = (node.localName || node.nodeName || '').toLowerCase();
+      const nextHostId = node.backendNodeId;
+      const nextHostTag = (node.localName || node.nodeName || '').toLowerCase();
       for (let i = shadowRoots.length - 1; i >= 0; i--) {
         const shadow = shadowRoots[i]!;
         if (shadow.shadowRootType === 'user-agent') continue;
-        stack.push({ kind: 'shadow', hostId, hostTag, shadow, parentShadowRoot, depth });
+        stack.push({
+          node: shadow,
+          parentShadowRoot,
+          depth,
+          hostId: nextHostId,
+          hostTag: nextHostTag,
+        });
       }
     }
   }
   return entries;
+}
+
+/** @internal Minimal CDP command sender accepted by `discoverFrameClosedShadowRoots()`. */
+export type ClosedShadowSend = <M extends 'Runtime.callFunctionOn' | 'DOM.describeNode'>(
+  method: M,
+  ...params: Params<M>
+) => Promise<Result<M>>;
+
+/** @internal Execution context or receiver object target for `discoverFrameClosedShadowRoots()`. */
+export type ClosedShadowTarget =
+  | {
+      readonly executionContextId: Protocol.Runtime.ExecutionContextId;
+      readonly objectGroup: string;
+    }
+  | {
+      readonly objectId: Protocol.Runtime.RemoteObjectId;
+      readonly objectGroup: string;
+    };
+
+/** @internal Options for `discoverFrameClosedShadowRoots()`. */
+export interface DiscoverFrameClosedShadowOptions {
+  /** Also include `mode: 'open'` author shadow roots (never `'user-agent'`). Defaults to `false`. */
+  readonly includeOpen?: boolean;
+  /** Return `[]` when `DOM.describeNode` is unimplemented (`-32601`) or the root disappears. Defaults to `false`. */
+  readonly ignoreUnsupported?: boolean;
+}
+
+/**
+ * @internal Discovers author shadow roots in a single frame without calling `DOM.getDocument`,
+ * using frame-scoped `Runtime.callFunctionOn` plus `DOM.describeNode({ objectId, depth: -1, pierce: true })`.
+ */
+export async function discoverFrameClosedShadowRoots(
+  send: ClosedShadowSend,
+  target: ClosedShadowTarget,
+  options: DiscoverFrameClosedShadowOptions = {},
+): Promise<ClosedShadowRootEntry[]> {
+  const hasObjectId = 'objectId' in target;
+  const docRes = await send('Runtime.callFunctionOn', {
+    ...(hasObjectId
+      ? { objectId: target.objectId }
+      : { executionContextId: target.executionContextId }),
+    objectGroup: target.objectGroup,
+    functionDeclaration: hasObjectId
+      ? 'function(){if(!this.isConnected)return null;return this.ownerDocument?(this.ownerDocument.documentElement||this.ownerDocument):document.documentElement||document}'
+      : 'function(){return document.documentElement||document}',
+    returnByValue: false,
+  });
+  throwEvaluationException(docRes);
+  if (!docRes.result.objectId) return [];
+  let docNode: Protocol.DOM.Node;
+  try {
+    ({ node: docNode } = await send('DOM.describeNode', {
+      objectId: docRes.result.objectId,
+      depth: -1,
+      pierce: true,
+    }));
+  } catch (error) {
+    if (
+      options.ignoreUnsupported &&
+      ((error instanceof ProtocolError && error.code === -32601) || isNodeGone(error))
+    )
+      return [];
+    throw error;
+  }
+  return collectShadowRootEntries(docNode, options.includeOpen === true);
 }
 
 /**

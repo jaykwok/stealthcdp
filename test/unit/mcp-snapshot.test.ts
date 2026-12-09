@@ -7,7 +7,12 @@ import { OperationQueue } from '../../src/mcp/queue.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { decodePng, encodePng, MAX_PIXELS } from '../../src/mcp/png.ts';
 import { drawMarks, markedScreenshot } from '../../src/mcp/marks.ts';
-import { frameGeometry, layoutBoxes, renderSnapshot } from '../../src/mcp/snapshot.ts';
+import {
+  diffSnapshots,
+  frameGeometry,
+  layoutBoxes,
+  renderSnapshot,
+} from '../../src/mcp/snapshot.ts';
 
 function pixels(width: number, height: number) {
   const data = new Uint8Array(width * height * 4);
@@ -356,4 +361,31 @@ test('a marked screenshot labels the visible refs at device pixel positions', as
   expect(at(80, 200)).toEqual([220, 38, 38, 255]);
   expect(at(80 + 199, 200 + 59)).toEqual([220, 38, 38, 255]);
   expect(at(120, 230)).toEqual([0, 0, 0, 0]);
+});
+
+test('diffSnapshots formats old->new values instead of repeating the old value', () => {
+  const base = {
+    url: 'https://example.test/',
+    title: 'Form',
+    nodes: [
+      {
+        ref: 'e1',
+        role: 'textbox',
+        name: 'Email',
+        value: 'old@example.test',
+        depth: 0,
+        states: {},
+      },
+    ],
+    total: 1,
+    offset: 0,
+    truncated: false,
+    text: '',
+  };
+  const next = {
+    ...base,
+    nodes: [{ ...base.nodes[0]!, value: 'new@example.test' }],
+  };
+  const diff = diffSnapshots(base as any, next as any);
+  expect(diff.changed[0]?.changes).toContain('value:"old@example.test"->"new@example.test"');
 });

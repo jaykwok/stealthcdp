@@ -1,7 +1,7 @@
 import { constants } from 'node:fs';
-import { lstat, mkdir, open, realpath, rename, rm } from 'node:fs/promises';
-import { createHash, randomUUID } from 'node:crypto';
-import { dirname, join, resolve } from 'node:path';
+import { lstat, mkdir, open, realpath } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { join, resolve } from 'node:path';
 import type { SavedStorageState } from '../browser/context.ts';
 import {
   decryptState,
@@ -9,6 +9,7 @@ import {
   isEncryptedState,
   type StateKey,
 } from '../browser/state-crypto.ts';
+import { writeFileAtomic } from '../fs-utils.ts';
 import { STATE_NAME_RE } from './auth.ts';
 
 /** A principal's name when it is safe as a path segment; otherwise a digest, too long for a name. */
@@ -95,19 +96,8 @@ export async function writeState(
   try {
     const path = await statePath(directory, principal, name, true);
     const content = key === undefined ? JSON.stringify(state) : await encryptState(state, key);
-    const temporary = join(dirname(path), `.state-${randomUUID()}.tmp`);
-    const file = await open(temporary, 'wx', 0o600);
-    try {
-      try {
-        await file.writeFile(content);
-      } finally {
-        await file.close();
-      }
-      // Replacing the entry avoids following links and preserves the previous state on write errors.
-      await rename(temporary, path);
-    } finally {
-      await rm(temporary, { force: true }).catch(() => {});
-    }
+    // Replacing the entry avoids following links and preserves the previous state on write errors.
+    await writeFileAtomic(path, content, 0o600);
   } catch (cause) {
     const code = (cause as NodeJS.ErrnoException | undefined)?.code;
     if (typeof code === 'string') throw new Error(`Cannot write saved state ${name}`, { cause });

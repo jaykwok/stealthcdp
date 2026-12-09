@@ -1,4 +1,10 @@
-import { frameViewportClip, intersectBox, type Box } from './snapshot.ts';
+import {
+  frameViewportClip,
+  intersectBox,
+  scaleForMaxWidth,
+  type Box,
+  type SnapshotNode,
+} from './snapshot.ts';
 import { decodePng, encodePng, type Image } from './png.ts';
 import type { BrowserMcpSession } from './session.ts';
 
@@ -111,6 +117,32 @@ export interface MarkedScreenshotOptions {
 const DEFAULT_MARKS_MAX_WIDTH = 1280;
 const MAX_MARKS = 500;
 
+function appendLegendNodes(
+  legend: LegendEntry[],
+  nodes: readonly SnapshotNode[],
+  clip: Box,
+  frameId: string | undefined,
+): boolean {
+  let truncated = false;
+  for (const node of nodes) {
+    if (!node.ref || !node.box) continue;
+    if (legend.length >= MAX_MARKS) {
+      truncated = true;
+      break;
+    }
+    const clipped = intersectBox(node.box, clip);
+    if (!clipped) continue;
+    legend.push({
+      ref: node.ref,
+      ...(frameId !== undefined ? { frameId } : {}),
+      role: node.role,
+      name: node.name,
+      box: clipped,
+    });
+  }
+  return truncated;
+}
+
 /** Compact single-line text legend for marked screenshots (smaller than JSON). */
 export function renderMarksLegend(
   tabId: string,
@@ -153,17 +185,15 @@ export async function markedScreenshot(
   const viewportBox: Box = { x: 0, y: 0, width: viewport.width, height: viewport.height };
   const legend: LegendEntry[] = [];
   let truncated = snapshot.truncated;
-  for (const node of snapshot.nodes) {
-    if (!node.ref || !node.box) continue;
-    const clipped = intersectBox(node.box, viewportBox);
-    if (!clipped) continue;
-    legend.push({
-      ref: node.ref,
-      ...(options.includeFrames ? { frameId: snapshot.frameId } : {}),
-      role: node.role,
-      name: node.name,
-      box: clipped,
-    });
+  if (
+    appendLegendNodes(
+      legend,
+      snapshot.nodes,
+      viewportBox,
+      options.includeFrames ? snapshot.frameId : undefined,
+    )
+  ) {
+    truncated = true;
   }
   if (options.includeFrames) {
     for (const child of tab.frames) {
@@ -188,38 +218,20 @@ export async function markedScreenshot(
         .catch(() => undefined);
       if (!childSnapshot) continue;
       if (childSnapshot.truncated) truncated = true;
-      for (const node of childSnapshot.nodes) {
-        if (!node.ref || !node.box) continue;
-        if (legend.length >= MAX_MARKS) {
-          truncated = true;
-          break;
-        }
-        const clipped = intersectBox(node.box, clip);
-        if (!clipped) continue;
-        legend.push({
-          ref: node.ref,
-          frameId: childSnapshot.frameId,
-          role: node.role,
-          name: node.name,
-          box: clipped,
-        });
+      if (appendLegendNodes(legend, childSnapshot.nodes, clip, childSnapshot.frameId)) {
+        truncated = true;
       }
     }
   }
   let effectiveScale = options.scale;
   if (effectiveScale === undefined) {
     const maxWidth = options.maxWidth ?? DEFAULT_MARKS_MAX_WIDTH;
-    let dpr = snapshot.deviceScaleFactor;
-    if (dpr === undefined) {
-      const metrics = await tab.mainFrame.session
+    const metricsOrDpr =
+      snapshot.deviceScaleFactor ??
+      (await tab.mainFrame.session
         .sendWith('Page.getLayoutMetrics', { signal })
-        .catch(() => undefined);
-      const cssW = metrics?.cssLayoutViewport?.clientWidth;
-      const rawW = metrics?.layoutViewport?.clientWidth;
-      dpr = cssW && rawW && cssW > 0 && rawW > 0 && Number.isFinite(rawW / cssW) ? rawW / cssW : 1;
-    }
-    const naturalWidth = Math.max(1, viewport.width * dpr);
-    effectiveScale = naturalWidth > maxWidth ? maxWidth / naturalWidth : 1;
+        .catch(() => undefined));
+    effectiveScale = scaleForMaxWidth(viewport.width, metricsOrDpr, maxWidth) ?? 1;
   }
   // Always with a scale, hence a clip: without one the capture includes scrollbars, which the
   // viewport size does not, and the factor below would be off.

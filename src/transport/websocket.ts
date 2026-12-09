@@ -1,7 +1,9 @@
 import WebSocket from 'ws';
 import type { RawData } from 'ws';
 import type { Transport } from './transport.ts';
+import { DEFAULT_MAX_MESSAGE_BYTES } from './pipe.ts';
 import { DisconnectedError, TimeoutError } from '../errors.ts';
+import { asDisconnected } from '../protocol/errors.ts';
 import {
   abortReason,
   CONNECT_TIMEOUT,
@@ -35,9 +37,7 @@ export class WebSocketTransport implements Transport {
       this.fail(new DisconnectedError(`WebSocket closed (${code}): ${reason.toString()}`)),
     );
     socket.on('error', (error) => {
-      this.fail(
-        new DisconnectedError(`WebSocket transport error: ${error.message}`, { cause: error }),
-      );
+      this.fail(asDisconnected(error, 'WebSocket transport error'));
       socket.terminate();
     });
   }
@@ -59,7 +59,10 @@ export class WebSocketTransport implements Transport {
     if (parsed.protocol !== 'ws:' && parsed.protocol !== 'wss:')
       throw new TypeError('Expected a ws:// or wss:// browser endpoint');
     timeoutValue(options.timeout ?? CONNECT_TIMEOUT);
-    const maxPayload = positiveInt(options.maxMessageBytes ?? 256 * 1024 * 1024, 'maxMessageBytes');
+    const maxPayload = positiveInt(
+      options.maxMessageBytes ?? DEFAULT_MAX_MESSAGE_BYTES,
+      'maxMessageBytes',
+    );
     if (options.signal?.aborted) throw abortReason(options.signal);
     return new Promise((resolve, reject) => {
       const socket = new WebSocket(url, { perMessageDeflate: false, maxPayload });
@@ -82,13 +85,7 @@ export class WebSocketTransport implements Transport {
       );
       options.signal?.addEventListener('abort', abort, { once: true });
       // Retain through aborted handshakes to consume late EventEmitter errors.
-      socket.on('error', (e) =>
-        fail(
-          new DisconnectedError(`Could not connect to browser WebSocket: ${e.message}`, {
-            cause: e,
-          }),
-        ),
-      );
+      socket.on('error', (e) => fail(asDisconnected(e, 'Could not connect to browser WebSocket')));
       socket.once('close', () =>
         fail(new DisconnectedError('Browser WebSocket closed before opening')),
       );
@@ -108,15 +105,7 @@ export class WebSocketTransport implements Transport {
       return Promise.reject(new DisconnectedError('WebSocket is closed'));
     return new Promise((resolve, reject) =>
       this.socket.send(message, { binary: false, compress: false }, (error) =>
-        error
-          ? reject(
-              error instanceof DisconnectedError
-                ? error
-                : new DisconnectedError(`WebSocket send failed: ${error.message}`, {
-                    cause: error,
-                  }),
-            )
-          : resolve(),
+        error ? reject(asDisconnected(error, 'WebSocket send failed')) : resolve(),
       ),
     );
   }

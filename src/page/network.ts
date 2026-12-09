@@ -240,10 +240,6 @@ export class Network {
   get networkEnabled(): boolean {
     return this.wanted;
   }
-  /** @internal Whether new OOPIF sessions must pause before script execution for Network/Fetch setup. */
-  get hasSessionHooks(): boolean {
-    return this.wanted || this.routes.length > 0 || this.credentials !== undefined;
-  }
   /** Enables the Network domain on every tab session, now and for later OOPIFs. */
   async enable(): Promise<void> {
     await this.enableEach();
@@ -266,7 +262,6 @@ export class Network {
     const first = !this.wanted;
     this.wanted = true;
     try {
-      if (this.tab.syncAutoAttach) await this.tab.syncAutoAttach();
       await this.eachSession(async (session) => {
         await this.enableSession(session);
         await step?.(session);
@@ -322,7 +317,6 @@ export class Network {
   /** Applies a Fetch state change to each session; a refused change is undone on all of them. */
   private async applyFetch(undo: () => void): Promise<void> {
     try {
-      if (this.hasSessionHooks && this.tab.syncAutoAttach) await this.tab.syncAutoAttach();
       await this.eachSession((s) => this.updateFetch(s));
     } catch (error) {
       undo();

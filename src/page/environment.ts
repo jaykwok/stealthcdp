@@ -1,4 +1,6 @@
+import type { Protocol } from 'devtools-protocol';
 import type { Frame, World } from './frames.ts';
+import type { Session } from '../protocol/connection.ts';
 import { budget, type WaitOptions } from '../utils.ts';
 import { StaleElementError } from '../errors.ts';
 import { isContextGone } from '../protocol/errors.ts';
@@ -121,17 +123,8 @@ async function sampleEnvironment(
       world: options.world ?? ('isolated' as World),
     };
   };
-  const assertDocument = () => {
-    if (session.closed) throw session.closedError();
-    if (frame.detached)
-      throw new StaleElementError('Frame detached during environment sampling', {
-        reason: 'frame-detached',
-      });
-    if (frame.generation !== generation || frame.session !== session)
-      throw new StaleElementError('Frame changed during environment sampling', {
-        reason: 'context-gone',
-      });
-  };
+  const assertDocument = () =>
+    frame.assertDocument(generation, session, 'during environment sampling');
   assertDocument();
   const document = await frame.evaluate<DocumentEnvironment>(
     `(async()=>{
@@ -221,6 +214,42 @@ async function sampleEnvironment(
     }
   }
   return report;
+}
+
+/** @internal Minimal UA/timezone override shape shared between Tab and Browser worker auto-attach. */
+export interface WorkerEnvironmentOverrides {
+  userAgent?: string;
+  userAgentMetadata?: Protocol.Emulation.UserAgentMetadata;
+  acceptLanguage?: string;
+  timezone?: string;
+}
+
+/** @internal Builds CDP `Emulation.setUserAgentOverride` params when UA or Accept-Language is set. */
+export function userAgentOverrideParams(
+  env: WorkerEnvironmentOverrides,
+): Protocol.Emulation.SetUserAgentOverrideRequest | undefined {
+  if (!env.userAgent && !env.acceptLanguage) return undefined;
+  return {
+    userAgent: env.userAgent ?? '',
+    ...(env.userAgent ? { userAgentMetadata: env.userAgentMetadata } : {}),
+    ...(env.acceptLanguage ? { acceptLanguage: env.acceptLanguage } : {}),
+  };
+}
+
+/** @internal Best-effort application of Worker-compatible UA/timezone overrides before resume. */
+export async function applyWorkerEnvironmentOverrides(
+  session: Session,
+  env: WorkerEnvironmentOverrides,
+): Promise<void> {
+  const ua = userAgentOverrideParams(env);
+  if (ua) {
+    await session.sendWith('Emulation.setUserAgentOverride', { timeout: 2000 }, ua).catch(() => {});
+  }
+  if (env.timezone) {
+    await session
+      .sendWith('Emulation.setTimezoneOverride', { timeout: 2000 }, { timezoneId: env.timezone })
+      .catch(() => {});
+  }
 }
 
 /** @internal Key-order-independent JSON serialization for comparing nested environment objects. */

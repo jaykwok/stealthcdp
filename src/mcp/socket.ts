@@ -4,11 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { createConnection, createServer, type Socket } from 'node:net';
 import { once } from 'node:events';
-import {
-  StdioServerTransport,
-  serveStdio,
-  type StdioServerHandle,
-} from '@modelcontextprotocol/server/stdio';
+import { StdioServerTransport, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import {
   isJSONRPCRequest,
   isJSONRPCResponse,
@@ -17,8 +13,7 @@ import {
   type Transport,
 } from '@modelcontextprotocol/server';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
-import { dualEraTransport } from './protocol.ts';
-import { createBrowserMcpServer } from './server.ts';
+import { createBrowserMcpServer, serveBrowserMcpDualEra } from './server.ts';
 import { matchCredential, positiveMs, validateCredentials } from './auth.ts';
 import { positiveInt } from '../utils.ts';
 
@@ -63,7 +58,7 @@ function localPath(path: string) {
 async function line(socket: Socket, timeout: number): Promise<unknown> {
   return new Promise((done, reject) => {
     let buffer = Buffer.alloc(0);
-    const timer = setTimeout(() => stop(), timeout);
+    const timer = setTimeout(() => fail(new Error('Socket authentication timed out')), timeout);
     const cleanup = () => {
       clearTimeout(timer);
       socket.off('data', data);
@@ -96,6 +91,49 @@ async function line(socket: Socket, timeout: number): Promise<unknown> {
     socket.on('data', data).once('error', fail).once('end', stop).once('close', stop);
     socket.resume();
   });
+}
+
+/** @internal Returns true on Windows or when `dir` is a real, owner-only (`0700`) directory. */
+export async function isOwnerOnlyRealDir(dir: string): Promise<boolean> {
+  if (process.platform === 'win32') return true;
+  try {
+    const info = await lstat(dir);
+    return (
+      info.isDirectory() &&
+      info.uid === process.getuid?.() &&
+      (info.mode & 0o077) === 0 &&
+      (await realpath(dir)) === resolve(dir)
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** @internal Connects to a local IPC socket, writes one JSON auth line, and reads one bounded JSON reply line. */
+export async function socketAuthExchange(
+  path: string,
+  payload: Record<string, unknown>,
+  timeoutMs: number,
+  onSocket?: (socket: Socket) => void,
+): Promise<{ socket: Socket; reply: Record<string, unknown> | null }> {
+  const socket = createConnection(path);
+  onSocket?.(socket);
+  socket.on('error', () => {});
+  const timer = setTimeout(
+    () => socket.destroy(new Error('Socket connect deadline exceeded')),
+    timeoutMs,
+  );
+  try {
+    await once(socket, 'connect');
+    socket.write(JSON.stringify(payload) + '\n');
+    const reply = (await line(socket, timeoutMs)) as Record<string, unknown> | null;
+    return { socket, reply };
+  } catch (error) {
+    socket.destroy();
+    throw error;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /** SDK byte framing plus bounded pending requests/output. No alternate MCP handshake. */
@@ -309,19 +347,15 @@ export async function startBrowserMcpSocketServer(
             }) + '\n',
           );
           const transport = new SocketTransport(socket, limits);
-          record.handle = serveStdio(
-            (ctx) =>
+          record.handle = serveBrowserMcpDualEra(
+            (era) =>
               createBrowserMcpServer(
                 {},
                 { manager, principal, leaseId: record.leaseId!, advertiseDualEra: true },
-                ctx.era === 'legacy' ? '2025' : 'modern',
+                era,
               ),
-            {
-              transport: dualEraTransport(transport),
-              legacy: 'serve',
-              maxSubscriptions: 4,
-              onerror: report,
-            },
+            transport,
+            report,
           );
         } catch (cause) {
           record.release?.();
@@ -345,14 +379,7 @@ export async function startBrowserMcpSocketServer(
     if (!path)
       path = join((directory = await mkdtemp(join(temporary!, 'stealthcdp-mcp-'))), 'mcp.sock');
     if (process.platform !== 'win32') {
-      const parent = dirname(path),
-        info = await lstat(parent);
-      if (
-        !info.isDirectory() ||
-        info.uid !== process.getuid?.() ||
-        (info.mode & 0o077) !== 0 ||
-        (await realpath(parent)) !== resolve(parent)
-      )
+      if (!(await isOwnerOnlyRealDir(dirname(path))))
         throw new Error('Unix socket parent must be a real, owner-only directory (0700)');
       try {
         await lstat(path);
@@ -414,23 +441,19 @@ export class BrowserMcpSocketClientTransport implements Transport {
   async start() {
     if (this.started || this.closed) throw new Error('Socket client already started or closed');
     this.started = true;
-    const socket = (this.socket = createConnection(this.options.path));
-    socket.on('error', () => {});
-    const timeout = this.handshakeTimeout;
-    const timer = setTimeout(
-      () => socket.destroy(new Error('Socket connect deadline exceeded')),
-      timeout,
+    const { socket, reply: auth } = await socketAuthExchange(
+      this.options.path,
+      {
+        type: 'stealthcdp-auth',
+        token: this.options.token,
+        leaseId: this.options.leaseId,
+      },
+      this.handshakeTimeout,
+      (created) => {
+        this.socket = created;
+      },
     );
     try {
-      await once(socket, 'connect');
-      socket.write(
-        JSON.stringify({
-          type: 'stealthcdp-auth',
-          token: this.options.token,
-          leaseId: this.options.leaseId,
-        }) + '\n',
-      );
-      const auth = (await line(socket, timeout)) as Record<string, unknown> | null;
       if (
         this.closed ||
         !auth ||
@@ -456,8 +479,6 @@ export class BrowserMcpSocketClientTransport implements Transport {
     } catch (error) {
       socket.destroy();
       throw error;
-    } finally {
-      clearTimeout(timer);
     }
   }
   async send(message: JSONRPCMessage) {

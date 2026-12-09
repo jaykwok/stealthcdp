@@ -134,21 +134,137 @@ export type EditablePrepOutcome =
     }
   | { readonly ok: false; readonly error: string };
 
+export interface PrepareEditableOptions {
+  op: 'fill' | 'type';
+  selectContent: boolean;
+  strategy: 'auto' | 'dom' | 'shortcut';
+}
+
+function withBrowserHelpers<F extends (...args: never[]) => unknown>(
+  fn: F,
+  helpers: ReadonlyArray<(...args: never[]) => unknown>,
+): F {
+  const raw = Function.prototype.toString.call(fn);
+  let depth = 0;
+  let openBrace = -1;
+  for (let i = raw.indexOf('('); i >= 0 && i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '(') depth++;
+    else if (ch === ')' && --depth === 0) {
+      openBrace = raw.indexOf('{', i);
+      break;
+    }
+  }
+  const injected = helpers.map((h) => Function.prototype.toString.call(h)).join('\n');
+  const serialized = `${raw.slice(0, openBrace + 1)}\n${injected}\n${raw.slice(openBrace + 1)}`;
+  Object.defineProperty(fn, 'toString', { value: () => serialized });
+  return fn;
+}
+
+/**
+ * Checks whether `hit` is `rawTarget` (unwrapping text nodes to their parent element or shadow host)
+ * or a composed-tree descendant reachable through visible slots/shadow boundaries. Returns
+ * `'closed-shadow'` when the walk misses while `rawTarget` lives inside a closed shadow root.
+ */
+export function checkComposedHit(hit: Node | null, rawTarget: Node): boolean | 'closed-shadow' {
+  const raw = rawTarget as HTMLElement & { parentNode?: Node | null };
+  const self = (
+    raw.nodeType === 3
+      ? (raw.parentElement ??
+        (raw.parentNode && raw.parentNode.nodeType === 11
+          ? (raw.parentNode as unknown as ShadowRoot).host
+          : null))
+      : raw
+  ) as HTMLElement | null;
+  if (!self) return false;
+  for (
+    let n: Node | null = hit;
+    n;
+    n = (n as Element | Text).assignedSlot ?? n.parentNode ?? (n as ShadowRoot).host ?? null
+  ) {
+    if (n === self || n === rawTarget) return true;
+  }
+  if (!hit) return false;
+  for (
+    let r: Node | null = self.getRootNode();
+    r && r.nodeType === 11;
+    r = (r as ShadowRoot).host ? (r as ShadowRoot).host.getRootNode() : null
+  ) {
+    if ((r as ShadowRoot).mode === 'closed') return 'closed-shadow';
+  }
+  return false;
+}
+
+/**
+ * Strict W3C/CSS geometry/ARIA predicate for virtualized-editor proxy `<textarea>` buffers whose
+ * `.value` only mirrors a local cursor window.
+ */
+export function isProxyBufferTextarea(node: HTMLElement): boolean {
+  if (!(node instanceof HTMLTextAreaElement)) return false;
+  if (node.getAttribute?.('role') === 'code' || Boolean(node.closest?.('[role="code"]')))
+    return true;
+  const rect =
+    typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+  if (rect && (rect.width <= 12 || rect.height <= 12)) return true;
+  if (typeof getComputedStyle === 'function') {
+    const style = getComputedStyle(node);
+    const opacity = Number.parseFloat(style.opacity);
+    if (Number.isFinite(opacity) && opacity <= 0.05) return true;
+    if (
+      style.clip === 'rect(0px, 0px, 0px, 0px)' ||
+      style.clipPath === 'inset(50%)' ||
+      style.clipPath === 'inset(100%)'
+    )
+      return true;
+    if (
+      rect &&
+      (style.position === 'absolute' || style.position === 'fixed') &&
+      (rect.right <= -100 || rect.bottom <= -100)
+    )
+      return true;
+    const body = typeof document !== 'undefined' ? document.body : null;
+    for (
+      let cur = node.parentElement, depth = 0;
+      cur && cur !== body && depth < 6;
+      cur = cur.parentElement, depth++
+    ) {
+      const ps = getComputedStyle(cur);
+      const oxHidden =
+        ps.overflowX === 'hidden' ||
+        ps.overflowX === 'clip' ||
+        ps.overflow === 'hidden' ||
+        ps.overflow === 'clip';
+      const oyHidden =
+        ps.overflowY === 'hidden' ||
+        ps.overflowY === 'clip' ||
+        ps.overflow === 'hidden' ||
+        ps.overflow === 'clip';
+      if ((oxHidden || oyHidden) && typeof cur.getBoundingClientRect === 'function') {
+        const pr = cur.getBoundingClientRect();
+        if ((oxHidden && pr.width <= 12) || (oyHidden && pr.height <= 12)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 export function prepareEditableElement(
   el: HTMLElement,
-  opts: { op: 'fill' | 'type'; selectContent: boolean; strategy: 'auto' | 'dom' | 'shortcut' },
+  opts: PrepareEditableOptions,
 ): EditablePrepOutcome {
   const { op, selectContent, strategy } = opts;
   const missingMsg =
     op === 'fill'
       ? 'fill() requires an input, textarea or contenteditable element'
       : 'type() requires an enabled editable element';
+  const isDisabledOrReadOnly = (node: HTMLElement): boolean =>
+    node.matches(':disabled') ||
+    node.getAttribute('aria-disabled') === 'true' ||
+    (node as HTMLInputElement).readOnly;
   if (el.nodeType !== undefined && el.nodeType !== 1) return { ok: false, error: missingMsg };
-  if (
-    el.matches(':disabled') ||
-    el.getAttribute('aria-disabled') === 'true' ||
-    (el as HTMLInputElement).readOnly
-  ) {
+  if (isDisabledOrReadOnly(el)) {
     return {
       ok: false,
       error: op === 'fill' ? 'Element is disabled or read-only' : missingMsg,
@@ -179,10 +295,6 @@ export function prepareEditableElement(
       return { ok: false, error: `${op}() cannot target <input type="${inputType}">` };
     }
   }
-  const isDisabledOrReadOnly = (node: HTMLElement): boolean =>
-    node.matches(':disabled') ||
-    node.getAttribute('aria-disabled') === 'true' ||
-    (node as HTMLInputElement).readOnly;
   const isHiddenSubtree = (node: HTMLElement, stopAt: HTMLElement): boolean => {
     for (let cur: HTMLElement | null = node; cur; cur = cur.parentElement) {
       if (cur.hidden || cur.hasAttribute('inert') || cur.getAttribute('aria-hidden') === 'true')
@@ -192,58 +304,6 @@ export function prepareEditableElement(
         if (style.display === 'none' || style.visibility === 'hidden') return true;
       }
       if (cur === stopAt) break;
-    }
-    return false;
-  };
-  // Strict W3C/CSS geometry/ARIA predicate for virtualized-editor proxy <textarea> buffers whose
-  // `.value` only mirrors a local cursor window (matches readElementControlValue).
-  const isProxyBufferTextarea = (node: HTMLElement): boolean => {
-    if (!(node instanceof HTMLTextAreaElement)) return false;
-    if (node.getAttribute('role') === 'code' || Boolean(node.closest?.('[role="code"]')))
-      return true;
-    const rect =
-      typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
-    if (rect && (rect.width <= 12 || rect.height <= 12)) return true;
-    if (typeof getComputedStyle === 'function') {
-      const style = getComputedStyle(node);
-      const opacity = Number.parseFloat(style.opacity);
-      if (Number.isFinite(opacity) && opacity <= 0.05) return true;
-      if (
-        style.clip === 'rect(0px, 0px, 0px, 0px)' ||
-        style.clipPath === 'inset(50%)' ||
-        style.clipPath === 'inset(100%)'
-      )
-        return true;
-      if (
-        rect &&
-        (style.position === 'absolute' || style.position === 'fixed') &&
-        (rect.right <= -100 || rect.bottom <= -100)
-      )
-        return true;
-      const body = typeof document !== 'undefined' ? document.body : null;
-      for (
-        let cur = node.parentElement, depth = 0;
-        cur && cur !== body && depth < 6;
-        cur = cur.parentElement, depth++
-      ) {
-        const ps = getComputedStyle(cur);
-        const oxHidden =
-          ps.overflowX === 'hidden' ||
-          ps.overflowX === 'clip' ||
-          ps.overflow === 'hidden' ||
-          ps.overflow === 'clip';
-        const oyHidden =
-          ps.overflowY === 'hidden' ||
-          ps.overflowY === 'clip' ||
-          ps.overflow === 'hidden' ||
-          ps.overflow === 'clip';
-        if ((oxHidden || oyHidden) && typeof cur.getBoundingClientRect === 'function') {
-          const pr = cur.getBoundingClientRect();
-          if ((oxHidden && pr.width <= 12) || (oyHidden && pr.height <= 12)) {
-            return true;
-          }
-        }
-      }
     }
     return false;
   };
@@ -361,39 +421,21 @@ export function prepareEditableElement(
       };
     }
   }
-  const childMeta = childTarget ? { childTarget } : {};
+  const ok = (mode: 'none' | 'dom' | 'shortcut', hadSelection: boolean): EditablePrepOutcome => ({
+    ok: true,
+    mode,
+    hadSelection,
+    resolvedToChild,
+    ...(childTarget ? { childTarget } : {}),
+    proxyTextarea,
+  });
   target.focus();
-  if (!selectContent) {
-    return {
-      ok: true,
-      mode: 'none',
-      hadSelection: false,
-      resolvedToChild,
-      ...childMeta,
-      proxyTextarea,
-    };
-  }
+  if (!selectContent) return ok('none', false);
   const useShortcut = strategy === 'shortcut' || (strategy === 'auto' && usesShortcutClear(target));
-  if (useShortcut) {
-    return {
-      ok: true,
-      mode: 'shortcut',
-      hadSelection: true,
-      resolvedToChild,
-      ...childMeta,
-      proxyTextarea,
-    };
-  }
+  if (useShortcut) return ok('shortcut', true);
   if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
     target.select();
-    return {
-      ok: true,
-      mode: 'dom',
-      hadSelection: (target.value ?? '').length > 0,
-      resolvedToChild,
-      ...childMeta,
-      proxyTextarea,
-    };
+    return ok('dom', (target.value ?? '').length > 0);
   }
   if (target.isContentEditable) {
     const range = document.createRange();
@@ -403,17 +445,11 @@ export function prepareEditableElement(
       sel.removeAllRanges();
       sel.addRange(range);
     }
-    return {
-      ok: true,
-      mode: 'dom',
-      hadSelection: !range.collapsed,
-      resolvedToChild,
-      ...childMeta,
-      proxyTextarea,
-    };
+    return ok('dom', !range.collapsed);
   }
   return { ok: false, error: missingMsg };
 }
+withBrowserHelpers(prepareEditableElement, [isProxyBufferTextarea]);
 
 export function readElementControlValue(
   el: HTMLElement,
@@ -441,56 +477,7 @@ export function readElementControlValue(
     // Virtualized editors mirror only a cursor-window buffer in hidden/collapsed proxy <textarea>s.
     // Omit value rather than returning misleading partial text, while preserving scrolled-off or
     // application-hosted ordinary visible <textarea>s.
-    if (target.getAttribute?.('role') === 'code' || Boolean(target.closest?.('[role="code"]'))) {
-      return null;
-    }
-    const rect =
-      typeof target.getBoundingClientRect === 'function' ? target.getBoundingClientRect() : null;
-    if (rect && (rect.width <= 12 || rect.height <= 12)) return null;
-    if (typeof getComputedStyle === 'function') {
-      const style = getComputedStyle(target);
-      const opacity = Number.parseFloat(style.opacity);
-      if (Number.isFinite(opacity) && opacity <= 0.05) return null;
-      if (
-        style.clip === 'rect(0px, 0px, 0px, 0px)' ||
-        style.clipPath === 'inset(50%)' ||
-        style.clipPath === 'inset(100%)'
-      ) {
-        return null;
-      }
-      if (
-        rect &&
-        (style.position === 'absolute' || style.position === 'fixed') &&
-        (rect.right <= -100 || rect.bottom <= -100)
-      ) {
-        return null;
-      }
-      const body = typeof document !== 'undefined' ? document.body : null;
-      for (
-        let cur = target.parentElement, depth = 0;
-        cur && cur !== body && depth < 6;
-        cur = cur.parentElement, depth++
-      ) {
-        const ps = getComputedStyle(cur);
-        const oxHidden =
-          ps.overflowX === 'hidden' ||
-          ps.overflowX === 'clip' ||
-          ps.overflow === 'hidden' ||
-          ps.overflow === 'clip';
-        const oyHidden =
-          ps.overflowY === 'hidden' ||
-          ps.overflowY === 'clip' ||
-          ps.overflow === 'hidden' ||
-          ps.overflow === 'clip';
-        if ((oxHidden || oyHidden) && typeof cur.getBoundingClientRect === 'function') {
-          const pr = cur.getBoundingClientRect();
-          if ((oxHidden && pr.width <= 12) || (oyHidden && pr.height <= 12)) {
-            return null;
-          }
-        }
-      }
-    }
-    return target.value;
+    return isProxyBufferTextarea(target) ? null : target.value;
   }
   if (target instanceof HTMLInputElement) {
     const t = (target.type || 'text').toLowerCase();
@@ -506,6 +493,7 @@ export function readElementControlValue(
   if (target.isContentEditable) return (target.textContent ?? '').slice(0, 500);
   return null;
 }
+withBrowserHelpers(readElementControlValue, [isProxyBufferTextarea]);
 
 /**
  * Password-safe O(N) visible text probe across light DOM, open shadow roots, and optional
@@ -601,50 +589,6 @@ export function hasVisibleTextInTree(
     for (const sr of shadow.roots) {
       if (scanRoot(sr)) return true;
     }
-  }
-  return false;
-}
-
-/**
- * Fast isolated-world pre-check: returns `true` only when the root subtree contains at least one
- * element that could legally host an author shadow root (custom element with `-` or one of the
- * HTML spec's attachShadow-eligible tags) without already exposing an open `.shadowRoot`.
- * Avoids sending `DOM.describeNode({ depth: -1, pierce: true })` on plain HTML pages!
- */
-export function mayContainClosedShadowHost(root?: Element | Document): boolean {
-  const scope = root ?? (typeof document !== 'undefined' ? document : null);
-  if (!scope || typeof scope.querySelectorAll !== 'function') return false;
-  const standardHosts = new Set([
-    'article',
-    'aside',
-    'blockquote',
-    'body',
-    'div',
-    'footer',
-    'h1',
-    'h2',
-    'h3',
-    'h4',
-    'h5',
-    'h6',
-    'header',
-    'main',
-    'nav',
-    'p',
-    'section',
-    'span',
-  ]);
-  if (scope.nodeType === 1) {
-    const self = scope as Element;
-    const selfTag = (self.tagName || '').toLowerCase();
-    if (!self.shadowRoot && (selfTag.includes('-') || standardHosts.has(selfTag))) return true;
-  }
-  const elements = scope.querySelectorAll('*');
-  for (let i = 0; i < elements.length; i++) {
-    const el = elements[i]!;
-    if (el.shadowRoot) continue;
-    const tag = (el.tagName || '').toLowerCase();
-    if (tag.includes('-') || standardHosts.has(tag)) return true;
   }
   return false;
 }

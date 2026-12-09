@@ -7,7 +7,6 @@ import {
   access,
   open,
   mkdir,
-  stat,
   type FileHandle,
 } from 'node:fs/promises';
 import { tmpdir, homedir, hostname } from 'node:os';
@@ -25,7 +24,13 @@ import {
   type StartupProcessDiagnostics,
 } from './startup.ts';
 import { Guardian, ReleaseUncertainError } from './guardian.ts';
-import { checkXvfbOptions, XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
+import {
+  checkXvfbOptions,
+  isGroupGone,
+  onProcessExit,
+  XvfbSession,
+  type XvfbOptions,
+} from '../optional/xvfb.ts';
 import {
   nativeEnvironment,
   nativeVariables,
@@ -39,15 +44,17 @@ import {
   DisconnectedError,
   StealthCdpError,
   ProfileInUseError,
+  TimeoutError,
   UnsupportedError,
 } from '../errors.ts';
+import { createExclusiveFile, isPidAlive } from '../fs-utils.ts';
 import {
   bounded,
   budget,
   CONNECT_TIMEOUT,
-  delay,
   poll,
   removeTree,
+  withSignal,
   type WaitOptions,
 } from '../utils.ts';
 /** What `prepareProfile` is called with besides the profile directory. */
@@ -174,18 +181,13 @@ export const AGENT_ARGS = [
   '--disable-renderer-backgrounding',
   '--disable-background-timer-throttling',
 ] as const;
-async function executableOnPath(names: string[]): Promise<string | undefined> {
+function executableOnPath(names: string[]): Promise<string | undefined> {
   const extensions = process.platform === 'win32' ? ['.exe'] : [''];
-  for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean))
-    for (const name of names)
-      for (const ext of extensions) {
-        const candidate = resolve(dir, name + ext);
-        try {
-          await access(candidate);
-          return candidate;
-        } catch {}
-      }
-  return undefined;
+  function* candidates() {
+    for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean))
+      for (const name of names) for (const ext of extensions) yield resolve(dir, name + ext);
+  }
+  return firstExisting(candidates());
 }
 function flagName(arg: string): string {
   const eq = arg.indexOf('=');
@@ -197,15 +199,6 @@ function parseActivePort(contents: string): { port: string; path: string } | und
   const numeric = Number(port);
   if (!Number.isSafeInteger(numeric) || numeric < 1 || numeric > 65535) return undefined;
   return { port, path };
-}
-/**
- * The group has no live member. macOS reports EPERM rather than ESRCH when only zombies remain
- * (such as a leader not yet reaped); every member is our own process, so EPERM cannot mean a
- * live process we may not signal.
- */
-function groupGone(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === 'ESRCH' || (code === 'EPERM' && process.platform === 'darwin');
 }
 const SIGNALS = ['SIGINT', 'SIGTERM'] as const;
 /** For each signal, the launched processes that close Chrome on it, with their error handlers. */
@@ -270,91 +263,27 @@ function normalizeChannels(
   return result;
 }
 
-function channelCandidates(channel: BrowserChannel): {
+interface ChannelCandidates {
   stablePaths: string[];
   previewPaths: string[];
   pathNames: string[];
-} {
-  if (process.platform === 'win32') {
-    const programFiles = process.env.PROGRAMFILES ?? 'C:\\Program Files';
-    const programFilesX86 = process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)';
-    const localAppData = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData/Local');
-    if (channel === 'chrome')
-      return {
-        stablePaths: [
-          join(programFiles, 'Google/Chrome/Application/chrome.exe'),
-          join(programFilesX86, 'Google/Chrome/Application/chrome.exe'),
-          join(localAppData, 'Google/Chrome/Application/chrome.exe'),
-        ],
-        previewPaths: [join(localAppData, 'Google/Chrome SxS/Application/chrome.exe')],
-        pathNames: ['chrome'],
-      };
-    if (channel === 'chromium')
-      return {
-        stablePaths: [
-          join(programFiles, 'Chromium/Application/chrome.exe'),
-          join(localAppData, 'Chromium/Application/chrome.exe'),
-        ],
-        previewPaths: [],
-        pathNames: ['chromium'],
-      };
-    return {
-      stablePaths: [
-        join(programFiles, 'Microsoft/Edge/Application/msedge.exe'),
-        join(programFilesX86, 'Microsoft/Edge/Application/msedge.exe'),
-        join(localAppData, 'Microsoft/Edge/Application/msedge.exe'),
-      ],
-      previewPaths: [],
-      pathNames: ['msedge'],
-    };
-  }
-  if (process.platform === 'darwin') {
-    if (channel === 'chrome')
-      return {
-        stablePaths: [
-          '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
-          join(homedir(), 'Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
-        ],
-        previewPaths: [
-          '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
-        ],
-        pathNames: ['google-chrome', 'google-chrome-stable'],
-      };
-    if (channel === 'chromium')
-      return {
-        stablePaths: [
-          '/Applications/Chromium.app/Contents/MacOS/Chromium',
-          join(homedir(), 'Applications/Chromium.app/Contents/MacOS/Chromium'),
-        ],
-        previewPaths: [],
-        pathNames: ['chromium', 'chromium-browser'],
-      };
-    return {
-      stablePaths: [
-        '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
-        join(homedir(), 'Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge'),
-      ],
-      previewPaths: [],
-      pathNames: ['microsoft-edge'],
-    };
-  }
-  if (channel === 'chrome')
-    return {
-      stablePaths: [
-        '/usr/bin/google-chrome',
-        '/usr/bin/google-chrome-stable',
-        '/opt/google/chrome/chrome',
-      ],
-      previewPaths: [],
-      pathNames: ['google-chrome', 'google-chrome-stable'],
-    };
-  if (channel === 'chromium')
-    return {
-      stablePaths: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'],
-      previewPaths: [],
-      pathNames: ['chromium', 'chromium-browser'],
-    };
-  return {
+}
+const LINUX_CHANNELS: Record<BrowserChannel, ChannelCandidates> = {
+  chrome: {
+    stablePaths: [
+      '/usr/bin/google-chrome',
+      '/usr/bin/google-chrome-stable',
+      '/opt/google/chrome/chrome',
+    ],
+    previewPaths: [],
+    pathNames: ['google-chrome', 'google-chrome-stable'],
+  },
+  chromium: {
+    stablePaths: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'],
+    previewPaths: [],
+    pathNames: ['chromium', 'chromium-browser'],
+  },
+  edge: {
     stablePaths: [
       '/usr/bin/microsoft-edge',
       '/usr/bin/microsoft-edge-stable',
@@ -362,10 +291,55 @@ function channelCandidates(channel: BrowserChannel): {
     ],
     previewPaths: [],
     pathNames: ['microsoft-edge', 'microsoft-edge-stable'],
-  };
+  },
+};
+function channelCandidates(channel: BrowserChannel): ChannelCandidates {
+  if (process.platform === 'win32') {
+    const pf = process.env.PROGRAMFILES ?? 'C:\\Program Files';
+    const pf86 = process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)';
+    const local = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData/Local');
+    const win = (
+      roots: string[],
+      rel: string,
+      pathName: string,
+      previewRel?: string,
+    ): ChannelCandidates => ({
+      stablePaths: roots.map((root) => join(root, rel)),
+      previewPaths: previewRel ? [join(local, previewRel)] : [],
+      pathNames: [pathName],
+    });
+    return {
+      chrome: win(
+        [pf, pf86, local],
+        'Google/Chrome/Application/chrome.exe',
+        'chrome',
+        'Google/Chrome SxS/Application/chrome.exe',
+      ),
+      chromium: win([pf, local], 'Chromium/Application/chrome.exe', 'chromium'),
+      edge: win([pf, pf86, local], 'Microsoft/Edge/Application/msedge.exe', 'msedge'),
+    }[channel];
+  }
+  if (process.platform === 'darwin') {
+    const bin = (app: string) => `Applications/${app}.app/Contents/MacOS/${app}`;
+    const mac = (app: string, pathNames: string[], previewApp?: string): ChannelCandidates => ({
+      stablePaths: [`/${bin(app)}`, join(homedir(), bin(app))],
+      previewPaths: previewApp ? [`/${bin(previewApp)}`] : [],
+      pathNames,
+    });
+    return {
+      chrome: mac(
+        'Google Chrome',
+        ['google-chrome', 'google-chrome-stable'],
+        'Google Chrome Canary',
+      ),
+      chromium: mac('Chromium', ['chromium', 'chromium-browser']),
+      edge: mac('Microsoft Edge', ['microsoft-edge']),
+    }[channel];
+  }
+  return LINUX_CHANNELS[channel];
 }
 
-async function firstExisting(paths: string[]): Promise<string | undefined> {
+async function firstExisting(paths: Iterable<string>): Promise<string | undefined> {
   for (const path of paths) {
     try {
       await access(path);
@@ -426,10 +400,13 @@ export class BrowserProcess {
    * group of its own that would outlive the host. On Windows, Node ends such a child with the host.
    */
   private static bound = new Set<BrowserProcess>();
+  private static unbindExit?: () => void;
   private static readonly endBound = (): void => {
     for (const owner of BrowserProcess.bound)
       try {
-        process.kill(-owner.child.pid!, 'SIGTERM');
+        // Node's synchronous 'exit' hook cannot escalate after a grace window; terminate
+        // disposable profiles immediately with SIGKILL while keeping SIGTERM for persistent ones.
+        process.kill(-owner.child.pid!, owner.temporary ? 'SIGKILL' : 'SIGTERM');
       } catch {}
   };
   private closing?: Promise<void>;
@@ -494,9 +471,12 @@ export class BrowserProcess {
   private bind(bound: boolean): void {
     const owners = BrowserProcess.bound;
     if (bound) {
-      if (!owners.size) process.on('exit', BrowserProcess.endBound);
+      if (!owners.size) BrowserProcess.unbindExit = onProcessExit(BrowserProcess.endBound);
       owners.add(this);
-    } else if (owners.delete(this) && !owners.size) process.off('exit', BrowserProcess.endBound);
+    } else if (owners.delete(this) && !owners.size) {
+      BrowserProcess.unbindExit?.();
+      BrowserProcess.unbindExit = undefined;
+    }
   }
   get pid(): number | undefined {
     return this.guardian ? this.guardian.diagnostics.pid : this.child.pid;
@@ -519,34 +499,27 @@ export class BrowserProcess {
       await this.guardian.snapshot();
       return;
     }
-    if (!this.exited) {
-      await new Promise<void>((resolve) => {
+    const waitBriefly = (
+      emitter: {
+        once(event: string, fn: () => void): unknown;
+        off(event: string, fn: () => void): unknown;
+      },
+      events: readonly string[],
+      ms: number,
+    ) =>
+      new Promise<void>((resolve) => {
         const done = () => {
           clearTimeout(timer);
-          this.child.off('exit', done);
-          this.child.off('close', done);
+          for (const event of events) emitter.off(event, done);
           resolve();
         };
-        const timer = setTimeout(done, 150);
+        const timer = setTimeout(done, ms);
         timer.unref();
-        this.child.once('exit', done);
-        this.child.once('close', done);
+        for (const event of events) emitter.once(event, done);
       });
-    }
-    if (this.exited && this.child.stderr && !this.child.stderr.readableEnded) {
-      await new Promise<void>((resolve) => {
-        const done = () => {
-          clearTimeout(timer);
-          this.child.stderr?.off('end', done);
-          this.child.stderr?.off('close', done);
-          resolve();
-        };
-        const timer = setTimeout(done, 50);
-        timer.unref();
-        this.child.stderr!.once('end', done);
-        this.child.stderr!.once('close', done);
-      });
-    }
+    if (!this.exited) await waitBriefly(this.child, ['exit', 'close'], 150);
+    if (this.exited && this.child.stderr && !this.child.stderr.readableEnded)
+      await waitBriefly(this.child.stderr, ['end', 'close'], 50);
   }
   static async start(options: LaunchOptions = {}): Promise<{
     process: BrowserProcess;
@@ -562,10 +535,11 @@ export class BrowserProcess {
     if (options.nativeEnvironment && options.autoAlignEnv)
       throw new TypeError('Choose nativeEnvironment or autoAlignEnv');
     const native = !!(options.nativeEnvironment || options.autoAlignEnv);
+    let validatedNative: NativeEnvironment | undefined;
     if (native) {
       if (options.attach === 'none')
         throw new TypeError('Native environment requires page attachment for startup verification');
-      nativeEnvironment(
+      validatedNative = nativeEnvironment(
         options.nativeEnvironment ?? { timezone: 'UTC', locale: options.autoAlignEnv!.locale },
       );
       if (
@@ -588,11 +562,11 @@ export class BrowserProcess {
         throw new TypeError(
           'autoAlignEnv requires one proxyServer and no bypass/extra proxy flags',
         );
-      if (
-        options.autoAlignEnv &&
-        (new URL(options.proxyServer!).username || new URL(options.proxyServer!).password)
-      )
-        throw new TypeError('Use ProxyForwarder for authenticated browser proxies');
+      if (options.autoAlignEnv) {
+        const proxyUrl = new URL(options.proxyServer!);
+        if (proxyUrl.username || proxyUrl.password)
+          throw new TypeError('Use ProxyForwarder for authenticated browser proxies');
+      }
     }
     if (options.supervised && (!options.detached || options.transport === 'pipe'))
       throw new TypeError('supervised requires detached: true and WebSocket transport');
@@ -674,7 +648,7 @@ export class BrowserProcess {
       // The proxy and the host are consulted only once every option is known to be valid.
       startup.enter('environment-configuration');
       const environment = options.nativeEnvironment
-        ? nativeEnvironment(options.nativeEnvironment)
+        ? validatedNative!
         : await resolveProxyEnvironment(options.proxyServer!, options.autoAlignEnv!, step());
       await checkNativeHost(environment, step());
       options = {
@@ -718,9 +692,7 @@ export class BrowserProcess {
       if (options.prepareProfile) {
         const wait = step();
         const timeout = wait.timeout!;
-        const signal = AbortSignal.any(
-          [AbortSignal.timeout(timeout), wait.signal].filter((s): s is AbortSignal => !!s),
-        );
+        const { signal } = withSignal(wait, AbortSignal.timeout(timeout));
         await bounded(
           Promise.resolve().then(() =>
             options.prepareProfile!(profile, { timeout, signal, temporary, empty }),
@@ -853,19 +825,22 @@ export class BrowserProcess {
       if (processHandle) await processHandle.close().catch(() => {});
       else {
         await display?.stop().catch(() => {});
-        if (lock) {
-          await lock.close().catch(() => {});
-          await rm(join(profile, LOCK), { force: true }).catch(() => {});
-        }
+        if (lock) await releaseLock(profile, lock, { bestEffort: true });
         if (temporary) await removeTree(profile).catch(() => {});
       }
       throw e;
     }
   }
-  async waitForExit(ms: number): Promise<boolean> {
-    const end = performance.now() + ms;
-    while (!this.diagnostics.exited && performance.now() < end) await delay(25);
-    return this.diagnostics.exited;
+  waitForExit(ms: number): Promise<boolean> {
+    return poll(
+      async () => (this.diagnostics.exited ? true : undefined),
+      { timeout: Math.max(0, ms) },
+      'Chrome exit',
+      25,
+    ).catch((error: unknown) => {
+      if (error instanceof TimeoutError) return this.diagnostics.exited;
+      throw error;
+    });
   }
   close(): Promise<void> {
     if (this.releasing)
@@ -887,21 +862,26 @@ export class BrowserProcess {
   get released(): boolean {
     return this.handedOff;
   }
+  /** @internal Throws if this process is not eligible to be handed off via `release()`. */
+  assertReleasable(): void {
+    if (this.closeStarted) throw new StealthCdpError('Chrome is already closing');
+    if (!this.detached) throw new StealthCdpError('release() requires launch({ detached: true })');
+    // Nothing would end the server once a handed-off Chrome exits.
+    if (this.virtualDisplay)
+      throw new StealthCdpError(
+        'release() cannot hand off a virtual display; launch with the env of your own XvfbSession',
+      );
+    if (this.diagnostics.exited)
+      throw new StealthCdpError('Chrome has exited; there is nothing to release');
+  }
   /** Relinquish process/profile ownership without terminating Chrome or deleting its profile. */
   release(): Promise<void> {
     if (this.releasing) return this.releasing;
-    if (this.closeStarted) return Promise.reject(new StealthCdpError('Chrome is already closing'));
-    if (!this.detached)
-      return Promise.reject(new StealthCdpError('release() requires launch({ detached: true })'));
-    // Nothing would end the server once a handed-off Chrome exits.
-    if (this.virtualDisplay)
-      return Promise.reject(
-        new StealthCdpError(
-          'release() cannot hand off a virtual display; launch with the env of your own XvfbSession',
-        ),
-      );
-    if (this.diagnostics.exited)
-      return Promise.reject(new StealthCdpError('Chrome has exited; there is nothing to release'));
+    try {
+      this.assertReleasable();
+    } catch (error) {
+      return Promise.reject(error);
+    }
     if (this.guardian) return (this.releasing = this.releaseGuardian(this.guardian));
     // Commit before any await: signal cleanup and close() must never kill a handed-off child.
     this.handedOff = true;
@@ -913,6 +893,7 @@ export class BrowserProcess {
     // From here a lost reply is ambiguous. The helper decides whether EOF kills or leaves
     // Chrome; the former owner must never issue a kill after a possibly committed release.
     this.handedOff = true;
+    let finalize = true;
     try {
       await guardian.release();
     } catch (error) {
@@ -920,33 +901,36 @@ export class BrowserProcess {
         // The helper did not release Chrome, which stays owned.
         this.handedOff = false;
         this.releasing = undefined;
-        throw error;
+        finalize = false;
       }
-      unwatchSignals(this);
-      await this.unlock();
       throw error;
+    } finally {
+      if (finalize) {
+        unwatchSignals(this);
+        await this.unlock();
+      }
     }
-    unwatchSignals(this);
-    await this.unlock();
   }
   private async unlock(): Promise<void> {
     if (!this.lock) return;
-    await this.lock.close();
-    this.lock = undefined;
-    await rm(join(this.profile, LOCK), { force: true });
+    await releaseLock(this.profile, this.lock, {
+      onClosed: () => {
+        this.lock = undefined;
+      },
+    });
   }
   private signalGroup(signal: NodeJS.Signals): void {
     try {
       process.kill(-this.pid!, signal);
     } catch (e) {
-      if (!groupGone(e)) throw e;
+      if (!isGroupGone(e)) throw e;
     }
   }
   private async groupRunning(): Promise<boolean> {
     try {
       process.kill(-this.pid!, 0);
     } catch (e) {
-      if (groupGone(e)) return false;
+      if (isGroupGone(e)) return false;
       throw e;
     }
     if (process.platform !== 'linux') return true;
@@ -973,13 +957,16 @@ export class BrowserProcess {
     );
     return active.some(Boolean);
   }
-  private async waitForGroupExit(ms: number): Promise<boolean> {
-    const end = performance.now() + ms;
-    do {
-      if (!(await this.groupRunning())) return true;
-      await delay(25);
-    } while (performance.now() < end);
-    return !(await this.groupRunning());
+  private waitForGroupExit(ms: number): Promise<boolean> {
+    return poll(
+      async () => ((await this.groupRunning()) ? undefined : true),
+      { timeout: Math.max(0, ms) },
+      'Chrome process group exit',
+      25,
+    ).catch((error: unknown) => {
+      if (error instanceof TimeoutError) return this.groupRunning().then((running) => !running);
+      throw error;
+    });
   }
   private async closeOwned(): Promise<void> {
     unwatchSignals(this);
@@ -1074,13 +1061,35 @@ const LOCK = '.stealthcdp.lock';
 const RECLAIM = `${LOCK}.reclaim`;
 /** Tells this process from an earlier one with the same PID. */
 const INSTANCE = String(performance.timeOrigin);
-function alive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (e) {
-    return (e as NodeJS.ErrnoException).code === 'EPERM';
-  }
+function writeLockFile(filePath: string): Promise<FileHandle> {
+  return createExclusiveFile(filePath, `${process.pid}\n${hostname()}\n${INSTANCE}\n`);
+}
+function inspectLockOwner(contents: string): {
+  owner: number;
+  host: string;
+  localValid: boolean;
+  live: boolean;
+} {
+  const [pid, host = '', instance] = contents.split('\n');
+  const owner = Number(pid);
+  const localValid = host === hostname() && Number.isSafeInteger(owner) && owner > 0;
+  // This PID with another start time was an exited process whose PID this one reuses, as
+  // happens to PID 1 when a container restarts.
+  const live =
+    localValid &&
+    !(owner === process.pid && instance && instance !== INSTANCE) &&
+    isPidAlive(owner);
+  return { owner, host, localValid, live };
+}
+async function releaseLock(
+  profile: string,
+  lock: FileHandle,
+  options: { bestEffort?: boolean; onClosed?: () => void } = {},
+): Promise<void> {
+  await (options.bestEffort ? lock.close().catch(() => {}) : lock.close());
+  options.onClosed?.();
+  const remove = rm(join(profile, LOCK), { force: true });
+  await (options.bestEffort ? remove.catch(() => {}) : remove);
 }
 /**
  * Exclusive profile lock containing "pid\nhostname\nstart time". A lock left by a dead local
@@ -1088,26 +1097,15 @@ function alive(pid: number): boolean {
  */
 export async function acquireProfileLock(profile: string): Promise<FileHandle> {
   const path = join(profile, LOCK);
-  const create = async () => {
-    const handle = await open(path, 'wx');
-    try {
-      await handle.writeFile(`${process.pid}\n${hostname()}\n${INSTANCE}\n`);
-      return handle;
-    } catch (e) {
-      await handle.close();
-      await rm(path, { force: true });
-      throw e;
-    }
-  };
   try {
-    return await create();
+    return await writeLockFile(path);
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
   }
   // A contender that needed no recovery can still create the lock first.
   const claim = async () => {
     try {
-      return await create();
+      return await writeLockFile(path);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       throw new ProfileInUseError(profile, 'Another process acquired the profile lock first');
@@ -1116,50 +1114,33 @@ export async function acquireProfileLock(profile: string): Promise<FileHandle> {
   // Serialize stale-lock deletion. Checking a PID and then unlinking without this guard lets
   // two contenders both read the stale owner and one delete the other's newly acquired lock.
   const recoveryPath = join(profile, RECLAIM);
+  const recoveryBusy = () =>
+    new StealthCdpError(
+      `Profile lock recovery is in progress; if interrupted, remove ${recoveryPath} only after confirming the recorded owner has exited`,
+    );
   const openRecovery = async (): Promise<FileHandle> => {
     try {
-      return await open(recoveryPath, 'wx');
+      return await writeLockFile(recoveryPath);
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
       // If a previous recovery process crashed/exited before removing `.stealthcdp.lock.reclaim`,
       // reclaim it safely instead of wedging the persistent profile forever.
       let reclaimContents = '';
-      let recentEmpty = false;
       try {
         reclaimContents = await readFile(recoveryPath, 'utf8');
-        if (!reclaimContents) {
-          const info = await stat(recoveryPath);
-          recentEmpty = Date.now() - info.mtimeMs < 2000;
-        }
       } catch (readErr) {
-        if ((readErr as NodeJS.ErrnoException).code === 'ENOENT') {
-          return await open(recoveryPath, 'wx');
-        }
-        throw e;
+        if ((readErr as NodeJS.ErrnoException).code === 'ENOENT')
+          return await writeLockFile(recoveryPath);
+        throw recoveryBusy();
       }
-      if (!recentEmpty && reclaimContents) {
-        const [reclaimPid, reclaimHost, reclaimInstance] = reclaimContents.split('\n');
-        const reclaimOwner = Number(reclaimPid);
-        const reclaimLive =
-          !(
-            reclaimOwner === process.pid &&
-            reclaimHost === hostname() &&
-            reclaimInstance &&
-            reclaimInstance !== INSTANCE
-          ) && alive(reclaimOwner);
-        if (
-          reclaimHost === hostname() &&
-          Number.isSafeInteger(reclaimOwner) &&
-          reclaimOwner > 0 &&
-          !reclaimLive
-        ) {
+      if (reclaimContents) {
+        const info = inspectLockOwner(reclaimContents);
+        if (info.localValid && !info.live) {
           await rm(recoveryPath, { force: true });
-          return await open(recoveryPath, 'wx');
+          return await writeLockFile(recoveryPath);
         }
       }
-      throw new StealthCdpError(
-        `Profile lock recovery is in progress; if interrupted, remove ${recoveryPath} only after confirming the recorded owner has exited`,
-      );
+      throw recoveryBusy();
     }
   };
   let recovery: FileHandle;
@@ -1167,12 +1148,9 @@ export async function acquireProfileLock(profile: string): Promise<FileHandle> {
     recovery = await openRecovery();
   } catch (e) {
     if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    throw new StealthCdpError(
-      `Profile lock recovery is in progress; if interrupted, remove ${recoveryPath} only after confirming the recorded owner has exited`,
-    );
+    throw recoveryBusy();
   }
   try {
-    await recovery.writeFile(`${process.pid}\n${hostname()}\n${INSTANCE}\n`);
     let contents: string;
     try {
       contents = await readFile(path, 'utf8');
@@ -1180,17 +1158,10 @@ export async function acquireProfileLock(profile: string): Promise<FileHandle> {
       if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
       return await claim();
     }
-    const [pid, host, instance] = contents.split('\n');
-    const owner = Number(pid);
-    // This PID with another start time was an exited process whose PID this one reuses, as
-    // happens to PID 1 when a container restarts.
-    const live =
-      !(owner === process.pid && host === hostname() && instance && instance !== INSTANCE) &&
-      alive(owner);
-    if (!Number.isSafeInteger(owner) || owner <= 0 || host !== hostname() || live) {
-      const message = `Profile is locked by ${owner > 0 ? `PID ${owner} on ${host || 'an unknown host'}` : 'another process'}; remove ${path} only after confirming it has exited`;
-      if (host === hostname() && Number.isSafeInteger(owner) && owner > 0 && live)
-        throw new ProfileInUseError(profile, message);
+    const info = inspectLockOwner(contents);
+    if (!info.localValid || info.live) {
+      const message = `Profile is locked by ${info.owner > 0 ? `PID ${info.owner} on ${info.host || 'an unknown host'}` : 'another process'}; remove ${path} only after confirming it has exited`;
+      if (info.localValid && info.live) throw new ProfileInUseError(profile, message);
       throw new StealthCdpError(message);
     }
     await rm(path, { force: true });

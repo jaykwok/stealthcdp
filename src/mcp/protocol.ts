@@ -101,6 +101,16 @@ export class GatedTransport implements Transport {
 
 const invalid = (message: string): Rejection => ({ code: -32600, message });
 
+/** JSON-RPC rejection payload for an unsupported MCP protocol version. */
+export function unsupportedVersionRejection(requested: unknown): Rejection {
+  const label = requested ?? 'unknown';
+  return {
+    code: -32022,
+    message: `Unsupported MCP protocol version: ${String(label)}`,
+    data: { supported: [...MCP_SUPPORTED_VERSIONS], requested: label },
+  };
+}
+
 /** Dedicated legacy connection: handshake first, no modern-envelope downgrade. */
 export function legacyOnlyTransport(transport: Transport, closed?: () => void): Transport {
   let initializing: string | number | undefined;
@@ -167,11 +177,7 @@ export function dualEraTransport(transport: Transport, closed?: () => void): Tra
             initializing = message.id;
             return undefined;
           }
-          return {
-            code: -32022,
-            message: `Unsupported MCP protocol version: ${String(requested ?? 'unknown')}`,
-            data: { supported: [...MCP_SUPPORTED_VERSIONS], requested: requested ?? 'unknown' },
-          };
+          return unsupportedVersionRejection(requested);
         }
         const version = message.params?._meta?.['io.modelcontextprotocol/protocolVersion'];
         if (message.method === 'ping' && version === undefined) return undefined;

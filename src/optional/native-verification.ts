@@ -2,9 +2,8 @@ import { createServer } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import type { Browser } from '../browser/browser.ts';
-import type { Tab } from '../page/tab.ts';
-import type { NativeEnvironment } from './native-environment.ts';
-import { bounded, within, type WaitOptions } from '../utils.ts';
+import { readJsonStream, type NativeEnvironment } from './native-environment.ts';
+import { bounded, type WaitOptions } from '../utils.ts';
 import { UnsupportedError } from '../errors.ts';
 
 interface Sample {
@@ -70,16 +69,13 @@ export async function verifyNativeEnvironment(
   step: () => WaitOptions,
 ): Promise<void> {
   const prefix = `/${randomUUID()}/`;
-  let resolveReport!: (value: unknown) => void, rejectReport!: (error: unknown) => void;
-  const report = {
-    promise: new Promise<unknown>((resolve, reject) => {
-      resolveReport = resolve;
-      rejectReport = reject;
-    }),
-    resolve: (value: unknown) => resolveReport(value),
-    reject: (error: unknown) => rejectReport(error),
-  };
-  void report.promise.catch(() => {});
+  let resolveReport!: (value: unknown) => void;
+  let rejectReport!: (error: unknown) => void;
+  const report = new Promise<unknown>((resolve, reject) => {
+    resolveReport = resolve;
+    rejectReport = reject;
+  });
+  void report.catch(() => {});
   let origin = '';
   let acceptLanguage: string | undefined;
   const server = createServer((request, response) => {
@@ -92,24 +88,19 @@ export async function verifyNativeEnvironment(
     if (request.method === 'GET' && route === 'page')
       acceptLanguage = request.headers['accept-language'];
     if (request.method === 'POST' && route === 'report' && request.headers.origin === origin) {
-      const chunks: Buffer[] = [];
-      let bytes = 0;
-      request.on('data', (chunk: Buffer) => {
-        bytes += chunk.length;
-        if (bytes > 16384) {
-          request.destroy();
-          report.reject(new UnsupportedError('Native probe response too large'));
-        } else chunks.push(chunk);
-      });
-      request.on('error', (error) => report.reject(error));
-      request.on('end', () => {
-        try {
-          report.resolve(JSON.parse(Buffer.concat(chunks).toString('utf8')));
-        } catch (error) {
-          report.reject(error);
-        }
-        response.end('ok');
-      });
+      void readJsonStream(request, 16384, () => {
+        request.destroy();
+        return new UnsupportedError('Native probe response too large');
+      }).then(
+        (value) => {
+          resolveReport(value);
+          response.end('ok');
+        },
+        (error: unknown) => {
+          rejectReport(error);
+          if (!request.destroyed && !response.writableEnded) response.end('ok');
+        },
+      );
       return;
     }
     if (request.method !== 'GET') {
@@ -153,40 +144,34 @@ export async function verifyNativeEnvironment(
     </script>`);
     else response.writeHead(404).end();
   });
-  let tab: Tab | undefined;
-  let failure: { error: unknown } | undefined;
   try {
     await new Promise<void>((resolve, reject) => {
       server.once('error', reject);
       server.listen(0, '127.0.0.1', resolve);
     });
     origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
-    tab = await browser.newTab(`${origin}${prefix}page`, undefined, step());
-    const values = await bounded(report.promise, step(), 'Native environment verification');
-    checkNativeSamples(values, expected);
-    const primary = acceptLanguage?.split(',')[0]?.split(';')[0]?.trim();
-    let canonicalPrimary: string | undefined;
-    try {
-      canonicalPrimary = primary ? Intl.getCanonicalLocales(primary)[0] : undefined;
-    } catch {}
-    if (canonicalPrimary !== expected.locale)
-      throw new UnsupportedError('Native environment verification failed for HTTP Accept-Language');
-  } catch (error) {
-    failure = { error };
+    await browser.defaultContext.withTempTab(
+      async () => {
+        const values = await bounded(report, step(), 'Native environment verification');
+        checkNativeSamples(values, expected);
+        const primary = acceptLanguage?.split(',')[0]?.split(';')[0]?.trim();
+        let canonicalPrimary: string | undefined;
+        try {
+          canonicalPrimary = primary ? Intl.getCanonicalLocales(primary)[0] : undefined;
+        } catch {}
+        if (canonicalPrimary !== expected.locale)
+          throw new UnsupportedError(
+            'Native environment verification failed for HTTP Accept-Language',
+          );
+      },
+      `${origin}${prefix}page`,
+      step,
+    );
   } finally {
+    // Only this probe used the origin; storageState() and clearSiteData() need not visit it.
+    if (origin) browser.defaultContext.forgetOrigin(origin);
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
-    if (tab) {
-      const closing = tab.close();
-      const reportClose = (error: unknown) => browser.reportCloseFailure(tab!.id, error);
-      await within(closing, step, reportClose).catch((error) => {
-        if (failure) reportClose(error);
-        else failure = { error };
-      });
-      // Only this probe used the origin; storageState() and clearSiteData() need not visit it.
-      tab.context.forgetOrigin(origin);
-    }
   }
-  if (failure) throw failure.error;
   step();
 }

@@ -2,6 +2,30 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.1.4 — 2026-12-09
+
+### Fixed
+
+- **MCP snapshot diff value arrows**: Fixed `diffSnapshots()` repeating `old.value` on both sides of value transitions (`old -> old` is now `old -> new`).
+- **MCP `clear_site_data` reachability without `stateDir`**: Kept `storage_state` in non-read-only `browser_devtools` actions when `stateDir` is omitted so `subAction: "clear_site_data"` is callable while `save`/`restore` remain gated on `stateDir`.
+- **MCP screenshot `saveAs` path containment**: Hardened both screenshot save branches through a shared helper reusing `sanitizeDownloadFilename()` strict identity checking, canonical `realpath()` containment, and exclusive-temp atomic writes (`writeFileAtomic`).
+- **Standalone stdio lease retention & batch `browser_act` polish**: Retained and released the bound lease inside `serveBrowserMcpStdio()`, unified single-step and batch `browser_act` execution so batch mode also applies the opener-snapshot fallback on `tabClosed`, included `ms` in the `browser_observe` `wait` error message, and routed `resumeCondition` validation through `toolError()`.
+- **Eliminated full-tree `DOM.getDocument` in `query()`**: Replaced the session-wide `DOM.getDocument({ depth: -1, pierce: true })` scan in `src/dom/query.ts` with a shared frame-scoped `discoverFrameClosedShadowRoots()` helper (`Runtime.callFunctionOn` + `DOM.describeNode`), and expired cached positive scans against `CLOSED_SHADOW_SCAN_TTL` when `DOM.enable` revision stays `0`.
+- **Process exit, proxy close retry & Windows guardian compilation isolation**:
+  - Updated `BrowserProcess.endBound` to terminate disposable temporary-profile process groups with `SIGKILL` during Node.js's synchronous `exit` hook while keeping `SIGTERM` for persistent `userDataDir` profiles.
+  - Reset `ProxyForwarder.close()`'s cached promise on rejection so failed teardown can be retried.
+  - Decoupled shared Windows guardian PowerShell compilation from the first caller's timeout/`AbortSignal` so cancelling one caller does not abort concurrent waiters.
+- **MCP download delegate documentation**: Documented in English and Simplified Chinese MCP guides that `Browser.setDownloadBehavior` installs Chromium's DevTools download delegate (which does not forward native open actions), and noted `--no-download-dir` plus profile `Preferences` (e.g., via `updateProfileSettings()`) for headful dedicated profiles that require Chrome's native download bubble.
+
+### Changed
+
+- **Internal deduplication and shared primitives (`src/` reduced from 38,828 to 37,517 lines, no breaking API changes)**:
+  - Consolidated `IsolatedWorld` singleflight slot creation, retry loops, guard checks, `evaluate()` dispatch tails, option normalization, `ObjectGroupScope` confirmation wait state, and `execution-context.ts` `isNodeGone` mapping; removed obsolete `syncAutoAttach`/`needsPreScriptPause` toggle remnants; unified probe/navigation/attachment helpers across `src/page/`, `src/protocol/connection.ts`, and `src/transport/`.
+  - Added shared `lateGroupRelease` / `resolveBackendNode(s)` helpers in `src/page/runtime.ts`, `src/fs-utils.ts` (`isPidAlive`, `createExclusiveFile`, `writeExclusiveFile`, `writeFileAtomic`, `removeIfUnchanged`), `asDisconnected` in `src/protocol/errors.ts`, `applyWorkerEnvironmentOverrides` in `src/page/environment.ts`, and `nonNegativeInt`, `positiveTimeout`, `matchGlob`, `GRAPHEME_SEGMENTER`, and optional `poll()` interval in `src/utils.ts`.
+  - Removed unused `mayContainClosedShadowHost()`, deduplicated `isProxyBufferTextarea()`, `checkComposedHit()`, quad homography / OOPIF viewport projection, `Element` editable-prep / polling helpers, scroll-geometry browser snippets (`SCROLL_GEOMETRY_HELPERS_BODY`), and `locator.ts` single-element filter branching across `src/dom/`.
+  - Factored `input.ts` / `behavior.ts` / `action.ts` / `composition.ts` wrappers, `launcher.ts` channel table and lock helpers, `browser.ts` / `context.ts` / `tab-scope.ts` lifecycle helpers, and direct execution of the content-addressed cached Windows guardian executable (removing obsolete per-launch temp copying and directory sweep).
+  - Hoisted shared `browser_act` Zod schemas with `z.infer<>` types, deduplicated `step-executor.ts` scroll/text-edit/guard wrappers, routed MCP ARIA role queries through `BrowserMcpSession.findByRole()` backed by `queryByRole(..., axOut)`, and shared socket auth exchange, `isOwnerOnlyRealDir()`, `readJsonBody()`, `observeStream()`, and dual-era stdio wiring across `src/mcp/`.
+
 ## 0.1.3 — 2026-12-09
 
 ### Changed

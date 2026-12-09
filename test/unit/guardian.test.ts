@@ -1,16 +1,9 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
-import { mkdir, mkdtemp, readdir, utimes, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
 import { PassThrough, Writable } from 'node:stream';
-import {
-  Guardian,
-  ReleaseUncertainError,
-  sweepHelperDirectories,
-} from '../../src/browser/guardian.ts';
-import { bounded, poll, removeTree } from '../../src/utils.ts';
+import { Guardian, ReleaseUncertainError } from '../../src/browser/guardian.ts';
+import { bounded, poll } from '../../src/utils.ts';
 
 test('guardian captures bounded UTF-8 stderr, preserves arguments/env and confirms owned cleanup', async () => {
   const marker = '尾部-"quoted"-\\-🙂';
@@ -186,34 +179,4 @@ test('a release the helper refuses by id leaves the browser supervised', async (
   // The refusal is not a helper failure: the pipes stay open and commands still go through.
   assert.equal((refusing as unknown as { failure?: Error }).failure, undefined);
   await assert.rejects(refusing.release(), /virtual display/);
-});
-
-test('the sweep removes only stale helper directories', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'stealthcdp-sweep-'));
-  try {
-    const now = Date.now();
-    const old = new Date(now - 2 * 60 * 60 * 1000);
-    const entry = async (name: string, files: string[], stale: boolean) => {
-      await mkdir(join(root, name));
-      for (const file of files) await writeFile(join(root, name, file), '');
-      if (stale) await utimes(join(root, name), old, old);
-    };
-    await entry('stealthcdp-guardian-exited', ['guardian.exe'], true);
-    await entry('stealthcdp-guardian-failed', [], true);
-    // A launch may still be compiling into a recent directory.
-    await entry('stealthcdp-guardian-recent', ['guardian.exe'], false);
-    await entry('stealthcdp-other', ['guardian.exe'], true);
-    await writeFile(join(root, 'stealthcdp-guardian-file'), '');
-    await utimes(join(root, 'stealthcdp-guardian-file'), old, old);
-    await sweepHelperDirectories(root, now);
-    assert.deepEqual((await readdir(root)).sort(), [
-      'stealthcdp-guardian-file',
-      'stealthcdp-guardian-recent',
-      'stealthcdp-other',
-    ]);
-    // A missing root is not an error.
-    await sweepHelperDirectories(join(root, 'missing'), now);
-  } finally {
-    await removeTree(root);
-  }
 });

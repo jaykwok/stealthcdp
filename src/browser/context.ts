@@ -233,6 +233,28 @@ export class BrowserContext {
     this.usedOrigins.delete(httpOrigin(origin) ?? origin);
   }
   /**
+   * @internal Runs `fn` in an owned temporary tab and closes it afterward (sharing `step`'s budget
+   * when provided). A failure from `fn` is never masked by a close failure.
+   */
+  async withTempTab<T>(
+    fn: (tab: Tab) => Promise<T>,
+    url = 'about:blank',
+    step?: () => WaitOptions,
+  ): Promise<T> {
+    const tab = await this.newTab(url, step?.());
+    const report = (failure: unknown) => this.browser.reportCloseFailure(tab.id, failure);
+    const close = () => (step ? within(tab.close(), step, report) : tab.close());
+    let result: T;
+    try {
+      result = await fn(tab);
+    } catch (error) {
+      await close().catch(report);
+      throw error;
+    }
+    await close();
+    return result;
+  }
+  /**
    * Visits each origin in one owned temporary tab whose document requests are fulfilled with an
    * empty page: the site is never contacted, cannot redirect, and runs no script.
    */
@@ -242,17 +264,7 @@ export class BrowserContext {
   ): Promise<void> {
     const list = [...origins];
     if (!list.length) return;
-    const tab = await this.newTab();
-    try {
-      await this.visitOrigins(tab, list, fn);
-    } catch (error) {
-      // The visit's failure stands; a failure to close the tab as well is reported apart from it.
-      await tab
-        .close()
-        .catch((failure: unknown) => this.browser.reportCloseFailure(tab.id, failure));
-      throw error;
-    }
-    await tab.close();
+    await this.withTempTab((tab) => this.visitOrigins(tab, list, fn));
   }
   /**
    * Navigates `tab` to each origin on an empty page that is fulfilled ahead of the tab's own
@@ -322,15 +334,12 @@ export class BrowserContext {
   ): Promise<Protocol.Target.TargetInfo[]> {
     if (!pages.length) return [];
     if (this.id) return pages.filter((info) => info.browserContextId === this.id);
-    const { browserContextIds, defaultBrowserContextId } = await this.browser.cdp.sendWith(
-      'Target.getBrowserContexts',
-      options,
-    );
-    return pages.filter((info) =>
-      defaultBrowserContextId
-        ? !info.browserContextId || info.browserContextId === defaultBrowserContextId
-        : !browserContextIds.includes(info.browserContextId ?? ''),
-    );
+    const matched: Protocol.Target.TargetInfo[] = [];
+    for (const info of pages) {
+      if ((await this.browser.resolveContext(info.browserContextId, options)) === this)
+        matched.push(info);
+    }
+    return matched;
   }
   /**
    * Deletes the cookies and storage of some sites, keeping everything else in the context.
@@ -592,23 +601,13 @@ export class BrowserContext {
    * is closed within `step`'s budget; once that is spent, it closes after this returns, and a
    * failure to close it is reported through browser.errors.
    */
-  private async withPageSession<T>(
+  private withPageSession<T>(
     fn: (session: Session) => Promise<T>,
     step: () => WaitOptions,
   ): Promise<T> {
     const open = this.tabs.find((tab) => !tab.crashed);
     if (open) return fn(open.cdp);
-    const tab = await this.newTab('about:blank', step());
-    const report = (failure: unknown) => this.browser.reportCloseFailure(tab.id, failure);
-    let result: T;
-    try {
-      result = await fn(tab.cdp);
-    } catch (error) {
-      await within(tab.close(), step, report).catch(report);
-      throw error;
-    }
-    await within(tab.close(), step, report);
-    return result;
+    return this.withTempTab((tab) => fn(tab.cdp), 'about:blank', step);
   }
   /**
    * Cookies plus first-party localStorage of every HTTP(S) origin any frame of this context has

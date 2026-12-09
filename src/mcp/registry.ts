@@ -18,6 +18,58 @@ export interface StoredRef {
   meta?: RefMeta;
 }
 
+class AliasMap {
+  private readonly forward = new Map<string, string>();
+  private readonly reverse = new Map<string, string>();
+  private counter = 0;
+  private readonly prefix: string;
+
+  constructor(prefix: string) {
+    this.prefix = prefix;
+  }
+
+  get size(): number {
+    return this.forward.size;
+  }
+
+  has(rawId: string): boolean {
+    return this.forward.has(rawId);
+  }
+
+  peek(rawId: string): string | undefined {
+    return this.forward.get(rawId);
+  }
+
+  getOrCreate(rawId: string, beforeCreate?: () => void): string {
+    let alias = this.forward.get(rawId);
+    if (!alias) {
+      beforeCreate?.();
+      alias = `${this.prefix}${++this.counter}`;
+      this.forward.set(rawId, alias);
+      this.reverse.set(alias, rawId);
+    }
+    return alias;
+  }
+
+  resolve(id: string): string {
+    return this.reverse.get(id) ?? id;
+  }
+
+  retain(keep: ReadonlySet<string>): void {
+    for (const [rawId, alias] of this.forward) {
+      if (!keep.has(rawId)) {
+        this.forward.delete(rawId);
+        this.reverse.delete(alias);
+      }
+    }
+  }
+
+  clear(): void {
+    this.forward.clear();
+    this.reverse.clear();
+  }
+}
+
 /**
  * Per-session short-ID registry (`t1` tabs, `f1` frames, `e1` element refs), passive title/opener
  * tracking scoped strictly to owned tabs, and generation-bound snapshot diff cache.
@@ -26,12 +78,8 @@ export class McpRegistry {
   private refs = new Map<string, StoredRef>();
   private refKeys = new Map<string, string>();
   private refCounter = 0;
-  private tabAliases = new Map<string, string>();
-  private tabByAlias = new Map<string, string>();
-  private tabCounter = 0;
-  private frameAliases = new Map<string, string>();
-  private frameByAlias = new Map<string, string>();
-  private frameCounter = 0;
+  private tabs = new AliasMap('t');
+  private frames = new AliasMap('f');
   readonly titles = new Map<string, string>();
   readonly openers = new Map<string, string>();
   readonly lastSnapshots = new Map<string, Snapshot>();
@@ -41,57 +89,41 @@ export class McpRegistry {
   }
 
   get retainedTabAliases(): number {
-    return this.tabAliases.size;
+    return this.tabs.size;
   }
 
   hasTabAlias(rawId: string): boolean {
-    return this.tabAliases.has(rawId);
+    return this.tabs.has(rawId);
   }
 
   peekTabAlias(rawId: string): string | undefined {
-    return this.tabAliases.get(rawId);
+    return this.tabs.peek(rawId);
   }
 
   tabAlias(rawId: string): string {
-    let alias = this.tabAliases.get(rawId);
-    if (!alias) {
-      alias = `t${++this.tabCounter}`;
-      this.tabAliases.set(rawId, alias);
-      this.tabByAlias.set(alias, rawId);
-    }
-    return alias;
+    return this.tabs.getOrCreate(rawId);
   }
 
   resolveTabAlias(id: string): string {
-    return this.tabByAlias.get(id) ?? id;
+    return this.tabs.resolve(id);
   }
 
   frameAlias(rawId: string, liveTabs?: () => readonly Tab[]): string {
-    let alias = this.frameAliases.get(rawId);
-    if (!alias) {
-      if (this.frameAliases.size >= MAX_FRAME_ALIASES && liveTabs) {
+    return this.frames.getOrCreate(rawId, () => {
+      if (this.frames.size >= MAX_FRAME_ALIASES && liveTabs) {
         this.pruneFrameAliases(liveTabs());
       }
-      alias = `f${++this.frameCounter}`;
-      this.frameAliases.set(rawId, alias);
-      this.frameByAlias.set(alias, rawId);
-    }
-    return alias;
+    });
   }
 
   resolveFrameId(id: string): string {
-    return this.frameByAlias.get(id) ?? id;
+    return this.frames.resolve(id);
   }
 
   pruneFrameAliases(tabs: readonly Tab[]): void {
     const live = new Set<string>();
     for (const tab of tabs) for (const frame of tab.frames) live.add(frame.id);
-    for (const [rawId, alias] of this.frameAliases) {
-      if (!live.has(rawId)) {
-        this.frameAliases.delete(rawId);
-        this.frameByAlias.delete(alias);
-      }
-    }
+    this.frames.retain(live);
   }
 
   tabTitle(tab: Tab): string | undefined {
@@ -190,22 +222,15 @@ export class McpRegistry {
     if (pinnedTabIds) {
       for (const id of pinnedTabIds) keepTabs.add(id);
     }
-    for (const [rawId, alias] of this.tabAliases) {
-      if (!keepTabs.has(rawId)) {
-        this.tabAliases.delete(rawId);
-        this.tabByAlias.delete(alias);
-      }
-    }
+    this.tabs.retain(keepTabs);
     this.pruneFrameAliases(remainingTabs);
   }
 
   clear(): void {
     this.refs.clear();
     this.refKeys.clear();
-    this.tabAliases.clear();
-    this.tabByAlias.clear();
-    this.frameAliases.clear();
-    this.frameByAlias.clear();
+    this.tabs.clear();
+    this.frames.clear();
     this.titles.clear();
     this.openers.clear();
     this.lastSnapshots.clear();

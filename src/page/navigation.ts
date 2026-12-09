@@ -92,11 +92,7 @@ export class NavigationWatcher {
           detail: 'Page crashed during navigation',
         }),
       );
-    this.cleanups.push(
-      tab.session.crashed
-        ? tab.session.crashed.on(onCrash)
-        : tab.session.on('Inspector.targetCrashed', onCrash),
-    );
+    this.cleanups.push(tab.session.crashed.on(onCrash));
     this.cleanups.push(tab.session.disconnected.on((e) => this.cancel(e)));
     const timer = setTimeout(
       () =>

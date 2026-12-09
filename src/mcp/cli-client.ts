@@ -1,23 +1,18 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import {
-  chmod,
-  lstat,
-  mkdir,
-  open,
-  readFile,
-  realpath,
-  rename,
-  rm,
-  writeFile,
-} from 'node:fs/promises';
-import { createConnection } from 'node:net';
+import { chmod, lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { BrowserMcpSocketClientTransport } from './socket.ts';
+import { isPidAlive, removeIfUnchanged, writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
+import { delay } from '../utils.ts';
+import {
+  BrowserMcpSocketClientTransport,
+  isOwnerOnlyRealDir,
+  socketAuthExchange,
+} from './socket.ts';
 import { PACKAGE } from '../version.ts';
 
 export const CLI_SUBCOMMANDS = new Set([
@@ -78,17 +73,48 @@ function daemonDir(): string {
   return join(base, 'stealthcdp');
 }
 
-function daemonStatePath(): string {
-  return process.env.STEALTHCDP_CLI_STATE || join(daemonDir(), 'daemon.json');
+const SNAP_COMMANDS = new Set([
+  'open',
+  'goto',
+  'back',
+  'forward',
+  'reload',
+  'click',
+  'fill',
+  'type',
+  'press',
+  'select',
+  'check',
+  'drag',
+  'scroll',
+  'batch',
+]);
+
+type FlagSpec = string | readonly [key: string, kind: 'bool' | 'number' | 'json'];
+
+function pickFlags(
+  flags: ReadonlyMap<string, string | boolean>,
+  target: Record<string, unknown>,
+  map: Record<string, FlagSpec>,
+): void {
+  for (const [flag, spec] of Object.entries(map)) {
+    const value = flags.get(flag);
+    if (value === undefined) continue;
+    if (typeof spec === 'string') {
+      if (typeof value === 'string') target[spec] = value;
+      continue;
+    }
+    const [key, kind] = spec;
+    if (kind === 'bool') {
+      if (value) target[key] = true;
+    } else if (typeof value === 'string') {
+      target[key] = kind === 'number' ? Number(value) : JSON.parse(value);
+    }
+  }
 }
 
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === 'EPERM';
-  }
+function daemonStatePath(): string {
+  return process.env.STEALTHCDP_CLI_STATE || join(daemonDir(), 'daemon.json');
 }
 
 async function readRawDaemonRecord(): Promise<DaemonRecord | undefined> {
@@ -121,7 +147,7 @@ async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> 
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     if (!isPidAlive(pid)) return true;
-    await new Promise((r) => setTimeout(r, 40));
+    await delay(40);
   }
   return !isPidAlive(pid);
 }
@@ -149,19 +175,6 @@ async function ensureStateParentDir(statePath: string): Promise<void> {
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     await mkdir(stateDir, { recursive: true, mode: 0o700 });
-  }
-}
-
-async function isOwnerOnlyRealDir(dir: string): Promise<boolean> {
-  if (process.platform === 'win32') return true;
-  try {
-    const info = await lstat(dir);
-    if (!info.isDirectory()) return false;
-    if (process.getuid && info.uid !== process.getuid()) return false;
-    if ((info.mode & 0o077) !== 0) return false;
-    return (await realpath(dir)) === resolve(dir);
-  } catch {
-    return false;
   }
 }
 
@@ -203,23 +216,19 @@ async function inspectLockFile(
   return { content, mtimeMs: info.mtimeMs, stale: stalePid || expired };
 }
 
-async function removeIfUnchanged(
+async function removeLockIfUnchanged(
   filePath: string,
   expectedContent: string,
   expectedMtimeMs?: number,
 ): Promise<void> {
-  try {
-    const [latest, info] = await Promise.all([readFile(filePath, 'utf8'), lstat(filePath)]);
-    if (latest !== expectedContent) return;
-    if (
-      expectedContent === '' &&
-      expectedMtimeMs !== undefined &&
-      info.mtimeMs !== expectedMtimeMs
-    ) {
+  if (expectedContent === '' && expectedMtimeMs !== undefined) {
+    try {
+      if ((await lstat(filePath)).mtimeMs !== expectedMtimeMs) return;
+    } catch {
       return;
     }
-    await rm(filePath, { force: true }).catch(() => {});
-  } catch {}
+  }
+  await removeIfUnchanged(filePath, expectedContent);
 }
 
 async function removeStaleUnixSocket(sockPath: string): Promise<void> {
@@ -244,35 +253,25 @@ async function withDaemonLock<T>(task: () => Promise<T>): Promise<T> {
   };
   while (true) {
     try {
-      const handle = await open(lockPath, 'wx', 0o600);
-      try {
-        await handle.writeFile(lockToken, 'utf8');
-      } finally {
-        await handle.close();
-      }
+      await writeExclusiveFile(lockPath, lockToken, 0o600);
       break;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
       checkDeadline();
       const snapshot = await inspectLockFile(lockPath, LOCK_STALE_MS);
       if (!snapshot) {
-        await new Promise((r) => setTimeout(r, 10));
+        await delay(10);
         continue;
       }
       if (snapshot.stale) {
         const reclaimPath = `${lockPath}.reclaim`;
         const reclaimToken = `${process.pid}\n${Date.now()}\n${randomUUID()}\n`;
         try {
-          const reclaimHandle = await open(reclaimPath, 'wx', 0o600);
+          await writeExclusiveFile(reclaimPath, reclaimToken, 0o600);
           try {
-            await reclaimHandle.writeFile(reclaimToken, 'utf8');
+            await removeLockIfUnchanged(lockPath, snapshot.content, snapshot.mtimeMs);
           } finally {
-            await reclaimHandle.close();
-          }
-          try {
-            await removeIfUnchanged(lockPath, snapshot.content, snapshot.mtimeMs);
-          } finally {
-            await removeIfUnchanged(reclaimPath, reclaimToken);
+            await removeLockIfUnchanged(reclaimPath, reclaimToken);
           }
           checkDeadline();
           continue;
@@ -280,7 +279,7 @@ async function withDaemonLock<T>(task: () => Promise<T>): Promise<T> {
           if ((reclaimErr as NodeJS.ErrnoException).code === 'EEXIST') {
             const reclaimSnapshot = await inspectLockFile(reclaimPath, RECLAIM_STALE_MS);
             if (reclaimSnapshot?.stale) {
-              await removeIfUnchanged(
+              await removeLockIfUnchanged(
                 reclaimPath,
                 reclaimSnapshot.content,
                 reclaimSnapshot.mtimeMs,
@@ -294,28 +293,20 @@ async function withDaemonLock<T>(task: () => Promise<T>): Promise<T> {
         }
       }
       checkDeadline();
-      await new Promise((r) => setTimeout(r, 40));
+      await delay(40);
     }
   }
   try {
     return await task();
   } finally {
-    await removeIfUnchanged(lockPath, lockToken);
+    await removeLockIfUnchanged(lockPath, lockToken);
   }
 }
 
 async function writeDaemonStateAtomically(record: DaemonRecord): Promise<void> {
   const statePath = daemonStatePath();
   await ensureStateParentDir(statePath);
-  const tmpPath = `${statePath}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
-  await writeFile(tmpPath, JSON.stringify(record), { mode: 0o600 });
-  if (process.platform !== 'win32') await chmod(tmpPath, 0o600).catch(() => {});
-  try {
-    await rename(tmpPath, statePath);
-  } catch (error) {
-    await rm(tmpPath, { force: true }).catch(() => {});
-    throw error;
-  }
+  await writeFileAtomic(statePath, JSON.stringify(record), 0o600);
   if (process.platform !== 'win32') await chmod(statePath, 0o600).catch(() => {});
 }
 
@@ -333,57 +324,33 @@ async function requestDaemonShutdown(
   conn: Pick<CliConnectionOverride, 'path' | 'token'>,
   timeoutMs = 2000,
 ): Promise<{ acked: boolean; pid?: number; reason?: 'dead' | 'timeout' | 'rejected' }> {
-  return new Promise<{ acked: boolean; pid?: number; reason?: 'dead' | 'timeout' | 'rejected' }>(
-    (done) => {
-      let settled = false;
-      let buffer = '';
-      const socket = createConnection(conn.path);
-      const finish = (outcome: {
-        acked: boolean;
-        pid?: number;
-        reason?: 'dead' | 'timeout' | 'rejected';
-      }) => {
-        if (settled) return;
-        settled = true;
-        clearTimeout(timer);
-        socket.destroy();
-        done(outcome);
-      };
-      const timer = setTimeout(() => finish({ acked: false, reason: 'timeout' }), timeoutMs);
-      socket.on('error', (error) =>
-        finish({ acked: false, reason: isEndpointDefinitelyGone(error) ? 'dead' : 'rejected' }),
-      );
-      socket.on('close', () => finish({ acked: false, reason: 'rejected' }));
-      socket.once('connect', () => {
-        socket.write(
-          JSON.stringify({ type: 'stealthcdp-auth', token: conn.token, action: 'shutdown' }) + '\n',
-        );
-      });
-      socket.on('data', (chunk: Buffer) => {
-        buffer += chunk.toString('utf8');
-        const nl = buffer.indexOf('\n');
-        if (nl < 0) {
-          if (buffer.length > 4096) finish({ acked: false, reason: 'rejected' });
-          return;
-        }
-        try {
-          const reply = JSON.parse(buffer.slice(0, nl)) as Record<string, unknown>;
-          const acked = reply.type === 'stealthcdp-auth' && reply.shutdown === true;
-          const pid =
-            typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0
-              ? reply.pid
-              : undefined;
-          finish({
-            acked,
-            ...(pid !== undefined ? { pid } : {}),
-            ...(!acked ? { reason: 'rejected' as const } : {}),
-          });
-        } catch {
-          finish({ acked: false, reason: 'rejected' });
-        }
-      });
-    },
-  );
+  try {
+    const { socket, reply } = await socketAuthExchange(
+      conn.path,
+      { type: 'stealthcdp-auth', token: conn.token, action: 'shutdown' },
+      timeoutMs,
+    );
+    socket.destroy();
+    const acked = reply !== null && reply.type === 'stealthcdp-auth' && reply.shutdown === true;
+    const pid =
+      reply && typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0
+        ? reply.pid
+        : undefined;
+    return {
+      acked,
+      ...(pid !== undefined ? { pid } : {}),
+      ...(!acked ? { reason: 'rejected' as const } : {}),
+    };
+  } catch (error) {
+    if (isEndpointDefinitelyGone(error)) return { acked: false, reason: 'dead' };
+    const cause = error instanceof Error ? error.cause : undefined;
+    const timedOut =
+      (error instanceof Error && error.message === 'Socket connect deadline exceeded') ||
+      (cause instanceof Error &&
+        (cause.message === 'Socket connect deadline exceeded' ||
+          cause.message === 'Socket authentication timed out'));
+    return { acked: false, reason: timedOut ? 'timeout' : 'rejected' };
+  }
 }
 
 async function probeSocketIdentity(
@@ -484,7 +451,7 @@ async function ensureDaemon(launchFlags: string[] = []): Promise<DaemonRecord> {
         return record;
       }
       if (!isPidAlive(child.pid)) break;
-      await new Promise((r) => setTimeout(r, 80));
+      await delay(80);
     }
     const shutdown = await requestDaemonShutdown({ path: sockPath, token }, 1000);
     if (!shutdown.acked || !(await waitForPidExit(child.pid, 2000))) {
@@ -536,15 +503,12 @@ export async function runCliSubcommand(
         throw error;
       }
       return withDaemonLock(async () => {
+        const clearAndReturn = async (stopped: boolean): Promise<CliOutput> => {
+          await rm(statePath, { force: true }).catch(() => {});
+          return { exitCode: 0, stdout: JSON.stringify({ stopped }) };
+        };
         const raw = await readRawDaemonRecord();
-        if (!raw) {
-          await rm(statePath, { force: true }).catch(() => {});
-          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
-        }
-        if (!isPidAlive(raw.pid)) {
-          await rm(statePath, { force: true }).catch(() => {});
-          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
-        }
+        if (!raw || !isPidAlive(raw.pid)) return clearAndReturn(false);
         // Always shut down via the authenticated socket channel; never send an OS signal to an
         // unverified PID from a state file, because PIDs can be recycled between checks.
         const shutdown = await requestDaemonShutdown({ path: raw.path, token: raw.token });
@@ -553,25 +517,16 @@ export async function runCliSubcommand(
             shutdown.pid !== undefined
               ? await waitForPidExit(shutdown.pid, 7000)
               : !(await probeSocketConnection({ path: raw.path, token: raw.token }));
-          if (exited) {
-            await rm(statePath, { force: true }).catch(() => {});
-            return { exitCode: 0, stdout: JSON.stringify({ stopped: true }) };
-          }
+          if (exited) return clearAndReturn(true);
           return {
             exitCode: 1,
             stdout: '',
             stderr: `stealthcdp daemon (pid ${shutdown.pid ?? raw.pid}) acknowledged shutdown but did not exit within 7000ms`,
           };
         }
-        if (shutdown.reason === 'dead') {
-          await rm(statePath, { force: true }).catch(() => {});
-          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
-        }
+        if (shutdown.reason === 'dead') return clearAndReturn(false);
         const probe = await probeSocketIdentity({ path: raw.path, token: raw.token });
-        if (probe.status === 'dead') {
-          await rm(statePath, { force: true }).catch(() => {});
-          return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
-        }
+        if (probe.status === 'dead') return clearAndReturn(false);
         if (probe.status === 'unresponsive') {
           return {
             exitCode: 1,
@@ -697,21 +652,18 @@ export async function runCliSubcommand(
       toolName = 'browser_navigate';
       toolArgs.action = 'open';
       if (positionals[0]) toolArgs.url = positionals[0];
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'goto':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp goto <url>');
       toolName = 'browser_navigate';
       toolArgs.action = 'goto';
       toolArgs.url = positionals[0];
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'back':
     case 'forward':
     case 'reload':
       toolName = 'browser_navigate';
       toolArgs.action = cmd;
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'tabs':
       toolName = 'browser_navigate';
@@ -744,16 +696,20 @@ export async function runCliSubcommand(
           : flags.get('--viewport')
             ? 'viewport'
             : 'interactive';
-      if (flags.has('--boxes')) toolArgs.includeBoxes = true;
-      if (typeof flags.get('--root') === 'string') toolArgs.root = flags.get('--root');
-      if (typeof flags.get('--frame') === 'string') toolArgs.frameId = flags.get('--frame');
-      if (typeof flags.get('--limit') === 'string') toolArgs.limit = Number(flags.get('--limit'));
+      pickFlags(flags, toolArgs, {
+        '--boxes': ['includeBoxes', 'bool'],
+        '--root': 'root',
+        '--frame': 'frameId',
+        '--limit': ['limit', 'number'],
+      });
       break;
     case 'find': {
       toolName = 'browser_observe';
       toolArgs.action = 'find';
-      if (flags.get('--all-frames')) toolArgs.allFrames = true;
-      if (flags.get('--exact')) toolArgs.exact = true;
+      pickFlags(flags, toolArgs, {
+        '--all-frames': ['allFrames', 'bool'],
+        '--exact': ['exact', 'bool'],
+      });
       if (typeof flags.get('--role') === 'string') {
         toolArgs.role = flags.get('--role');
         if (typeof flags.get('--name') === 'string') toolArgs.name = flags.get('--name');
@@ -782,16 +738,18 @@ export async function runCliSubcommand(
       else if (typeof flags.get('--load-state') === 'string')
         toolArgs.loadState = flags.get('--load-state');
       else if (positionals[0]) toolArgs.css = positionals[0];
-      if (typeof flags.get('--state') === 'string') toolArgs.state = flags.get('--state');
+      pickFlags(flags, toolArgs, { '--state': 'state' });
       break;
     case 'shot':
       toolName = 'browser_observe';
       toolArgs.action = 'screenshot';
       shotOutputPath = positionals[0];
-      if (flags.get('--full-page')) toolArgs.fullPage = true;
-      if (typeof flags.get('--ref') === 'string') toolArgs.ref = flags.get('--ref');
-      if (typeof flags.get('--marks') === 'string') toolArgs.marks = flags.get('--marks');
-      if (typeof flags.get('--format') === 'string') toolArgs.format = flags.get('--format');
+      pickFlags(flags, toolArgs, {
+        '--full-page': ['fullPage', 'bool'],
+        '--ref': 'ref',
+        '--marks': 'marks',
+        '--format': 'format',
+      });
       break;
     case 'click': {
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp click <ref|x,y>');
@@ -807,7 +765,6 @@ export async function runCliSubcommand(
       }
       if (flags.get('--right')) toolArgs.button = 'right';
       if (flags.get('--double')) toolArgs.clickCount = 2;
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     }
     case 'fill':
@@ -816,8 +773,7 @@ export async function runCliSubcommand(
       toolArgs.action = 'fill';
       toolArgs.ref = positionals[0];
       toolArgs.text = positionals.slice(1).join(' ');
-      if (flags.get('--submit')) toolArgs.submit = true;
-      if (snapAfter) toolArgs.snapshot = true;
+      pickFlags(flags, toolArgs, { '--submit': ['submit', 'bool'] });
       break;
     case 'type':
       if (!positionals.length) throw new TypeError('Usage: stealthcdp type [ref] <text>');
@@ -829,16 +785,16 @@ export async function runCliSubcommand(
       } else {
         toolArgs.text = positionals.join(' ');
       }
-      if (flags.get('--replace')) toolArgs.replace = true;
-      if (flags.get('--submit')) toolArgs.submit = true;
-      if (snapAfter) toolArgs.snapshot = true;
+      pickFlags(flags, toolArgs, {
+        '--replace': ['replace', 'bool'],
+        '--submit': ['submit', 'bool'],
+      });
       break;
     case 'press':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp press <key>');
       toolName = 'browser_act';
       toolArgs.action = 'press_key';
       toolArgs.key = positionals[0];
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'select':
       if (positionals.length < 2) throw new TypeError('Usage: stealthcdp select <ref> <value...>');
@@ -846,7 +802,6 @@ export async function runCliSubcommand(
       toolArgs.action = 'select';
       toolArgs.ref = positionals[0];
       toolArgs.values = positionals.slice(1);
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'check':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp check <ref> [--uncheck]');
@@ -854,7 +809,6 @@ export async function runCliSubcommand(
       toolArgs.action = 'check';
       toolArgs.ref = positionals[0];
       toolArgs.checked = !flags.get('--uncheck');
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'hover': {
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp hover <ref|x,y>');
@@ -870,8 +824,7 @@ export async function runCliSubcommand(
       toolArgs.action = 'drag';
       toolArgs.from = parseEndpointArg(positionals[0]!);
       toolArgs.to = parseEndpointArg(positionals[1]!);
-      if (typeof flags.get('--mode') === 'string') toolArgs.mode = flags.get('--mode');
-      if (snapAfter) toolArgs.snapshot = true;
+      pickFlags(flags, toolArgs, { '--mode': 'mode' });
       break;
     case 'scroll': {
       toolName = 'browser_act';
@@ -879,10 +832,7 @@ export async function runCliSubcommand(
       const dir = positionals[0] ?? 'down';
       if (['top', 'bottom', 'intoView'].includes(dir)) toolArgs.to = dir;
       else toolArgs.direction = dir;
-      if (typeof flags.get('--ref') === 'string') toolArgs.ref = flags.get('--ref');
-      if (typeof flags.get('--amount') === 'string')
-        toolArgs.amount = Number(flags.get('--amount'));
-      if (snapAfter) toolArgs.snapshot = true;
+      pickFlags(flags, toolArgs, { '--ref': 'ref', '--amount': ['amount', 'number'] });
       break;
     }
     case 'dialog':
@@ -895,37 +845,38 @@ export async function runCliSubcommand(
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp batch <jsonStepsArray>');
       toolName = 'browser_act';
       toolArgs.steps = JSON.parse(positionals[0]) as unknown[];
-      if (snapAfter) toolArgs.snapshot = true;
       break;
     case 'eval':
       if (!positionals[0]) throw new TypeError('Usage: stealthcdp eval <script>');
       toolName = 'browser_evaluate';
       toolArgs.script = positionals[0];
-      if (typeof flags.get('--ref') === 'string') toolArgs.ref = flags.get('--ref');
-      if (typeof flags.get('--arg') === 'string')
-        toolArgs.arg = JSON.parse(flags.get('--arg') as string);
+      pickFlags(flags, toolArgs, { '--ref': 'ref', '--arg': ['arg', 'json'] });
       if (flags.get('--main')) toolArgs.world = 'main';
       break;
     case 'net':
       toolName = 'browser_devtools';
       toolArgs.action = 'network';
       toolArgs.subAction = positionals[0] ?? 'read';
-      if (typeof flags.get('--filter') === 'string') toolArgs.filter = flags.get('--filter');
-      if (flags.get('--errors')) toolArgs.onlyErrors = true;
-      if (typeof flags.get('--request-id') === 'string')
-        toolArgs.requestId = flags.get('--request-id');
+      pickFlags(flags, toolArgs, {
+        '--filter': 'filter',
+        '--errors': ['onlyErrors', 'bool'],
+        '--request-id': 'requestId',
+      });
       break;
     case 'console':
       toolName = 'browser_devtools';
       toolArgs.action = 'console';
       toolArgs.subAction = positionals[0] ?? 'read';
-      if (typeof flags.get('--filter') === 'string') toolArgs.filter = flags.get('--filter');
-      if (flags.get('--errors')) toolArgs.onlyErrors = true;
-      if (flags.get('--runtime')) toolArgs.includeRuntime = true;
+      pickFlags(flags, toolArgs, {
+        '--filter': 'filter',
+        '--errors': ['onlyErrors', 'bool'],
+        '--runtime': ['includeRuntime', 'bool'],
+      });
       break;
     default:
       throw new TypeError(`Unknown CLI subcommand: ${cmd}`);
   }
+  if (snapAfter && SNAP_COMMANDS.has(cmd)) toolArgs.snapshot = true;
 
   const transport = new BrowserMcpSocketClientTransport({
     path: resolvedConn.path,

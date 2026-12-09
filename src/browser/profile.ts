@@ -1,8 +1,8 @@
-import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { randomUUID } from 'node:crypto';
+import { mkdir, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { StealthCdpError } from '../errors.ts';
+import { writeFileAtomic } from '../fs-utils.ts';
 export type ProfileSettings = { [key: string]: unknown };
 export interface ProfileSettingsUpdate {
   /** Merged into `<directory>/Local State`, which holds browser-wide settings. */
@@ -58,13 +58,7 @@ async function readSettings(path: string): Promise<ProfileSettings> {
 async function updateFile(path: string, patch: ProfileSettings): Promise<void> {
   const next = merge(await readSettings(path), patch);
   await mkdir(dirname(path), { recursive: true });
-  const temporary = join(dirname(path), `.stealthcdp-${randomUUID()}.tmp`);
-  try {
-    await writeFile(temporary, JSON.stringify(next));
-    await rename(temporary, path);
-  } finally {
-    await rm(temporary, { force: true });
-  }
+  await writeFileAtomic(path, JSON.stringify(next));
   const missing = differences(await readSettings(path), patch);
   if (missing.length)
     throw new StealthCdpError(`${path} did not keep ${missing.join(', ')} after writing`);

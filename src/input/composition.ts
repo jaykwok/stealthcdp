@@ -63,6 +63,8 @@ const worlds = new WeakMap<Session, { objectId: string; contextId: number }>();
 const WORLD_GROUP = 'scdp-composition-world';
 type Kind = 'editable' | 'content' | 'none' | 'unknown';
 type Send = InputAction['send'];
+const LOST_FOCUS = 'Composition target lost focus or its document changed';
+const PROBE_FAILED = 'Composition focus probe failed';
 function isStale(error: unknown): boolean {
   return isObjectGone(error) || isWorldMismatch(error) || isNodeGone(error);
 }
@@ -85,11 +87,27 @@ export class Composition {
     this.action = action;
     this.options = options;
   }
+  private sender(cleanup = false): Send {
+    return (cleanup ? this.action.sendCleanup : this.action.send).bind(this.action) as Send;
+  }
+  private async callProbe(
+    send: Send,
+    params: Protocol.Runtime.CallFunctionOnRequest,
+    options: { mapStale?: boolean } = {},
+  ): Promise<Protocol.Runtime.CallFunctionOnResponse> {
+    try {
+      return await send(this.session, 'Runtime.callFunctionOn', params);
+    } catch (error) {
+      if (options.mapStale && isStale(error))
+        throw new ActionabilityError(LOST_FOCUS, { cause: error });
+      throw error;
+    }
+  }
   private async captureFocus(): Promise<void> {
     const group = (this.group = 'scdp-composition-' + randomUUID());
     this.action.release(() => this.action.releaseObjects(this.session, { objectGroup: group }));
     try {
-      const { element, kind } = await this.resolveFocus(group, this.action.send.bind(this.action));
+      const { element, kind } = await this.resolveFocus(group, this.sender(false));
       if (!element) throw new ActionabilityError('Composition requires a focused element');
       if (kind === 'none')
         throw new ActionabilityError('Composition requires an editable focused element');
@@ -101,27 +119,23 @@ export class Composition {
       // Timeouts and disconnects stop the action as they are; only a replaced document is mapped.
       if (!isStale(error)) throw error;
       this.global = undefined;
-      throw new ActionabilityError('Composition target lost focus or its document changed', {
-        cause: error,
-      });
+      throw new ActionabilityError(LOST_FOCUS, { cause: error });
     }
   }
   private async watchEnd(element: string, group: string): Promise<void> {
-    const { result, exceptionDetails } = await this.action.send(
-      this.session,
-      'Runtime.callFunctionOn',
-      { objectId: element, functionDeclaration: WATCH_END, objectGroup: group },
-    );
+    const { result, exceptionDetails } = await this.callProbe(this.sender(false), {
+      objectId: element,
+      functionDeclaration: WATCH_END,
+      objectGroup: group,
+    });
     if (exceptionDetails || !result.objectId) return;
     const state = (this.endWatch = result.objectId);
     this.action.release(async () => {
-      await this.action
-        .sendCleanup(this.session, 'Runtime.callFunctionOn', {
-          objectId: element,
-          functionDeclaration: UNWATCH_END,
-          arguments: [{ objectId: state }],
-        })
-        .catch(() => {});
+      await this.callProbe(this.sender(true), {
+        objectId: element,
+        functionDeclaration: UNWATCH_END,
+        arguments: [{ objectId: state }],
+      }).catch(() => {});
     });
   }
   /**
@@ -135,12 +149,12 @@ export class Composition {
     if (!object.objectId) return { kind: 'none' };
     let element: string = object.objectId;
     for (let roots = 0; ; roots++) {
-      const { result, exceptionDetails } = await send(this.session, 'Runtime.callFunctionOn', {
+      const { result, exceptionDetails } = await this.callProbe(send, {
         objectId: element,
         functionDeclaration: CLASSIFY,
         returnByValue: true,
       });
-      if (exceptionDetails) throw new ActionabilityError('Composition focus probe failed');
+      if (exceptionDetails) throw new ActionabilityError(PROBE_FAILED);
       const { kind, host } = result.value as { kind: Kind; host: boolean };
       const inner: string | undefined = host
         ? await this.closedRootFocus(element, contextId, group, send)
@@ -154,13 +168,12 @@ export class Composition {
         continue;
       }
       if (kind !== 'content') return { element, kind };
-      const { result: editor, exceptionDetails: failed } = await send(
-        this.session,
-        'Runtime.callFunctionOn',
-        { objectId: element, functionDeclaration: EDITING_HOST, objectGroup: group },
-      );
-      if (failed || !editor.objectId)
-        throw new ActionabilityError('Composition focus probe failed');
+      const { result: editor, exceptionDetails: failed } = await this.callProbe(send, {
+        objectId: element,
+        functionDeclaration: EDITING_HOST,
+        objectGroup: group,
+      });
+      if (failed || !editor.objectId) throw new ActionabilityError(PROBE_FAILED);
       return { element: editor.objectId, kind };
     }
   }
@@ -184,16 +197,15 @@ export class Composition {
       executionContextId: contextId,
       objectGroup: group,
     });
-    if (!object.objectId) throw new ActionabilityError('Composition focus probe failed');
-    const { result, exceptionDetails } = await send(this.session, 'Runtime.callFunctionOn', {
+    if (!object.objectId) throw new ActionabilityError(PROBE_FAILED);
+    const { result, exceptionDetails } = await this.callProbe(send, {
       objectId: object.objectId,
       functionDeclaration: FOCUSED_IN_ROOT,
       arguments: [{ objectId: host }],
       objectGroup: group,
     });
-    if (exceptionDetails) throw new ActionabilityError('Composition focus probe failed');
-    if (result.value === 'mismatch')
-      throw new ActionabilityError('Composition target lost focus or its document changed');
+    if (exceptionDetails) throw new ActionabilityError(PROBE_FAILED);
+    if (result.value === 'mismatch') throw new ActionabilityError(LOST_FOCUS);
     // No object: the host itself has focus.
     return result.objectId;
   }
@@ -202,12 +214,12 @@ export class Composition {
     send: Send,
   ): Promise<{ object: Protocol.Runtime.RemoteObject; contextId: number }> {
     const probe = async (target: { objectId: string }): Promise<Protocol.Runtime.RemoteObject> => {
-      const { result, exceptionDetails } = await send(this.session, 'Runtime.callFunctionOn', {
+      const { result, exceptionDetails } = await this.callProbe(send, {
         ...target,
         functionDeclaration: FOCUSED,
         objectGroup: group,
       });
-      if (exceptionDetails) throw new ActionabilityError('Composition focus probe failed');
+      if (exceptionDetails) throw new ActionabilityError(PROBE_FAILED);
       return result;
     };
     const explicit = this.options.executionContextId;
@@ -266,46 +278,33 @@ export class Composition {
    */
   private async checkFocus(cleanup = false): Promise<void> {
     if (!this.focus) throw new ActionabilityError('Composition has no focused element');
-    const send = cleanup
-      ? this.action.sendCleanup.bind(this.action)
-      : this.action.send.bind(this.action);
-    let response: Protocol.Runtime.CallFunctionOnResponse;
-    try {
-      response = await send(this.session, 'Runtime.callFunctionOn', {
+    // The probe world ends with its document.
+    const response = await this.callProbe(
+      this.sender(cleanup),
+      {
         objectId: this.focus,
         returnByValue: true,
         functionDeclaration:
           'function(){if(!this.isConnected)return false;let el=this,editor=this.isContentEditable;while(el){const root=el.getRootNode(),active=root.activeElement;if(active!==el&&!(editor&&el.contains(active)&&active.isContentEditable))return false;editor=false;if(root.host){el=root.host;continue}const view=root.defaultView;if(!view)return false;try{el=view.frameElement}catch{el=null}if(!el&&view!==view.top)return root.hasFocus()}return true}',
-      });
-    } catch (error) {
-      // The probe world ends with its document.
-      if (!isStale(error)) throw error;
-      throw new ActionabilityError('Composition target lost focus or its document changed', {
-        cause: error,
-      });
-    }
+      },
+      { mapStale: true },
+    );
     if (response.exceptionDetails || response.result.value !== true)
-      throw new ActionabilityError('Composition target lost focus or its document changed');
+      throw new ActionabilityError(LOST_FOCUS);
   }
   /** Whether the composition is known to be over, so that an empty IME update would hit none. */
   private async ended(cleanup = true): Promise<boolean> {
     if (!this.endWatch) return false;
-    const send = cleanup
-      ? this.action.sendCleanup.bind(this.action)
-      : this.action.send.bind(this.action);
-    try {
-      const { result, exceptionDetails } = await send(this.session, 'Runtime.callFunctionOn', {
+    const { result, exceptionDetails } = await this.callProbe(
+      this.sender(cleanup),
+      {
         objectId: this.endWatch,
         functionDeclaration: 'function(){return this.ended}',
         returnByValue: true,
-      });
-      return !!exceptionDetails || result.value === true;
-    } catch (error) {
-      if (!isStale(error)) throw error;
-      throw new ActionabilityError('Composition target lost focus or its document changed', {
-        cause: error,
-      });
-    }
+      },
+      { mapStale: true },
+    );
+    return !!exceptionDetails || result.value === true;
   }
   /**
    * Allows a cancel. The original editor needs no further check while its composition lasts.
@@ -320,12 +319,12 @@ export class Composition {
     } catch (error) {
       if (!(error instanceof ActionabilityError) || !this.options.forceCancel) throw error;
     }
-    const send = (cleanup ? this.action.sendCleanup : this.action.send).bind(this.action) as Send;
+    const send = this.sender(cleanup);
     let collapsed = false;
     try {
       const { element, kind } = await this.resolveFocus(this.group!, send);
       if (element && (kind === 'editable' || kind === 'content')) {
-        const { result, exceptionDetails } = await send(this.session, 'Runtime.callFunctionOn', {
+        const { result, exceptionDetails } = await this.callProbe(send, {
           objectId: element,
           functionDeclaration: COLLAPSED,
           returnByValue: true,

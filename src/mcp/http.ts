@@ -2,29 +2,28 @@ import { randomUUID } from 'node:crypto';
 import {
   createMcpHandler,
   isLegacyRequest,
-  readRequestBody,
   WebStandardStreamableHTTPServerTransport,
   type AuthInfo,
   type McpHttpHandler,
   type McpServer,
 } from '@modelcontextprotocol/server';
-import { createBrowserMcpServer, type BrowserMcpBinding } from './server.ts';
+import {
+  BROWSER_RESOURCE_URIS,
+  createBrowserMcpServer,
+  debounceSessionChanges,
+  type BrowserMcpBinding,
+} from './server.ts';
 import { BrowserSessionManager, LeaseError, type BrowserSessionManagerOptions } from './manager.ts';
-import { cancellableBody } from './body.ts';
+import { observeStream, readJsonBody } from './body.ts';
 import {
   MCP_COMPATIBLE_VERSIONS,
   MCP_PROTOCOL_VERSION,
   MCP_SUPPORTED_VERSIONS,
+  unsupportedVersionRejection,
 } from './protocol.ts';
 import { serveFetch } from './serve.ts';
 import { handoffResponse } from './handoff.ts';
-import {
-  isJsonContentType,
-  jsonError,
-  matchCredential,
-  positiveMs,
-  validateCredentials,
-} from './auth.ts';
+import { jsonError, matchCredential, positiveMs, validateCredentials } from './auth.ts';
 import { positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserMcpHttpOptions {
@@ -72,6 +71,12 @@ interface LegacySession {
   lastUsed: number;
 }
 
+const unsupportedVersionResponse = (id: unknown, requested: string): Response =>
+  Response.json(
+    { jsonrpc: '2.0', id: id ?? null, error: unsupportedVersionRejection(requested) },
+    { status: 400 },
+  );
+
 function createLegacySessionPool(
   binding: BrowserMcpBinding,
   options: {
@@ -117,40 +122,16 @@ function createLegacySessionPool(
       return response;
     }
     record.active++;
-    const reader = response.body.getReader();
-    let finished = false;
-    const finish = () => {
-      if (!finished) {
-        finished = true;
-        record.active--;
-        record.lastUsed = Date.now();
-        ended?.();
-      }
-    };
-    return new Response(
-      new ReadableStream<Uint8Array>({
-        async pull(controller) {
-          try {
-            const next = await reader.read();
-            if (finished) return;
-            if (next.done) {
-              controller.close();
-              finish();
-            } else controller.enqueue(next.value);
-          } catch (error) {
-            if (!finished) {
-              controller.error(error);
-              finish();
-            }
-          }
-        },
-        async cancel(reason) {
-          finish();
-          await reader.cancel(reason).catch(() => {});
-        },
-      }),
-      { status: response.status, statusText: response.statusText, headers: response.headers },
-    );
+    const stream = observeStream(response.body, () => {
+      record.active--;
+      record.lastUsed = Date.now();
+      ended?.();
+    });
+    return new Response(stream, {
+      status: response.status,
+      statusText: response.statusText,
+      headers: response.headers,
+    });
   }
 
   return {
@@ -171,18 +152,7 @@ function createLegacySessionPool(
         };
         const reqVersion = String(initMsg?.params?.protocolVersion ?? '');
         if (!(MCP_COMPATIBLE_VERSIONS as readonly string[]).includes(reqVersion)) {
-          return Response.json(
-            {
-              jsonrpc: '2.0',
-              id: initMsg?.id ?? null,
-              error: {
-                code: -32022,
-                message: `Unsupported MCP protocol version: ${reqVersion}`,
-                data: { supported: [...MCP_SUPPORTED_VERSIONS], requested: reqVersion },
-              },
-            },
-            { status: 400 },
-          );
+          return unsupportedVersionResponse(initMsg?.id, reqVersion);
         }
         if (records.size >= options.maxSessions) sweepExpired();
         if (records.size >= options.maxSessions) return jsonError(429, 'MCP session limit reached');
@@ -333,24 +303,10 @@ function httpService(options: BrowserMcpHttpOptions): {
       idleMs: sessionIdleMs,
       onerror: report,
     });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const off = session.changes.on(() => {
-      if (timer) return;
-      timer = setTimeout(() => {
-        timer = undefined;
-        modern.notify.resourceUpdated('browser://state');
-        modern.notify.resourceUpdated('browser://events');
-      }, 25);
+    const off = debounceSessionChanges(session, () => {
+      for (const uri of BROWSER_RESOURCE_URIS) modern.notify.resourceUpdated(uri);
     });
-    endpoint = {
-      modern,
-      legacy,
-      pending: 0,
-      off: () => {
-        off();
-        if (timer) clearTimeout(timer);
-      },
-    };
+    endpoint = { modern, legacy, pending: 0, off };
     endpoints.set(id, endpoint);
     return endpoint;
   }
@@ -470,36 +426,14 @@ function httpService(options: BrowserMcpHttpOptions): {
         return error(400, 'Stream resumption is unsupported; do not replay actions');
       let body: unknown;
       if (original.method === 'POST') {
-        if (!isJsonContentType(original)) return error(415, 'Use application/json');
-        try {
-          const readController = new AbortController();
-          const timer = setTimeout(
-            () => readController.abort(new Error('Request body deadline exceeded')),
-            timeout,
-          );
-          let read: Awaited<ReturnType<typeof readRequestBody>>;
-          try {
-            const bounded = new Request(original.url, {
-              method: 'POST',
-              headers: original.headers,
-              body: cancellableBody(
-                original.body,
-                AbortSignal.any([original.signal, lifetime.signal, readController.signal]),
-              ),
-              signal: AbortSignal.any([original.signal, lifetime.signal, readController.signal]),
-              duplex: 'half',
-            } as RequestInit);
-            read = await readRequestBody(bounded, maxBody);
-          } finally {
-            clearTimeout(timer);
-          }
-          if (read.tooLarge) return error(413, 'Request body too large');
-          body = JSON.parse(read.text);
-        } catch (cause) {
-          if (!(cause instanceof SyntaxError))
-            report(new Error('Reading a request body failed', { cause }));
-          return error(400, 'Invalid JSON body');
-        }
+        const parsed = await readJsonBody(original, {
+          maxBytes: maxBody,
+          timeoutMs: timeout,
+          signal: lifetime.signal,
+          onReadError: (cause) => report(new Error('Reading a request body failed', { cause })),
+        });
+        if (!parsed.ok) return parsed.response;
+        body = parsed.value;
       }
 
       if (url.pathname === '/leases') {
@@ -545,18 +479,7 @@ function httpService(options: BrowserMcpHttpOptions): {
 
       const versionHeader = original.headers.get('mcp-protocol-version');
       if (versionHeader && !(MCP_SUPPORTED_VERSIONS as readonly string[]).includes(versionHeader)) {
-        return Response.json(
-          {
-            jsonrpc: '2.0',
-            id: (body as { id?: unknown })?.id ?? null,
-            error: {
-              code: -32022,
-              message: `Unsupported MCP protocol version: ${versionHeader}`,
-              data: { supported: [...MCP_SUPPORTED_VERSIONS], requested: versionHeader },
-            },
-          },
-          { status: 400 },
-        );
+        return unsupportedVersionResponse((body as { id?: unknown })?.id, versionHeader);
       }
 
       const requested = original.headers.get('browser-lease-id');

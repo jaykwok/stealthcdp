@@ -5,7 +5,7 @@ import {
   type LedgerOptions,
   type Session,
 } from '../protocol/connection.ts';
-import { EvaluationError, StaleElementError } from '../errors.ts';
+import { StaleElementError } from '../errors.ts';
 import { isNodeGone } from '../protocol/errors.ts';
 import { budget, positiveInt, type WaitOptions } from '../utils.ts';
 import {
@@ -14,9 +14,12 @@ import {
   type IsolatedWorldPool,
 } from '../page/isolated-world.ts';
 import {
-  formatExceptionDetails,
-  releaseObjectGroup,
+  lateGroupRelease,
   releaseRemoteObjects,
+  resolveBackendNode,
+  resolveBackendNodes,
+  throwEvaluationException,
+  type ResolveNodeSend,
 } from '../page/runtime.ts';
 import {
   BUILD_CLOSED_SHADOW_LOOKUP_BODY,
@@ -258,6 +261,35 @@ export function isOpaqueFrameHostTag(tag: string): boolean {
   return OPAQUE_FRAME_HOST_TAGS.has(tag);
 }
 
+/**
+ * @internal Shared browser-side overflow clipping, fixed-containing-block, and viewport-propagation
+ * helpers interpolated into isolated-world scroll inspection scripts.
+ */
+export const SCROLL_GEOMETRY_HELPERS_BODY = `
+  const __scdp_clipOverflow = (o) => o === 'hidden' || o === 'clip' || o === 'scroll' || o === 'auto' || o === 'overlay';
+  const __scdp_scrollOverflow = (o) => o === 'auto' || o === 'scroll' || o === 'overlay';
+  const __scdp_isFixedContainingBlock = (style) =>
+    Boolean(
+      (style.transform && style.transform !== 'none') ||
+      (style.perspective && style.perspective !== 'none') ||
+      (style.filter && style.filter !== 'none') ||
+      (style.backdropFilter && style.backdropFilter !== 'none') ||
+      /\\b(layout|paint|strict|content)\\b/.test(style.contain || '') ||
+      /\\b(transform|perspective|filter|backdrop-filter)\\b/.test(style.willChange || ''),
+    );
+  const __scdp_isViewportPropagated = (node, ownerDoc, ownerWin) => {
+    const html = ownerDoc && ownerDoc.documentElement;
+    if (node === html) return true;
+    if (ownerDoc && node === ownerDoc.body && html) {
+      const hs = ownerWin ? ownerWin.getComputedStyle(html) : getComputedStyle(html);
+      const hox = hs.overflowX || hs.overflow || 'visible';
+      const hoy = hs.overflowY || hs.overflow || 'visible';
+      return hox === 'visible' && hoy === 'visible';
+    }
+    return false;
+  };
+`;
+
 /** @internal Browser-side inspection function for `inspectScrollContext()`. */
 export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
   const __scdp_target = __scdp_a[0];
@@ -265,6 +297,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
   const __scdp_collectAncestorDocs = __scdp_a[2] === true;
   const __scdp_start = 3;
   ${BUILD_CLOSED_SHADOW_LOOKUP_BODY}
+  ${SCROLL_GEOMETRY_HELPERS_BODY}
   let el = __scdp_target && __scdp_target.nodeType === 1 ? __scdp_target : null;
   if (!el && __scdp_target) {
     let firstEl = null;
@@ -295,28 +328,6 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
     if (right <= left || bottom <= top) return toRect(left, top, 0, 0);
     return toRect(left, top, right - left, bottom - top);
   };
-  const clipX = (o) => o === 'hidden' || o === 'clip' || o === 'scroll' || o === 'auto' || o === 'overlay';
-  const scrollOverflow = (o) => o === 'auto' || o === 'scroll' || o === 'overlay';
-  const isFixedContainingBlock = (style) =>
-    Boolean(
-      (style.transform && style.transform !== 'none') ||
-      (style.perspective && style.perspective !== 'none') ||
-      (style.filter && style.filter !== 'none') ||
-      (style.backdropFilter && style.backdropFilter !== 'none') ||
-      /\\b(layout|paint|strict|content)\\b/.test(style.contain || '') ||
-      /\\b(transform|perspective|filter|backdrop-filter)\\b/.test(style.willChange || ''),
-    );
-  const isViewportPropagated = (node, ownerDoc, ownerWin) => {
-    const html = ownerDoc && ownerDoc.documentElement;
-    if (node === html) return true;
-    if (ownerDoc && node === ownerDoc.body && html) {
-      const hs = ownerWin.getComputedStyle(html);
-      const hox = hs.overflowX || hs.overflow || 'visible';
-      const hoy = hs.overflowY || hs.overflow || 'visible';
-      return hox === 'visible' && hoy === 'visible';
-    }
-    return false;
-  };
   const clipByAncestors = (rect, startNode, ownerWin) => {
     let out = rect;
     const ownerDoc = startNode.ownerDocument || ownerWin.document;
@@ -330,13 +341,13 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
       if (n.nodeType !== 1) continue;
       const style = ownerWin.getComputedStyle(n);
       if (escapingFixed) {
-        if (!isFixedContainingBlock(style)) continue;
+        if (!__scdp_isFixedContainingBlock(style)) continue;
         escapingFixed = false;
       }
-      if (!isViewportPropagated(n, ownerDoc, ownerWin)) {
+      if (!__scdp_isViewportPropagated(n, ownerDoc, ownerWin)) {
         const ox = style.overflowX || style.overflow || 'visible';
         const oy = style.overflowY || style.overflow || 'visible';
-        if (clipX(ox) || clipX(oy)) {
+        if (__scdp_clipOverflow(ox) || __scdp_clipOverflow(oy)) {
           const cr = n.getBoundingClientRect();
           const cw =
             n.clientWidth > 0
@@ -357,10 +368,10 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
                     (parseFloat(style.borderBottomWidth) || 0),
                 );
           const box = toRect(
-            clipX(ox) ? cr.left + (n.clientLeft || 0) : -1e9,
-            clipX(oy) ? cr.top + (n.clientTop || 0) : -1e9,
-            clipX(ox) ? cw : 2e9,
-            clipX(oy) ? ch : 2e9,
+            __scdp_clipOverflow(ox) ? cr.left + (n.clientLeft || 0) : -1e9,
+            __scdp_clipOverflow(oy) ? cr.top + (n.clientTop || 0) : -1e9,
+            __scdp_clipOverflow(ox) ? cw : 2e9,
+            __scdp_clipOverflow(oy) ? ch : 2e9,
           );
           out = intersect(out, box);
         }
@@ -387,14 +398,14 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
     if (n.nodeType !== 1) continue;
     const style = getComputedStyle(n);
     if (scrollEscapingFixed) {
-      if (!isFixedContainingBlock(style)) continue;
+      if (!__scdp_isFixedContainingBlock(style)) continue;
       scrollEscapingFixed = false;
     }
     const ox = style.overflowX || style.overflow || 'visible';
     const oy = style.overflowY || style.overflow || 'visible';
     if (n !== scrollingEl) {
-      const canX = scrollOverflow(ox) && n.scrollWidth > n.clientWidth + 1;
-      const canY = scrollOverflow(oy) && n.scrollHeight > n.clientHeight + 1;
+      const canX = __scdp_scrollOverflow(ox) && n.scrollWidth > n.clientWidth + 1;
+      const canY = __scdp_scrollOverflow(oy) && n.scrollHeight > n.clientHeight + 1;
       if (canX || canY) {
         scrollEl = n;
         break;
@@ -413,10 +424,10 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
     : fromDomRect(container.getBoundingClientRect());
   const cCanX = isDocument
     ? container.scrollWidth > innerWidth + 1
-    : scrollOverflow(cOx) && container.scrollWidth > container.clientWidth + 1;
+    : __scdp_scrollOverflow(cOx) && container.scrollWidth > container.clientWidth + 1;
   const cCanY = isDocument
     ? container.scrollHeight > innerHeight + 1
-    : scrollOverflow(cOy) && container.scrollHeight > container.clientHeight + 1;
+    : __scdp_scrollOverflow(cOy) && container.scrollHeight > container.clientHeight + 1;
 
   let clipped = clipByAncestors(elementRect, el, window);
   let containerClip = isDocument ? cRawRect : clipByAncestors(cRawRect, container, window);
@@ -459,16 +470,17 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
     const oy = fr.top + bt + pt;
     const frameClip = toRect(ox, oy, win.innerWidth, win.innerHeight);
     const parentViewport = toRect(0, 0, parentWin.innerWidth, parentWin.innerHeight);
-    clipped = intersect(
-      toRect(clipped.x + ox, clipped.y + oy, clipped.width, clipped.height),
-      frameClip,
-    );
-    clipped = intersect(clipByAncestors(clipped, frameEl, parentWin), parentViewport);
-    containerClip = intersect(
-      toRect(containerClip.x + ox, containerClip.y + oy, containerClip.width, containerClip.height),
-      frameClip,
-    );
-    containerClip = intersect(clipByAncestors(containerClip, frameEl, parentWin), parentViewport);
+    const projectClip = (r) =>
+      intersect(
+        clipByAncestors(
+          intersect(toRect(r.x + ox, r.y + oy, r.width, r.height), frameClip),
+          frameEl,
+          parentWin,
+        ),
+        parentViewport,
+      );
+    clipped = projectClip(clipped);
+    containerClip = projectClip(containerClip);
     win = parentWin;
     projectedAncestors++;
   }
@@ -513,6 +525,24 @@ interface RawInspectScrollPayload extends Omit<ScrollContextInfo, 'frameId' | 'b
   readonly containerIsTarget?: boolean;
 }
 
+function validateWorldAndShadowOptions(
+  session: Session,
+  options: {
+    world?: IsolatedWorld;
+    worldPool?: IsolatedWorldPool;
+    includeClosedShadow?: boolean;
+  },
+): void {
+  if (options.world && options.worldPool)
+    throw new TypeError('Specify either world or worldPool, not both');
+  if (options.world && options.world.session !== session)
+    throw new TypeError('options.world must belong to the same session');
+  if (options.worldPool && options.worldPool.session !== session)
+    throw new TypeError('options.worldPool must belong to the same session');
+  if (options.includeClosedShadow !== undefined && typeof options.includeClosedShadow !== 'boolean')
+    throw new TypeError('includeClosedShadow must be a boolean');
+}
+
 /**
  * Inspects a DOM node's nearest scrollable composed ancestor and viewport clip geometry inside its
  * own frame's isolated world without enabling `DOM`, `Runtime` or `Page` and without touching
@@ -526,18 +556,9 @@ export async function inspectScrollContext(
   if (!target || typeof target !== 'object')
     throw new TypeError('target must be an object with backendNodeId');
   positiveInt(target.backendNodeId, 'backendNodeId');
-  if (options.world && options.worldPool)
-    throw new TypeError('Specify either world or worldPool, not both');
-  if (options.world && options.world.session !== session)
-    throw new TypeError('options.world must belong to the same session');
-  if (options.worldPool && options.worldPool.session !== session)
-    throw new TypeError('options.worldPool must belong to the same session');
+  validateWorldAndShadowOptions(session, options);
   if (options.includeSelf !== undefined && typeof options.includeSelf !== 'boolean')
     throw new TypeError('includeSelf must be a boolean');
-  if (options.includeClosedShadow !== undefined && typeof options.includeClosedShadow !== 'boolean')
-    throw new TypeError('includeClosedShadow must be a boolean');
-  if (options.includeClosedShadow !== false && options.discovered !== undefined)
-    normalizeDiscoveredShadowRoots(options.discovered);
 
   const frameId =
     target.frameId ??
@@ -563,6 +584,8 @@ export async function inspectScrollContext(
     options.world ??
     options.worldPool?.world(frameId) ??
     (ephemeralWorld = createProbeWorld(session, frameId));
+  const resolveSend: ResolveNodeSend = (params, opts) =>
+    session.sendWith('DOM.resolveNode', opts, params);
 
   try {
     const closedEntries = prediscovered
@@ -572,64 +595,41 @@ export async function inspectScrollContext(
         : undefined;
 
     return await world.withObjectGroup(async (group, contextId, worldStep) => {
-      const resolveWait: LedgerOptions = {
-        ...worldStep(),
-        [ON_LATE_REPLY]: (reply) => {
-          const lateId = (reply as Protocol.DOM.ResolveNodeResponse | undefined)?.object?.objectId;
-          if (lateId && group.released && !session.closed)
-            void releaseObjectGroup(session, group.name);
-        },
-      };
-      let targetObjectId: Protocol.Runtime.RemoteObjectId | undefined;
-      try {
-        const { object } = await session.sendWith('DOM.resolveNode', resolveWait, {
-          backendNodeId: target.backendNodeId,
-          executionContextId: contextId,
-          objectGroup: group.name,
-        });
-        targetObjectId = object.objectId;
-      } catch (error) {
-        if (isNodeGone(error))
-          throw new StaleElementError('Node no longer exists', {
-            cause: error,
-            reason: 'node-detached',
-          });
-        throw error;
-      }
-      if (!targetObjectId)
-        throw new StaleElementError('Node no longer exists', { reason: 'node-detached' });
+      const targetObjectId = (await resolveBackendNode(resolveSend, target.backendNodeId, {
+        session,
+        wait: worldStep(),
+        group,
+        objectGroup: group.name,
+        executionContextId: contextId,
+        required: true,
+        missingMessage: 'Node no longer exists',
+      }))!;
 
       const seenShadowBackendIds = new Set<number>();
       const shadowObjectIds: Protocol.Runtime.RemoteObjectId[] = [];
       if (closedEntries?.length) {
-        const resolved = await Promise.all(
-          closedEntries.map(async (entry) => {
-            seenShadowBackendIds.add(entry.shadowRootBackendNodeId);
-            try {
-              const { object } = await session.sendWith('DOM.resolveNode', resolveWait, {
-                backendNodeId: entry.shadowRootBackendNodeId,
-                executionContextId: contextId,
-                objectGroup: group.name,
-              });
-              return object.objectId;
-            } catch (error) {
-              if (isNodeGone(error)) return undefined;
-              throw error;
-            }
-          }),
-        );
+        const backendIds = closedEntries.map((entry) => {
+          seenShadowBackendIds.add(entry.shadowRootBackendNodeId);
+          return entry.shadowRootBackendNodeId;
+        });
+        const resolved = await resolveBackendNodes(resolveSend, backendIds, {
+          session,
+          wait: worldStep(),
+          group,
+          objectGroup: group.name,
+          executionContextId: contextId,
+        });
         for (const id of resolved) if (id) shadowObjectIds.push(id);
       }
 
-      const propsWait = (): LedgerOptions => ({
-        ...worldStep(),
-        [ON_LATE_REPLY]: (reply) => {
-          const res = reply as Protocol.Runtime.GetPropertiesResponse | undefined;
-          if (!res?.result?.length || !group.released || session.closed) return;
-          if (res.result.some((prop) => prop.value?.objectId))
-            void releaseObjectGroup(session, group.name);
-        },
-      });
+      const propsWait = (): LedgerOptions =>
+        lateGroupRelease(worldStep(), session, group, (reply) =>
+          Boolean(
+            (reply as Protocol.Runtime.GetPropertiesResponse | undefined)?.result?.some(
+              (prop) => prop.value?.objectId,
+            ),
+          ),
+        );
 
       const runInspect = async (
         extraShadowIds: readonly Protocol.Runtime.RemoteObjectId[],
@@ -643,13 +643,16 @@ export async function inspectScrollContext(
           throw new StaleElementError('Inspection object group was released before completion', {
             reason: 'disposed',
           });
+        const groupWait = lateGroupRelease(worldStep(), session, group, (reply) =>
+          Boolean((reply as Protocol.Runtime.CallFunctionOnResponse | undefined)?.result?.objectId),
+        );
+        const onGroupLate = groupWait[ON_LATE_REPLY];
         const callWait: LedgerOptions = {
-          ...worldStep(),
+          ...groupWait,
           [ON_LATE_REPLY]: (reply) => {
             const res = reply as Protocol.Runtime.CallFunctionOnResponse | undefined;
             if (!res || session.closed) return;
-            if (res.result?.objectId && group.released)
-              void releaseObjectGroup(session, group.name);
+            onGroupLate?.(reply);
             releaseRemoteObjects(session, [res.exceptionDetails?.exception?.objectId]);
           },
         };
@@ -667,10 +670,7 @@ export async function inspectScrollContext(
           returnByValue: false,
           silent: true,
         });
-        if (res.exceptionDetails) {
-          releaseRemoteObjects(session, [res.exceptionDetails.exception?.objectId]);
-          throw new EvaluationError(formatExceptionDetails(res.exceptionDetails));
-        }
+        throwEvaluationException(res, session);
         const wrapperId = res.result.objectId;
         if (!wrapperId) {
           // Support direct value responses (null -> detached node).
@@ -745,21 +745,13 @@ export async function inspectScrollContext(
           }
         }
         if (ancestorShadowBackendIds.length && !group.releasing) {
-          const resolvedExtra = await Promise.all(
-            ancestorShadowBackendIds.map(async (backendNodeId) => {
-              try {
-                const { object } = await session.sendWith('DOM.resolveNode', resolveWait, {
-                  backendNodeId,
-                  executionContextId: contextId,
-                  objectGroup: group.name,
-                });
-                return object.objectId;
-              } catch (error) {
-                if (isNodeGone(error)) return undefined;
-                throw error;
-              }
-            }),
-          );
+          const resolvedExtra = await resolveBackendNodes(resolveSend, ancestorShadowBackendIds, {
+            session,
+            wait: worldStep(),
+            group,
+            objectGroup: group.name,
+            executionContextId: contextId,
+          });
           const extraShadowObjectIds = resolvedExtra.filter(
             (id): id is Protocol.Runtime.RemoteObjectId => Boolean(id),
           );
@@ -824,14 +816,7 @@ export async function hitTestPoint(
   const coordinateSpace = options.coordinateSpace ?? 'viewport';
   if (coordinateSpace !== 'viewport' && coordinateSpace !== 'page')
     throw new TypeError('coordinateSpace must be "viewport" or "page"');
-  if (options.world && options.worldPool)
-    throw new TypeError('Specify either world or worldPool, not both');
-  if (options.world && options.world.session !== session)
-    throw new TypeError('options.world must belong to the same session');
-  if (options.worldPool && options.worldPool.session !== session)
-    throw new TypeError('options.worldPool must belong to the same session');
-  if (options.includeClosedShadow !== undefined && typeof options.includeClosedShadow !== 'boolean')
-    throw new TypeError('includeClosedShadow must be a boolean');
+  validateWorldAndShadowOptions(session, options);
   if (options.includeClosedShadow !== false && options.discovered !== undefined)
     normalizeDiscoveredShadowRoots(options.discovered);
 

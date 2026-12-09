@@ -13,7 +13,7 @@ import type { QueryOptions, Selector } from './query.ts';
 import { InputActionError, type InputOptions, type InputReport } from '../input/behavior.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
 import { isContextGone, isNodeGone } from '../protocol/errors.ts';
-import { budget, normalizeText, poll, type WaitOptions } from '../utils.ts';
+import { budget, nonNegativeInt, normalizeText, poll, type WaitOptions } from '../utils.ts';
 
 export type LocatorQueryOptions = Omit<QueryOptions, 'timeout' | 'signal' | 'limit'>;
 
@@ -116,8 +116,7 @@ export class Locator {
   }
   /** Narrows this locator to its zero-based `index`-th match. */
   nth(index: number): Locator {
-    if (!Number.isInteger(index) || index < 0)
-      throw new RangeError('nth index must be a non-negative integer');
+    nonNegativeInt(index, 'nth index');
     return new Locator(this.root, this.selector, this.options, [
       ...this.steps,
       { kind: 'nth', index },
@@ -125,6 +124,36 @@ export class Locator {
   }
   private pending(frame: Frame, error: unknown): boolean {
     return (replaced(error) || isContextGone(error)) && !frame.detached;
+  }
+  private async matchesHas(
+    el: Element,
+    has: Selector,
+    forceAttached: boolean,
+    step: () => WaitOptions,
+  ): Promise<boolean> {
+    return Boolean(
+      await el.query(has, { ...(forceAttached ? { visible: false } : {}), ...step() }),
+    );
+  }
+  private pollPending<T>(
+    fn: (attempt: () => WaitOptions) => Promise<T | undefined>,
+    options: WaitOptions,
+    attemptLabel: string,
+    pollLabel: string,
+  ): Promise<T> {
+    return poll(
+      async (step) => {
+        const frame = this.root();
+        try {
+          return await fn(budget(step, attemptLabel));
+        } catch (error) {
+          if (this.pending(frame, error)) return undefined;
+          throw error;
+        }
+      },
+      options,
+      pollLabel,
+    );
   }
   private async resolveMatches(
     step: () => WaitOptions,
@@ -185,55 +214,33 @@ export class Locator {
         };
         const needsProbe = probeSpec.text || probeSpec.visible || probeSpec.enabled;
         if (needsProbe) {
-          if (elements.length === 1 && !probeSpec.visible && !probeSpec.enabled && probeSpec.text) {
-            const el = elements[0]!;
-            const text = await el.text(step());
-            if (matchesText(text, hasText!)) {
-              if (
-                has === undefined ||
-                (await el.query(has, { ...(forceAttached ? { visible: false } : {}), ...step() }))
-              )
-                filtered.push(el);
-            }
-          } else {
-            for await (const { offset, results } of batchProbeFilterChunks(
-              elements,
-              probeSpec,
-              step(),
-            )) {
-              for (let j = 0; j < results.length; j++) {
-                const el = elements[offset + j]!;
-                const probe = results[j]!;
-                // A vanished item cannot affect matches already decided ahead of it; only
-                // re-query when a stale item could still occupy or precede the needed match.
-                if (!probe.ok)
-                  throw new StaleElementError('Element was removed from its document', {
-                    reason: 'node-detached',
-                  });
-                if (hasText !== undefined && !matchesText(probe.value.text ?? '', hasText))
-                  continue;
-                if (visible !== undefined && probe.value.visible !== visible) continue;
-                if (enabled !== undefined && probe.value.enabled !== enabled) continue;
-                if (has !== undefined) {
-                  const match = await el.query(has, {
-                    ...(forceAttached ? { visible: false } : {}),
-                    ...step(),
-                  });
-                  if (!match) continue;
-                }
-                filtered.push(el);
-                if (filtered.length >= needed) break;
-              }
+          for await (const { offset, results } of batchProbeFilterChunks(
+            elements,
+            probeSpec,
+            step(),
+          )) {
+            for (let j = 0; j < results.length; j++) {
+              const el = elements[offset + j]!;
+              const probe = results[j]!;
+              // A vanished item cannot affect matches already decided ahead of it; only
+              // re-query when a stale item could still occupy or precede the needed match.
+              if (!probe.ok)
+                throw new StaleElementError('Element was removed from its document', {
+                  reason: 'node-detached',
+                });
+              if (hasText !== undefined && !matchesText(probe.value.text ?? '', hasText)) continue;
+              if (visible !== undefined && probe.value.visible !== visible) continue;
+              if (enabled !== undefined && probe.value.enabled !== enabled) continue;
+              if (has !== undefined && !(await this.matchesHas(el, has, forceAttached, step)))
+                continue;
+              filtered.push(el);
               if (filtered.length >= needed) break;
             }
+            if (filtered.length >= needed) break;
           }
         } else if (has !== undefined) {
           for (const el of elements) {
-            const match = await el.query(has, {
-              ...(forceAttached ? { visible: false } : {}),
-              ...step(),
-            });
-            if (!match) continue;
+            if (!(await this.matchesHas(el, has, forceAttached, step))) continue;
             filtered.push(el);
             if (filtered.length >= needed) break;
           }
@@ -263,24 +270,31 @@ export class Locator {
       })
       .join(' -> ');
   }
-  private async hasVisibleMatch(
+  private async findFirstVisibleMatch(
     matches: readonly Element[],
     step: () => WaitOptions,
-  ): Promise<{ anyVisible: boolean; sawStale: boolean }> {
-    if (!matches.length) return { anyVisible: false, sawStale: false };
-    if (matches.length === 1)
-      return { anyVisible: await matches[0]!.isVisible(step()), sawStale: false };
+  ): Promise<{ match: Element | undefined; sawStale: boolean }> {
+    if (!matches.length) return { match: undefined, sawStale: false };
+    if (matches.length === 1) {
+      return {
+        match: (await matches[0]!.isVisible(step())) ? matches[0] : undefined,
+        sawStale: false,
+      };
+    }
     let sawStale = false;
-    for await (const { results } of batchEvaluateIsolatedChunks(
+    for await (const { offset, results } of batchEvaluateIsolatedChunks(
       matches,
       isElementVisible,
       undefined,
       step(),
     )) {
-      if (results.some((entry) => entry.ok && entry.value)) return { anyVisible: true, sawStale };
-      if (results.some((entry) => !entry.ok)) sawStale = true;
+      for (let i = 0; i < results.length; i++) {
+        const entry = results[i]!;
+        if (entry.ok && entry.value) return { match: matches[offset + i], sawStale };
+        if (!entry.ok) sawStale = true;
+      }
     }
-    return { anyVisible: false, sawStale };
+    return { match: undefined, sawStale };
   }
   /** All current matches, without waiting. */
   async all(options: WaitOptions = {}): Promise<Element[]> {
@@ -289,17 +303,10 @@ export class Locator {
   }
   /** Waits for the first match. The element itself goes stale if it is replaced. */
   async element(options: WaitOptions = {}): Promise<Element> {
-    return poll(
-      async (step) => {
-        const frame = this.root();
-        try {
-          return (await this.resolveMatches(budget(step, 'locator'), { single: true }))[0];
-        } catch (error) {
-          if (this.pending(frame, error)) return undefined;
-          throw error;
-        }
-      },
+    return this.pollPending(
+      async (attempt) => (await this.resolveMatches(attempt, { single: true }))[0],
       options,
+      'locator',
       `locator ${this.describe()}`,
     );
   }
@@ -311,45 +318,33 @@ export class Locator {
   async waitFor(options: LocatorWaitOptions = {}): Promise<void> {
     const state = options.state ?? 'visible';
     if (!WAIT_STATES.has(state)) throw new TypeError(`Invalid waitFor state: ${String(state)}`);
-    await poll(
-      async (step) => {
-        const frame = this.root();
-        const attempt = budget(step, `locator ${state}`);
-        try {
-          if (state === 'attached') {
-            const matches = await this.resolveMatches(attempt, {
-              single: true,
-              forceAttached: true,
-            });
-            return matches.length > 0 ? true : undefined;
-          }
-          if (state === 'detached') {
-            const matches = await this.resolveMatches(attempt, {
-              single: true,
-              forceAttached: true,
-            });
-            return matches.length === 0 ? true : undefined;
-          }
-          const matches = await this.resolveMatches(attempt);
-          if (state === 'visible') {
-            const { anyVisible } = await this.hasVisibleMatch(matches, attempt);
-            return anyVisible ? true : undefined;
-          }
-          // 'hidden': waits until zero matches remain visible.
-          if (!matches.length) return true;
-          const { anyVisible, sawStale } = await this.hasVisibleMatch(matches, attempt);
-          if (anyVisible) return undefined;
-          if (sawStale)
-            throw new StaleElementError('Element was removed from its document', {
-              reason: 'node-detached',
-            });
-          return true;
-        } catch (error) {
-          if (this.pending(frame, error)) return undefined;
-          throw error;
+    await this.pollPending(
+      async (attempt) => {
+        if (state === 'attached' || state === 'detached') {
+          const matches = await this.resolveMatches(attempt, {
+            single: true,
+            forceAttached: true,
+          });
+          return (state === 'attached' ? matches.length > 0 : matches.length === 0)
+            ? true
+            : undefined;
         }
+        const matches = await this.resolveMatches(attempt);
+        if (state === 'visible') {
+          return (await this.findFirstVisibleMatch(matches, attempt)).match ? true : undefined;
+        }
+        // 'hidden': waits until zero matches remain visible.
+        if (!matches.length) return true;
+        const { match, sawStale } = await this.findFirstVisibleMatch(matches, attempt);
+        if (match) return undefined;
+        if (sawStale)
+          throw new StaleElementError('Element was removed from its document', {
+            reason: 'node-detached',
+          });
+        return true;
       },
       options,
+      `locator ${state}`,
       `locator ${this.describe()} to be ${state}`,
     );
   }
@@ -367,7 +362,7 @@ export class Locator {
     const frame = this.root();
     try {
       const matches = await this.resolveMatches(step);
-      return (await this.hasVisibleMatch(matches, step)).anyVisible;
+      return Boolean((await this.findFirstVisibleMatch(matches, step)).match);
     } catch (error) {
       if (this.pending(frame, error)) return false;
       throw error;
@@ -383,32 +378,15 @@ export class Locator {
    */
   private async preferredElement(options: WaitOptions, preferVisible: boolean): Promise<Element> {
     if (!preferVisible || this.isIndexed()) return this.element(options);
-    return poll(
-      async (step) => {
-        const frame = this.root();
-        const attempt = budget(step, 'locator');
-        try {
-          const matches = await this.resolveMatches(attempt);
-          if (!matches.length) return undefined;
-          if (matches.length === 1) return matches[0];
-          for await (const { offset, results } of batchEvaluateIsolatedChunks(
-            matches,
-            isElementVisible,
-            undefined,
-            attempt(),
-          )) {
-            for (let i = 0; i < results.length; i++) {
-              const entry = results[i]!;
-              if (entry.ok && entry.value) return matches[offset + i]!;
-            }
-          }
-          return matches[0];
-        } catch (error) {
-          if (this.pending(frame, error)) return undefined;
-          throw error;
-        }
+    return this.pollPending(
+      async (attempt) => {
+        const matches = await this.resolveMatches(attempt);
+        if (!matches.length) return undefined;
+        if (matches.length === 1) return matches[0];
+        return (await this.findFirstVisibleMatch(matches, attempt)).match ?? matches[0];
       },
       options,
+      'locator',
       `locator ${this.describe()}`,
     );
   }

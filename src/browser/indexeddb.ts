@@ -240,28 +240,26 @@ async function writeDatabases(
 ): Promise<void> {
   if (location.origin !== origin)
     throw new Error(`Storage belongs to ${location.origin}, expected ${origin}`);
+  const done = (request: IDBOpenDBRequest, onBlocked?: () => Error) =>
+    new Promise<IDBDatabase>((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+      if (onBlocked) request.onblocked = () => reject(onBlocked());
+    });
   for (const { name, version, stores } of databases) {
-    await new Promise<void>((resolve, reject) => {
-      const deleting = indexedDB.deleteDatabase(name);
-      deleting.onsuccess = () => resolve();
-      deleting.onerror = () => reject(deleting.error);
-      deleting.onblocked = () => reject(new Error(`${blocked}:${name}`));
-    });
-    const db = await new Promise<IDBDatabase>((resolve, reject) => {
-      const opening = indexedDB.open(name, version);
-      opening.onupgradeneeded = () => {
-        for (const { name: storeName, keyPath, autoIncrement, indexes } of stores) {
-          const store = opening.result.createObjectStore(storeName, { keyPath, autoIncrement });
-          for (const index of indexes)
-            store.createIndex(index.name, index.keyPath, {
-              unique: index.unique,
-              multiEntry: index.multiEntry,
-            });
-        }
-      };
-      opening.onsuccess = () => resolve(opening.result);
-      opening.onerror = () => reject(opening.error);
-    });
+    await done(indexedDB.deleteDatabase(name), () => new Error(`${blocked}:${name}`));
+    const opening = indexedDB.open(name, version);
+    opening.onupgradeneeded = () => {
+      for (const { name: storeName, keyPath, autoIncrement, indexes } of stores) {
+        const store = opening.result.createObjectStore(storeName, { keyPath, autoIncrement });
+        for (const index of indexes)
+          store.createIndex(index.name, index.keyPath, {
+            unique: index.unique,
+            multiEntry: index.multiEntry,
+          });
+      }
+    };
+    const db = await done(opening);
     try {
       if (!stores.length) continue;
       const transaction = db.transaction(

@@ -1,13 +1,26 @@
 import type { Protocol } from 'devtools-protocol';
 import type { Frame } from '../page/frames.ts';
 import { checkException } from '../page/frames.ts';
-import { releaseObjectGroup } from '../page/runtime.ts';
+import {
+  lateGroupRelease,
+  releaseObjectGroup,
+  resolveBackendNode,
+  resolveBackendNodes,
+  type ReleaseGroupRef,
+  type ResolveNodeSend,
+} from '../page/runtime.ts';
 import type { Session } from '../protocol/connection.ts';
 import { isNodeGone } from '../protocol/errors.ts';
+import {
+  collectShadowRootEntries,
+  discoverFrameClosedShadowRoots,
+  type ClosedShadowRootEntry,
+  type ClosedShadowSend,
+} from './closed-shadow.ts';
 import { batchProbeFilterChunks, Element } from './element.ts';
 import { isElementEnabled, isElementVisible } from './browser-runtime.ts';
-import { StaleElementError } from '../errors.ts';
-import { budget, normalizeText, type WaitOptions } from '../utils.ts';
+import { ProtocolError, StaleElementError } from '../errors.ts';
+import { budget, normalizeText, positiveInt, type WaitOptions } from '../utils.ts';
 
 export interface RoleSelector {
   readonly role: string;
@@ -42,7 +55,7 @@ interface Scan {
   generation: number;
   revision: number;
   at: number;
-  /** The document and its shadow roots, when some of them are closed. */
+  /** Author shadow root IDs when the frame contains at least one closed shadow root. */
   roots?: Protocol.DOM.BackendNodeId[];
 }
 
@@ -70,52 +83,11 @@ function domRevision(session: Session): { value: number } {
   return revision;
 }
 
-function documentFor(node: Protocol.DOM.Node, frameId: string): Protocol.DOM.Node | undefined {
-  if (node.nodeType === 9 && node.frameId === frameId) return node;
-  if (node.contentDocument) {
-    if (node.frameId === frameId || node.contentDocument.frameId === frameId)
-      return node.contentDocument;
-    const found = documentFor(node.contentDocument, frameId);
-    if (found) return found;
-  }
-  for (const child of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) {
-    const found = documentFor(child, frameId);
-    if (found) return found;
-  }
-  return undefined;
-}
-
-/** The frame's document in a tree from DOM.getDocument of the frame's session. */
-function frameDocument(
-  root: Protocol.DOM.Node,
-  frame: Frame,
-  session: Session,
-): Protocol.DOM.Node | undefined {
-  return (
-    documentFor(root, frame.id) ??
-    (frame === frame.manager.mainFrame || frame.parent?.session !== session ? root : undefined)
-  );
-}
-
-function hasClosedShadow(node: Protocol.DOM.Node): boolean {
-  // contentDocument belongs to a separate Frame API, even when in the same process.
-  for (const shadow of node.shadowRoots ?? [])
-    if (shadow.shadowRootType === 'closed' || hasClosedShadow(shadow)) return true;
-  return (node.children ?? []).some(hasClosedShadow);
-}
-
-/** `node` and every open or closed shadow root below it, in document order. */
-function shadowRoots(node: Protocol.DOM.Node): Protocol.DOM.BackendNodeId[] {
-  const roots = [node.backendNodeId];
-  const visit = (cur: Protocol.DOM.Node) => {
-    for (const shadow of cur.shadowRoots ?? []) {
-      if (shadow.shadowRootType !== 'user-agent') roots.push(shadow.backendNodeId);
-      visit(shadow);
-    }
-    for (const child of cur.children ?? []) visit(child);
-  };
-  visit(node);
-  return roots;
+function assertFrameCurrent(frame: Frame, generation: number, session: Session): void {
+  if (frame.detached)
+    throw new StaleElementError('Frame detached during query', { reason: 'frame-detached' });
+  if (generation !== frame.generation || session !== frame.session)
+    throw new StaleElementError('Document changed during query', { reason: 'context-gone' });
 }
 
 const ROLE_ALIASES: Record<string, readonly string[]> = {
@@ -246,13 +218,16 @@ const SEARCH = `function(spec, visible, limit, walk, useDocument, ...extra) {
 }`;
 
 /**
- * The frame document and its shadow roots when some of them are closed, which only a CDP DOM scan
- * can reach; undefined when there are none. DOM.getDocument is costly on large pages: a negative
- * result is reused briefly, a positive one until the DOM structure changes.
+ * Author shadow roots in the frame when at least one is closed (which only a CDP DOM scan can
+ * reach); `undefined` when there are none. Positive entries expire on `CLOSED_SHADOW_SCAN_TTL`
+ * while `revision === 0` (when DOM mutation events are not enabled) and stay valid until the next
+ * structural DOM event once events are flowing.
  */
 async function closedShadowRoots(
   frame: Frame,
   session: Session,
+  executionContextId: Protocol.Runtime.ExecutionContextId,
+  group: ReleaseGroupRef,
   step: () => WaitOptions,
 ): Promise<Protocol.DOM.BackendNodeId[] | undefined> {
   const revision = domRevision(session).value;
@@ -262,25 +237,50 @@ async function closedShadowRoots(
     cached.session === session &&
     cached.revision === revision &&
     cached.generation === frame.generation &&
-    (cached.roots || performance.now() - cached.at < CLOSED_SHADOW_SCAN_TTL)
+    ((cached.roots && revision > 0) || performance.now() - cached.at < CLOSED_SHADOW_SCAN_TTL)
   )
     return cached.roots;
   const generation = frame.generation;
-  const { root } = await session.sendWith('DOM.getDocument', step(), { depth: -1, pierce: true });
-  const document = frameDocument(root, frame, session);
-  const roots = document && hasClosedShadow(document) ? shadowRoots(document) : undefined;
+  const send: ClosedShadowSend = (method, ...params) => {
+    const wait =
+      method === 'Runtime.callFunctionOn'
+        ? lateGroupRelease(step(), session, group, (reply) =>
+            Boolean(
+              (reply as Protocol.Runtime.CallFunctionOnResponse | undefined)?.result?.objectId,
+            ),
+          )
+        : step();
+    return session.sendWith(method, wait, ...params);
+  };
+  let entries: ClosedShadowRootEntry[];
+  try {
+    entries = await discoverFrameClosedShadowRoots(
+      send,
+      { executionContextId, objectGroup: group.name },
+      { includeOpen: true },
+    );
+  } catch (error) {
+    if ((error instanceof ProtocolError && error.code === -32601) || isNodeGone(error))
+      return undefined;
+    throw error;
+  }
+  const roots = entries.some((entry) => entry.shadowRootType === 'closed')
+    ? entries.map((entry) => entry.shadowRootBackendNodeId)
+    : undefined;
   if (generation === frame.generation && revision === domRevision(session).value)
     scans.set(frame, { session, generation, revision, at: performance.now(), roots });
   return roots;
 }
 
-async function queryByRole(
+/** @internal */
+export async function queryByRole(
   frame: Frame,
   spec: RoleSelector,
   options: QueryOptions,
   step: () => WaitOptions,
   scope?: Protocol.DOM.BackendNodeId,
   filter?: { visible?: boolean; enabled?: boolean },
+  axOut?: Map<Element, { role: string; name: string }>,
 ): Promise<Element[]> {
   const session = frame.session;
   const generation = frame.generation;
@@ -293,10 +293,7 @@ async function queryByRole(
   const { nodes } = await session.sendWith('Accessibility.getFullAXTree', step(), {
     frameId: frame.id,
   });
-  if (frame.detached)
-    throw new StaleElementError('Frame detached during query', { reason: 'frame-detached' });
-  if (generation !== frame.generation || session !== frame.session)
-    throw new StaleElementError('Document changed during query', { reason: 'context-gone' });
+  assertFrameCurrent(frame, generation, session);
 
   let allowedSubtree: Set<string> | undefined;
   if (scope !== undefined) {
@@ -322,6 +319,7 @@ async function queryByRole(
 
   const seenBackendIds = new Set<number>();
   const candidates: Element[] = [];
+  const candidateAx = axOut ? new Map<Element, { role: string; name: string }>() : undefined;
   const needFilter =
     options.visible !== undefined ||
     options.enabled !== undefined ||
@@ -331,23 +329,37 @@ async function queryByRole(
   for (const ax of nodes) {
     if (allowedSubtree && !allowedSubtree.has(ax.nodeId)) continue;
     if (ax.ignored) continue;
-    const rawRole = typeof ax.role?.value === 'string' ? ax.role.value.trim().toLowerCase() : '';
+    const origRole = typeof ax.role?.value === 'string' ? ax.role.value : '';
+    const rawRole = origRole.trim().toLowerCase();
     if (!rawRole || !roleMatches(rawRole, targetRole)) continue;
     const backendId = ax.backendDOMNodeId;
     if (typeof backendId !== 'number' || backendId <= 0 || seenBackendIds.has(backendId)) continue;
+    const origName = typeof ax.name?.value === 'string' ? ax.name.value : '';
     if (wantName !== undefined) {
-      const rawName = typeof ax.name?.value === 'string' ? normalizeText(ax.name.value) : '';
+      const rawName = normalizeText(origName);
       const matched = wantExact
         ? rawName === wantName
         : rawName.toLowerCase().includes(wantName.toLowerCase());
       if (!matched) continue;
     }
     seenBackendIds.add(backendId);
-    candidates.push(new Element(frame, backendId, generation, session));
+    const element = new Element(frame, backendId, generation, session);
+    candidates.push(element);
+    candidateAx?.set(element, { role: origRole, name: origName });
     if (!needFilter && candidates.length >= limit) break;
   }
 
-  if (!candidates.length || !needFilter) return candidates.slice(0, limit);
+  const emit = (items: Element[]): Element[] => {
+    if (axOut && candidateAx) {
+      for (const el of items) {
+        const meta = candidateAx.get(el);
+        if (meta) axOut.set(el, meta);
+      }
+    }
+    return items;
+  };
+
+  if (!candidates.length || !needFilter) return emit(candidates.slice(0, limit));
 
   const wantVisible = filter?.visible ?? options.visible;
   const wantEnabled = filter?.enabled ?? options.enabled;
@@ -363,10 +375,10 @@ async function queryByRole(
       if (wantVisible !== undefined && probe.value.visible !== wantVisible) continue;
       if (wantEnabled !== undefined && probe.value.enabled !== wantEnabled) continue;
       matched.push(candidates[offset + i]!);
-      if (matched.length >= limit) return matched;
+      if (matched.length >= limit) return emit(matched);
     }
   }
-  return matched;
+  return emit(matched);
 }
 
 export async function query(
@@ -378,8 +390,7 @@ export async function query(
 ): Promise<Element[]> {
   if (frame.detached)
     throw new StaleElementError('Cannot query detached frame', { reason: 'frame-detached' });
-  if (options.limit !== undefined && (!Number.isInteger(options.limit) || options.limit < 1))
-    throw new RangeError('limit must be a positive integer');
+  if (options.limit !== undefined) positiveInt(options.limit, 'limit');
   const session = frame.session;
   const generation = frame.generation;
   const step = budget(options, 'query');
@@ -389,7 +400,10 @@ export async function query(
   }
   const context = await frame.context('isolated', step());
   const pierce = options.pierce !== false && !('xpath' in normalized);
-  const group = `scdp-query-${++queryId}`;
+  const group: ReleaseGroupRef & { released: boolean } = {
+    name: `scdp-query-${++queryId}`,
+    released: false,
+  };
   const effectiveFilter =
     filter || options.enabled !== undefined
       ? {
@@ -413,50 +427,20 @@ export async function query(
     { value: useDocument },
   ];
   try {
-    let result: Protocol.Runtime.CallFunctionOnResponse;
-    const closed = pierce ? await closedShadowRoots(frame, session, step) : undefined;
-    if (!closed) {
-      // Fast path: one call in the isolated world over the document and its open shadow roots.
-      let objectId: string | undefined;
-      if (scope) {
+    const closed = pierce
+      ? await closedShadowRoots(frame, session, context, group, step)
+      : undefined;
+    let extraBackendIds: readonly Protocol.DOM.BackendNodeId[] = [];
+    if (closed) {
+      if (scope !== undefined) {
         try {
-          objectId = (
-            await session.sendWith('DOM.resolveNode', step(), {
-              backendNodeId: scope,
-              executionContextId: context,
-              objectGroup: group,
-            })
-          ).object.objectId;
-        } catch (error) {
-          if (isNodeGone(error))
-            throw new StaleElementError('Scope node no longer exists', {
-              cause: error,
-              reason: 'node-detached',
-            });
-          throw error;
-        }
-        if (!objectId)
-          throw new StaleElementError('Scope node no longer exists', { reason: 'node-detached' });
-      }
-      result = await session.sendWith('Runtime.callFunctionOn', step(), {
-        ...(objectId ? { objectId } : { executionContextId: context }),
-        objectGroup: group,
-        functionDeclaration: SEARCH,
-        arguments: args(pierce, !objectId),
-      });
-    } else {
-      // Closed shadow roots exist: resolve every root CDP reports and search them in one call.
-      let roots: Protocol.DOM.BackendNodeId[];
-      if (scope) {
-        try {
-          roots = shadowRoots(
-            (
-              await session.sendWith('DOM.describeNode', step(), {
-                backendNodeId: scope,
-                depth: -1,
-                pierce: true,
-              })
-            ).node,
+          const { node } = await session.sendWith('DOM.describeNode', step(), {
+            backendNodeId: scope,
+            depth: -1,
+            pierce: true,
+          });
+          extraBackendIds = collectShadowRootEntries(node, true).map(
+            (entry) => entry.shadowRootBackendNodeId,
           );
         } catch (error) {
           if (isNodeGone(error))
@@ -466,40 +450,49 @@ export async function query(
             });
           throw error;
         }
-      } else roots = closed;
-      const resolved = await Promise.all(
-        roots.map(async (backendNodeId, index) => {
-          try {
-            const { object } = await session.sendWith('DOM.resolveNode', step(), {
-              backendNodeId,
-              executionContextId: context,
-              objectGroup: group,
-            });
-            if (!object.objectId) {
-              if (index > 0) return undefined;
-              throw new StaleElementError('Node no longer exists', { reason: 'node-detached' });
-            }
-            return object.objectId;
-          } catch (error) {
-            if (isNodeGone(error)) {
-              if (index > 0) return undefined;
-              throw new StaleElementError('Node no longer exists', {
-                cause: error,
-                reason: 'node-detached',
-              });
-            }
-            throw error;
-          }
-        }),
-      );
-      const objects = resolved.filter((id): id is string => Boolean(id));
-      result = await session.sendWith('Runtime.callFunctionOn', step(), {
-        objectId: objects[0]!,
-        objectGroup: group,
-        functionDeclaration: SEARCH,
-        arguments: [...args(false, false), ...objects.slice(1).map((objectId) => ({ objectId }))],
-      });
+      } else {
+        extraBackendIds = closed;
+      }
     }
+    const resolveSend: ResolveNodeSend = (params, opts) =>
+      session.sendWith('DOM.resolveNode', opts, params);
+    const resolveWait = scope !== undefined || extraBackendIds.length ? step() : undefined;
+    const [scopeObjectId, extraResolved] = await Promise.all([
+      scope !== undefined
+        ? resolveBackendNode(resolveSend, scope, {
+            session,
+            wait: resolveWait!,
+            group,
+            objectGroup: group.name,
+            executionContextId: context,
+            required: true,
+            missingMessage: 'Scope node no longer exists',
+          })
+        : Promise.resolve(undefined),
+      extraBackendIds.length
+        ? resolveBackendNodes(resolveSend, extraBackendIds, {
+            session,
+            wait: resolveWait!,
+            group,
+            objectGroup: group.name,
+            executionContextId: context,
+          })
+        : Promise.resolve([]),
+    ]);
+    const callWait = lateGroupRelease(step(), session, group, (reply) =>
+      Boolean((reply as Protocol.Runtime.CallFunctionOnResponse | undefined)?.result?.objectId),
+    );
+    const result = await session.sendWith('Runtime.callFunctionOn', callWait, {
+      ...(scopeObjectId ? { objectId: scopeObjectId } : { executionContextId: context }),
+      objectGroup: group.name,
+      functionDeclaration: SEARCH,
+      arguments: [
+        ...args(closed ? false : pierce, !scopeObjectId),
+        ...extraResolved
+          .filter((id): id is string => Boolean(id))
+          .map((objectId) => ({ objectId })),
+      ],
+    });
     checkException(result);
     const matches: Element[] = [];
     if (result.result.objectId) {
@@ -520,12 +513,10 @@ export async function query(
       for (const { node } of nodes)
         matches.push(new Element(frame, node.backendNodeId, generation, session));
     }
-    if (frame.detached)
-      throw new StaleElementError('Frame detached during query', { reason: 'frame-detached' });
-    if (generation !== frame.generation || session !== frame.session)
-      throw new StaleElementError('Document changed during query', { reason: 'context-gone' });
+    assertFrameCurrent(frame, generation, session);
     return options.limit ? matches.slice(0, options.limit) : matches;
   } finally {
-    void releaseObjectGroup(session, group);
+    group.released = true;
+    void releaseObjectGroup(session, group.name);
   }
 }

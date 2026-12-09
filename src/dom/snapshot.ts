@@ -35,6 +35,15 @@ export interface ParseDOMSnapshotOptions {
   omitEmptyStyles?: boolean;
 }
 
+function pushIndex(map: Map<number, number[]>, key: number, value: number): void {
+  let list = map.get(key);
+  if (!list) {
+    list = [];
+    map.set(key, list);
+  }
+  list.push(value);
+}
+
 function indexRare(data: { index: number[]; value: number[] } | undefined): Map<number, number> {
   const map = new Map<number, number>();
   if (!data) return map;
@@ -223,12 +232,23 @@ export class DOMSnapshotNodeView {
     return this.layoutIndex !== undefined;
   }
 
-  get bounds(): DOMSnapshotRect | undefined {
+  private layoutRect(
+    rects: readonly Protocol.DOMSnapshot.Rectangle[] | undefined,
+  ): DOMSnapshotRect | undefined {
     const idx = this.layoutIndex;
     const snap = this.document.snapshot;
-    return idx === undefined
-      ? undefined
-      : decodeRect(this.document.raw.layout.bounds?.[idx], snap.cssScaleX, snap.cssScaleY);
+    return idx === undefined ? undefined : decodeRect(rects?.[idx], snap.cssScaleX, snap.cssScaleY);
+  }
+
+  private layoutString(indices: readonly number[] | undefined): string | undefined {
+    const idx = this.layoutIndex;
+    if (idx === undefined) return undefined;
+    const strIdx = indices?.[idx];
+    return strIdx !== undefined && strIdx >= 0 ? this.document.snapshot.string(strIdx) : undefined;
+  }
+
+  get bounds(): DOMSnapshotRect | undefined {
+    return this.layoutRect(this.document.raw.layout.bounds);
   }
 
   /** All decoded layout bounding boxes for this node (e.g. inline spans split across lines). */
@@ -245,34 +265,19 @@ export class DOMSnapshotNodeView {
   }
 
   get offsetRect(): DOMSnapshotRect | undefined {
-    const idx = this.layoutIndex;
-    const snap = this.document.snapshot;
-    return idx === undefined
-      ? undefined
-      : decodeRect(this.document.raw.layout.offsetRects?.[idx], snap.cssScaleX, snap.cssScaleY);
+    return this.layoutRect(this.document.raw.layout.offsetRects);
   }
 
   get scrollRect(): DOMSnapshotRect | undefined {
-    const idx = this.layoutIndex;
-    const snap = this.document.snapshot;
-    return idx === undefined
-      ? undefined
-      : decodeRect(this.document.raw.layout.scrollRects?.[idx], snap.cssScaleX, snap.cssScaleY);
+    return this.layoutRect(this.document.raw.layout.scrollRects);
   }
 
   get clientRect(): DOMSnapshotRect | undefined {
-    const idx = this.layoutIndex;
-    const snap = this.document.snapshot;
-    return idx === undefined
-      ? undefined
-      : decodeRect(this.document.raw.layout.clientRects?.[idx], snap.cssScaleX, snap.cssScaleY);
+    return this.layoutRect(this.document.raw.layout.clientRects);
   }
 
   get layoutText(): string | undefined {
-    const idx = this.layoutIndex;
-    if (idx === undefined) return undefined;
-    const strIdx = this.document.raw.layout.text?.[idx];
-    return strIdx !== undefined && strIdx >= 0 ? this.document.snapshot.string(strIdx) : undefined;
+    return this.layoutString(this.document.raw.layout.text);
   }
 
   get paintOrder(): number | undefined {
@@ -286,10 +291,7 @@ export class DOMSnapshotNodeView {
   }
 
   get blendedBackgroundColor(): string | undefined {
-    const idx = this.layoutIndex;
-    if (idx === undefined) return undefined;
-    const strIdx = this.document.raw.layout.blendedBackgroundColors?.[idx];
-    return strIdx !== undefined && strIdx >= 0 ? this.document.snapshot.string(strIdx) : undefined;
+    return this.layoutString(this.document.raw.layout.blendedBackgroundColors);
   }
 
   get textColorOpacity(): number | undefined {
@@ -358,7 +360,6 @@ export class DOMSnapshotDocumentView {
   readonly raw: Protocol.DOMSnapshot.DocumentSnapshot;
   readonly nodeCount: number;
   private readonly nodeCache = new Map<number, DOMSnapshotNodeView>();
-  private layoutFirst?: Map<number, number>;
   private layoutAll?: Map<number, number[]>;
   private stackingSet?: Set<number>;
   private backendMap?: Map<Protocol.DOM.BackendNodeId, number>;
@@ -470,12 +471,7 @@ export class DOMSnapshotDocumentView {
       for (let i = 0; i < parents.length; i++) {
         const p = parents[i];
         if (p === undefined || p < 0) continue;
-        let list = this.childIndexMap.get(p);
-        if (!list) {
-          list = [];
-          this.childIndexMap.set(p, list);
-        }
-        list.push(i);
+        pushIndex(this.childIndexMap, p, i);
       }
     }
     return this.childIndexMap.get(nodeIndex) ?? EMPTY_NUMBERS;
@@ -509,26 +505,18 @@ export class DOMSnapshotDocumentView {
   }
 
   private ensureLayoutIndex(): void {
-    if (this.layoutFirst) return;
-    this.layoutFirst = new Map();
+    if (this.layoutAll) return;
     this.layoutAll = new Map();
     const indices = this.raw.layout.nodeIndex ?? [];
     for (let layoutIdx = 0; layoutIdx < indices.length; layoutIdx++) {
-      const nodeIdx = indices[layoutIdx]!;
-      if (!this.layoutFirst.has(nodeIdx)) this.layoutFirst.set(nodeIdx, layoutIdx);
-      let list = this.layoutAll.get(nodeIdx);
-      if (!list) {
-        list = [];
-        this.layoutAll.set(nodeIdx, list);
-      }
-      list.push(layoutIdx);
+      pushIndex(this.layoutAll, indices[layoutIdx]!, layoutIdx);
     }
   }
 
   /** @internal */
   layoutIndexOf(nodeIndex: number): number | undefined {
     this.ensureLayoutIndex();
-    return this.layoutFirst!.get(nodeIndex);
+    return this.layoutAll!.get(nodeIndex)?.[0];
   }
 
   /** @internal */
@@ -571,30 +559,22 @@ export class DOMSnapshotView {
     options: ParseDOMSnapshotOptions = {},
   ) {
     const rawScale = options.cssScale ?? 1;
-    let cssScaleX: number;
-    let cssScaleY: number;
-    if (typeof rawScale === 'number') {
-      if (!Number.isFinite(rawScale) || rawScale <= 0)
-        throw new RangeError('cssScale must be a positive finite number');
-      cssScaleX = rawScale;
-      cssScaleY = rawScale;
-    } else if (rawScale && typeof rawScale === 'object') {
-      cssScaleX = rawScale.x;
-      cssScaleY = rawScale.y;
-      if (
-        typeof cssScaleX !== 'number' ||
-        typeof cssScaleY !== 'number' ||
-        !Number.isFinite(cssScaleX) ||
-        !Number.isFinite(cssScaleY) ||
-        cssScaleX <= 0 ||
-        cssScaleY <= 0
-      )
-        throw new RangeError(
-          'cssScale must be a positive finite number or { x, y } with positive finite numbers',
-        );
-    } else {
+    const isScalar = typeof rawScale === 'number';
+    const isObject = Boolean(rawScale) && typeof rawScale === 'object';
+    const cssScaleX = isScalar ? rawScale : isObject ? (rawScale as { x: number }).x : NaN;
+    const cssScaleY = isScalar ? rawScale : isObject ? (rawScale as { y: number }).y : NaN;
+    if (
+      typeof cssScaleX !== 'number' ||
+      typeof cssScaleY !== 'number' ||
+      !Number.isFinite(cssScaleX) ||
+      !Number.isFinite(cssScaleY) ||
+      cssScaleX <= 0 ||
+      cssScaleY <= 0
+    ) {
       throw new RangeError(
-        'cssScale must be a positive finite number or { x, y } with positive finite numbers',
+        isScalar
+          ? 'cssScale must be a positive finite number'
+          : 'cssScale must be a positive finite number or { x, y } with positive finite numbers',
       );
     }
     this.raw = raw;

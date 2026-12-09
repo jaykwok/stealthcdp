@@ -1059,3 +1059,69 @@ test('BrowserMcpSession does not eagerly configure defaultContext when no existi
   await session.getBrowser(free);
   expect(downloadCalls).toBe(0);
 });
+
+test('browser_devtools exposes storage_state without stateDir for clear_site_data and screenshot saveAs rejects unsafe names', async (t) => {
+  const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-saveas-'));
+  t.after(() => rm(dlDir, { recursive: true, force: true }));
+  await using chrome = await ScriptedChrome.start();
+  chrome.addPage({ url: 'https://example.test/' });
+  chrome.handle('Browser.setDownloadBehavior', () => undefined);
+  chrome.handle('Page.captureScreenshot', () => ({ data: Buffer.from('png').toString('base64') }));
+  chrome.handle(
+    'Page.getLayoutMetrics',
+    () =>
+      ({
+        cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 800, clientHeight: 600 },
+        cssVisualViewport: {
+          offsetX: 0,
+          offsetY: 0,
+          pageX: 0,
+          pageY: 0,
+          clientWidth: 800,
+          clientHeight: 600,
+          scale: 1,
+          zoom: 1,
+        },
+        cssContentSize: { x: 0, y: 0, width: 800, height: 600 },
+      }) as any,
+  );
+  const browser = await chrome.connect({ attach: 'all' });
+  t.after(() => browser.disconnect());
+  const server = createBrowserMcpServer({
+    downloadDir: dlDir,
+    exposeExistingTabs: true,
+    acquire: async () => ({
+      browser,
+      queue: new OperationQueue(16),
+      release: async () => {},
+    }),
+  } as any);
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: 'wave0', version: '1' });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+
+  const tools = (await client.listTools()).tools;
+  const devtools = tools.find((item) => item.name === 'browser_devtools');
+  const actions = (devtools?.inputSchema.properties as any)?.action?.enum as string[];
+  expect(actions).toContain('storage_state');
+
+  const saveReply = (await client.callTool({
+    name: 'browser_devtools',
+    arguments: { action: 'storage_state', subAction: 'save', name: 'x' },
+  })) as CallToolResult;
+  expect(saveReply.isError).toBe(true);
+
+  await client.callTool({ name: 'browser_navigate', arguments: { action: 'tabs' } });
+  for (const badName of ['.', 'CON.png', 'C:foo.png', 'a/b.png']) {
+    const reply = (await client.callTool({
+      name: 'browser_observe',
+      arguments: { action: 'screenshot', saveAs: badName },
+    })) as CallToolResult;
+    expect(reply.isError).toBe(true);
+  }
+});

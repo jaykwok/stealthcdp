@@ -3,15 +3,7 @@ import type { Tab, TabNavigationEvent } from '../page/tab.ts';
 import { StealthCdpError, TimeoutError } from '../errors.ts';
 import { isTargetGone } from '../protocol/errors.ts';
 import type { NavigationOptions } from '../page/navigation.ts';
-import {
-  abortReason,
-  bounded,
-  budget,
-  EventHub,
-  timeoutValue,
-  within,
-  type WaitOptions,
-} from '../utils.ts';
+import { abortReason, bounded, EventHub, timeoutValue, type WaitOptions } from '../utils.ts';
 export interface TabScopeCloseResult {
   /**
    * IDs of the pages the scope closed: owned pages, popups included, and tabs that did not finish
@@ -67,12 +59,9 @@ export class TabScope {
       const opener =
         (info.openerId && this.roles.get(info.openerId)) ||
         (info.openerFrameId
-          ? (() => {
-              const owner = this.context.tabs.find((t) =>
-                t.frames.some((f) => f.id === info.openerFrameId),
-              );
-              return owner ? this.roles.get(owner.id) : undefined;
-            })()
+          ? this.roles.get(
+              context.browser.tabForFrame(info.openerFrameId, this.context.tabs)?.id ?? '',
+            )
           : undefined);
       if (opener === 'owned' || opener === 'borrowed') this.roles.set(info.targetId, 'owned');
     });
@@ -97,42 +86,21 @@ export class TabScope {
    */
   async newTab(url = 'about:blank', options: NavigationOptions = {}): Promise<Tab> {
     if (this.closing) throw new StealthCdpError('Tab scope is closed');
-    const browser = this.context.browser;
-    const step = budget(options, 'Opening a tab');
-    const wait = { timeout: browser.connection.timeout, ...step() };
-    // Owned as soon as Chrome reports it, also after this call stopped waiting.
-    const created = browser.createPage(this.context).then((targetId) => {
-      this.roles.set(targetId, 'owned');
-      this.created.add(targetId);
-      return targetId;
+    return this.context.browser.createAndOpenTab(this.context, url, options, {
+      onCreated: (targetId) => {
+        // Owned as soon as Chrome reports it, also after this call stopped waiting.
+        this.roles.set(targetId, 'owned');
+        this.created.add(targetId);
+      },
+      track: (task) => this.track(task),
+      isCancelled: () => !!this.closing,
+      cancelledError: (failure) =>
+        new StealthCdpError(
+          'Tab scope closed while the tab was opening',
+          failure === undefined ? undefined : { cause: failure },
+        ),
+      close: (targetId) => this.closePage(targetId),
     });
-    this.track(created);
-    let targetId: string;
-    try {
-      targetId = await bounded(created, wait, 'Opening a tab');
-    } catch (error) {
-      this.track(created.then((targetId) => this.closePage(targetId)));
-      throw error;
-    }
-    let tab: Tab | undefined;
-    let failure: unknown;
-    try {
-      if (!this.closing) tab = await browser.openPage(targetId, url, options, step);
-    } catch (error) {
-      failure = error;
-    }
-    if (tab && !this.closing) return tab;
-    // As Browser.newTab() does, a tab that does not finish opening is closed. closePage() reports
-    // a failure, unless close() waits for it.
-    const closing = this.closePage(targetId);
-    this.track(closing);
-    await within(closing, step).catch(() => {});
-    if (this.closing)
-      throw new StealthCdpError(
-        'Tab scope closed while the tab was opening',
-        failure === undefined ? undefined : { cause: failure },
-      );
-    throw failure;
   }
   /** Makes an existing tab, and popups it opens from now on, part of the scope. */
   adopt(tab: Tab): void {
@@ -216,36 +184,32 @@ export class TabScope {
     return (this.closing = (async () => {
       const errors: unknown[] = [];
       // Shared by every wait, so that all of them end at the same moment.
+      const deadlineError = new TimeoutError('Tab scope close timed out');
+      const controller = new AbortController();
+      const stop = (reason: Error) => {
+        this.finished = true;
+        controller.abort(reason);
+      };
+      const onAbort = () => stop(abortReason(signal!));
       let timer: ReturnType<typeof setTimeout> | undefined;
-      let aborted = false;
-      let onAbort: (() => void) | undefined;
-      const deadline = new Promise<'timeout' | 'abort'>((resolve) => {
-        if (signal?.aborted) {
-          aborted = true;
-          this.finished = true;
-          resolve('abort');
-          return;
-        }
-        onAbort = () => {
-          aborted = true;
-          this.finished = true;
-          resolve('abort');
-        };
+      if (signal?.aborted) onAbort();
+      else {
         signal?.addEventListener('abort', onAbort, { once: true });
-        timer = setTimeout(() => {
-          this.finished = true;
-          resolve('timeout');
-        }, timeout);
-      });
-      /** Resolves `'done'` if `task` finishes before the deadline/abort; otherwise `'timeout'`/`'abort'`. */
-      const settles = (task: Promise<unknown>) =>
-        Promise.race([task.then(() => 'done' as const), deadline]);
-      const stopError = (timeoutMessage: string) =>
-        aborted && signal ? abortReason(signal) : new TimeoutError(timeoutMessage);
+        timer = setTimeout(() => stop(deadlineError), timeout);
+      }
+      const awaitWithin = async (task: Promise<unknown>, timeoutMessage: string): Promise<void> => {
+        try {
+          await bounded(task, { signal: controller.signal });
+        } catch (error) {
+          errors.push(error === deadlineError ? new TimeoutError(timeoutMessage) : error);
+        }
+      };
       try {
         // Creations settle first, so that every tab they made is owned.
-        if ((await settles(Promise.allSettled(this.pending))) !== 'done')
-          errors.push(stopError('Waiting for tabs the scope is opening timed out'));
+        await awaitWithin(
+          Promise.allSettled(this.pending),
+          'Waiting for tabs the scope is opening timed out',
+        );
         const tried = new Set<string>();
         for (;;) {
           const pages = [...this.roles].flatMap(([id, role]) =>
@@ -255,22 +219,17 @@ export class TabScope {
           );
           if (!pages.length) break;
           await Promise.all(
-            pages.map(async (id) => {
+            pages.map((id) => {
               tried.add(id);
               this.awaited.add(id);
               // Started also past the deadline, so that the page still closes, in the background.
-              try {
-                if ((await settles(this.closePage(id))) !== 'done')
-                  errors.push(stopError(`Closing tab ${id} timed out`));
-              } catch (error) {
-                errors.push(error);
-              }
+              return awaitWithin(this.closePage(id), `Closing tab ${id} timed out`);
             }),
           );
         }
       } finally {
         clearTimeout(timer);
-        if (onAbort) signal?.removeEventListener('abort', onAbort);
+        signal?.removeEventListener('abort', onAbort);
         this.finished = true;
         this.off();
         this.offNavigated();

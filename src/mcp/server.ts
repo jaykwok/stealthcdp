@@ -1,5 +1,5 @@
-import { writeFile } from 'node:fs/promises';
-import { resolve } from 'node:path';
+import { mkdir, realpath } from 'node:fs/promises';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   McpServer,
   ProtocolError as McpProtocolError,
@@ -34,15 +34,12 @@ export {
   type McpProtocolProfile,
 } from './protocol.ts';
 import { z } from 'zod';
-import {
-  BrowserMcpSession,
-  type BrowserActionContext,
-  type Snapshot,
-  type SnapshotOptions,
-} from './session.ts';
+import { BrowserMcpSession, type BrowserActionContext, type SnapshotOptions } from './session.ts';
 export { BrowserMcpSession } from './session.ts';
-import { query, type Selector } from '../dom/query.ts';
-import { batchProbeFilterChunks, Element } from '../dom/element.ts';
+import { query } from '../dom/query.ts';
+import { Element } from '../dom/element.ts';
+import { sanitizeDownloadFilename } from '../browser/download.ts';
+import { writeFileAtomic } from '../fs-utils.ts';
 import {
   ActionBlockedError,
   ActionabilityError,
@@ -63,13 +60,25 @@ import { evaluateScript, MAX_SCRIPT_LENGTH, MAX_ARGUMENT_LENGTH } from './evalua
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
 import { readState, writeState } from './state.ts';
 import { markedScreenshot, renderMarksLegend } from './marks.ts';
+import { scaleForMaxWidth } from './snapshot.ts';
 import { renderConsoleEntries, renderFindElements, renderNetworkEntries } from './format.ts';
 import { waitForHandoff, type RemoteHandoffOptions } from './handoff.ts';
 import {
+  cadenceSchema,
+  delayPairSchema,
+  endpointSchema,
   EnrichedStepError,
   executeInteractionStep,
   executeWaitCondition,
+  fillChunkObjectSchema,
+  frameIdSchema,
   ModifierReleaseError,
+  modifiersSchema,
+  refSchema,
+  resolveSelector,
+  singleStepSchema,
+  stepsPairSchema,
+  waitConditionFields,
   type ExecutableStep,
 } from './step-executor.ts';
 import type { Frame } from '../page/frames.ts';
@@ -143,27 +152,68 @@ const READ_ONLY_TOOLS = new Set<string>([
 ]);
 const MAX_SCREENSHOT_BYTES = 4_500_000;
 
-const frameId = z
-  .string()
-  .min(1)
-  .max(200)
-  .optional()
-  .describe('Omit for main frame; use a frameId such as "f2" for iframes');
-const ref = z
-  .string()
-  .regex(/^e\d{1,9}$/)
-  .describe('Element ref such as "e12" from browser_observe snapshot/find');
-const selectorSchema = z.union([
-  z.string().min(1).max(2000),
-  z.strictObject({ css: z.string().min(1).max(2000) }),
-  z.strictObject({ xpath: z.string().min(1).max(2000) }),
-  z.strictObject({ text: z.string().min(1).max(1000), exact: z.boolean().optional() }),
-  z.strictObject({
-    role: z.string().min(1).max(100),
-    name: z.string().max(1000).optional(),
-    exact: z.boolean().optional(),
-  }),
-]);
+/** @internal Lease-scoped MCP resource URIs broadcast on session changes. */
+export const BROWSER_RESOURCE_URIS = ['browser://state', 'browser://events'] as const;
+
+/** @internal Coalesces bursts of `session.changes` notifications onto a 25 ms timer. */
+export function debounceSessionChanges(session: BrowserMcpSession, fn: () => void): () => void {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const off = session.changes.on(() => {
+    timer ??= setTimeout(() => {
+      timer = undefined;
+      fn();
+    }, 25);
+  });
+  return () => {
+    off();
+    if (timer !== undefined) clearTimeout(timer);
+  };
+}
+
+/** @internal Attaches a dual-era MCP server factory to a byte-stream transport. */
+export function serveBrowserMcpDualEra(
+  createServer: (era: 'modern' | '2025') => McpServer,
+  transport: Transport,
+  onerror?: (error: Error) => void,
+  onClosed?: () => void,
+): StdioServerHandle {
+  return serveStdio((ctx) => createServer(ctx.era === 'legacy' ? '2025' : 'modern'), {
+    legacy: 'serve',
+    transport: dualEraTransport(transport, onClosed),
+    maxSubscriptions: 4,
+    onerror,
+  });
+}
+
+async function saveScreenshotFile(
+  dir: string | undefined,
+  readOnly: boolean | undefined,
+  name: string,
+  bytes: Buffer,
+): Promise<string> {
+  if (!dir || readOnly)
+    throw new Error('Saving screenshots requires downloadDir and non-readOnly mode');
+  if (!name || sanitizeDownloadFilename(name, '') !== name)
+    throw new TypeError('saveAs must be a plain file name');
+  const resolvedDir = resolve(dir);
+  await mkdir(resolvedDir, { recursive: true });
+  const realDir = await realpath(resolvedDir);
+  const dest = resolve(realDir, name);
+  const rel = relative(realDir, dest);
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.includes('/') ||
+    rel.includes('\\') ||
+    rel.includes(sep) ||
+    isAbsolute(rel)
+  ) {
+    throw new TypeError('saveAs must be a plain file name');
+  }
+  await writeFileAtomic(dest, bytes, 0o600);
+  return name;
+}
 const httpOrBlankUrl = z
   .string()
   .max(8192)
@@ -190,20 +240,6 @@ const snapshotModeEnum = z.enum(['interactive', 'viewport', 'full', 'diff']);
 const snapshotMode = snapshotModeEnum
   .default('interactive')
   .describe('Snapshot mode when snapshot:true');
-const modifierKey = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
-const modifiers = z.array(modifierKey).max(4).optional();
-const delayPairSchema = z.array(z.number().min(0).max(3000)).min(2).max(2);
-const stepsPairSchema = z.array(z.number().int().min(1).max(120)).min(2).max(2);
-const fillChunkObjectSchema = z.strictObject({
-  mode: z.literal('chunked'),
-  chunkSize: z
-    .union([z.number().int().min(1), z.array(z.number().int().min(1)).min(2).max(2)])
-    .optional(),
-  delayMs: z.union([z.number().min(0), z.array(z.number().min(0)).min(2).max(2)]).optional(),
-  linePauseMs: z.union([z.number().min(0), z.array(z.number().min(0)).min(2).max(2)]).optional(),
-  maxDurationMs: z.number().min(0).optional(),
-  charsPerSecond: z.union([z.number().min(1), z.array(z.number().min(1)).min(2).max(2)]).optional(),
-});
 
 const read: ToolAnnotations = {
   readOnlyHint: true,
@@ -411,7 +447,7 @@ class BrowserMcpServer extends McpServer {
     this.autoFactory = autoFactory;
     if (profile === '2025') {
       this.server.setRequestHandler('resources/subscribe', async ({ params }) => {
-        if (!['browser://state', 'browser://events'].includes(params.uri))
+        if (!(BROWSER_RESOURCE_URIS as readonly string[]).includes(params.uri))
           throw new McpProtocolError(-32602, 'Unknown browser resource');
         this.subscriptions.add(params.uri);
         return {};
@@ -421,26 +457,16 @@ class BrowserMcpServer extends McpServer {
         return {};
       });
     }
-    if (skipResourceBroadcast) {
-      this.off = () => {};
-    } else {
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const off = browserSession.changes.on(() => {
-        timer ??= setTimeout(() => {
-          timer = undefined;
+    this.off = skipResourceBroadcast
+      ? () => {}
+      : debounceSessionChanges(browserSession, () => {
           const target = this.profile === 'auto' ? this.activeChild : this;
           target?.emitResourceUpdates();
-        }, 25);
-      });
-      this.off = () => {
-        off();
-        clearTimeout(timer);
-      };
-    }
+        });
   }
 
   emitResourceUpdates(): void {
-    for (const uri of ['browser://state', 'browser://events'])
+    for (const uri of BROWSER_RESOURCE_URIS)
       if (this.profile === 'modern' || this.subscriptions.has(uri))
         void this.server.sendResourceUpdated({ uri }).catch(() => {});
   }
@@ -460,18 +486,11 @@ class BrowserMcpServer extends McpServer {
     const closed = () => void this.cleanup().catch((e: Error) => this.server.onerror?.(e));
     if (this.profile === 'auto') {
       if (this.entry) throw new Error('MCP server already connected');
-      this.entry = serveStdio(
-        (ctx) => {
-          const child = this.autoFactory!(ctx.era === 'legacy' ? '2025' : 'modern');
-          this.activeChild = child;
-          return child;
-        },
-        {
-          legacy: 'serve',
-          transport: dualEraTransport(transport, closed),
-          maxSubscriptions: 4,
-          onerror: (e) => this.server.onerror?.(e),
-        },
+      this.entry = serveBrowserMcpDualEra(
+        (era) => (this.activeChild = this.autoFactory!(era)),
+        transport,
+        (e) => this.server.onerror?.(e),
+        closed,
       );
       return;
     }
@@ -518,6 +537,7 @@ export function serveBrowserMcpStdio(
   const manager = binding?.manager ?? ownedManager!;
   const principal = binding?.principal ?? 'private';
   const leaseId = binding?.leaseId ?? manager.create(principal).id;
+  let releaseLease: (() => void) | undefined = manager.retain(principal, leaseId);
   const sharedBinding: BrowserMcpBinding = {
     manager,
     principal,
@@ -526,28 +546,33 @@ export function serveBrowserMcpStdio(
     skipResourceBroadcast: binding?.skipResourceBroadcast,
     advertiseDualEra: true,
   };
-  let closingManager: Promise<void> | undefined;
-  const closeOwned = () =>
-    (closingManager ??= ownedManager ? ownedManager.close() : Promise.resolve());
-  const gated = dualEraTransport(transport ?? new StdioServerTransport(), () => {
-    if (ownedManager) {
-      void closeOwned().catch((e: unknown) =>
-        onerror?.(e instanceof Error ? e : new Error(String(e))),
-      );
-    }
-  });
-  const handle = serveStdio(
-    (context) =>
-      createBrowserMcpServer({}, sharedBinding, context.era === 'legacy' ? '2025' : 'modern'),
-    { legacy: 'serve', transport: gated, maxSubscriptions: 4, onerror },
-  );
-  if (!ownedManager) return handle;
+  let cleanupPromise: Promise<void> | undefined;
+  const cleanup = () =>
+    (cleanupPromise ??= (async () => {
+      const release = releaseLease;
+      releaseLease = undefined;
+      release?.();
+      await ownedManager?.close();
+    })());
+  const report = (e: unknown) => onerror?.(e instanceof Error ? e : new Error(String(e)));
+  let handle: StdioServerHandle;
+  try {
+    handle = serveBrowserMcpDualEra(
+      (era) => createBrowserMcpServer({}, sharedBinding, era),
+      transport ?? new StdioServerTransport(),
+      onerror,
+      () => void cleanup().catch(report),
+    );
+  } catch (error) {
+    void cleanup().catch(report);
+    throw error;
+  }
   return {
     async close() {
       try {
         await handle.close();
       } finally {
-        await closeOwned();
+        await cleanup();
       }
     },
   };
@@ -670,14 +695,22 @@ function createBrowserMcpServerInternal(
       }
     };
   };
-  const runQueued = async <T>(
+  const runWithProgress = async <T>(
     context: ToolReqContext,
-    task: (signal: AbortSignal) => Promise<T>,
-    open = false,
+    execute: (progress: (value: number, message: string) => Promise<void>) => Promise<T>,
   ): Promise<T> => {
     const progress = makeProgress(context);
     await progress(0, 'Queued');
-    const reply = await inLease(() =>
+    const reply = await inLease(() => execute(progress));
+    await progress(2, 'Completed');
+    return reply;
+  };
+  const runQueued = <T>(
+    context: ToolReqContext,
+    task: (signal: AbortSignal) => Promise<T>,
+    open = false,
+  ): Promise<T> =>
+    runWithProgress(context, (progress) =>
       session.run(
         context.mcpReq.signal,
         async (signal) => {
@@ -687,23 +720,33 @@ function createBrowserMcpServerInternal(
         open,
       ),
     );
-    await progress(2, 'Completed');
-    return reply;
-  };
-  const runInterrupt = async <T>(
+  const runInterrupt = <T>(
     context: ToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
-  ): Promise<T> => {
-    const progress = makeProgress(context);
-    await progress(0, 'Queued');
-    const reply = await inLease(() =>
+  ): Promise<T> =>
+    runWithProgress(context, (progress) =>
       session.interrupt(context.mcpReq.signal, async (signal) => {
         await progress(1, 'Running');
         return task(signal);
       }),
     );
-    await progress(2, 'Completed');
-    return reply;
+  const runTool = async (
+    context: ToolReqContext,
+    task: (signal: AbortSignal) => Promise<CallToolResult>,
+    opts?: { open?: boolean; interrupt?: boolean },
+  ): Promise<CallToolResult> => {
+    try {
+      session.assertNoRemoteHandoff();
+      const execute = (signal: AbortSignal) => {
+        session.assertNoRemoteHandoff();
+        return task(signal);
+      };
+      return await (opts?.interrupt
+        ? runInterrupt(context, execute)
+        : runQueued(context, execute, opts?.open));
+    } catch (error) {
+      return toolError(error);
+    }
   };
 
   async function guardAction(ctx: BrowserActionContext): Promise<void> {
@@ -735,98 +778,69 @@ function createBrowserMcpServerInternal(
     );
   }
 
-  const readTabResource = <T>(task: () => Promise<T>) =>
-    inLease(() => {
-      session.assertNoRemoteHandoff();
-      return task();
-    });
-
-  server.registerResource(
-    'tab-snapshot',
-    new ResourceTemplate('browser://tabs/{tabId}/snapshot', { list: undefined }),
-    {
-      mimeType: 'text/plain',
-      description: 'Interactive accessibility snapshot of a tab; page content is untrusted.',
-    },
-    async (uri, vars, extra) =>
-      readTabResource(() =>
-        session.run(extra?.mcpReq?.signal ?? new AbortController().signal, async (signal) => {
+  const registerTabResource = (
+    name: string,
+    suffix: string,
+    mimeType: string,
+    description: string,
+    readText: (resolvedTabId: string, signal?: AbortSignal) => Promise<string> | string,
+    queued = false,
+  ) => {
+    server.registerResource(
+      name,
+      new ResourceTemplate(`browser://tabs/{tabId}/${suffix}`, { list: undefined }),
+      { mimeType, description },
+      async (uri, vars, extra) =>
+        inLease(() => {
           session.assertNoRemoteHandoff();
-          const rawVar = String(vars.tabId ?? '');
-          const resolvedTabId =
-            rawVar === 'active'
-              ? session.tabAlias((await session.resolveActiveTab(signal)).id)
-              : rawVar;
-          const snap = await session.snapshot(
-            resolvedTabId,
-            { limit: 200, interactiveOnly: true, includeBoxes: false },
-            { timeout: defaultToolTimeout, signal },
-          );
-          return {
-            contents: [
-              {
-                uri: uri.href,
-                mimeType: 'text/plain',
-                text: BrowserMcpSession.snapshotText(snap),
-              },
-            ],
+          const load = async (signal?: AbortSignal) => {
+            const rawVar = String(vars.tabId ?? '');
+            const resolvedTabId =
+              rawVar === 'active'
+                ? session.tabAlias((await session.resolveActiveTab(signal)).id)
+                : rawVar;
+            return {
+              contents: [{ uri: uri.href, mimeType, text: await readText(resolvedTabId, signal) }],
+            };
           };
+          return queued
+            ? session.run(extra?.mcpReq?.signal ?? new AbortController().signal, (signal) => {
+                session.assertNoRemoteHandoff();
+                return load(signal);
+              })
+            : load(extra?.mcpReq?.signal);
         }),
+    );
+  };
+
+  registerTabResource(
+    'tab-snapshot',
+    'snapshot',
+    'text/plain',
+    'Interactive accessibility snapshot of a tab; page content is untrusted.',
+    async (resolvedTabId, signal) =>
+      BrowserMcpSession.snapshotText(
+        await session.snapshot(
+          resolvedTabId,
+          { limit: 200, interactiveOnly: true, includeBoxes: false },
+          { timeout: defaultToolTimeout, signal },
+        ),
       ),
+    true,
   );
-
-  server.registerResource(
+  registerTabResource(
     'tab-network',
-    new ResourceTemplate('browser://tabs/{tabId}/network', { list: undefined }),
-    {
-      mimeType: 'application/json',
-      description: 'Recent recorded network entries for a tab.',
-    },
-    async (uri, vars, extra) =>
-      readTabResource(async () => {
-        const reqSignal = extra?.mcpReq?.signal;
-        const rawVar = String(vars.tabId ?? '');
-        const resolvedTabId =
-          rawVar === 'active'
-            ? session.tabAlias((await session.resolveActiveTab(reqSignal)).id)
-            : rawVar;
-        return {
-          contents: [
-            {
-              uri: uri.href,
-              mimeType: 'application/json',
-              text: JSON.stringify(session.captured(resolvedTabId, undefined, 50)),
-            },
-          ],
-        };
-      }),
+    'network',
+    'application/json',
+    'Recent recorded network entries for a tab.',
+    (resolvedTabId) => JSON.stringify(session.captured(resolvedTabId, undefined, 50)),
   );
-
-  server.registerResource(
+  registerTabResource(
     'tab-console',
-    new ResourceTemplate('browser://tabs/{tabId}/console', { list: undefined }),
-    {
-      mimeType: 'application/json',
-      description: 'Recent recorded console/log entries for a tab.',
-    },
-    async (uri, vars, extra) =>
-      readTabResource(async () => {
-        const reqSignal = extra?.mcpReq?.signal;
-        const rawVar = String(vars.tabId ?? '');
-        const resolvedTabId =
-          rawVar === 'active'
-            ? session.tabAlias((await session.resolveActiveTab(reqSignal)).id)
-            : rawVar;
-        return {
-          contents: [
-            {
-              uri: uri.href,
-              mimeType: 'application/json',
-              text: JSON.stringify(session.consoleRead(resolvedTabId, { limit: 50 })),
-            },
-          ],
-        };
-      }),
+    'console',
+    'application/json',
+    'Recent recorded console/log entries for a tab.',
+    (resolvedTabId) => JSON.stringify(session.consoleRead(resolvedTabId, { limit: 50 })),
   );
 
   async function attachSnapshot(
@@ -860,16 +874,25 @@ function createBrowserMcpServerInternal(
         snapshotOptionsForMode('diff', targetFrameId, undefined, defaultIncludeBoxes),
         opts.waitStep(),
       );
+    const withFallback = async <T>(
+      canRetry: boolean,
+      primary: () => Promise<T>,
+      fallback: () => Promise<T>,
+    ): Promise<T> => {
+      try {
+        return await primary();
+      } catch (error) {
+        if (canRetry && error instanceof StaleElementError && !tab.closed) return fallback();
+        throw error;
+      }
+    };
     try {
       if (useDiff) {
-        let outcome: Awaited<ReturnType<typeof captureDiff>>;
-        try {
-          outcome = await captureDiff(preferred);
-        } catch (error) {
-          if (preferred && error instanceof StaleElementError && !tab.closed)
-            outcome = await captureDiff(undefined);
-          else throw error;
-        }
+        const outcome = await withFallback(
+          Boolean(preferred),
+          () => captureDiff(preferred),
+          () => captureDiff(undefined),
+        );
         if (outcome.isDiff) {
           return result(
             { ...data, snapshot: outcome.snapshot, snapshotDiff: outcome.diff },
@@ -881,14 +904,11 @@ function createBrowserMcpServerInternal(
           `${JSON.stringify(data)}\n\n${BrowserMcpSession.snapshotText(outcome.snapshot)}`,
         );
       }
-      let snapshot: Snapshot;
-      try {
-        snapshot = await capture(preferred, opts.snapshotRoot);
-      } catch (error) {
-        if ((preferred || opts.snapshotRoot) && error instanceof StaleElementError && !tab.closed)
-          snapshot = await capture(undefined, undefined);
-        else throw error;
-      }
+      const snapshot = await withFallback(
+        Boolean(preferred || opts.snapshotRoot),
+        () => capture(preferred, opts.snapshotRoot),
+        () => capture(undefined, undefined),
+      );
       return result(
         { ...data, snapshot },
         `${JSON.stringify(data)}\n\n${BrowserMcpSession.snapshotText(snapshot)}`,
@@ -928,103 +948,100 @@ function createBrowserMcpServerInternal(
         annotations: navigateAnnotations,
       },
       async (args, context) => {
-        try {
-          const navAction = args.action;
-          if (navAction === 'tabs') {
+        const navAction = args.action;
+        if (navAction === 'tabs') {
+          try {
             return await runInterrupt(context, async (signal) =>
               result(await session.statusWithActivity(signal)),
             );
+          } catch (error) {
+            return toolError(error);
           }
-          session.assertNoRemoteHandoff();
-          return await runQueued(
-            context,
-            async (signal) => {
-              session.assertNoRemoteHandoff();
-              const navTimeout =
-                (navAction === 'close_tab' || navAction === 'close_browser') &&
-                args.timeout >= limit
-                  ? undefined
-                  : args.timeout;
-              const waitStep = budget(
-                { timeout: navTimeout, signal },
-                `browser_navigate (${navAction})`,
-              );
-              switch (navAction) {
-                case 'open': {
-                  const targetUrl = args.url ?? 'about:blank';
-                  await guardAction({ action: 'open', args, signal });
-                  const tab = await session.newTab(signal, targetUrl, {
-                    waitUntil: args.waitUntil,
-                    ...waitStep(),
-                  });
-                  return attachSnapshot(tab, session.tabInfo(tab, 'compact'), {
-                    snapshot: args.snapshot,
-                    snapshotMode: args.snapshotMode,
-                    waitStep,
-                  });
-                }
-                case 'goto': {
-                  if (!args.url) throw new TypeError('browser_navigate action="goto" requires url');
-                  const tab = await session.resolveTab(args.tabId, signal);
-                  await guardAction({
-                    action: 'goto',
-                    tabId: session.tabAlias(tab.id),
-                    tab,
-                    args,
-                    signal,
-                  });
-                  await tab.goto(args.url, { waitUntil: args.waitUntil, ...waitStep() });
-                  return attachSnapshot(tab, session.tabInfo(tab, 'compact'), {
-                    snapshot: args.snapshot,
-                    snapshotMode: args.snapshotMode,
-                    waitStep,
-                  });
-                }
-                case 'back':
-                case 'forward':
-                case 'reload': {
-                  const tab = await session.resolveTab(args.tabId, signal);
-                  await guardAction({
-                    action: navAction,
-                    tabId: session.tabAlias(tab.id),
-                    tab,
-                    args,
-                    signal,
-                  });
-                  const navOpts = { waitUntil: args.waitUntil, ...waitStep() };
-                  const moved =
-                    navAction === 'reload'
-                      ? await tab.reload(navOpts)
-                      : await tab.go(navAction === 'back' ? -1 : 1, navOpts);
-                  return attachSnapshot(
-                    tab,
-                    { moved: moved !== undefined, ...session.tabInfo(tab, 'compact') },
-                    { snapshot: args.snapshot, snapshotMode: args.snapshotMode, waitStep },
-                  );
-                }
-                case 'close_tab': {
-                  if (!args.tabId)
-                    throw new TypeError(
-                      'browser_navigate action="close_tab" requires an explicit tabId (e.g. "t1" or "active")',
-                    );
-                  const tab = await session.resolveTab(args.tabId, signal);
-                  const closed = session.tabAlias(tab.id);
-                  await guardAction({ action: 'close_tab', tabId: closed, tab, args, signal });
-                  await bounded(tab.close(), waitStep(), 'Closing tab');
-                  return result({ closed });
-                }
-                case 'close_browser': {
-                  await guardAction({ action: 'close_browser', args, signal });
-                  await session.release();
-                  return result({ connected: false });
-                }
-              }
-            },
-            navAction === 'open',
-          );
-        } catch (error) {
-          return toolError(error);
         }
+        return runTool(
+          context,
+          async (signal) => {
+            const navTimeout =
+              (navAction === 'close_tab' || navAction === 'close_browser') && args.timeout >= limit
+                ? undefined
+                : args.timeout;
+            const waitStep = budget(
+              { timeout: navTimeout, signal },
+              `browser_navigate (${navAction})`,
+            );
+            switch (navAction) {
+              case 'open': {
+                const targetUrl = args.url ?? 'about:blank';
+                await guardAction({ action: 'open', args, signal });
+                const tab = await session.newTab(signal, targetUrl, {
+                  waitUntil: args.waitUntil,
+                  ...waitStep(),
+                });
+                return attachSnapshot(tab, session.tabInfo(tab, 'compact'), {
+                  snapshot: args.snapshot,
+                  snapshotMode: args.snapshotMode,
+                  waitStep,
+                });
+              }
+              case 'goto': {
+                if (!args.url) throw new TypeError('browser_navigate action="goto" requires url');
+                const tab = await session.resolveTab(args.tabId, signal);
+                await guardAction({
+                  action: 'goto',
+                  tabId: session.tabAlias(tab.id),
+                  tab,
+                  args,
+                  signal,
+                });
+                await tab.goto(args.url, { waitUntil: args.waitUntil, ...waitStep() });
+                return attachSnapshot(tab, session.tabInfo(tab, 'compact'), {
+                  snapshot: args.snapshot,
+                  snapshotMode: args.snapshotMode,
+                  waitStep,
+                });
+              }
+              case 'back':
+              case 'forward':
+              case 'reload': {
+                const tab = await session.resolveTab(args.tabId, signal);
+                await guardAction({
+                  action: navAction,
+                  tabId: session.tabAlias(tab.id),
+                  tab,
+                  args,
+                  signal,
+                });
+                const navOpts = { waitUntil: args.waitUntil, ...waitStep() };
+                const moved =
+                  navAction === 'reload'
+                    ? await tab.reload(navOpts)
+                    : await tab.go(navAction === 'back' ? -1 : 1, navOpts);
+                return attachSnapshot(
+                  tab,
+                  { moved: moved !== undefined, ...session.tabInfo(tab, 'compact') },
+                  { snapshot: args.snapshot, snapshotMode: args.snapshotMode, waitStep },
+                );
+              }
+              case 'close_tab': {
+                if (!args.tabId)
+                  throw new TypeError(
+                    'browser_navigate action="close_tab" requires an explicit tabId (e.g. "t1" or "active")',
+                  );
+                const tab = await session.resolveTab(args.tabId, signal);
+                const closed = session.tabAlias(tab.id);
+                await guardAction({ action: 'close_tab', tabId: closed, tab, args, signal });
+                await bounded(tab.close(), waitStep(), 'Closing tab');
+                return result({ closed });
+              }
+              case 'close_browser': {
+                await guardAction({ action: 'close_browser', args, signal });
+                await session.release();
+                return result({ connected: false });
+              }
+            }
+          },
+          { open: navAction === 'open' },
+        );
       },
     );
   }
@@ -1039,12 +1056,11 @@ function createBrowserMcpServerInternal(
         .default('snapshot')
         .describe('Observation action'),
       tabId: optionalTabId,
-      frameId,
       // snapshot options
       mode: snapshotModeEnum
         .optional()
         .describe('Snapshot mode (interactive, viewport, full, or diff)'),
-      root: ref.optional().describe('Subtree root ref for snapshot'),
+      root: refSchema.optional().describe('Subtree root ref for snapshot'),
       interactiveOnly: z.boolean().optional(),
       viewportOnly: z.boolean().optional(),
       includeBoxes: z.boolean().optional(),
@@ -1052,40 +1068,13 @@ function createBrowserMcpServerInternal(
       limit: z.number().int().min(1).max(500).optional(),
       offset: z.number().int().min(0).max(100_000).default(0),
       // find / wait options
-      selector: selectorSchema.optional(),
-      css: z
-        .string()
-        .min(1)
-        .max(2000)
-        .optional()
-        .describe('CSS selector (supports >>> shadow piercing)'),
-      xpath: z.string().min(1).max(2000).optional(),
-      text: z.string().min(1).max(1000).optional(),
-      textGone: z.string().min(1).max(1000).optional(),
-      role: z.string().min(1).max(100).optional(),
-      name: z.string().max(1000).optional(),
-      exact: z.boolean().optional(),
-      visible: z.boolean().optional(),
+      ...waitConditionFields,
+      css: waitConditionFields.css.describe('CSS selector (supports >>> shadow piercing)'),
+      ref: refSchema.optional().describe('Target element ref for wait or element screenshot'),
+      ms: waitConditionFields.ms.describe('Fixed wait duration in milliseconds'),
+      url: waitConditionFields.url.describe('URL substring or * glob pattern for wait'),
       enabled: z.boolean().optional(),
       allFrames: z.boolean().default(false),
-      ref: ref.optional().describe('Target element ref for wait or element screenshot'),
-      ms: z
-        .number()
-        .int()
-        .min(1)
-        .max(30_000)
-        .optional()
-        .describe('Fixed wait duration in milliseconds'),
-      state: z.enum(['attached', 'visible', 'enabled', 'hidden', 'detached']).optional(),
-      url: z
-        .string()
-        .min(1)
-        .max(8192)
-        .optional()
-        .describe('URL substring or * glob pattern for wait'),
-      loadState: z
-        .enum(['interactive', 'complete', 'domcontentloaded', 'load', 'networkidle'])
-        .optional(),
       // screenshot options
       fullPage: z.boolean().default(false),
       marks: z
@@ -1113,376 +1102,280 @@ function createBrowserMcpServerInternal(
         inputSchema: observeSchema,
         annotations: read,
       },
-      async (args, context) => {
-        try {
-          session.assertNoRemoteHandoff();
-          return await runQueued(context, async (signal) => {
-            session.assertNoRemoteHandoff();
-            const tab = await session.resolveTab(args.tabId, signal);
-            const tabAlias = session.tabAlias(tab.id);
-            const obsTimeout = args.timeout;
+      async (args, context) =>
+        runTool(context, async (signal) => {
+          const tab = await session.resolveTab(args.tabId, signal);
+          const tabAlias = session.tabAlias(tab.id);
+          const obsTimeout = args.timeout;
 
-            if (args.action === 'snapshot') {
-              const useDiff = args.diff === true || args.mode === 'diff';
-              const effectiveInteractive =
-                args.interactiveOnly ?? (args.mode === 'interactive' ? true : false);
-              const effectiveViewport =
-                args.viewportOnly ?? (args.mode === 'viewport' ? true : false);
-              const effectiveBoxes =
-                args.includeBoxes ?? (args.mode === 'interactive' ? false : defaultIncludeBoxes);
-              const snapOpts: SnapshotOptions = {
-                frameId: args.frameId,
-                root: args.root,
-                interactiveOnly: effectiveInteractive,
-                viewportOnly: effectiveViewport,
-                includeBoxes: effectiveBoxes,
-                limit: args.limit ?? 200,
-                offset: args.offset,
-              };
-              if (useDiff) {
-                if (args.root || args.offset > 0)
-                  throw new TypeError('"diff" cannot be combined with "root" or non-zero "offset"');
-                const outcome = await session.snapshotDiff(tabAlias, snapOpts, {
-                  timeout: obsTimeout,
-                  signal,
-                });
-                if (outcome.isDiff) {
-                  return result(
-                    { ...outcome.snapshot, diff: outcome.diff },
-                    BrowserMcpSession.snapshotDiffText(outcome.diff),
-                  );
-                }
-                return result(outcome.snapshot, BrowserMcpSession.snapshotText(outcome.snapshot));
-              }
-              const snapshot = await session.snapshot(tabAlias, snapOpts, {
+          if (args.action === 'snapshot') {
+            const useDiff = args.diff === true || args.mode === 'diff';
+            const effectiveInteractive =
+              args.interactiveOnly ?? (args.mode === 'interactive' ? true : false);
+            const effectiveViewport =
+              args.viewportOnly ?? (args.mode === 'viewport' ? true : false);
+            const effectiveBoxes =
+              args.includeBoxes ?? (args.mode === 'interactive' ? false : defaultIncludeBoxes);
+            const snapOpts: SnapshotOptions = {
+              frameId: args.frameId,
+              root: args.root,
+              interactiveOnly: effectiveInteractive,
+              viewportOnly: effectiveViewport,
+              includeBoxes: effectiveBoxes,
+              limit: args.limit ?? 200,
+              offset: args.offset,
+            };
+            if (useDiff) {
+              if (args.root || args.offset > 0)
+                throw new TypeError('"diff" cannot be combined with "root" or non-zero "offset"');
+              const outcome = await session.snapshotDiff(tabAlias, snapOpts, {
                 timeout: obsTimeout,
                 signal,
               });
-              return result(snapshot, BrowserMcpSession.snapshotText(snapshot));
+              if (outcome.isDiff) {
+                return result(
+                  { ...outcome.snapshot, diff: outcome.diff },
+                  BrowserMcpSession.snapshotDiffText(outcome.diff),
+                );
+              }
+              return result(outcome.snapshot, BrowserMcpSession.snapshotText(outcome.snapshot));
             }
+            const snapshot = await session.snapshot(tabAlias, snapOpts, {
+              timeout: obsTimeout,
+              signal,
+            });
+            return result(snapshot, BrowserMcpSession.snapshotText(snapshot));
+          }
 
-            if (args.action === 'find') {
-              if (args.allFrames && args.frameId)
-                throw new TypeError('Give either "frameId" or "allFrames", not both');
-              const primaryCount = [
-                args.selector !== undefined,
-                args.css !== undefined,
-                args.xpath !== undefined,
-                args.text !== undefined,
-                args.role !== undefined,
-              ].filter(Boolean).length;
-              if (primaryCount === 0)
-                throw new TypeError('Provide one locator: css, xpath, text, role, or selector');
-              if (primaryCount > 1)
-                throw new TypeError('Provide only one of selector, css, xpath, text, or role');
-              if (args.name !== undefined && args.role === undefined)
-                throw new TypeError('"name" applies only with "role"');
-              if (args.exact !== undefined && args.text === undefined && args.role === undefined)
-                throw new TypeError('"exact" applies only with "text" or "role"');
-              const resolvedSelector: Selector =
-                args.selector !== undefined
-                  ? args.selector
-                  : args.css !== undefined
-                    ? { css: args.css }
-                    : args.xpath !== undefined
-                      ? { xpath: args.xpath }
-                      : args.text !== undefined
-                        ? {
-                            text: args.text,
-                            ...(args.exact !== undefined ? { exact: args.exact } : {}),
-                          }
-                        : {
-                            role: args.role!,
-                            ...(args.name !== undefined ? { name: args.name } : {}),
-                            ...(args.exact !== undefined ? { exact: args.exact } : {}),
-                          };
-              const waitStep = budget({ timeout: obsTimeout, signal }, 'Finding elements');
-              const findLimit = Math.min(args.limit ?? 20, 50);
-              const frames = args.allFrames ? tab.frames : [session.frame(tabAlias, args.frameId)];
-              const needFilter = args.visible !== undefined || args.enabled !== undefined;
-              const isRole = typeof resolvedSelector === 'object' && 'role' in resolvedSelector;
-              const collected: Element[] = [];
-              const preKnownAx = new Map<Element, { role: string; name: string }>();
-              for (const frame of frames) {
-                if (collected.length >= findLimit) break;
-                if (args.allFrames && frame.detached) continue;
-                const remaining = findLimit - collected.length;
-                try {
-                  if (isRole) {
-                    const matches = await session.findByRole(
-                      frame,
-                      resolvedSelector as { role: string; name?: string; exact?: boolean },
-                      waitStep(),
-                    );
-                    for (const m of matches) {
-                      preKnownAx.set(m.element, { role: m.role, name: m.name });
-                    }
-                    const candidates = needFilter
-                      ? matches.map((m) => m.element)
-                      : matches.slice(0, remaining).map((m) => m.element);
-                    if (!needFilter) {
-                      for (const el of candidates) {
-                        if (collected.length >= findLimit) break;
-                        collected.push(el);
-                      }
-                    } else if (candidates.length) {
-                      for await (const chunk of batchProbeFilterChunks(
-                        candidates,
-                        {
-                          text: false,
-                          visible: args.visible !== undefined,
-                          enabled: args.enabled !== undefined,
-                        },
-                        waitStep(),
-                      )) {
-                        for (
-                          let i = 0;
-                          i < chunk.results.length && collected.length < findLimit;
-                          i++
-                        ) {
-                          const probe = chunk.results[i];
-                          if (!probe?.ok) continue;
-                          if (args.visible !== undefined && probe.value.visible !== args.visible)
-                            continue;
-                          if (args.enabled !== undefined && probe.value.enabled !== args.enabled)
-                            continue;
-                          collected.push(candidates[chunk.offset + i]!);
-                        }
-                        if (collected.length >= findLimit) break;
-                      }
-                    }
-                  } else {
-                    const matches = await query(frame, resolvedSelector, {
-                      limit: remaining,
-                      ...(args.visible !== undefined ? { visible: args.visible } : {}),
-                      ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
-                      ...waitStep(),
-                    });
-                    for (const el of matches) {
-                      if (collected.length >= findLimit) break;
-                      collected.push(el);
-                    }
+          if (args.action === 'find') {
+            if (args.allFrames && args.frameId)
+              throw new TypeError('Give either "frameId" or "allFrames", not both');
+            const primaryCount = [
+              args.selector !== undefined,
+              args.css !== undefined,
+              args.xpath !== undefined,
+              args.text !== undefined,
+              args.role !== undefined,
+            ].filter(Boolean).length;
+            if (primaryCount === 0)
+              throw new TypeError('Provide one locator: css, xpath, text, role, or selector');
+            if (primaryCount > 1)
+              throw new TypeError('Provide only one of selector, css, xpath, text, or role');
+            if (args.name !== undefined && args.role === undefined)
+              throw new TypeError('"name" applies only with "role"');
+            if (args.exact !== undefined && args.text === undefined && args.role === undefined)
+              throw new TypeError('"exact" applies only with "text" or "role"');
+            const resolvedSelector = resolveSelector(args, true)!;
+            const waitStep = budget({ timeout: obsTimeout, signal }, 'Finding elements');
+            const findLimit = Math.min(args.limit ?? 20, 50);
+            const frames = args.allFrames ? tab.frames : [session.frame(tabAlias, args.frameId)];
+            const isRole = typeof resolvedSelector === 'object' && 'role' in resolvedSelector;
+            const collected: Element[] = [];
+            const preKnownAx = new Map<Element, { role: string; name: string }>();
+            for (const frame of frames) {
+              if (collected.length >= findLimit) break;
+              if (args.allFrames && frame.detached) continue;
+              const remaining = findLimit - collected.length;
+              const filterOpts = {
+                limit: remaining,
+                ...(args.visible !== undefined ? { visible: args.visible } : {}),
+                ...(args.enabled !== undefined ? { enabled: args.enabled } : {}),
+              };
+              try {
+                if (isRole) {
+                  const matches = await session.findByRole(
+                    frame,
+                    resolvedSelector,
+                    waitStep(),
+                    filterOpts,
+                  );
+                  for (const m of matches) {
+                    preKnownAx.set(m.element, { role: m.role, name: m.name });
+                    if (collected.length < findLimit) collected.push(m.element);
                   }
-                } catch (error) {
-                  if (args.allFrames && (error instanceof StaleElementError || isFrameGone(error)))
-                    continue;
-                  throw error;
+                } else {
+                  const matches = await query(frame, resolvedSelector, {
+                    ...filterOpts,
+                    ...waitStep(),
+                  });
+                  for (const el of matches) {
+                    if (collected.length < findLimit) collected.push(el);
+                  }
                 }
+              } catch (error) {
+                if (args.allFrames && (error instanceof StaleElementError || isFrameGone(error)))
+                  continue;
+                throw error;
               }
-              signal.throwIfAborted();
-              const elements = await session.describeMany(
-                collected,
-                waitStep(),
-                preKnownAx.size ? preKnownAx : undefined,
-              );
-              return result({ tabId: tabAlias, elements }, renderFindElements(tabAlias, elements));
             }
+            signal.throwIfAborted();
+            const elements = await session.describeMany(
+              collected,
+              waitStep(),
+              preKnownAx.size ? preKnownAx : undefined,
+            );
+            return result({ tabId: tabAlias, elements }, renderFindElements(tabAlias, elements));
+          }
 
-            if (args.action === 'wait') {
-              const hasCondition =
-                args.ms !== undefined ||
-                args.selector !== undefined ||
-                args.css !== undefined ||
-                args.xpath !== undefined ||
-                args.role !== undefined ||
-                args.ref !== undefined ||
-                args.text !== undefined ||
-                args.textGone !== undefined ||
-                args.url !== undefined ||
-                args.loadState !== undefined;
-              if (!hasCondition)
-                throw new TypeError(
-                  'browser_observe action="wait" requires at least one condition: selector, css, xpath, role, ref, text, textGone, url, or loadState',
-                );
-              return result(
-                await executeWaitCondition(
-                  session,
-                  tab,
-                  {
-                    frameId: args.frameId,
-                    ms: args.ms,
-                    selector: args.selector,
-                    css: args.css,
-                    xpath: args.xpath,
-                    role: args.role,
-                    name: args.name,
-                    exact: args.exact,
-                    ref: args.ref,
-                    state: args.state,
-                    visible: args.visible,
-                    text: args.text,
-                    textGone: args.textGone,
-                    url: args.url,
-                    loadState: args.loadState,
-                  },
-                  { timeout: obsTimeout, signal },
-                ),
-              );
-            }
-
-            // action === 'screenshot'
-            const shotTimeout = args.timeout < limit ? args.timeout : undefined;
-            const waitStep = budget({ timeout: shotTimeout, signal }, 'Screenshot');
-            if (args.includeFrames && !args.marks)
-              throw new TypeError('"includeFrames" applies only when "marks" is set');
-            if (
-              args.maxWidth !== undefined &&
-              (args.fullPage || args.ref || args.scale !== undefined)
-            )
+          if (args.action === 'wait') {
+            const hasCondition =
+              args.ms !== undefined ||
+              args.selector !== undefined ||
+              args.css !== undefined ||
+              args.xpath !== undefined ||
+              args.role !== undefined ||
+              args.ref !== undefined ||
+              args.text !== undefined ||
+              args.textGone !== undefined ||
+              args.url !== undefined ||
+              args.loadState !== undefined;
+            if (!hasCondition)
               throw new TypeError(
-                '"maxWidth" cannot be combined with "fullPage", "ref", or "scale"',
+                'browser_observe action="wait" requires at least one condition: ms, selector, css, xpath, role, ref, text, textGone, url, or loadState',
               );
-            if (args.marks) {
-              if (args.ref || args.fullPage)
-                throw new TypeError('"marks" cannot be combined with "ref" or "fullPage"');
-              const marksWait = waitStep();
-              const marked = await bounded(
-                markedScreenshot(
-                  session,
-                  tabAlias,
-                  args.marks,
-                  {
-                    scale: args.scale,
-                    maxWidth: args.maxWidth,
-                    includeFrames: args.includeFrames,
-                  },
-                  marksWait.signal!,
-                ),
-                marksWait,
-                'Screenshot',
-              );
-              let savedFile: string | undefined;
-              if (args.saveAs) {
-                if (!config.downloadDir || config.readOnly)
-                  throw new Error('Saving screenshots requires downloadDir and non-readOnly mode');
-                if (
-                  args.saveAs.includes('..') ||
-                  args.saveAs.includes('/') ||
-                  args.saveAs.includes('\\')
-                )
-                  throw new TypeError('saveAs must be a plain file name');
-                savedFile = args.saveAs;
-                await writeFile(resolve(config.downloadDir, savedFile), marked.image);
-              }
-              const meta = {
-                tabId: tabAlias,
-                legend: marked.legend,
-                marks: marked.legend,
-                truncated: marked.truncated,
-                ...(savedFile ? { savedAs: savedFile } : {}),
-              };
-              return {
-                content: [
-                  {
-                    type: 'image',
-                    data: marked.image.toString('base64'),
-                    mimeType: 'image/png',
-                  },
-                  {
-                    type: 'text',
-                    text: renderMarksLegend(tabAlias, marked.legend, marked.truncated),
-                  },
-                ],
-                structuredContent: meta,
-              };
-            }
+            return result(
+              await executeWaitCondition(session, tab, args, { timeout: obsTimeout, signal }),
+            );
+          }
 
-            let format = args.format;
-            let bytes: Buffer;
-            if (args.ref) {
-              if (args.fullPage) throw new TypeError('Cannot combine "ref" and "fullPage"');
-              const el = session.element(tabAlias, args.ref);
-              const shotWait = waitStep();
-              bytes = await bounded(
-                el.screenshot({
-                  format,
-                  quality: args.quality,
-                  ...shotWait,
-                }),
-                shotWait,
-                'Element screenshot',
-              );
-            } else {
-              let effectiveScale = args.scale;
-              if (effectiveScale === undefined && args.maxWidth !== undefined) {
-                const metrics = await tab.session
-                  .sendWith('Page.getLayoutMetrics', waitStep())
-                  .catch(() => undefined);
-                const cssW =
-                  metrics?.cssVisualViewport?.clientWidth ??
-                  metrics?.cssLayoutViewport?.clientWidth ??
-                  0;
-                const physW = metrics?.layoutViewport?.clientWidth ?? cssW;
-                const dpr = cssW > 0 && physW > 0 ? physW / cssW : 1;
-                if (cssW > 0 && cssW * dpr > args.maxWidth) {
-                  effectiveScale = args.maxWidth / (cssW * dpr);
-                }
-              }
-              const tabShotWait = waitStep();
-              bytes = await bounded(
-                tab.screenshot({
-                  format,
-                  quality: args.quality,
-                  fullPage: args.fullPage,
-                  scale: effectiveScale,
-                  ...tabShotWait,
-                }),
-                tabShotWait,
-                'Screenshot',
-              );
-              if (
-                bytes.byteLength > MAX_SCREENSHOT_BYTES &&
-                format === 'png' &&
-                args.scale === undefined
-              ) {
-                format = 'jpeg';
-                const fallbackWait = waitStep();
-                bytes = await bounded(
-                  tab.screenshot({
-                    format: 'jpeg',
-                    quality: args.quality ?? 80,
-                    fullPage: args.fullPage,
-                    scale: 0.75,
-                    ...fallbackWait,
-                  }),
-                  fallbackWait,
-                  'Screenshot',
-                );
-              }
-            }
-            let savedFile: string | undefined;
-            if (args.saveAs) {
-              if (!config.downloadDir || config.readOnly)
-                throw new Error('Saving screenshots requires downloadDir and non-readOnly mode');
-              if (
-                args.saveAs.includes('..') ||
-                args.saveAs.includes('/') ||
-                args.saveAs.includes('\\')
-              )
-                throw new TypeError('saveAs must be a plain file name');
-              savedFile = args.saveAs;
-              await writeFile(resolve(config.downloadDir, savedFile), bytes);
-            }
-            const mimeType =
-              format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+          // action === 'screenshot'
+          const shotTimeout = args.timeout < limit ? args.timeout : undefined;
+          const waitStep = budget({ timeout: shotTimeout, signal }, 'Screenshot');
+          if (args.includeFrames && !args.marks)
+            throw new TypeError('"includeFrames" applies only when "marks" is set');
+          if (
+            args.maxWidth !== undefined &&
+            (args.fullPage || args.ref || args.scale !== undefined)
+          )
+            throw new TypeError('"maxWidth" cannot be combined with "fullPage", "ref", or "scale"');
+          if (args.marks) {
+            if (args.ref || args.fullPage)
+              throw new TypeError('"marks" cannot be combined with "ref" or "fullPage"');
+            const marksWait = waitStep();
+            const marked = await bounded(
+              markedScreenshot(
+                session,
+                tabAlias,
+                args.marks,
+                {
+                  scale: args.scale,
+                  maxWidth: args.maxWidth,
+                  includeFrames: args.includeFrames,
+                },
+                marksWait.signal!,
+              ),
+              marksWait,
+              'Screenshot',
+            );
+            const savedFile = args.saveAs
+              ? await saveScreenshotFile(
+                  config.downloadDir,
+                  config.readOnly,
+                  args.saveAs,
+                  marked.image,
+                )
+              : undefined;
             const meta = {
               tabId: tabAlias,
-              mimeType,
-              bytes: bytes.byteLength,
+              legend: marked.legend,
+              marks: marked.legend,
+              truncated: marked.truncated,
               ...(savedFile ? { savedAs: savedFile } : {}),
             };
             return {
               content: [
-                { type: 'image', data: bytes.toString('base64'), mimeType },
-                { type: 'text', text: JSON.stringify(meta) },
+                {
+                  type: 'image',
+                  data: marked.image.toString('base64'),
+                  mimeType: 'image/png',
+                },
+                {
+                  type: 'text',
+                  text: renderMarksLegend(tabAlias, marked.legend, marked.truncated),
+                },
               ],
               structuredContent: meta,
             };
-          });
-        } catch (error) {
-          return toolError(error);
-        }
-      },
+          }
+
+          let format = args.format;
+          let bytes: Buffer;
+          if (args.ref) {
+            if (args.fullPage) throw new TypeError('Cannot combine "ref" and "fullPage"');
+            const el = session.element(tabAlias, args.ref);
+            const shotWait = waitStep();
+            bytes = await bounded(
+              el.screenshot({
+                format,
+                quality: args.quality,
+                ...shotWait,
+              }),
+              shotWait,
+              'Element screenshot',
+            );
+          } else {
+            let effectiveScale = args.scale;
+            if (effectiveScale === undefined && args.maxWidth !== undefined) {
+              const metrics = await tab.session
+                .sendWith('Page.getLayoutMetrics', waitStep())
+                .catch(() => undefined);
+              const cssW =
+                metrics?.cssVisualViewport?.clientWidth ??
+                metrics?.cssLayoutViewport?.clientWidth ??
+                0;
+              effectiveScale = scaleForMaxWidth(cssW, metrics, args.maxWidth, true);
+            }
+            const tabShotWait = waitStep();
+            bytes = await bounded(
+              tab.screenshot({
+                format,
+                quality: args.quality,
+                fullPage: args.fullPage,
+                scale: effectiveScale,
+                ...tabShotWait,
+              }),
+              tabShotWait,
+              'Screenshot',
+            );
+            if (
+              bytes.byteLength > MAX_SCREENSHOT_BYTES &&
+              format === 'png' &&
+              args.scale === undefined
+            ) {
+              format = 'jpeg';
+              const fallbackWait = waitStep();
+              bytes = await bounded(
+                tab.screenshot({
+                  format: 'jpeg',
+                  quality: args.quality ?? 80,
+                  fullPage: args.fullPage,
+                  scale: 0.75,
+                  ...fallbackWait,
+                }),
+                fallbackWait,
+                'Screenshot',
+              );
+            }
+          }
+          const savedFile = args.saveAs
+            ? await saveScreenshotFile(config.downloadDir, config.readOnly, args.saveAs, bytes)
+            : undefined;
+          const mimeType =
+            format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
+          const meta = {
+            tabId: tabAlias,
+            mimeType,
+            bytes: bytes.byteLength,
+            ...(savedFile ? { savedAs: savedFile } : {}),
+          };
+          return {
+            content: [
+              { type: 'image', data: bytes.toString('base64'), mimeType },
+              { type: 'text', text: JSON.stringify(meta) },
+            ],
+            structuredContent: meta,
+          };
+        }),
     );
   }
 
@@ -1490,117 +1383,6 @@ function createBrowserMcpServerInternal(
   // 3. browser_act (omitted in readOnly)
   // ---------------------------------------------------------------------------
   if (enabled('browser_act')) {
-    const endpointSchema = z.union([
-      ref,
-      z.strictObject({ ref }),
-      z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
-    ]);
-    const cadenceSchema = z.union([z.enum(['instant', 'chunked']), fillChunkObjectSchema]);
-    const singleStepSchema = z.discriminatedUnion('action', [
-      z.strictObject({
-        action: z.literal('click'),
-        ref,
-        button: z.enum(['left', 'right', 'middle']).optional(),
-        clickCount: z.number().int().min(1).max(3).optional(),
-        modifiers,
-      }),
-      z.strictObject({
-        action: z.literal('click_at'),
-        x: z.number().finite(),
-        y: z.number().finite(),
-        button: z.enum(['left', 'right', 'middle']).optional(),
-        clickCount: z.number().int().min(1).max(3).optional(),
-        modifiers,
-      }),
-      z.strictObject({
-        action: z.literal('hover'),
-        ref: ref.optional(),
-        x: z.number().finite().optional(),
-        y: z.number().finite().optional(),
-      }),
-      z.strictObject({
-        action: z.literal('drag'),
-        from: endpointSchema,
-        to: endpointSchema,
-        mode: z.enum(['auto', 'pointer', 'html5']).optional(),
-        steps: z.number().int().min(1).max(240).optional(),
-      }),
-      z.strictObject({
-        action: z.literal('fill'),
-        ref,
-        text: z.string().max(100_000),
-        clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
-        cadence: cadenceSchema.optional(),
-        submit: z.boolean().optional(),
-      }),
-      z.strictObject({
-        action: z.literal('type'),
-        ref: ref.optional(),
-        text: z.string().max(100_000),
-        replace: z.boolean().optional(),
-        clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
-        keyDelay: delayPairSchema.optional(),
-        submit: z.boolean().optional(),
-      }),
-      z.strictObject({
-        action: z.literal('press_key'),
-        key: z.string().min(1).max(100),
-        repeat: z.number().int().min(1).max(20).optional(),
-      }),
-      z.strictObject({
-        action: z.literal('select'),
-        ref,
-        values: z.array(z.string().max(1000)).min(1).max(50),
-      }),
-      z.strictObject({
-        action: z.literal('check'),
-        ref,
-        checked: z.boolean().optional(),
-      }),
-      z.strictObject({
-        action: z.literal('scroll'),
-        ref: ref.optional(),
-        direction: z.enum(['up', 'down', 'left', 'right']).optional(),
-        pages: z.number().min(0.1).max(10).optional(),
-        amount: z.number().min(1).max(50_000).optional(),
-        deltaX: z.number().min(-100_000).max(100_000).optional(),
-        deltaY: z.number().min(-100_000).max(100_000).optional(),
-        x: z.number().finite().optional(),
-        y: z.number().finite().optional(),
-        to: z.enum(['top', 'bottom', 'intoView']).optional(),
-      }),
-      z.strictObject({
-        action: z.literal('upload'),
-        ref,
-        files: z.array(z.string().min(1).max(500)).min(1).max(20),
-      }),
-      z.strictObject({
-        action: z.literal('dialog'),
-        accept: z.boolean(),
-        promptText: z.string().max(10_000).optional(),
-      }),
-      z.strictObject({
-        action: z.literal('wait'),
-        frameId,
-        ms: z.number().int().min(1).max(30_000).optional(),
-        selector: selectorSchema.optional(),
-        css: z.string().min(1).max(2000).optional(),
-        xpath: z.string().min(1).max(2000).optional(),
-        role: z.string().min(1).max(100).optional(),
-        name: z.string().max(1000).optional(),
-        exact: z.boolean().optional(),
-        ref: ref.optional(),
-        state: z.enum(['attached', 'visible', 'enabled', 'hidden', 'detached']).optional(),
-        visible: z.boolean().optional(),
-        text: z.string().min(1).max(1000).optional(),
-        textGone: z.string().min(1).max(1000).optional(),
-        url: z.string().min(1).max(8192).optional(),
-        loadState: z
-          .enum(['interactive', 'complete', 'domcontentloaded', 'load', 'networkidle'])
-          .optional(),
-      }),
-    ]);
-
     const actSchema = z.strictObject({
       tabId: optionalTabId,
       // Either steps[] batch OR flat single-step fields
@@ -1629,7 +1411,7 @@ function createBrowserMcpServerInternal(
         ])
         .optional()
         .describe('Single interaction action when steps is omitted'),
-      ref: ref.optional(),
+      ref: refSchema.optional(),
       x: z.number().finite().optional(),
       y: z.number().finite().optional(),
       from: endpointSchema.optional(),
@@ -1638,7 +1420,7 @@ function createBrowserMcpServerInternal(
       dragSteps: z.number().int().min(1).max(240).optional(),
       button: z.enum(['left', 'right', 'middle']).optional(),
       clickCount: z.number().int().min(1).max(3).optional(),
-      modifiers,
+      modifiers: modifiersSchema,
       text: z.string().max(100_000).optional(),
       clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
       cadence: cadenceSchema.optional(),
@@ -1660,7 +1442,7 @@ function createBrowserMcpServerInternal(
       waitFor: waitForEnum.optional().describe(waitForDesc),
       snapshot: withSnapshot,
       snapshotMode,
-      snapshotRoot: ref.optional(),
+      snapshotRoot: refSchema.optional(),
       timeout: optionalTimeout,
     });
 
@@ -1684,9 +1466,7 @@ function createBrowserMcpServerInternal(
           if (!args.steps && args.action === 'dialog') {
             if (typeof args.accept !== 'boolean')
               throw new TypeError('action="dialog" requires boolean accept');
-            const progress = makeProgress(context);
-            await progress(0, 'Queued');
-            const dialogReply = await inLease(async () => {
+            return await runWithProgress(context, async (progress) => {
               const effectiveTimeout = args.timeout ?? defaultToolTimeout;
               const waitStep = budget(
                 { timeout: effectiveTimeout, signal: context.mcpReq.signal },
@@ -1733,53 +1513,35 @@ function createBrowserMcpServerInternal(
                 });
               }
             });
-            await progress(2, 'Completed');
-            return dialogReply;
           }
 
-          return await runQueued(context, async (signal) => {
-            session.assertNoRemoteHandoff();
+          return await runTool(context, async (signal) => {
             const tab = await session.resolveTab(args.tabId, signal);
 
             let stepsToRun: ExecutableStep[];
             if (args.steps) {
-              stepsToRun = args.steps as unknown as ExecutableStep[];
+              stepsToRun = args.steps;
             } else {
-              const singleCandidate: Record<string, unknown> = { action: args.action };
-              if (args.ref !== undefined) singleCandidate.ref = args.ref;
-              if (args.x !== undefined) singleCandidate.x = args.x;
-              if (args.y !== undefined) singleCandidate.y = args.y;
-              if (args.from !== undefined) singleCandidate.from = args.from;
-              if (args.action === 'drag') {
-                if (args.to !== undefined) singleCandidate.to = args.to;
-                if (args.mode !== undefined) singleCandidate.mode = args.mode;
-                if (args.dragSteps !== undefined) singleCandidate.steps = args.dragSteps;
-              } else if (args.action === 'scroll' && typeof args.to === 'string') {
-                singleCandidate.to = args.to;
-              }
-              if (args.button !== undefined) singleCandidate.button = args.button;
-              if (args.clickCount !== undefined) singleCandidate.clickCount = args.clickCount;
-              if (args.modifiers !== undefined) singleCandidate.modifiers = args.modifiers;
-              if (args.text !== undefined) singleCandidate.text = args.text;
-              if (args.clearStrategy !== undefined)
-                singleCandidate.clearStrategy = args.clearStrategy;
-              if (args.cadence !== undefined) singleCandidate.cadence = args.cadence;
-              if (args.replace !== undefined) singleCandidate.replace = args.replace;
-              if (args.keyDelay !== undefined) singleCandidate.keyDelay = args.keyDelay;
-              if (args.submit !== undefined) singleCandidate.submit = args.submit;
-              if (args.key !== undefined) singleCandidate.key = args.key;
-              if (args.repeat !== undefined) singleCandidate.repeat = args.repeat;
-              if (args.values !== undefined) singleCandidate.values = args.values;
-              if (args.checked !== undefined) singleCandidate.checked = args.checked;
-              if (args.direction !== undefined) singleCandidate.direction = args.direction;
-              if (args.pages !== undefined) singleCandidate.pages = args.pages;
-              if (args.amount !== undefined) singleCandidate.amount = args.amount;
-              if (args.deltaX !== undefined) singleCandidate.deltaX = args.deltaX;
-              if (args.deltaY !== undefined) singleCandidate.deltaY = args.deltaY;
-              if (args.files !== undefined) singleCandidate.files = args.files;
-              if (args.accept !== undefined) singleCandidate.accept = args.accept;
-              if (args.promptText !== undefined) singleCandidate.promptText = args.promptText;
-              stepsToRun = [singleStepSchema.parse(singleCandidate) as unknown as ExecutableStep];
+              const {
+                tabId: _tabId,
+                steps: _steps,
+                waitFor: _waitFor,
+                snapshot: _snapshot,
+                snapshotMode: _snapshotMode,
+                snapshotRoot: _snapshotRoot,
+                timeout: _timeout,
+                dragSteps,
+                ...rest
+              } = args;
+              const singleCandidate = Object.fromEntries(
+                Object.entries({
+                  ...rest,
+                  ...(rest.action === 'drag' && dragSteps !== undefined
+                    ? { steps: dragSteps }
+                    : {}),
+                }).filter(([, value]) => value !== undefined),
+              );
+              stepsToRun = [singleStepSchema.parse(singleCandidate)];
             }
 
             const policyFillCadence = tab.inputBehavior.policy.fillCadence;
@@ -1826,60 +1588,8 @@ function createBrowserMcpServerInternal(
                 ? 'none'
                 : 'auto';
 
-            if (!isBatch) {
-              const stepItem = stepsToRun[0]!;
-              const actWait = waitStep();
-              const innerTimeout =
-                stepItem.action === 'upload' &&
-                args.timeout === undefined &&
-                effectiveTimeout >= limit
-                  ? undefined
-                  : actWait.timeout;
-              const { result: stepReceipt, summary } = await session.act(
-                tab,
-                {
-                  waitFor: args.waitFor ?? defaultStepWaitFor(stepItem),
-                  timeout: actWait.timeout!,
-                  signal: actWait.signal!,
-                },
-                async () => {
-                  const out = await executeInteractionStep({
-                    session,
-                    tab,
-                    step: stepItem,
-                    timeout: innerTimeout,
-                    signal: actWait.signal!,
-                    guardAction,
-                  });
-                  lastPreferredFrame = out.preferredFrame;
-                  return out.receipt;
-                },
-              );
-              const payload: Record<string, unknown> = { ...stepReceipt, ...summary };
-              if (summary.dialog) return result(payload);
-              if (summary.tabClosed) {
-                const candidate = args.snapshot
-                  ? (session.openerTab(tab) ?? openerBefore)
-                  : undefined;
-                const opener = candidate && !candidate.closed ? candidate : undefined;
-                if (!opener || session.dialog(opener.id)) return result(payload);
-                return attachSnapshot(opener, payload, {
-                  snapshot: true,
-                  snapshotMode: args.snapshotMode,
-                  waitStep,
-                });
-              }
-              return attachSnapshot(tab, payload, {
-                snapshot: args.snapshot,
-                snapshotMode: args.snapshotMode,
-                snapshotRoot: summary.navigated ? undefined : args.snapshotRoot,
-                preferredFrame: summary.navigated ? undefined : lastPreferredFrame,
-                waitStep,
-              });
-            }
-
-            // Batch execution: stops cleanly on cross-document navigation, dialog, tab close, or error
             const stepResults: Array<Record<string, unknown>> = [];
+            let singleReceipt: Record<string, unknown> = {};
             let stopReason: 'navigated' | 'dialog' | 'tabClosed' | undefined;
             let finalSummary: Record<string, unknown> = {};
             const initialGen = tab.mainFrame.generation;
@@ -1888,6 +1598,13 @@ function createBrowserMcpServerInternal(
               const stepItem = stepsToRun[i]!;
               const isLast = i === stepsToRun.length - 1;
               const stepWait = waitStep();
+              const innerTimeout =
+                !isBatch &&
+                stepItem.action === 'upload' &&
+                args.timeout === undefined &&
+                effectiveTimeout >= limit
+                  ? undefined
+                  : stepWait.timeout;
               try {
                 const { result: stepReceipt, summary } = await session.act(
                   tab,
@@ -1901,16 +1618,22 @@ function createBrowserMcpServerInternal(
                       session,
                       tab,
                       step: stepItem,
-                      timeout: stepWait.timeout,
+                      timeout: innerTimeout,
                       signal: stepWait.signal!,
                       guardAction,
-                      batch: { stepIndex: i, totalSteps: stepsToRun.length },
+                      ...(isBatch
+                        ? { batch: { stepIndex: i, totalSteps: stepsToRun.length } }
+                        : {}),
                     });
                     lastPreferredFrame = out.preferredFrame;
                     return out.receipt;
                   },
                 );
                 finalSummary = summary;
+                if (!isBatch) {
+                  singleReceipt = stepReceipt ?? {};
+                  continue;
+                }
                 const partialStop = (
                   stepReceipt as
                     { interruptedBy?: 'navigated' | 'dialog' | 'tabClosed' } | undefined
@@ -1951,6 +1674,7 @@ function createBrowserMcpServerInternal(
                   }
                 }
               } catch (stepError) {
+                if (!isBatch) throw stepError;
                 return toolError(stepError, {
                   failedStep: i,
                   failedStepIndex: i,
@@ -1962,15 +1686,29 @@ function createBrowserMcpServerInternal(
               }
             }
 
-            const batchData: Record<string, unknown> = {
-              completedSteps: stepResults.length,
-              totalSteps: stepsToRun.length,
-              ...(stopReason ? { stoppedEarly: true, stopReason } : {}),
-              stepResults,
-              ...finalSummary,
-            };
-            if (finalSummary.dialog) return result(batchData);
-            return attachSnapshot(tab, batchData, {
+            const payload: Record<string, unknown> = isBatch
+              ? {
+                  completedSteps: stepResults.length,
+                  totalSteps: stepsToRun.length,
+                  ...(stopReason ? { stoppedEarly: true, stopReason } : {}),
+                  stepResults,
+                  ...finalSummary,
+                }
+              : { ...singleReceipt, ...finalSummary };
+            if (finalSummary.dialog) return result(payload);
+            if (finalSummary.tabClosed) {
+              const candidate = args.snapshot
+                ? (session.openerTab(tab) ?? openerBefore)
+                : undefined;
+              const opener = candidate && !candidate.closed ? candidate : undefined;
+              if (!opener || session.dialog(opener.id)) return result(payload);
+              return attachSnapshot(opener, payload, {
+                snapshot: true,
+                snapshotMode: args.snapshotMode,
+                waitStep,
+              });
+            }
+            return attachSnapshot(tab, payload, {
               snapshot: args.snapshot,
               snapshotMode: args.snapshotMode,
               snapshotRoot: finalSummary.navigated ? undefined : args.snapshotRoot,
@@ -1991,8 +1729,8 @@ function createBrowserMcpServerInternal(
   if (enabled('browser_evaluate')) {
     const evalSchema = z.strictObject({
       tabId: optionalTabId,
-      frameId,
-      ref: ref.optional().describe('Optional element ref bound as el in the script'),
+      frameId: frameIdSchema,
+      ref: refSchema.optional().describe('Optional element ref bound as el in the script'),
       script: z.string().min(1).max(MAX_SCRIPT_LENGTH),
       arg: z
         .unknown()
@@ -2022,39 +1760,32 @@ function createBrowserMcpServerInternal(
         inputSchema: evalSchema,
         annotations: write,
       },
-      async (args, context) => {
-        try {
-          session.assertNoRemoteHandoff();
-          return await runQueued(context, async (signal) => {
-            session.assertNoRemoteHandoff();
-            const tab = await session.resolveTab(args.tabId, signal);
-            const tabAlias = session.tabAlias(tab.id);
-            const element = args.ref ? session.element(tabAlias, args.ref) : undefined;
-            const rawFrameId = args.frameId ? session.resolveFrameId(args.frameId) : undefined;
-            if (element && rawFrameId && element.frame.id !== rawFrameId)
-              throw new StaleElementError('ref belongs to a different frame');
-            const frame = element?.frame ?? session.frame(tabAlias, args.frameId);
-            await guardAction({
-              action: 'evaluate',
-              tabId: tabAlias,
-              tab,
-              ...(element ? { element } : {}),
-              args,
-              signal,
-            });
-            return result(
-              await evaluateScript(frame, args.script, args.arg, {
-                world: args.world,
-                timeout: args.timeout,
-                signal,
-                element,
-              }),
-            );
+      async (args, context) =>
+        runTool(context, async (signal) => {
+          const tab = await session.resolveTab(args.tabId, signal);
+          const tabAlias = session.tabAlias(tab.id);
+          const element = args.ref ? session.element(tabAlias, args.ref) : undefined;
+          const rawFrameId = args.frameId ? session.resolveFrameId(args.frameId) : undefined;
+          if (element && rawFrameId && element.frame.id !== rawFrameId)
+            throw new StaleElementError('ref belongs to a different frame');
+          const frame = element?.frame ?? session.frame(tabAlias, args.frameId);
+          await guardAction({
+            action: 'evaluate',
+            tabId: tabAlias,
+            tab,
+            ...(element ? { element } : {}),
+            args,
+            signal,
           });
-        } catch (error) {
-          return toolError(error);
-        }
-      },
+          return result(
+            await evaluateScript(frame, args.script, args.arg, {
+              world: args.world,
+              timeout: args.timeout,
+              signal,
+              element,
+            }),
+          );
+        }),
     );
   }
 
@@ -2070,7 +1801,7 @@ function createBrowserMcpServerInternal(
           'input_policy',
           'environment',
           ...(config.downloadDir ? (['downloads'] as const) : []),
-          ...(config.stateDir ? (['storage_state'] as const) : []),
+          'storage_state',
         ] as [string, ...string[]]);
 
     const devtoolsSchema = z.strictObject({
@@ -2218,15 +1949,10 @@ function createBrowserMcpServerInternal(
         inputSchema: devtoolsSchema,
         annotations: config.readOnly ? read : write,
       },
-      async (args, context) => {
-        try {
-          session.assertNoRemoteHandoff();
-          const useInterrupt =
-            args.action === 'downloads' && (args.subAction === 'wait' || args.subAction === 'list');
-          const runDevtools = useInterrupt ? runInterrupt : runQueued;
-          return await runDevtools(context, async (signal) => {
-            session.assertNoRemoteHandoff();
-
+      async (args, context) =>
+        runTool(
+          context,
+          async (signal) => {
             if (args.action === 'network') {
               const tab = await session.resolveTab(args.tabId, signal);
               const tabAlias = session.tabAlias(tab.id);
@@ -2464,11 +2190,13 @@ function createBrowserMcpServerInternal(
             }
 
             throw new TypeError(`Unsupported devtools action: ${String(args.action)}`);
-          });
-        } catch (error) {
-          return toolError(error);
-        }
-      },
+          },
+          {
+            interrupt:
+              args.action === 'downloads' &&
+              (args.subAction === 'wait' || args.subAction === 'list'),
+          },
+        ),
     );
   }
 
@@ -2551,10 +2279,7 @@ function createBrowserMcpServerInternal(
 
           const previous = context.mcpReq.requestState<string>();
           if (args.mode === 'elicit' && args.resumeCondition) {
-            return {
-              ...result({ error: 'TypeError', message: 'resumeCondition applies to mode remote' }),
-              isError: true,
-            };
+            return toolError(new TypeError('resumeCondition applies to mode remote'));
           }
 
           if (args.mode === 'remote') {

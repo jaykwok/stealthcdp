@@ -1,14 +1,17 @@
 import type { Readable, Writable } from 'node:stream';
 import type { Transport } from './transport.ts';
 import { DisconnectedError } from '../errors.ts';
+import { asDisconnected } from '../protocol/errors.ts';
 import { positiveInt } from '../utils.ts';
+/** @internal Default maximum inbound CDP message size in bytes (256 MiB). */
+export const DEFAULT_MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 /** CDP pipe framing operates on bytes: UTF-8 characters may span arbitrary chunks. */
 export class PipeDecoder {
   private chunks: Buffer[] = [];
   private length = 0;
   private readonly emit: (json: string) => void;
   private readonly maxBytes: number;
-  constructor(emit: (json: string) => void, maxBytes = 256 * 1024 * 1024) {
+  constructor(emit: (json: string) => void, maxBytes = DEFAULT_MAX_MESSAGE_BYTES) {
     this.emit = emit;
     this.maxBytes = positiveInt(maxBytes, 'maxBytes');
   }
@@ -61,20 +64,8 @@ export class PipeTransport implements Transport {
         this.fail(e as Error);
       }
     });
-    readable.on('error', (e) =>
-      this.fail(
-        e instanceof DisconnectedError
-          ? e
-          : new DisconnectedError(`CDP pipe read error: ${e.message}`, { cause: e }),
-      ),
-    );
-    writable.on('error', (e) =>
-      this.fail(
-        e instanceof DisconnectedError
-          ? e
-          : new DisconnectedError(`CDP pipe write error: ${e.message}`, { cause: e }),
-      ),
-    );
+    readable.on('error', (e) => this.fail(asDisconnected(e, 'CDP pipe read error')));
+    writable.on('error', (e) => this.fail(asDisconnected(e, 'CDP pipe write error')));
     readable.on('close', () => this.fail(new DisconnectedError('CDP pipe closed')));
   }
   private fail(error: Error): void {
@@ -88,13 +79,7 @@ export class PipeTransport implements Transport {
     if (this.closed) return Promise.reject(new DisconnectedError('CDP pipe is closed'));
     return new Promise((resolve, reject) => {
       this.writable.write(Buffer.from(`${message}\0`), (e) =>
-        e
-          ? reject(
-              e instanceof DisconnectedError
-                ? e
-                : new DisconnectedError(`CDP pipe write failed: ${e.message}`, { cause: e }),
-            )
-          : resolve(),
+        e ? reject(asDisconnected(e, 'CDP pipe write failed')) : resolve(),
       );
     });
   }

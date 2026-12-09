@@ -1,4 +1,12 @@
-import { abortReason, bounded, positiveInt, timeoutValue, type WaitOptions } from '../utils.ts';
+import {
+  abortReason,
+  bounded,
+  budget,
+  nonNegativeInt,
+  positiveInt,
+  timeoutValue,
+  type WaitOptions,
+} from '../utils.ts';
 import { StealthCdpError, TimeoutError } from '../errors.ts';
 import type { Connection, EventParams, Session } from '../protocol/connection.ts';
 
@@ -129,26 +137,21 @@ function release(session: Session, lease: PresentationLease): void {
   }
 }
 
-function limit(name: string, value: number): number {
-  if (!Number.isSafeInteger(value) || value < 0)
-    throw new RangeError(`${name} must be a non-negative integer`);
-  return value;
-}
+const LIMIT_REASONS = new Set<PresentationLeaseReason>([
+  'duration-limit',
+  'ack-timeout',
+  'frame-limit',
+  'byte-limit',
+  'ack-limit',
+]);
 
-function durationLimit(value: number | null | undefined, fallback: number): number {
+function optionalLimit(
+  value: number | null | undefined,
+  fallback: number,
+  validate: (value: number) => number,
+): number {
   if (value === null || value === Infinity) return Infinity;
-  if (value === undefined) return fallback;
-  return timeoutValue(value, 'maxDuration');
-}
-
-function countLimit(name: string, value: number | null | undefined, fallback: number): number {
-  if (value === null || value === Infinity) return Infinity;
-  if (value === undefined) return fallback;
-  return limit(name, value);
-}
-
-function positiveLimit(name: string, value: number): number {
-  return positiveInt(value, name);
+  return value === undefined ? fallback : validate(value);
 }
 
 function screencastOptions(
@@ -160,11 +163,11 @@ function screencastOptions(
   if (unknown.length) throw new TypeError(`Unknown screencast option ${unknown[0]}`);
   if (format !== undefined && format !== 'jpeg' && format !== 'png')
     throw new TypeError('screencast.format must be jpeg or png');
-  if (quality !== undefined && limit('screencast.quality', quality) > 100)
+  if (quality !== undefined && nonNegativeInt(quality, 'screencast.quality') > 100)
     throw new RangeError('screencast.quality must be at most 100');
-  if (maxWidth !== undefined) positiveLimit('screencast.maxWidth', maxWidth);
-  if (maxHeight !== undefined) positiveLimit('screencast.maxHeight', maxHeight);
-  if (everyNthFrame !== undefined) positiveLimit('screencast.everyNthFrame', everyNthFrame);
+  if (maxWidth !== undefined) positiveInt(maxWidth, 'screencast.maxWidth');
+  if (maxHeight !== undefined) positiveInt(maxHeight, 'screencast.maxHeight');
+  if (everyNthFrame !== undefined) positiveInt(everyNthFrame, 'screencast.everyNthFrame');
   return Object.fromEntries(
     Object.entries({ format, quality, maxWidth, maxHeight, everyNthFrame }).filter(
       ([, value]) => value !== undefined,
@@ -199,13 +202,9 @@ export class PresentationLease {
   private startTask?: Promise<unknown>;
   private closePromise?: Promise<PresentationReport>;
   private requestedReason?: PresentationLeaseReason;
-  private listenerOff?: () => void;
-  private disconnectOff?: () => void;
-  private abortOff?: () => void;
-  private durationTimer?: ReturnType<typeof setTimeout>;
+  private readonly cleanups: Array<() => void> = [];
   private readonly durationController = new AbortController();
   private readonly closeController = new AbortController();
-  private startAt = 0;
   private startAttempted = false;
   private ownsSession = false;
   private disconnected = false;
@@ -218,23 +217,24 @@ export class PresentationLease {
     this.options = {
       screencast: screencastOptions(options.screencast),
       untilClosed,
-      maxDuration: durationLimit(
+      maxDuration: optionalLimit(
         options.maxDuration,
         untilClosed ? Infinity : DEFAULTS.maxDuration,
+        (value) => timeoutValue(value, 'maxDuration'),
       ),
-      maxFrames: countLimit(
-        'maxFrames',
+      maxFrames: optionalLimit(
         options.maxFrames,
         untilClosed ? Infinity : DEFAULTS.maxFrames,
+        (value) => nonNegativeInt(value, 'maxFrames'),
       ),
-      maxBytes: countLimit(
-        'maxBytes',
+      maxBytes: optionalLimit(
         options.maxBytes,
         untilClosed ? Infinity : DEFAULTS.maxBytes,
+        (value) => nonNegativeInt(value, 'maxBytes'),
       ),
-      maxInFlightAcks: positiveLimit(
-        'maxInFlightAcks',
+      maxInFlightAcks: positiveInt(
         options.maxInFlightAcks ?? DEFAULTS.maxInFlightAcks,
+        'maxInFlightAcks',
       ),
       startTimeout: timeoutValue(options.startTimeout ?? DEFAULTS.startTimeout, 'startTimeout'),
       ackTimeout: timeoutValue(options.ackTimeout ?? DEFAULTS.ackTimeout, 'ackTimeout'),
@@ -294,35 +294,38 @@ export class PresentationLease {
     claim(this.session, this);
     this.ownsSession = true;
     this.lifecycle = 'starting';
-    this.startAt = performance.now();
+    const startAt = performance.now();
     try {
-      this.abortOff = this.options.signal
-        ? (() => {
-            const abort = () => {
-              this.requestedReason ??= 'aborted';
-              void this.finish('aborted');
-            };
-            this.options.signal!.addEventListener('abort', abort, { once: true });
-            return () => this.options.signal?.removeEventListener('abort', abort);
-          })()
-        : undefined;
-      this.disconnectOff = this.session.disconnected.on(() => {
-        this.disconnected = true;
-        this.requestedReason ??= 'disconnected';
-        void this.finish('disconnected');
-      });
-      this.listenerOff = this.session.on('Page.screencastFrame', (event) => this.onFrame(event));
+      if (this.options.signal) {
+        const abort = () => {
+          this.requestedReason ??= 'aborted';
+          void this.finish('aborted');
+        };
+        this.options.signal.addEventListener('abort', abort, { once: true });
+        this.cleanups.push(() => this.options.signal?.removeEventListener('abort', abort));
+      }
+      this.cleanups.push(
+        this.session.disconnected.on(() => {
+          this.disconnected = true;
+          this.requestedReason ??= 'disconnected';
+          void this.finish('disconnected');
+        }),
+        this.session.on('Page.screencastFrame', (event) => this.onFrame(event)),
+      );
       if (Number.isFinite(this.options.maxDuration)) {
-        this.durationTimer = setTimeout(() => {
+        const timer = setTimeout(() => {
           this.requestedReason ??= 'duration-limit';
           this.durationController.abort(new TimeoutError('Presentation lease duration exceeded'));
           this.requestClose('duration-limit');
         }, this.options.maxDuration);
+        this.cleanups.push(() => clearTimeout(timer));
       }
 
       this.startAttempted = true;
       this.report.attempted = true;
-      const remaining = this.remainingDuration();
+      const remaining = Number.isFinite(this.options.maxDuration)
+        ? Math.max(0, this.options.maxDuration - (performance.now() - startAt))
+        : Infinity;
       const startTimeout = Math.min(this.options.startTimeout, remaining);
       const signals = [
         this.options.signal,
@@ -361,27 +364,17 @@ export class PresentationLease {
     }
   }
 
+  private drop(reason?: PresentationLeaseReason): void {
+    this.report.droppedFrames++;
+    if (reason) this.requestClose(reason);
+  }
+
   private onFrame(event: EventParams<'Page.screencastFrame'>): void {
-    if (this.lifecycle !== 'active' && this.lifecycle !== 'starting') {
-      this.report.droppedFrames++;
-      return;
-    }
+    if (this.lifecycle !== 'active' && this.lifecycle !== 'starting') return this.drop();
     const bytes = Buffer.byteLength(event.data, 'base64');
-    if (this.report.frames >= this.options.maxFrames) {
-      this.report.droppedFrames++;
-      this.requestClose('frame-limit');
-      return;
-    }
-    if (this.report.encodedBytes + bytes > this.options.maxBytes) {
-      this.report.droppedFrames++;
-      this.requestClose('byte-limit');
-      return;
-    }
-    if (this.inFlight.size >= this.options.maxInFlightAcks) {
-      this.report.droppedFrames++;
-      this.requestClose('ack-limit');
-      return;
-    }
+    if (this.report.frames >= this.options.maxFrames) return this.drop('frame-limit');
+    if (this.report.encodedBytes + bytes > this.options.maxBytes) return this.drop('byte-limit');
+    if (this.inFlight.size >= this.options.maxInFlightAcks) return this.drop('ack-limit');
 
     this.report.frames++;
     this.report.encodedBytes += bytes;
@@ -407,16 +400,10 @@ export class PresentationLease {
     );
     this.inFlight.add(ack);
     this.report.inFlightAcks = this.inFlight.size;
-    void ack.then(
-      () => {
-        this.inFlight.delete(ack);
-        if (!this.report.closed) this.report.inFlightAcks = this.inFlight.size;
-      },
-      () => {
-        this.inFlight.delete(ack);
-        if (!this.report.closed) this.report.inFlightAcks = this.inFlight.size;
-      },
-    );
+    void ack.finally(() => {
+      this.inFlight.delete(ack);
+      if (!this.report.closed) this.report.inFlightAcks = this.inFlight.size;
+    });
   }
 
   private finish(reason: PresentationLeaseReason): Promise<PresentationReport> {
@@ -429,26 +416,16 @@ export class PresentationLease {
     this.requestedReason ??= reason;
     if (this.lifecycle === 'closed' || this.lifecycle === 'disconnected') return this.snapshot();
     this.lifecycle = 'stopping';
-    if (this.durationTimer) clearTimeout(this.durationTimer);
-    this.durationTimer = undefined;
-    this.abortOff?.();
-    this.abortOff = undefined;
-    this.listenerOff?.();
-    this.listenerOff = undefined;
-    this.disconnectOff?.();
-    this.disconnectOff = undefined;
+    for (const off of this.cleanups.splice(0)) off();
 
     // Wait for a start attempt to settle before issuing stop. This preserves command order when
     // close races with the start response, while the start deadline keeps the wait bounded.
     await this.startTask?.catch(() => {});
-    const deadline = performance.now() + this.options.stopTimeout;
-    const stopRemaining = () => Math.max(0, Math.ceil(deadline - performance.now()));
+    const stopStep = budget({ timeout: this.options.stopTimeout }, 'Presentation ACK cleanup');
     let stopFailed = false;
     if (this.startAttempted && !this.session.closed && !this.disconnected) {
       try {
-        await this.session.sendWith('Page.stopScreencast', {
-          timeout: stopRemaining(),
-        });
+        await this.session.sendWith('Page.stopScreencast', stopStep());
       } catch (error) {
         this.report.cleanupErrors.push(String(error));
         this.report.error ??= String(error);
@@ -458,51 +435,35 @@ export class PresentationLease {
     const pending = [...this.inFlight];
     if (pending.length) {
       try {
-        await bounded(
-          Promise.allSettled(pending),
-          {
-            timeout: stopRemaining(),
-          },
-          'Presentation ACK cleanup',
-        );
+        await bounded(Promise.allSettled(pending), stopStep(), 'Presentation ACK cleanup');
       } catch (error) {
         this.report.cleanupErrors.push(String(error));
         this.report.cleanup = 'timed-out';
       }
     }
 
+    const isDisconnected = this.disconnected || this.session.closed;
     this.report.inFlightAcks = this.inFlight.size;
     this.report.active = false;
     this.report.closed = true;
-    this.lifecycle = this.disconnected || this.session.closed ? 'disconnected' : 'closed';
-    if (this.disconnected || this.session.closed) this.report.cleanup = 'disconnected';
+    this.lifecycle = isDisconnected ? 'disconnected' : 'closed';
+    if (isDisconnected) this.report.cleanup = 'disconnected';
     else if (this.report.cleanup === 'pending')
       this.report.cleanup = this.report.cleanupErrors.length ? 'failed' : 'completed';
-    this.report.reason =
-      this.disconnected || this.session.closed ? 'disconnected' : this.requestedReason;
+    this.report.reason = isDisconnected ? 'disconnected' : this.requestedReason;
     // A failed stop is a state of its own; `reason` keeps why the lease ended.
-    this.report.state =
-      this.disconnected || this.session.closed
-        ? 'disconnected'
-        : stopFailed || this.report.reason === 'start-failed'
-          ? 'failed'
-          : this.report.reason === 'duration-limit' ||
-              this.report.reason === 'ack-timeout' ||
-              this.report.reason === 'frame-limit' ||
-              this.report.reason === 'byte-limit' ||
-              this.report.reason === 'ack-limit'
-            ? 'timed-out'
-            : 'stopped';
+    this.report.state = isDisconnected
+      ? 'disconnected'
+      : stopFailed || this.report.reason === 'start-failed'
+        ? 'failed'
+        : LIMIT_REASONS.has(this.report.reason)
+          ? 'timed-out'
+          : 'stopped';
     if (this.ownsSession) {
       release(this.session, this);
       this.ownsSession = false;
     }
     return this.snapshot();
-  }
-
-  private remainingDuration(): number {
-    if (!Number.isFinite(this.options.maxDuration)) return Infinity;
-    return Math.max(0, this.options.maxDuration - (performance.now() - this.startAt));
   }
 
   private snapshot(): PresentationReport {

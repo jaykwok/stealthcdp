@@ -1,7 +1,13 @@
 import type { Tab, Environment } from './tab.ts';
-import { stableJSON, type EnvironmentReport, type NavigatorSnapshot } from './environment.ts';
+import {
+  stableJSON,
+  type DocumentEnvironment,
+  type EnvironmentReport,
+  type NavigatorSnapshot,
+} from './environment.ts';
 import {
   DisconnectedError,
+  FetchCancelledError,
   SessionEndedError,
   StaleElementError,
   TimeoutError,
@@ -106,6 +112,17 @@ function isFatalDiagnosticError(error: unknown, signal?: AbortSignal): boolean {
     error instanceof StaleElementError
   );
 }
+async function runProbe<T>(
+  signal: AbortSignal | undefined,
+  fn: () => Promise<Observation<T>>,
+): Promise<Observation<T>> {
+  try {
+    return await fn();
+  } catch (error) {
+    if (isFatalDiagnosticError(error, signal)) throw error;
+    return { status: 'unavailable', source: 'browser', error: String(error) };
+  }
+}
 /**
  * Collect evidence when investigating a configuration or comparing controlled browser runs.
  * Sampling does not change the requested environment, but is not free of observable work:
@@ -125,17 +142,11 @@ export async function diagnoseEnvironment(
       'Environment diagnostic',
     ),
     frame = tab.mainFrame,
-    generation = frame.generation;
+    generation = frame.generation,
+    session = frame.session;
   const wait = () => {
     const { signal, timeout = 0 } = step();
-    if (frame.detached)
-      throw new StaleElementError('Frame detached during diagnostics', {
-        reason: 'frame-detached',
-      });
-    if (frame.generation !== generation)
-      throw new StaleElementError('Document changed during diagnostics', {
-        reason: 'context-gone',
-      });
+    frame.assertDocument(generation, session, 'during diagnostics');
     return { signal, timeout };
   };
   const frames: EnvironmentReport[] = [];
@@ -172,7 +183,8 @@ export async function diagnoseEnvironment(
     ],
   };
   if (options.fontSelectors) {
-    try {
+    const selectors = options.fontSelectors;
+    report.fonts = await runProbe(options.signal, async () => {
       const values: NonNullable<EnvironmentDiagnostics['fonts']['value']> = [];
       for (const f of tab.frames) {
         wait();
@@ -182,15 +194,13 @@ export async function diagnoseEnvironment(
           await probe.sendWith('DOM.enable', wait());
           await probe.sendWith('CSS.enable', wait());
           await probe.sendWith('DOM.getDocument', wait(), { depth: 0 });
-          for (const selector of options.fontSelectors) {
+          for (const selector of selectors) {
             const el = await f.query(selector, wait());
             if (!el) continue;
             const { nodeIds } = await probe.sendWith(
               'DOM.pushNodesByBackendIdsToFrontend',
               wait(),
-              {
-                backendNodeIds: [el.backendNodeId],
-              },
+              { backendNodeIds: [el.backendNodeId] },
             );
             const { fonts } = await probe.sendWith('CSS.getPlatformFontsForNode', wait(), {
               nodeId: nodeIds[0]!,
@@ -203,61 +213,48 @@ export async function diagnoseEnvironment(
           await probe.detach({ timeout: 1000 }).catch(() => {});
         }
       }
-      report.fonts = {
+      return {
         status: values.length ? 'observed' : 'unavailable',
         source: 'browser',
         value: values,
         error: values.length ? undefined : 'No matching text nodes',
       };
-    } catch (error) {
-      if (isFatalDiagnosticError(error, options.signal)) throw error;
-      report.fonts = { status: 'unavailable', source: 'browser', error: String(error) };
-    }
+    });
   }
   if (options.httpProbe) {
-    const url = new URL(options.httpProbe);
-    try {
-      const probeWait = wait();
-      const value = await frame.evaluate(
-        async ({ url, timeout }) => {
-          const controller = new AbortController(),
-            timer = setTimeout(() => controller.abort(), timeout);
-          try {
-            const response = await fetch(url, {
-              signal: controller.signal,
-              credentials: 'omit',
-              cache: 'no-store',
-              redirect: 'error',
-            });
-            const data = (await response.json()) as {
-              ip?: string;
-              headers?: Record<string, string>;
-            };
-            return {
-              endpoint: url,
-              ip: data.ip,
-              headers: data.headers,
-              httpStatus: response.status,
-            };
-          } finally {
-            clearTimeout(timer);
-          }
-        },
-        { url: url.href, timeout: Math.max(1, probeWait.timeout - 100) },
-        { ...probeWait, world: 'isolated' },
-      );
-      report.http = {
-        status: value.httpStatus >= 200 && value.httpStatus < 300 ? 'observed' : 'unavailable',
-        source: 'browser',
-        value,
-      };
-    } catch (error) {
-      if (isFatalDiagnosticError(error, options.signal)) throw error;
-      report.http = { status: 'unavailable', source: 'browser', error: String(error) };
-    }
+    const endpoint = new URL(options.httpProbe).href;
+    report.http = await runProbe(options.signal, async () => {
+      try {
+        const response = await frame.fetch<{ ip?: string; headers?: Record<string, string> }>(
+          endpoint,
+          {
+            ...wait(),
+            credentials: 'omit',
+            cache: 'no-store',
+            redirect: 'error',
+            responseType: 'json',
+          },
+        );
+        return {
+          status: response.ok ? 'observed' : 'unavailable',
+          source: 'browser',
+          value: {
+            endpoint,
+            ip: response.body.ip,
+            headers: response.body.headers,
+            httpStatus: response.status,
+          },
+        };
+      } catch (error) {
+        if (error instanceof FetchCancelledError && error.cause instanceof TimeoutError)
+          throw error.cause;
+        throw error;
+      }
+    });
   }
   if (options.stunServers) {
-    try {
+    const servers = options.stunServers;
+    report.webrtc = await runProbe(options.signal, async () => {
       const probeWait = wait();
       const value = await frame.evaluate(
         ({ servers, timeout }) =>
@@ -306,22 +303,19 @@ export async function diagnoseEnvironment(
                 finish(false);
               });
           }),
-        { servers: options.stunServers, timeout: Math.max(1, probeWait.timeout - 100) },
+        { servers, timeout: Math.max(1, probeWait.timeout - 100) },
         { ...probeWait, world: 'isolated' },
       );
-      report.webrtc = {
+      return {
         status: value.complete ? 'observed' : 'unavailable',
         source: 'browser',
         value,
         error: value.complete ? undefined : 'ICE gathering deadline reached; peer closed',
       };
-    } catch (error) {
-      if (isFatalDiagnosticError(error, options.signal)) throw error;
-      report.webrtc = { status: 'unavailable', source: 'browser', error: String(error) };
-    }
+    });
   }
   if (options.geolocation) {
-    try {
+    report.geolocation = await runProbe(options.signal, async () => {
       const probeWait = wait();
       const location = await frame.evaluate(
         async (timeout) => {
@@ -349,13 +343,10 @@ export async function diagnoseEnvironment(
         Math.max(1, probeWait.timeout - 100),
         { ...probeWait, world: 'isolated' },
       );
-      report.geolocation = location.value
+      return location.value
         ? { status: 'observed', source: 'browser', value: location.value }
         : { status: 'unavailable', source: 'browser', error: location.error };
-    } catch (error) {
-      if (isFatalDiagnosticError(error, options.signal)) throw error;
-      report.geolocation = { status: 'unavailable', source: 'browser', error: String(error) };
-    }
+    });
   }
   wait();
   return report;
@@ -389,6 +380,20 @@ function verifyEnvironment(
     ['userAgent', 'userAgent'],
     ['viewport', 'viewport'],
   ];
+  const forEachScope = (
+    frame: EnvironmentReport,
+    fn: (scope: string, snapshot: DocumentEnvironment | NavigatorSnapshot | undefined) => void,
+  ) => {
+    for (const scope of ['document', 'worker'] as const)
+      fn(
+        `${frame.frameId}/${scope}`,
+        scope === 'document'
+          ? frame.document
+          : frame.worker?.status === 'ok'
+            ? frame.worker.navigator
+            : undefined,
+      );
+  };
   for (const frame of after.frames)
     for (const [key, observed] of fields) {
       if (requested[key] === undefined) continue;
@@ -405,18 +410,12 @@ function verifyEnvironment(
                   : (after.nativeBaseline?.document?.viewport?.devicePixelRatio ?? 1),
             }
           : requested[key];
-      for (const scope of ['document', 'worker'] as const) {
-        const snapshot =
-          scope === 'document'
-            ? frame.document
-            : frame.worker?.status === 'ok'
-              ? frame.worker.navigator
-              : undefined;
+      forEachScope(frame, (scope, snapshot) => {
         const actual =
           snapshot && observed in snapshot ? Reflect.get(snapshot, observed) : undefined;
         verification.push({
           field: key,
-          scope: `${frame.frameId}/${scope}`,
+          scope,
           expected,
           actual,
           status:
@@ -426,7 +425,7 @@ function verifyEnvironment(
                 ? 'match'
                 : 'mismatch',
         });
-      }
+      });
     }
   if (requested.acceptLanguage) {
     const headers = after.http.value?.headers;
@@ -449,19 +448,15 @@ function verifyEnvironment(
       actual,
     });
   }
-  if (requested.userAgentMetadata)
+  if (requested.userAgentMetadata) {
+    const metadataEntries = Object.entries(requested.userAgentMetadata);
     for (const frame of after.frames)
-      for (const scope of ['document', 'worker'] as const) {
-        const actual =
-          scope === 'document'
-            ? frame.document.userAgentData
-            : frame.worker?.status === 'ok'
-              ? frame.worker.navigator.userAgentData
-              : undefined;
-        for (const [field, expected] of Object.entries(requested.userAgentMetadata))
+      forEachScope(frame, (scope, snapshot) => {
+        const actual = snapshot?.userAgentData;
+        for (const [field, expected] of metadataEntries)
           verification.push({
             field: `userAgentMetadata.${field}`,
-            scope: `${frame.frameId}/${scope}`,
+            scope,
             expected,
             actual: actual?.[field],
             status:
@@ -471,7 +466,8 @@ function verifyEnvironment(
                   ? 'match'
                   : 'mismatch',
           });
-      }
+      });
+  }
   if (requested.geolocation)
     verification.push({
       field: 'geolocation',
@@ -511,26 +507,19 @@ export async function alignEnvironment(
   const controller = new AbortController();
   const { signal } = withSignal({ signal: options.signal }, controller.signal);
   const total = timeoutValue(options.timeout ?? 10000);
-  const deadline = performance.now() + total;
-  const remaining = () => Math.max(1, Math.ceil(deadline - performance.now()));
+  const step = budget({ timeout: total, signal }, 'Alignment deadline');
   const timer = setTimeout(
     () => controller.abort(new TimeoutError('Alignment deadline exceeded')),
     total,
   );
   try {
-    const before = await tab.diagnoseEnvironment({
-      worker: true,
-      timeout: remaining(),
-      signal,
-    });
+    const before = await tab.diagnoseEnvironment({ worker: true, ...step() });
     let resolved: Observation<GeoIPResult> = { status: 'not-requested', source: 'resolver' };
     const requested: Environment = structuredClone(options.environment ?? {});
     if (options.geoip) {
       if (options.signal?.aborted) throw abortReason(options.signal);
       const value = await bounded(
-        Promise.resolve().then(() =>
-          resolver!(options.geoip!.address, { signal, timeout: remaining() }),
-        ),
+        Promise.resolve().then(() => resolver!(options.geoip!.address, step())),
         { signal },
         'GeoIP resolver',
       );
@@ -542,12 +531,12 @@ export async function alignEnvironment(
         else if (field === 'geolocation' && !requested.geolocation && value.geolocation)
           requested.geolocation = value.geolocation;
     }
-    if (signal!.aborted) throw abortReason(signal!);
+    step();
     let applicationError: string | undefined;
     try {
       // The deadline stops the baseline read and any override not yet sent; an override already
       // sent may still land, and the report keeps the error.
-      const wait = { timeout: remaining(), signal };
+      const wait = step();
       await bounded(tab.setEnvironment(requested, wait), wait, 'Environment application');
     } catch (error) {
       if (options.signal?.aborted) throw abortReason(options.signal);
@@ -559,8 +548,7 @@ export async function alignEnvironment(
       after = await tab.diagnoseEnvironment({
         ...options.inspect,
         worker: true,
-        timeout: remaining(),
-        signal,
+        ...step(),
         geolocation: !!requested.geolocation,
       });
     } catch (error) {

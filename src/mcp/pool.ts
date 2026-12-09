@@ -4,6 +4,7 @@ import { isProxyProtocol } from '../optional/proxy.ts';
 import type { BrowserMcpOptions } from './session.ts';
 import { OperationQueue } from './queue.ts';
 import { defaultMcpLaunchOptions } from './auth.ts';
+import { settleAll } from '../utils.ts';
 
 export interface BrowserAllocation {
   browser: Browser;
@@ -178,9 +179,7 @@ export class BrowserPool {
       const browsers = new Set<Browser>(this.pendingClose);
       for (const entry of this.entries) browsers.add(entry.browser);
       this.entries.clear();
-      const closed = await Promise.allSettled([...browsers].map((b) => this.closeBrowser(b)));
-      const failed = closed.find((result) => result.status === 'rejected');
-      if (failed) throw failed.reason;
+      await settleAll([...browsers].map((b) => this.closeBrowser(b)));
     });
   }
 }

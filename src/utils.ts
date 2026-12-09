@@ -28,6 +28,50 @@ export function positiveInt(value: number, name: string, max = Number.MAX_SAFE_I
     );
   return value;
 }
+/** Validates a non-negative safe integer, optionally bounded by `max`. */
+export function nonNegativeInt(value: number, name: string, max = Number.MAX_SAFE_INTEGER): number {
+  if (!Number.isSafeInteger(value) || value < 0 || value > max)
+    throw new RangeError(
+      max === Number.MAX_SAFE_INTEGER
+        ? `${name} must be a non-negative integer`
+        : `${name} must be an integer from 0 to ${max}`,
+    );
+  return value;
+}
+/** Validates a strictly positive finite timeout in ms within Node.js's timer limit. */
+export function positiveTimeout(value: number, name = 'timeout'): number {
+  if (!Number.isFinite(value) || value <= 0 || value > MAX_TIMEOUT)
+    throw new RangeError(
+      `${name} must be a finite number greater than 0 and at most ${MAX_TIMEOUT} ms`,
+    );
+  return value;
+}
+/** Shared grapheme-cluster segmenter to avoid reallocating `Intl.Segmenter` per edit/type call. */
+export const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: 'grapheme' });
+/**
+ * Linear-time `*` wildcard matcher (no regex backtracking). When `pattern` has no `*`, performs an
+ * exact match if `exact` is `true`, otherwise a substring match.
+ */
+export function matchGlob(pattern: string, value: string, exact = false): boolean {
+  if (!pattern.includes('*')) return exact ? value === pattern : value.includes(pattern);
+  const parts = pattern.split('*');
+  let cursor = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i]!;
+    if (!part) continue;
+    if (i === 0) {
+      if (!value.startsWith(part)) return false;
+      cursor = part.length;
+    } else if (i === parts.length - 1) {
+      return value.length - cursor >= part.length && value.endsWith(part);
+    } else {
+      const idx = value.indexOf(part, cursor);
+      if (idx === -1) return false;
+      cursor = idx + part.length;
+    }
+  }
+  return true;
+}
 /** Extracts the normalized HTTP(S) origin of `url`, or undefined for other/invalid URLs. */
 export function httpOrigin(url: string): string | undefined {
   if (!URL.canParse(url)) return undefined;
@@ -169,6 +213,7 @@ export async function poll<T>(
   fn: (step: WaitOptions) => Promise<T | undefined>,
   options: WaitOptions = {},
   label = 'condition',
+  interval = 50,
 ): Promise<T> {
   const timeout = timeoutValue(options.timeout ?? 10_000);
   const end = performance.now() + timeout;
@@ -191,7 +236,7 @@ export async function poll<T>(
     if (value !== undefined) return value;
     const left = end - performance.now();
     if (left <= 0) throw new TimeoutError(`Timed out waiting for ${label}`);
-    await delay(Math.min(50, left), options.signal);
+    await delay(Math.min(interval, left), options.signal);
   } while (true);
 }
 export type Listener<T> = (event: T) => void | Promise<void>;

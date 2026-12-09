@@ -1,12 +1,11 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { readRequestBody } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Tab } from '../page/tab.ts';
 import { PresentationLease, type PresentationScreencastOptions } from '../page/presentation.ts';
 import type { EventParams } from '../protocol/connection.ts';
-import { abortReason, delay } from '../utils.ts';
-import { digestSecret, isJsonContentType, jsonError, matchesDigest, positiveMs } from './auth.ts';
-import { cancellableBody } from './body.ts';
+import { abortReason, delay, matchGlob } from '../utils.ts';
+import { digestSecret, jsonError, matchesDigest, positiveMs } from './auth.ts';
+import { readJsonBody } from './body.ts';
 
 export interface RemoteHandoffAudit {
   event: 'started' | 'connected' | 'ended';
@@ -101,23 +100,6 @@ const InputEvent = z.discriminatedUnion('kind', [
 ]);
 type HandoffInput = z.output<typeof InputEvent>;
 type FrameMetadata = EventParams<'Page.screencastFrame'>['metadata'];
-
-/** `*` spans any characters. Literal parts are found left to right, never by backtracking. */
-function urlMatches(pattern: string, url: string): boolean {
-  const parts = pattern.split('*');
-  if (parts.length === 1) return pattern === url;
-  const first = parts[0]!,
-    last = parts.at(-1)!;
-  const end = url.length - last.length;
-  if (end < first.length || !url.startsWith(first) || !url.endsWith(last)) return false;
-  let at = first.length;
-  for (const part of parts.slice(1, -1)) {
-    const found = url.indexOf(part, at);
-    if (found < 0 || found + part.length > end) return false;
-    at = found + part.length;
-  }
-  return true;
-}
 
 /** The point of the tab viewport under a position within a frame, each axis from 0 to 1. */
 export function framePoint(
@@ -283,7 +265,7 @@ export class RemoteHandoff {
     if (this.checking || this.reason) return;
     this.checking = true;
     try {
-      if (url !== undefined && !urlMatches(url, this.tab.url)) return;
+      if (url !== undefined && !matchGlob(url, this.tab.url, true)) return;
       if (selector !== undefined) {
         const found = await this.tab.mainFrame.evaluate(
           `((sel)=>{const q=(root)=>{if(root.querySelector(sel))return true;for(const el of root.querySelectorAll('*'))if(el.shadowRoot&&q(el.shadowRoot))return true;return false};return q(document)})(${JSON.stringify(selector)})`,
@@ -595,36 +577,16 @@ export async function handoffResponse(
     return new Response(null, { status: 204, headers: SECURITY_HEADERS });
   }
   if (asset !== 'input') return unknown();
-  if (!isJsonContentType(request)) return refused(415, 'Use application/json');
-  const readAbort = new AbortController();
-  const readTimer = setTimeout(
-    () => readAbort.abort(new Error('Input body deadline exceeded')),
-    INPUT_TIMEOUT,
-  );
-  let read: Awaited<ReturnType<typeof readRequestBody>>;
-  try {
-    const signal = AbortSignal.any([request.signal, readAbort.signal]);
-    const boundedReq = new Request(request.url, {
-      method: 'POST',
-      headers: request.headers,
-      body: cancellableBody(request.body, signal),
-      signal,
-      duplex: 'half',
-    } as RequestInit);
-    read = await readRequestBody(boundedReq, MAX_INPUT_BYTES);
-  } catch {
-    return refused(400, 'Invalid input');
-  } finally {
-    clearTimeout(readTimer);
-  }
-  if (read.tooLarge) return refused(413, 'Input too large');
-  let body: unknown;
-  try {
-    body = JSON.parse(read.text);
-  } catch {
-    return refused(400, 'Invalid input');
-  }
-  const event = InputEvent.safeParse(body);
+  const parsed = await readJsonBody(request, {
+    maxBytes: MAX_INPUT_BYTES,
+    timeoutMs: INPUT_TIMEOUT,
+    headers: SECURITY_HEADERS,
+    deadlineMessage: 'Input body deadline exceeded',
+    tooLargeMessage: 'Input too large',
+    invalidMessage: 'Invalid input',
+  });
+  if (!parsed.ok) return parsed.response;
+  const event = InputEvent.safeParse(parsed.value);
   if (!event.success) return refused(400, 'Invalid input');
   try {
     await handoff.input(event.data);

@@ -24,14 +24,19 @@ import type { Element } from '../dom/element.ts';
 import {
   bounded,
   budget,
-  delay,
   EventHub,
   httpOrigin,
+  poll,
   timeoutValue,
   type WaitOptions,
 } from '../utils.ts';
 import type { Download } from '../browser/download.ts';
-import type { EnvironmentReport, InspectEnvironmentOptions } from './environment.ts';
+import {
+  applyWorkerEnvironmentOverrides,
+  userAgentOverrideParams,
+  type EnvironmentReport,
+  type InspectEnvironmentOptions,
+} from './environment.ts';
 import {
   diagnoseEnvironment,
   alignEnvironment,
@@ -81,31 +86,26 @@ export async function setWindowState(
   await cdp.sendWith('Browser.setWindowBounds', step(), { windowId, bounds });
   if (!wait) return (await cdp.sendWith('Browser.getWindowBounds', step(), { windowId })).bounds;
   const targetState = bounds.windowState!;
-  const stateTimeout = (cause?: unknown) =>
-    new TimeoutError(
-      `Timed out waiting for windowState "${targetState}"`,
-      cause ? { cause } : undefined,
+  const label = `windowState "${targetState}"`;
+  try {
+    return await poll(
+      async (remaining) => {
+        const { bounds: current } = await cdp.sendWith('Browser.getWindowBounds', remaining, {
+          windowId,
+        });
+        return current.windowState === targetState ? current : undefined;
+      },
+      step(),
+      label,
+      interval,
     );
-  for (;;) {
-    let current: Protocol.Browser.Bounds;
-    try {
-      const remaining = step();
-      current = (await cdp.sendWith('Browser.getWindowBounds', remaining, { windowId })).bounds;
-    } catch (error) {
-      if (error instanceof TimeoutError) throw stateTimeout(error);
-      throw error;
-    }
-    if (current.windowState === targetState) return current;
-    let after: WaitOptions;
-    try {
-      after = step();
-    } catch (error) {
-      if (error instanceof TimeoutError) throw stateTimeout(error);
-      throw error;
-    }
-    const left = after.timeout ?? 0;
-    if (left <= 0) throw stateTimeout();
-    await delay(Math.min(interval, left), after.signal);
+  } catch (error) {
+    if (
+      error instanceof TimeoutError &&
+      !error.message.startsWith(`Timed out waiting for ${label}`)
+    )
+      throw new TimeoutError(`Timed out waiting for ${label}`, { cause: error });
+    throw error;
   }
 }
 export interface Environment {
@@ -214,17 +214,9 @@ export class Tab {
       },
       () => {
         const frame = this.mainFrame,
-          generation = frame.generation;
-        return () => {
-          if (frame.detached)
-            throw new StaleElementError('Frame detached during input', {
-              reason: 'frame-detached',
-            });
-          if (frame.generation !== generation)
-            throw new StaleElementError('Document changed during input', {
-              reason: 'context-gone',
-            });
-        };
+          generation = frame.generation,
+          session = frame.session;
+        return () => frame.assertDocument(generation, session, 'during input');
       },
       async (action) => {
         action.watch(this.session, this.mainFrame.id);
@@ -263,10 +255,6 @@ export class Tab {
   async initialize(): Promise<void> {
     await this.framesManager.initialize();
   }
-  /** @internal Whether this tab has any environment overrides configured. */
-  get hasEnvironmentOverrides(): boolean {
-    return Object.values(this.environment).some((v) => v !== undefined);
-  }
   /** @internal Whether this tab has Worker-relevant environment overrides (`timezone`, `userAgent`, `acceptLanguage`). */
   get hasWorkerEnvironmentOverrides(): boolean {
     return Boolean(
@@ -276,14 +264,6 @@ export class Tab {
   /** @internal Current effective tab environment snapshot. */
   get currentEnvironment(): Readonly<Environment> {
     return this.environment;
-  }
-  /** @internal Whether child OOPIFs / Workers must pause on start before script execution. */
-  get needsPreScriptPause(): boolean {
-    return this.scripts.length > 0 || this.hasEnvironmentOverrides || this.network.hasSessionHooks;
-  }
-  /** @internal Ensures page/OOPIF auto-attach matches current pre-script pause requirements. */
-  async syncAutoAttach(): Promise<void> {
-    await this.framesManager.syncAutoAttach();
   }
   /** @internal Attempts every step, so that a refused one costs the session no other part of its setup. */
   async configureSession(session: Session): Promise<void> {
@@ -374,59 +354,62 @@ export class Tab {
   ): Promise<T> {
     return this.browser.waitEvent(hub, predicate, options, label, this.session);
   }
-  async goto(url: string, options: NavigationOptions = {}): Promise<string> {
-    const watcher = new NavigationWatcher(this, options, false);
+  private async runNavigation(
+    options: NavigationOptions,
+    autoArm: boolean,
+    sameDocument: ((url: string) => boolean) | undefined,
+    trigger: (watcher: NavigationWatcher) => Promise<void>,
+  ): Promise<string> {
+    const watcher = new NavigationWatcher(this, options, autoArm, sameDocument);
     try {
+      await trigger(watcher);
+      return await watcher.promise;
+    } catch (e) {
+      watcher.cancel(e as Error);
+      throw e;
+    }
+  }
+  goto(url: string, options: NavigationOptions = {}): Promise<string> {
+    return this.runNavigation(options, false, undefined, async (watcher) => {
       const result = await this.session.sendWith('Page.navigate', options, { url });
       // A navigation that becomes a download can also report net::ERR_ABORTED.
       if (result.isDownload)
         throw new StealthCdpError('Navigation became a download; use waitForDownload()');
       if (result.errorText) throw new StealthCdpError(`Navigation failed: ${result.errorText}`);
       watcher.expect(result.loaderId);
-      return await watcher.promise;
-    } catch (e) {
-      watcher.cancel(e as Error);
-      throw e;
-    }
+    });
   }
   waitForNavigation(options: NavigationOptions = {}): Promise<string> {
     return new NavigationWatcher(this, options).promise;
   }
-  async reload(options: NavigationOptions = {}): Promise<string> {
+  reload(options: NavigationOptions = {}): Promise<string> {
     // Only the new document completes a reload.
-    const watcher = new NavigationWatcher(this, options, true, () => false);
-    try {
-      await this.session.sendWith('Page.reload', options, {});
-      return await watcher.promise;
-    } catch (e) {
-      watcher.cancel(e as Error);
-      throw e;
-    }
+    return this.runNavigation(
+      options,
+      true,
+      () => false,
+      async () => {
+        await this.session.sendWith('Page.reload', options, {});
+      },
+    );
   }
   async go(delta: number, options: NavigationOptions = {}): Promise<string | undefined> {
     const step = budget(options, 'Navigation');
     const history = await this.session.sendWith('Page.getNavigationHistory', step());
     const entry = history.entries[history.currentIndex + delta];
     if (!entry) return undefined;
-    const wait = step();
+    const navOptions = { ...options, ...step() };
     // A same-document change elsewhere, such as the old document's replaceState(), does not count.
-    const watcher = new NavigationWatcher(
-      this,
-      { ...options, ...wait },
+    return this.runNavigation(
+      navOptions,
       true,
       (url) => url === entry.url,
+      async () => {
+        await this.session.sendWith('Page.navigateToHistoryEntry', navOptions, {
+          entryId: entry.id,
+        });
+      },
     );
-    try {
-      await this.session.sendWith(
-        'Page.navigateToHistoryEntry',
-        { ...options, ...wait },
-        { entryId: entry.id },
-      );
-      return await watcher.promise;
-    } catch (e) {
-      watcher.cancel(e as Error);
-      throw e;
-    }
   }
   /**
    * Waits until the main frame reaches the requested `document.readyState`; see
@@ -543,16 +526,13 @@ export class Tab {
   ): Promise<Buffer> {
     const step = budget(options, 'Screenshot');
     let clip = options.clip;
-    if (options.fullPage) {
+    if (options.fullPage || (!clip && options.scale !== undefined)) {
       const metrics = await this.session.sendWith('Page.getLayoutMetrics', step());
       this.mouse.noteLayoutMetrics(metrics);
-      const { cssContentSize } = metrics;
-      clip = { x: 0, y: 0, width: cssContentSize.width, height: cssContentSize.height, scale: 1 };
-    } else if (!clip && options.scale !== undefined) {
-      const metrics = await this.session.sendWith('Page.getLayoutMetrics', step());
-      this.mouse.noteLayoutMetrics(metrics);
-      const { cssVisualViewport: v } = metrics;
-      clip = { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: 1 };
+      const { cssContentSize, cssVisualViewport: v } = metrics;
+      clip = options.fullPage
+        ? { x: 0, y: 0, width: cssContentSize.width, height: cssContentSize.height, scale: 1 }
+        : { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: 1 };
     }
     if (clip && options.scale !== undefined) clip = { ...clip, scale: options.scale };
     const { data } = await this.session.sendWith('Page.captureScreenshot', step(), {
@@ -616,7 +596,6 @@ export class Tab {
       this.environment = merged;
       this.environmentApplications = [];
       try {
-        await this.syncAutoAttach();
         if (this.hasWorkerEnvironmentOverrides) {
           await this.browser.ensureWorkerAutoAttach(step());
         }
@@ -669,12 +648,8 @@ export class Tab {
       this.appliedLocale = e.locale;
     }
     // An empty userAgent overrides Accept-Language alone; Chrome keeps its own UA and UA-CH.
-    if (e.userAgent || e.acceptLanguage)
-      await session.sendWith('Emulation.setUserAgentOverride', step(), {
-        userAgent: e.userAgent ?? '',
-        ...(e.userAgent ? { userAgentMetadata: e.userAgentMetadata } : {}),
-        ...(e.acceptLanguage ? { acceptLanguage: e.acceptLanguage } : {}),
-      });
+    const ua = userAgentOverrideParams(e);
+    if (ua) await session.sendWith('Emulation.setUserAgentOverride', step(), ua);
     if (e.geolocation)
       await session.sendWith('Emulation.setGeolocationOverride', step(), {
         ...e.geolocation,
@@ -682,26 +657,8 @@ export class Tab {
       });
   }
   /** @internal Applies Worker-compatible overrides to a paused Dedicated Worker before resume. */
-  async applyWorkerEnvironment(session: Session): Promise<void> {
-    const e = this.environment;
-    if (e.timezone) {
-      await session
-        .sendWith('Emulation.setTimezoneOverride', { timeout: 2000 }, { timezoneId: e.timezone })
-        .catch(() => {});
-    }
-    if (e.userAgent || e.acceptLanguage) {
-      await session
-        .sendWith(
-          'Emulation.setUserAgentOverride',
-          { timeout: 2000 },
-          {
-            userAgent: e.userAgent ?? '',
-            ...(e.userAgent ? { userAgentMetadata: e.userAgentMetadata } : {}),
-            ...(e.acceptLanguage ? { acceptLanguage: e.acceptLanguage } : {}),
-          },
-        )
-        .catch(() => {});
-    }
+  applyWorkerEnvironment(session: Session): Promise<void> {
+    return applyWorkerEnvironmentOverrides(session, this.environment);
   }
   async addInitScript(
     source: string,
@@ -720,10 +677,8 @@ export class Tab {
       const failures: unknown[] = [];
       for (const s of [...script.sessions.keys()])
         await this.unregisterScript(script, s).catch((error: unknown) => failures.push(error));
-      await this.syncAutoAttach().catch(() => {});
       if (failures.length) throw failures[0];
     };
-    await this.syncAutoAttach();
     for (const s of [...this.framesManager.sessions])
       if (!s.closed) {
         try {

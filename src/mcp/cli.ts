@@ -49,6 +49,19 @@ const LIMITS: Record<string, keyof BrowserSessionManagerOptions> = {
   '--operation-timeout': 'operationTimeout',
 };
 
+const LAUNCH_STRINGS: Record<string, 'executablePath' | 'userDataDir' | 'userAgent' | 'lang'> = {
+  '--executable': 'executablePath',
+  '--user-data-dir': 'userDataDir',
+  '--user-agent': 'userAgent',
+  '--lang': 'lang',
+};
+
+const OPTION_STRINGS: Record<string, 'uploadDir' | 'downloadDir' | 'stateDir'> = {
+  '--upload-dir': 'uploadDir',
+  '--download-dir': 'downloadDir',
+  '--state-dir': 'stateDir',
+};
+
 const FLAGS = [
   '--http',
   '--remote-handoff',
@@ -108,10 +121,7 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
       ['pipe', 'websocket'].includes(value)
     )
       launch.transport = value as 'pipe' | 'websocket';
-    else if (option === '--executable') launch.executablePath = value;
-    else if (option === '--user-data-dir') launch.userDataDir = value;
-    else if (option === '--user-agent') launch.userAgent = value;
-    else if (option === '--lang') launch.lang = value;
+    else if (Object.hasOwn(LAUNCH_STRINGS, option)) launch[LAUNCH_STRINGS[option]!] = value;
     else if (option === '--window-size' && /^\d{1,5}[x,]\d{1,5}$/.test(value)) {
       const [width, height] = value.split(/[x,]/).map(Number) as [number, number];
       if (width < 1 || width > 16384 || height < 1 || height > 16384)
@@ -137,9 +147,7 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
           .map((name) => name.trim())
           .filter(Boolean),
       );
-    else if (option === '--upload-dir') options.uploadDir = value;
-    else if (option === '--download-dir') options.downloadDir = value;
-    else if (option === '--state-dir') options.stateDir = value;
+    else if (Object.hasOwn(OPTION_STRINGS, option)) options[OPTION_STRINGS[option]!] = value;
     else if (option === '--state-key-env' && ENV_NAME_RE.test(value)) {
       const key = process.env[value];
       if (!key) throw new TypeError(`Set ${value} to the passphrase of the state directory`);
@@ -277,6 +285,14 @@ export async function main(args: string[]): Promise<void> {
       process.exitCode = 1;
     });
   };
+  const logListening = (label: string, target: string) => {
+    const downloadNote = options.browser.downloadDir
+      ? `; downloads -> ${options.browser.downloadDir}`
+      : '';
+    console.error(
+      `[stealthcdp] Local ${label} listening at ${target} (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}${downloadNote}`,
+    );
+  };
   if (options.transport === 'socket') {
     const server = await startBrowserMcpSocketServer({
       tokens: { [token!]: 'local-operator' },
@@ -285,12 +301,7 @@ export async function main(args: string[]): Promise<void> {
       onError,
       onShutdown: close,
     });
-    const downloadNote = options.browser.downloadDir
-      ? `; downloads -> ${options.browser.downloadDir}`
-      : '';
-    console.error(
-      `[stealthcdp] Local socket listening at ${server.path} (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}${downloadNote}`,
-    );
+    logListening('socket', server.path);
     handle = server;
   } else if (options.transport === 'http') {
     const server = await startBrowserMcpHttpServer({
@@ -303,12 +314,7 @@ export async function main(args: string[]): Promise<void> {
       ...(options.sessionIdleMs !== undefined ? { sessionIdleMs: options.sessionIdleMs } : {}),
       onError,
     });
-    const downloadNote = options.browser.downloadDir
-      ? `; downloads -> ${options.browser.downloadDir}`
-      : '';
-    console.error(
-      `[stealthcdp] Local HTTP listening at ${server.url}/mcp (MCP ${MCP_PROTOCOL_VERSION} + 2025-*); token read from ${options.tokenEnv}${downloadNote}`,
-    );
+    logListening('HTTP', `${server.url}/mcp`);
     handle = server;
   } else {
     handle = serveBrowserMcpStdio(options.browser, undefined, onError);

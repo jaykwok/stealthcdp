@@ -1,7 +1,14 @@
 import { randomUUID } from 'node:crypto';
 import type { Frame } from './frames.ts';
 import { FetchCancelledError } from '../errors.ts';
-import { abortReason, bounded, MAX_TIMEOUT, timeoutValue, type WaitOptions } from '../utils.ts';
+import {
+  abortReason,
+  bounded,
+  MAX_TIMEOUT,
+  nonNegativeInt,
+  timeoutValue,
+  type WaitOptions,
+} from '../utils.ts';
 export interface FetchOptions extends WaitOptions {
   method?: string;
   headers?: Record<string, string>;
@@ -9,6 +16,7 @@ export interface FetchOptions extends WaitOptions {
   /** As for the page's fetch(): defaults to same-origin. */
   credentials?: 'omit' | 'same-origin' | 'include';
   mode?: 'cors' | 'no-cors' | 'same-origin';
+  cache?: RequestCache;
   redirect?: 'follow' | 'error' | 'manual';
   referrer?: string;
   referrerPolicy?: string;
@@ -107,8 +115,7 @@ export async function frameFetch<T>(
   } = options;
   if (!['text', 'json', 'base64'].includes(responseType))
     throw new TypeError('responseType must be text, json or base64');
-  if (!Number.isSafeInteger(maxBytes) || maxBytes < 0)
-    throw new RangeError('maxBytes must be a non-negative integer');
+  nonNegativeInt(maxBytes, 'maxBytes');
   timeoutValue(timeout);
   if (signal?.aborted) throw abortReason(signal);
   const id = randomUUID();

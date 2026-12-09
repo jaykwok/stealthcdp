@@ -1,4 +1,4 @@
-import type { Session } from '../protocol/connection.ts';
+import type { Command, Params, Session } from '../protocol/connection.ts';
 import type { Protocol } from 'devtools-protocol';
 import {
   InputBehavior,
@@ -10,7 +10,7 @@ import {
   type KeyDelayFn,
 } from './behavior.ts';
 import { DisconnectedError } from '../errors.ts';
-import { timeoutValue } from '../utils.ts';
+import { GRAPHEME_SEGMENTER, timeoutValue } from '../utils.ts';
 import type { InputRelease } from './action.ts';
 import { Composition, type CompositionOptions } from './composition.ts';
 import { motionPlan, keyInterval, notchPlan, scrollPlan } from './human.ts';
@@ -127,7 +127,11 @@ export interface ComposeOptions extends InputOptions, CompositionOptions {
    */
   pageEvents?: boolean;
 }
-function standalone(session: Session) {
+/** @internal Creates an InputBehavior serialized on `session`'s connection input queue. */
+export function createSessionBehavior(
+  session: Session,
+  prepare?: (action: InputAction) => Promise<void>,
+): InputBehavior {
   const coordinator = inputCoordinator(session.connection);
   const behavior = new InputBehavior(
     (task) => coordinator.run(task),
@@ -135,12 +139,112 @@ function standalone(session: Session) {
       if (session.closed) throw session.closeReason ?? new DisconnectedError('Input target closed');
     },
     undefined,
-    async (action) => {
-      action.watch(session);
-    },
+    prepare,
   );
   behavior.coordinator = coordinator;
   return behavior;
+}
+function standalone(session: Session) {
+  return createSessionBehavior(session, async (action) => {
+    action.watch(session);
+  });
+}
+/** Runs `fn` and passes whether it threw to `release` in `finally`. */
+async function withRelease(
+  release: InputRelease | ((failed: boolean) => Promise<void>),
+  fn: () => Promise<void>,
+): Promise<void> {
+  let failed = false;
+  try {
+    await fn();
+  } catch (error) {
+    failed = true;
+    throw error;
+  } finally {
+    if (typeof release === 'function') await release(failed);
+    else await release.run(failed);
+  }
+}
+/** Dispatches a mouse press or key down whose registered release triggers once bytes reach the wire. */
+async function sendHeldPress<M extends Command>(
+  action: InputAction,
+  session: Session,
+  method: M,
+  params: Params<M>,
+  release: InputRelease,
+  afterSend: () => Promise<void>,
+  rollback: () => void,
+): Promise<InputRelease> {
+  let sent = false;
+  try {
+    await action.sendObserved(
+      session,
+      method,
+      {
+        onSent: () => {
+          sent = true;
+        },
+      },
+      ...params,
+    );
+    await afterSend();
+    return release;
+  } catch (error) {
+    if (sent) {
+      await release.run(true);
+    } else {
+      release.forget();
+      rollback();
+    }
+    throw error;
+  }
+}
+/** Runs an optional per-step callback exposing single-shot `pace(ms?)`, then the remaining default pause. */
+async function runPacedCallback(
+  action: InputAction,
+  options: {
+    label: string;
+    hasNext: boolean;
+    until?: number;
+    defaultPause: () => void | Promise<void>;
+    invoke?: (pace: (ms?: number) => Promise<void>) => void | boolean | Promise<void | boolean>;
+  },
+): Promise<boolean> {
+  const { label, hasNext, until, defaultPause, invoke } = options;
+  if (!invoke) {
+    if (hasNext) await defaultPause();
+    return true;
+  }
+  let autoConsumed = false;
+  let active = true;
+  const pace = async (ms?: number) => {
+    if (!active) throw new Error(`${label} callback has already completed`);
+    action.step();
+    if (ms !== undefined) {
+      const duration = timeoutValue(ms, 'pace');
+      autoConsumed = true;
+      await action.pace(duration, until);
+      return;
+    }
+    if (autoConsumed) return;
+    autoConsumed = true;
+    if (!hasNext) return;
+    await defaultPause();
+  };
+  let proceed: void | boolean;
+  try {
+    proceed = await action.waitFor(
+      Promise.resolve().then(() => {
+        action.step();
+        return invoke(pace);
+      }),
+    );
+  } finally {
+    active = false;
+  }
+  if (proceed === false) return false;
+  if (!autoConsumed && hasNext) await defaultPause();
+  return true;
 }
 const buttonBits = new Map<Protocol.Input.MouseButton, number>([
   ['left', 1],
@@ -297,11 +401,27 @@ export class Mouse {
     x: number,
     y: number,
     action: InputAction,
-    width?: number,
-    beforeFinalMove?: () => Promise<void>,
+    options: {
+      width?: number;
+      beforeFinalMove?: () => Promise<void>;
+      steps?: number;
+      from?: { x: number; y: number };
+    } = {},
   ) {
+    const { width, beforeFinalMove, steps, from } = options;
     if (this.behavior.policy.mode === 'instant') {
       if (beforeFinalMove) await action.waitFor(beforeFinalMove());
+      if (steps !== undefined) {
+        const start = from ?? this.position;
+        for (let i = 1; i <= steps; i++) {
+          await this.sample(
+            start.x + ((x - start.x) * i) / steps,
+            start.y + ((y - start.y) * i) / steps,
+            action,
+          );
+        }
+        return;
+      }
       return this.dispatch(x, y, action);
     }
     // Rejects invalid coordinates before any input.
@@ -309,13 +429,17 @@ export class Mouse {
     await this.place(action);
     const target = this.snap(x, y);
     const { policy } = this.behavior;
-    const points = motionPlan(this.position, { x, y }, () => this.behavior.random(), {
+    const points = motionPlan(from ?? this.position, { x, y }, () => this.behavior.random(), {
       width,
       duration: policy.moveDuration !== undefined ? this.behavior.range('moveDuration') : undefined,
-      steps: policy.moveSteps !== undefined ? this.behavior.range('moveSteps') : undefined,
+      steps:
+        steps ?? (policy.moveSteps !== undefined ? this.behavior.range('moveSteps') : undefined),
       // An explicit duration or sample count is kept exactly, with no correction after it.
       overshoot:
-        !this.buttons && policy.moveSteps === undefined && policy.moveDuration === undefined,
+        !this.buttons &&
+        steps === undefined &&
+        policy.moveSteps === undefined &&
+        policy.moveDuration === undefined,
     });
     const skip = policy.lateMoves === 'skip' && !this.buttons;
     const grid = this.behavior.activePointerGrid();
@@ -363,16 +487,11 @@ export class Mouse {
     if (this.hold) throw new Error('Mouse button is already held');
     const hold = (this.hold = { button, clickCount });
     const release = this.release(action);
-    let sent = false;
-    try {
-      await action.sendObserved(
-        this.session,
-        'Input.dispatchMouseEvent',
-        {
-          onSent: () => {
-            sent = true;
-          },
-        },
+    return sendHeldPress(
+      action,
+      this.session,
+      'Input.dispatchMouseEvent',
+      [
         {
           type: 'mousePressed',
           ...point,
@@ -382,19 +501,16 @@ export class Mouse {
           force: 0.5,
           modifiers: this.behavior.modifiers,
         },
-      );
-      action.record('down', point);
-      await action.check({ type: 'mousePressed', button, ...point });
-      return release;
-    } catch (error) {
-      if (sent) {
-        await release.run(true);
-      } else {
-        release.forget();
+      ],
+      release,
+      async () => {
+        action.record('down', point);
+        await action.check({ type: 'mousePressed', button, ...point });
+      },
+      () => {
         if (this.hold === hold) this.hold = undefined;
-      }
-      throw error;
-    }
+      },
+    );
   }
   /** Releases the button held now, at the pointer; once that hold has ended, it does nothing. */
   private release(action: InputAction): InputRelease {
@@ -452,7 +568,10 @@ export class Mouse {
       if (this.pointer.placed && this.at(this.snap(x, y))) {
         await this.path(this.nudgeX(x), y, action);
       }
-      await this.path(x, y, action, options.targetWidth, options.beforeFinalMove);
+      await this.path(x, y, action, {
+        width: options.targetWidth,
+        beforeFinalMove: options.beforeFinalMove,
+      });
     });
   }
   down(
@@ -489,26 +608,17 @@ export class Mouse {
         throw new RangeError('clickCount must be a positive integer');
       const target = this.snap(x, y);
       if (!options.skipMoveIfAtTarget || !this.pointer.placed || !this.at(target))
-        await this.path(x, y, action, options.targetWidth);
+        await this.path(x, y, action, { width: options.targetWidth });
       const human = this.behavior.policy.mode === 'human';
       if (human && totalClicks > 1) {
         for (let c = 1; c < totalClicks; c++) {
           const priorRelease = await this.press(action, button, c);
-          let priorFailed = false;
-          try {
-            await action.pace(this.behavior.range('pressDelay'));
-          } catch (error) {
-            priorFailed = true;
-            throw error;
-          } finally {
-            await priorRelease.run(priorFailed);
-          }
+          await withRelease(priorRelease, () => action.pace(this.behavior.range('pressDelay')));
           await action.pace(35 + this.behavior.random() * 45);
         }
       }
       const release = await this.press(action, button, totalClicks);
-      let failed = false;
-      try {
+      await withRelease(release, async () => {
         if (human) {
           const hold = this.behavior.range('pressDelay');
           await action.pace(hold / 2);
@@ -539,12 +649,7 @@ export class Mouse {
           }
           await action.pace(hold / 2);
         }
-      } catch (error) {
-        failed = true;
-        throw error;
-      } finally {
-        await release.run(failed);
-      }
+      });
     });
   }
   wheel(deltaX: number, deltaY: number, options: MouseWheelOptions = {}): Promise<InputReport> {
@@ -622,50 +727,25 @@ export class Mouse {
         const remaining = Math.max(0, total - index - 1);
         const remainingX = remaining === 0 ? 0 : totalX - sentX;
         const remainingY = remaining === 0 ? 0 : totalY - sentY;
-        const pauseNotch = async () => {
-          if (!human) return;
-          await action.pace(packet.delay + this.behavior.range('pause'), until);
-        };
-        if (onNotch) {
-          let autoConsumed = false;
-          let active = true;
-          const context: MouseWheelNotchContext = {
-            deltaX: packet.deltaX,
-            deltaY: packet.deltaY,
-            remaining,
-            remainingX,
-            remainingY,
-            pace: async (ms?: number) => {
-              if (!active) throw new Error('Notch callback has already completed');
-              action.step();
-              if (ms !== undefined) {
-                const duration = timeoutValue(ms, 'pace');
-                autoConsumed = true;
-                await action.pace(duration, until);
-                return;
-              }
-              if (autoConsumed) return;
-              autoConsumed = true;
-              if (remaining === 0) return;
-              await pauseNotch();
-            },
-          };
-          let proceed: void | boolean;
-          try {
-            proceed = await action.waitFor(
-              Promise.resolve().then(() => {
-                action.step();
-                return onNotch(index, context);
-              }),
-            );
-          } finally {
-            active = false;
-          }
-          if (proceed === false) break;
-          if (!autoConsumed && remaining > 0) await pauseNotch();
-        } else if (human && remaining > 0) {
-          await pauseNotch();
-        }
+        const proceed = await runPacedCallback(action, {
+          label: 'Notch',
+          hasNext: remaining > 0,
+          until,
+          defaultPause: () =>
+            human ? action.pace(packet.delay + this.behavior.range('pause'), until) : undefined,
+          invoke:
+            onNotch &&
+            ((pace) =>
+              onNotch(index, {
+                deltaX: packet.deltaX,
+                deltaY: packet.deltaY,
+                remaining,
+                remainingX,
+                remainingY,
+                pace,
+              })),
+        });
+        if (!proceed) break;
         index++;
       }
     });
@@ -682,40 +762,12 @@ export class Mouse {
       if (this.hold) throw new Error('Cannot drag while a mouse button is held');
       await this.path(from.x, from.y, action);
       const release = await this.press(action, 'left');
-      let failed = false;
-      try {
-        if (this.behavior.policy.mode === 'human') {
-          const { policy } = this.behavior;
-          const points = motionPlan(from, to, () => this.behavior.random(), {
-            steps:
-              steps ??
-              (policy.moveSteps !== undefined ? this.behavior.range('moveSteps') : undefined),
-            duration:
-              policy.moveDuration !== undefined ? this.behavior.range('moveDuration') : undefined,
-            overshoot: false,
-          });
-          action.startPlan();
-          for (const point of points) {
-            await action.pace(point.delay);
-            await this.sample(point.x, point.y, action);
-          }
-          await action.pace(this.behavior.range('pause'));
-        } else {
-          const instantSteps = steps ?? 10;
-          for (let i = 1; i <= instantSteps; i++) {
-            await this.sample(
-              from.x + ((to.x - from.x) * i) / instantSteps,
-              from.y + ((to.y - from.y) * i) / instantSteps,
-              action,
-            );
-          }
-        }
-      } catch (error) {
-        failed = true;
-        throw error;
-      } finally {
-        await release.run(failed);
-      }
+      await withRelease(release, () =>
+        this.path(to.x, to.y, action, {
+          from,
+          steps: steps ?? (this.behavior.policy.mode === 'instant' ? 10 : undefined),
+        }),
+      );
     });
   }
 }
@@ -1039,45 +1091,37 @@ export class Keyboard {
       .join('+');
     const commands =
       this.mac && Object.hasOwn(macCommands, shortcut) ? macCommands[shortcut] : undefined;
-    let sent = false;
-    try {
-      await action.sendObserved(
-        this.session,
-        'Input.dispatchKeyEvent',
-        {
-          onSent: () => {
-            sent = true;
-          },
-        },
+    return sendHeldPress(
+      action,
+      this.session,
+      'Input.dispatchKeyEvent',
+      [
         {
           ...this.event('rawKeyDown', hold),
           autoRepeat: !!repeat,
           ...(commands && { commands }),
         },
-      );
-      action.record('keyDown');
-      if (text !== undefined) {
-        await action.check({ type: 'char', key: name, code: definition.code });
-        await action.send(this.session, 'Input.dispatchKeyEvent', {
-          ...this.event('char', hold),
-          autoRepeat: !!repeat,
-          text,
-          unmodifiedText: definition.text,
-        });
-      }
-      return release;
-    } catch (error) {
-      if (sent) {
-        await release.run(true);
-      } else {
-        release.forget();
+      ],
+      release,
+      async () => {
+        action.record('keyDown');
+        if (text !== undefined) {
+          await action.check({ type: 'char', key: name, code: definition.code });
+          await action.send(this.session, 'Input.dispatchKeyEvent', {
+            ...this.event('char', hold),
+            autoRepeat: !!repeat,
+            text,
+            unmodifiedText: definition.text,
+          });
+        }
+      },
+      () => {
         if (!repeat && this.held.get(definition.code) === hold) {
           this.held.delete(definition.code);
           this.behavior.modifiers = this.modifiers;
         }
-      }
-      throw error;
-    }
+      },
+    );
   }
   /**
    * Releases the key held now under the name's code; once that hold has ended, it does nothing. A
@@ -1114,57 +1158,50 @@ export class Keyboard {
       const items = parseChord(chord);
       for (const key of items) keyDefinition(key);
       const down: InputRelease[] = [];
-      let failed = false;
-      try {
-        for (const key of items) {
-          if (this.held.has(keyDefinition(key).code)) throw new Error(`Key ${key} is already held`);
-          down.push(await this.keyDown(key, action));
-          if (this.behavior.policy.mode === 'human')
-            await action.pace(this.behavior.range('pressDelay'));
-        }
-      } catch (error) {
-        failed = true;
-        throw error;
-      } finally {
-        for (const release of down.reverse()) await release.run(failed);
-      }
+      await withRelease(
+        async (failed) => {
+          for (const release of down.reverse()) await release.run(failed);
+        },
+        async () => {
+          for (const key of items) {
+            if (this.held.has(keyDefinition(key).code))
+              throw new Error(`Key ${key} is already held`);
+            down.push(await this.keyDown(key, action));
+            if (this.behavior.policy.mode === 'human')
+              await action.pace(this.behavior.range('pressDelay'));
+          }
+        },
+      );
     });
   }
-  /** Presses one US-layout character; type() owns any Shift shared with adjacent segments. */
-  private async typeKey(char: string, action: InputAction): Promise<void> {
-    const { definition } = characters.get(char)!;
-    if (this.held.has(definition.code)) throw new Error('Cannot type a key that is already held');
-    const release = await this.keyDown(char, action);
-    let failed = false;
-    try {
+  /** Presses one physical key; type() owns any Shift shared with adjacent segments. */
+  private async typeKey(key: string, action: InputAction): Promise<void> {
+    if (this.held.has(keyDefinition(key).code))
+      throw new Error('Cannot type a key that is already held');
+    const release = await this.keyDown(key, action);
+    await withRelease(release, async () => {
       if (this.behavior.policy.mode === 'human')
         await action.pace(this.behavior.range('pressDelay'));
-    } catch (error) {
-      failed = true;
-      throw error;
-    } finally {
-      await release.run(failed);
-    }
+    });
   }
   /** Types two letters with overlapping presses: the second goes down before the first comes up. */
   private async rollover(first: string, second: string, action: InputAction): Promise<void> {
     const firstRelease = await this.keyDown(first, action);
     let secondRelease: InputRelease | undefined;
-    let failed = false;
-    try {
-      await action.pace(this.behavior.range('pressDelay'));
-      secondRelease = await this.keyDown(second, action);
-      await action.pace(5 + this.behavior.random() * 7);
-      await firstRelease.run();
-      action.report.completedSegments++;
-      await action.pace(this.behavior.range('pressDelay'));
-    } catch (error) {
-      failed = true;
-      throw error;
-    } finally {
-      await secondRelease?.run(failed);
-      await firstRelease.run(failed);
-    }
+    await withRelease(
+      async (failed) => {
+        await secondRelease?.run(failed);
+        await firstRelease.run(failed);
+      },
+      async () => {
+        await action.pace(this.behavior.range('pressDelay'));
+        secondRelease = await this.keyDown(second, action);
+        await action.pace(5 + this.behavior.random() * 7);
+        await firstRelease.run();
+        action.report.completedSegments++;
+        await action.pace(this.behavior.range('pressDelay'));
+      },
+    );
     action.report.completedSegments++;
   }
   private get typesKeys(): boolean {
@@ -1182,9 +1219,7 @@ export class Keyboard {
       throw new RangeError('Text input exceeds 100000 UTF-16 units');
     const segments =
       typeof text === 'string'
-        ? [...new Intl.Segmenter(undefined, { granularity: 'grapheme' }).segment(text)].map(
-            (s) => s.segment,
-          )
+        ? [...GRAPHEME_SEGMENTER.segment(text)].map((s) => s.segment)
         : [...text];
     const { onSegment, keyDelay } = options;
     if (keyDelay !== undefined) validateKeyDelay(keyDelay);
@@ -1201,123 +1236,81 @@ export class Keyboard {
             : keyInterval(() => this.behavior.random(), delaySpec, previous, next);
         await action.pace(ms);
       };
-      let failed = false;
-      try {
-        for (let i = 0; i < segments.length; i++) {
-          const segment = segments[i]!;
-          const next = segments[i + 1];
-          const keys = this.typesKeys && !(this.modifiers & ~8);
-          // A segment callback or custom keyDelay must observe every segment boundary cleanly.
-          if (
-            !onSegment &&
-            !customKeyDelay &&
-            keys &&
-            human &&
-            this.held.size === 0 &&
-            segment.length === 1 &&
-            next?.length === 1 &&
-            ROLLOVER.has(segment + next) &&
-            this.behavior.random() < 0.15
-          ) {
-            await this.rollover(segment, next, action);
-            i++;
-            if (segments[i + 1] !== undefined) await pause(next, segments[i + 1]!, i);
-            continue;
-          }
-          const character = characters.get(segment);
-          const controlKey =
-            (keys && !(this.modifiers & 8)) || shiftRelease
-              ? segment === '\n'
-                ? 'Enter'
-                : segment === '\t'
-                  ? 'Tab'
-                  : undefined
-              : undefined;
-          // A caller-held Shift would change an unshifted character; preserve the requested text.
-          if (keys && controlKey && !(this.modifiers & ~8)) {
-            if (shiftRelease) {
-              await shiftRelease.run();
-              shiftRelease = undefined;
+      await withRelease(
+        async (failed) => {
+          await shiftRelease?.run(failed);
+        },
+        async () => {
+          for (let i = 0; i < segments.length; i++) {
+            const segment = segments[i]!;
+            const next = segments[i + 1];
+            const keys = this.typesKeys && !(this.modifiers & ~8);
+            // A segment callback or custom keyDelay must observe every segment boundary cleanly.
+            if (
+              !onSegment &&
+              !customKeyDelay &&
+              keys &&
+              human &&
+              this.held.size === 0 &&
+              segment.length === 1 &&
+              next?.length === 1 &&
+              ROLLOVER.has(segment + next) &&
+              this.behavior.random() < 0.15
+            ) {
+              await this.rollover(segment, next, action);
+              i++;
+              if (segments[i + 1] !== undefined) await pause(next, segments[i + 1]!, i);
+              continue;
             }
-            if (!(this.modifiers & 8)) {
-              const def = keyDefinition(controlKey);
-              if (this.held.has(def.code))
-                throw new Error('Cannot type a key that is already held');
-              const release = await this.keyDown(controlKey, action);
-              let keyFailed = false;
-              try {
-                if (human) await action.pace(this.behavior.range('pressDelay'));
-              } catch (err) {
-                keyFailed = true;
-                throw err;
-              } finally {
-                await release.run(keyFailed);
+            const character = characters.get(segment);
+            const controlKey =
+              (keys && !(this.modifiers & 8)) || shiftRelease
+                ? segment === '\n'
+                  ? 'Enter'
+                  : segment === '\t'
+                    ? 'Tab'
+                    : undefined
+                : undefined;
+            // A caller-held Shift would change an unshifted character; preserve the requested text.
+            if (keys && controlKey) {
+              if (shiftRelease) {
+                await shiftRelease.run();
+                shiftRelease = undefined;
               }
+              if (!(this.modifiers & 8)) {
+                await this.typeKey(controlKey, action);
+              } else {
+                await this.insertRaw(segment, action);
+                action.record('insertText');
+              }
+            } else if (keys && character && (character.shift || !(this.modifiers & 8))) {
+              if (character.shift && !(this.modifiers & 8)) {
+                if (this.held.has(character.definition.code))
+                  throw new Error('Cannot type a key that is already held');
+                shiftRelease = await this.keyDown('Shift', action);
+                if (human) await action.pace(this.behavior.range('pressDelay') / 2);
+              }
+              await this.typeKey(segment, action);
             } else {
               await this.insertRaw(segment, action);
               action.record('insertText');
             }
-          } else if (keys && character && (character.shift || !(this.modifiers & 8))) {
-            if (character.shift && !(this.modifiers & 8)) {
-              if (this.held.has(character.definition.code))
-                throw new Error('Cannot type a key that is already held');
-              shiftRelease = await this.keyDown('Shift', action);
-              if (human) await action.pace(this.behavior.range('pressDelay') / 2);
+            // Release only the Shift this call owns, before an unshifted segment or the last callback.
+            if (shiftRelease && !characters.get(next ?? '')?.shift) {
+              await shiftRelease.run();
+              shiftRelease = undefined;
             }
-            await this.typeKey(segment, action);
-          } else {
-            await this.insertRaw(segment, action);
-            action.record('insertText');
+            action.report.completedSegments++;
+            const proceed = await runPacedCallback(action, {
+              label: 'Segment',
+              hasNext: next !== undefined,
+              defaultPause: () => pause(segment, next!, i),
+              invoke: onSegment && ((pace) => onSegment(segment, i, { next, pace })),
+            });
+            if (!proceed) break;
           }
-          // Release only the Shift this call owns, before an unshifted segment or the last callback.
-          if (shiftRelease && !characters.get(next ?? '')?.shift) {
-            await shiftRelease.run();
-            shiftRelease = undefined;
-          }
-          action.report.completedSegments++;
-          if (onSegment) {
-            let autoConsumed = false;
-            let active = true;
-            const context: KeyboardSegmentContext = {
-              next,
-              pace: async (ms?: number) => {
-                if (!active) throw new Error('Segment callback has already completed');
-                action.step();
-                if (ms !== undefined) {
-                  const duration = timeoutValue(ms, 'pace');
-                  autoConsumed = true;
-                  await action.pace(duration);
-                  return;
-                }
-                if (autoConsumed) return;
-                autoConsumed = true;
-                if (next === undefined) return;
-                await pause(segment, next, i);
-              },
-            };
-            let proceed: void | boolean;
-            try {
-              proceed = await action.waitFor(
-                Promise.resolve().then(() => {
-                  action.step();
-                  return onSegment(segment, i, context);
-                }),
-              );
-            } finally {
-              active = false;
-            }
-            if (proceed === false) break;
-            if (!autoConsumed && next !== undefined) await pause(segment, next, i);
-          } else if (next !== undefined) {
-            await pause(segment, next, i);
-          }
-        }
-      } catch (error) {
-        failed = true;
-        throw error;
-      } finally {
-        await shiftRelease?.run(failed);
-      }
+        },
+      );
     });
   }
 }

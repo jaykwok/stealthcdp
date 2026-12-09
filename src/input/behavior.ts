@@ -404,87 +404,68 @@ const defaults = {
   activateTab: 'auto' as 'auto' | 'never',
   fillCadence: 'instant' as FillPolicyCadence,
 } satisfies Omit<ResolvedInputPolicy, 'seed'>;
-function cloneFillChunkOptions(opts: FillChunkOptions): FillChunkOptions {
-  return {
-    mode: 'chunked',
-    ...(opts.chunkSize !== undefined
-      ? {
-          chunkSize: Array.isArray(opts.chunkSize)
-            ? ([opts.chunkSize[0], opts.chunkSize[1]] as [number, number])
-            : opts.chunkSize,
-        }
-      : {}),
-    ...(opts.delayMs !== undefined
-      ? {
-          delayMs: Array.isArray(opts.delayMs)
-            ? ([opts.delayMs[0], opts.delayMs[1]] as [number, number])
-            : opts.delayMs,
-        }
-      : {}),
-    ...(opts.linePauseMs !== undefined
-      ? {
-          linePauseMs: Array.isArray(opts.linePauseMs)
-            ? ([opts.linePauseMs[0], opts.linePauseMs[1]] as [number, number])
-            : opts.linePauseMs,
-        }
-      : {}),
-    ...(opts.maxDurationMs !== undefined ? { maxDurationMs: opts.maxDurationMs } : {}),
-    ...(opts.charsPerSecond !== undefined
-      ? {
-          charsPerSecond: Array.isArray(opts.charsPerSecond)
-            ? ([opts.charsPerSecond[0], opts.charsPerSecond[1]] as [number, number])
-            : opts.charsPerSecond,
-        }
-      : {}),
-  };
+function clonePlain<T>(value: T): T {
+  if (Array.isArray(value)) return value.map((item) => clonePlain(item)) as T;
+  if (value && typeof value === 'object')
+    return Object.fromEntries(
+      Object.entries(value).map(([key, entry]) => [key, clonePlain(entry)]),
+    ) as T;
+  return value;
 }
 /** @internal Copies an InputPolicy without structuredClone so function fields such as keyDelay survive. */
 export function cloneInputPolicy<T extends InputPolicy | undefined>(policy: T): T {
-  if (!policy) return policy;
-  const copy: InputPolicy = { ...policy };
-  if (Array.isArray(copy.moveDuration)) copy.moveDuration = [...copy.moveDuration];
-  if (Array.isArray(copy.moveSteps)) copy.moveSteps = [...copy.moveSteps];
-  if (Array.isArray(copy.pause)) copy.pause = [...copy.pause];
-  if (Array.isArray(copy.pressDelay)) copy.pressDelay = [...copy.pressDelay];
-  if (Array.isArray(copy.keyDelay)) copy.keyDelay = [...copy.keyDelay];
-  if (Array.isArray(copy.scrollSteps)) copy.scrollSteps = [...copy.scrollSteps];
-  if (copy.pointerGrid && typeof copy.pointerGrid === 'object') {
-    copy.pointerGrid = {
-      ...copy.pointerGrid,
-      ...(copy.pointerGrid.phase && typeof copy.pointerGrid.phase === 'object'
-        ? { phase: { ...copy.pointerGrid.phase } }
-        : {}),
-    };
-  }
-  if (copy.fillCadence && typeof copy.fillCadence === 'object') {
-    copy.fillCadence = cloneFillChunkOptions(copy.fillCadence);
-  }
-  return copy as T;
+  return clonePlain(policy);
 }
-function validateCadenceRange(
-  value: number | readonly [number, number] | undefined,
-  minAllowed: number,
-  strictPositive: boolean,
-  integer: boolean,
-  name: string,
+function assertOneOf<T extends string>(
+  value: unknown,
+  allowed: readonly T[],
+  message: string,
 ): void {
-  if (value === undefined) return;
-  const pair: readonly [number, number] = typeof value === 'number' ? [value, value] : value;
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value))
+    throw new TypeError(message);
+}
+function validateRange(
+  value: unknown,
+  name: string,
+  bounds: {
+    min: number;
+    max?: number;
+    strictMin?: boolean;
+    integer?: boolean;
+    allowScalar?: boolean;
+    shapeError?: 'type' | 'range';
+  },
+): void {
+  const pair = bounds.allowScalar && typeof value === 'number' ? [value, value] : value;
   if (!Array.isArray(pair) || pair.length !== 2) {
-    throw new TypeError(`${name} must be a number or [min, max] pair`);
+    throw bounds.shapeError === 'type'
+      ? new TypeError(`${name} must be a number or [min, max] pair`)
+      : new RangeError(`Invalid ${name} range`);
   }
   const [lo, hi] = pair;
+  const max = bounds.max ?? Infinity;
   if (
     typeof lo !== 'number' ||
     typeof hi !== 'number' ||
     !Number.isFinite(lo) ||
     !Number.isFinite(hi) ||
-    (strictPositive ? lo <= minAllowed : lo < minAllowed) ||
+    (bounds.strictMin ? lo <= bounds.min : lo < bounds.min) ||
+    hi > max ||
     hi < lo ||
-    (integer && (!Number.isInteger(lo) || !Number.isInteger(hi)))
+    (bounds.integer && (!Number.isInteger(lo) || !Number.isInteger(hi)))
   ) {
     throw new RangeError(`Invalid ${name} range`);
   }
+}
+function validateCadenceRange(
+  value: number | readonly [number, number] | undefined,
+  min: number,
+  strictMin: boolean,
+  integer: boolean,
+  name: string,
+): void {
+  if (value !== undefined)
+    validateRange(value, name, { min, strictMin, integer, allowScalar: true, shapeError: 'type' });
 }
 /** @internal Validates a `FillCadence` or `FillPolicyCadence` value. */
 export function validateFillCadence(value: unknown, allowAuto = false): void {
@@ -531,13 +512,7 @@ export function resolveEffectiveFillCadence(
 /** @internal Validates a `[min, max]` keyDelay tuple (0–3000 ms) or custom callback. */
 export function validateKeyDelay(value: [number, number] | KeyDelayFn): void {
   if (typeof value === 'function') return;
-  if (
-    !Array.isArray(value) ||
-    value.length !== 2 ||
-    value.some((n) => !Number.isFinite(n) || n < 0 || n > 3000) ||
-    value[0] > value[1]
-  )
-    throw new RangeError('Invalid keyDelay range');
+  validateRange(value, 'keyDelay', { min: 0, max: 3000 });
 }
 /** @internal Rejects a policy configure() would reject; returns a copy to keep. */
 export function checkedInputPolicy(policy: InputPolicy): InputPolicy {
@@ -627,14 +602,11 @@ export class InputBehavior {
     }
     if (!['instant', 'human'].includes(next.mode) || !Number.isSafeInteger(next.seed))
       throw new TypeError('Invalid input mode or seed');
-    if (!['auto', 'keys', 'insertText'].includes(next.typing))
-      throw new TypeError('Invalid typing mode');
-    if (!['auto', 'wheel', 'dom'].includes(next.scroll)) throw new TypeError('Invalid scroll mode');
-    if (!['trackpad', 'wheel'].includes(next.wheelProfile))
-      throw new TypeError('Invalid wheelProfile');
-    if (!['send', 'skip'].includes(next.lateMoves)) throw new TypeError('Invalid lateMoves');
-    if (!['auto', 'never'].includes(next.activateTab))
-      throw new TypeError('Invalid activateTab mode');
+    assertOneOf(next.typing, ['auto', 'keys', 'insertText'], 'Invalid typing mode');
+    assertOneOf(next.scroll, ['auto', 'wheel', 'dom'], 'Invalid scroll mode');
+    assertOneOf(next.wheelProfile, ['trackpad', 'wheel'], 'Invalid wheelProfile');
+    assertOneOf(next.lateMoves, ['send', 'skip'], 'Invalid lateMoves');
+    assertOneOf(next.activateTab, ['auto', 'never'], 'Invalid activateTab mode');
     validateFillCadence(next.fillCadence, true);
     if (next.wheelNotch !== undefined) {
       if (!Number.isFinite(next.wheelNotch) || next.wheelNotch < 1 || next.wheelNotch > 1000)
@@ -668,19 +640,11 @@ export class InputBehavior {
       const range = next[field];
       if (range === undefined && !(field in defaults)) continue;
       const steps = field.endsWith('Steps');
-      if (
-        !Array.isArray(range) ||
-        range.length !== 2 ||
-        range.some(
-          (n) =>
-            !Number.isFinite(n) ||
-            n < (steps ? 1 : 0) ||
-            n > (steps ? 120 : 3000) ||
-            (steps && !Number.isInteger(n)),
-        ) ||
-        range[0] > range[1]
-      )
-        throw new RangeError(`Invalid ${field} range`);
+      validateRange(range, field, {
+        min: steps ? 1 : 0,
+        max: steps ? 120 : 3000,
+        integer: steps,
+      });
     }
     validateKeyDelay(next.keyDelay);
     if (!Number.isFinite(next.targetInset) || next.targetInset < 0 || next.targetInset > 0.45)

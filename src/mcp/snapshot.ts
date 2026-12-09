@@ -1,5 +1,6 @@
 import type { Protocol } from 'devtools-protocol';
 import type { Frame } from '../page/frames.ts';
+import { sessionRoot } from '../dom/element.ts';
 import { hitTestPoint, inspectScrollContext, type ScrollContextInfo } from '../dom/hit-test.ts';
 import { parseDOMSnapshot } from '../dom/snapshot.ts';
 import { budget, normalizeText, type WaitOptions } from '../utils.ts';
@@ -128,6 +129,13 @@ const DEFAULT_SELECTED_CLASS_PATTERN =
 const SELECTED_DATA_STATES = new Set(['checked', 'selected', 'active']);
 const TRUE_DATA_VALUES = new Set(['', 'true']);
 const TRUE_CURRENT_VALUES = new Set(['', 'true', 'page', 'step', 'location', 'date', 'time']);
+const DOM_SELECTED_ATTRS: ReadonlyArray<readonly [string, ReadonlySet<string>]> = [
+  ['data-state', SELECTED_DATA_STATES],
+  ['data-selected', TRUE_DATA_VALUES],
+  ['data-checked', TRUE_DATA_VALUES],
+  ['data-active', TRUE_DATA_VALUES],
+  ['data-current', TRUE_CURRENT_VALUES],
+];
 const NATIVE_INTERACTIVE_TAGS = new Set([
   'a',
   'button',
@@ -345,24 +353,13 @@ export function selectNodes(
     }
     return false;
   };
-  const isPointerCandidate = (node: AXNode): boolean => {
+  const isHintCandidate = (node: AXNode, set: ReadonlySet<number> | undefined): boolean => {
     if (node.ignored || node.backendDOMNodeId === undefined) return false;
-    const role = String(node.role?.value ?? '');
-    if (NON_CLICKABLE_ROLES.has(role)) return false;
-    return (
-      hints?.pointerCursorNodes?.has(node.backendDOMNodeId) === true &&
-      hasNonEmptyBox(node.backendDOMNodeId)
-    );
+    if (NON_CLICKABLE_ROLES.has(String(node.role?.value ?? ''))) return false;
+    return set?.has(node.backendDOMNodeId) === true && hasNonEmptyBox(node.backendDOMNodeId);
   };
-  const isDomClickableCandidate = (node: AXNode): boolean => {
-    if (node.ignored || node.backendDOMNodeId === undefined) return false;
-    const role = String(node.role?.value ?? '');
-    if (NON_CLICKABLE_ROLES.has(role)) return false;
-    return (
-      hints?.clickableNodes?.has(node.backendDOMNodeId) === true &&
-      hasNonEmptyBox(node.backendDOMNodeId)
-    );
-  };
+  const isPointerCandidate = (node: AXNode) => isHintCandidate(node, hints?.pointerCursorNodes);
+  const isDomClickableCandidate = (node: AXNode) => isHintCandidate(node, hints?.clickableNodes);
 
   const promoted = new Set<string>();
   const syntheticNames = new Map<string, string>();
@@ -676,25 +673,9 @@ function hasDomSelectedSignal(
   pattern: RegExp | false | undefined,
 ): boolean {
   if (pattern === false) return false;
-  const dataState = node.attribute('data-state');
-  if (dataState !== undefined && SELECTED_DATA_STATES.has(dataState.trim().toLowerCase())) {
-    return true;
-  }
-  const dataSelected = node.attribute('data-selected');
-  if (dataSelected !== undefined && TRUE_DATA_VALUES.has(dataSelected.trim().toLowerCase())) {
-    return true;
-  }
-  const dataChecked = node.attribute('data-checked');
-  if (dataChecked !== undefined && TRUE_DATA_VALUES.has(dataChecked.trim().toLowerCase())) {
-    return true;
-  }
-  const dataActive = node.attribute('data-active');
-  if (dataActive !== undefined && TRUE_DATA_VALUES.has(dataActive.trim().toLowerCase())) {
-    return true;
-  }
-  const dataCurrent = node.attribute('data-current');
-  if (dataCurrent !== undefined && TRUE_CURRENT_VALUES.has(dataCurrent.trim().toLowerCase())) {
-    return true;
+  for (const [attr, allowed] of DOM_SELECTED_ATTRS) {
+    const value = node.attribute(attr);
+    if (value !== undefined && allowed.has(value.trim().toLowerCase())) return true;
   }
   const cls = node.attribute('class');
   return Boolean(cls && matchesSelectedClass(cls, pattern));
@@ -939,11 +920,6 @@ async function frameOrigin(
   return { x, y };
 }
 
-function sessionRoot(frame: Frame): Frame {
-  while (frame.parent?.session === frame.session) frame = frame.parent;
-  return frame;
-}
-
 export async function scrollClipOrigins(
   frame: Frame,
   ctx: ScrollContextInfo,
@@ -982,6 +958,39 @@ export async function hitsFrameOwners(
   return root === frame.tab.mainFrame;
 }
 
+type ViewportWidthMetrics = {
+  cssVisualViewport?: { clientWidth: number };
+  cssLayoutViewport?: { clientWidth: number };
+  layoutViewport?: { clientWidth: number };
+};
+
+/** @internal Derives physical-pixels-per-CSS-pixel scale from `Page.getLayoutMetrics`. */
+export function deviceScaleFactorFromMetrics(
+  metrics: ViewportWidthMetrics | undefined,
+  preferVisual = false,
+): number {
+  const cssW = preferVisual
+    ? (metrics?.cssVisualViewport?.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth)
+    : metrics?.cssLayoutViewport?.clientWidth;
+  const rawW = metrics?.layoutViewport?.clientWidth;
+  return cssW && rawW && cssW > 0 && rawW > 0 && Number.isFinite(rawW / cssW) ? rawW / cssW : 1;
+}
+
+/** @internal Returns a screenshot scale factor capping width to `maxWidth` physical pixels, or undefined when already within budget. */
+export function scaleForMaxWidth(
+  cssWidth: number,
+  metricsOrDpr: ViewportWidthMetrics | number | undefined,
+  maxWidth: number,
+  preferVisual = false,
+): number | undefined {
+  const dpr =
+    typeof metricsOrDpr === 'number'
+      ? metricsOrDpr
+      : deviceScaleFactorFromMetrics(metricsOrDpr, preferVisual);
+  const naturalWidth = cssWidth * dpr;
+  return cssWidth > 0 && naturalWidth > maxWidth ? maxWidth / naturalWidth : undefined;
+}
+
 export async function frameGeometry(
   frame: Frame,
   wait: WaitOptions,
@@ -998,10 +1007,7 @@ export async function frameGeometry(
   ]);
   const visual = metrics.cssVisualViewport ?? metrics.cssLayoutViewport;
   const viewport = visual ? { width: visual.clientWidth, height: visual.clientHeight } : null;
-  const cssW = metrics.cssLayoutViewport?.clientWidth;
-  const rawW = metrics.layoutViewport?.clientWidth;
-  const deviceScaleFactor =
-    cssW && rawW && cssW > 0 && rawW > 0 && Number.isFinite(rawW / cssW) ? rawW / cssW : 1;
+  const deviceScaleFactor = deviceScaleFactorFromMetrics(metrics);
   const parsed = capture.documents
     ? parseDOMSnapshot(capture, {
         computedStyles: SNAPSHOT_COMPUTED_STYLES,
@@ -1013,18 +1019,13 @@ export async function frameGeometry(
     frame === main && metrics.cssVisualViewport
       ? { x: metrics.cssVisualViewport.pageX, y: metrics.cssVisualViewport.pageY }
       : undefined;
-  const {
-    boxes,
-    snapshotInputTypes,
-    snapshotPlaceholders,
-    snapshotTags,
-    snapshotFrameIds,
-    clickableNodes,
-    pointerCursorNodes,
-    editableNodes,
-    selectedNodes,
-    nonElementNodes,
-  } = extractDocumentLayout(parsed, doc, origin, scrollOverride, options?.selectedClassPattern);
+  const layout = extractDocumentLayout(
+    parsed,
+    doc,
+    origin,
+    scrollOverride,
+    options?.selectedClassPattern,
+  );
   let scroll: SnapshotScroll | null = null;
   if (frame === main) {
     const width = metrics.cssContentSize?.width ?? doc?.contentWidth;
@@ -1055,25 +1056,42 @@ export async function frameGeometry(
   }
   const title = doc?.title ? doc.title.slice(0, 500) : null;
   return {
-    boxes,
     viewport,
     deviceScaleFactor,
     scroll,
     title,
-    snapshotInputTypes,
-    ...(snapshotPlaceholders ? { snapshotPlaceholders } : {}),
-    ...(snapshotTags ? { snapshotTags } : {}),
-    ...(snapshotFrameIds ? { snapshotFrameIds } : {}),
-    ...(clickableNodes ? { clickableNodes } : {}),
-    ...(pointerCursorNodes ? { pointerCursorNodes } : {}),
-    ...(editableNodes ? { editableNodes } : {}),
-    ...(selectedNodes ? { selectedNodes } : {}),
-    ...(nonElementNodes ? { nonElementNodes } : {}),
+    ...layout,
   };
 }
 
 const quote = (text: string) => JSON.stringify(text);
 const round = (value: number) => Math.round(value);
+
+function formatNodeLine(
+  prefix: string,
+  node: SnapshotNode,
+  options?: { showBox?: boolean; includeUrl?: boolean; suffix?: string },
+): string {
+  let line = `${prefix} ${node.role || 'node'}`;
+  if (node.name) line += ` ${quote(node.name)}`;
+  if (node.ref) line += ` [${node.ref}]`;
+  if (node.childFrameId) line += ` [frame=${node.childFrameId}]`;
+  if (options?.showBox && node.box) {
+    const { x, y, width, height } = node.box;
+    line += ` @${round(x)},${round(y)} ${round(width)}x${round(height)}`;
+  }
+  if (node.offscreen) line += ' offscreen';
+  for (const [name, value] of Object.entries(node.states))
+    if (value === true || value === 'true') line += ` ${name}`;
+    else if (value !== false && value !== 'false' && value !== undefined && value !== '')
+      line += ` ${name}=${String(value)}`;
+  if (node.value !== undefined) line += ` value=${quote(node.value)}`;
+  else if (node.placeholder) line += ` placeholder=${quote(node.placeholder)}`;
+  if (node.description) line += ` desc=${quote(node.description)}`;
+  if (options?.includeUrl && node.url) line += ` url=${node.url}`;
+  if (options?.suffix) line += ` (${options.suffix})`;
+  return line;
+}
 
 /** Indented, model-friendly rendering of a snapshot, one node per line. */
 export function renderSnapshot(snapshot: Snapshot): string {
@@ -1105,26 +1123,12 @@ export function renderSnapshot(snapshot: Snapshot): string {
     lines.push(`Dialog open (${snapshot.dialog.type}): ${quote(snapshot.dialog.message)}`);
   const showBoxes = snapshot.includeBoxes !== false;
   for (const node of snapshot.nodes) {
-    let line = `${'  '.repeat(Math.min(node.depth, 40))}- ${node.role || 'node'}`;
-    if (node.name) line += ` ${quote(node.name)}`;
-    if (node.ref) line += ` [${node.ref}]`;
-    if (node.childFrameId) line += ` [frame=${node.childFrameId}]`;
-    if (node.box && showBoxes) {
-      const { x, y, width, height } = node.box;
-      line += ` @${round(x)},${round(y)} ${round(width)}x${round(height)}`;
-    }
-    if (node.offscreen) {
-      line += ' offscreen';
-    }
-    for (const [name, value] of Object.entries(node.states))
-      if (value === true || value === 'true') line += ` ${name}`;
-      else if (value !== false && value !== 'false' && value !== undefined && value !== '')
-        line += ` ${name}=${String(value)}`;
-    if (node.value !== undefined) line += ` value=${quote(node.value)}`;
-    else if (node.placeholder) line += ` placeholder=${quote(node.placeholder)}`;
-    if (node.description) line += ` desc=${quote(node.description)}`;
-    if (node.url) line += ` url=${node.url}`;
-    lines.push(line);
+    lines.push(
+      formatNodeLine(`${'  '.repeat(Math.min(node.depth, 40))}-`, node, {
+        showBox: showBoxes,
+        includeUrl: true,
+      }),
+    );
   }
   const others = snapshot.frames.filter((f) => f.frameId !== snapshot.frameId);
   if (snapshot.landmarks?.length && !snapshot.offset) {
@@ -1183,7 +1187,7 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
     if (old.role !== node.role) changes.push(`role:${old.role}->${node.role}`);
     if (old.name !== node.name) changes.push(`name:${quote(old.name)}->${quote(node.name)}`);
     if (old.value !== node.value)
-      changes.push(`value:${quote(old.value ?? '')}->${quote(old.value ?? '')}`);
+      changes.push(`value:${quote(old.value ?? '')}->${quote(node.value ?? '')}`);
     if (old.placeholder !== node.placeholder) changes.push('placeholder');
     if (old.description !== node.description) changes.push('description');
     if (old.url !== node.url) changes.push('url');
@@ -1221,20 +1225,7 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
 }
 
 function renderDiffNodeLine(prefix: '+' | '~', node: SnapshotNode, suffix = ''): string {
-  let line = `  ${prefix} ${node.role || 'node'}`;
-  if (node.name) line += ` ${quote(node.name)}`;
-  if (node.ref) line += ` [${node.ref}]`;
-  if (node.childFrameId) line += ` [frame=${node.childFrameId}]`;
-  if (node.offscreen) line += ' offscreen';
-  for (const [name, value] of Object.entries(node.states))
-    if (value === true || value === 'true') line += ` ${name}`;
-    else if (value !== false && value !== 'false' && value !== undefined && value !== '')
-      line += ` ${name}=${String(value)}`;
-  if (node.value !== undefined) line += ` value=${quote(node.value)}`;
-  else if (node.placeholder) line += ` placeholder=${quote(node.placeholder)}`;
-  if (node.description) line += ` desc=${quote(node.description)}`;
-  if (suffix) line += ` (${suffix})`;
-  return line;
+  return formatNodeLine(`  ${prefix}`, node, suffix ? { suffix } : undefined);
 }
 
 /** Compact model-friendly rendering of an incremental snapshot diff. */

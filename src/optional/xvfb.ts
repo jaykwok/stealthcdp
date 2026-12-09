@@ -6,7 +6,28 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { TimeoutError, StealthCdpError, UnsupportedError } from '../errors.ts';
-import { abortReason, timeoutValue, type WaitOptions } from '../utils.ts';
+import { abortReason, bounded, timeoutValue, type WaitOptions } from '../utils.ts';
+
+/**
+ * @internal True when signalling an owned process group indicates no live member remains.
+ * macOS reports `EPERM` rather than `ESRCH` when only zombies remain in our own group.
+ */
+export function isGroupGone(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ESRCH' || (code === 'EPERM' && process.platform === 'darwin');
+}
+const exitHooks = new Set<() => void>();
+const runExitHooks = (): void => {
+  for (const hook of exitHooks) hook();
+};
+/** @internal Registers a synchronous process `exit` hook via one shared listener; returns an unsubscribe callback. */
+export function onProcessExit(fn: () => void): () => void {
+  if (!exitHooks.size) process.on('exit', runExitHooks);
+  exitHooks.add(fn);
+  return () => {
+    if (exitHooks.delete(fn) && !exitHooks.size) process.off('exit', runExitHooks);
+  };
+}
 
 export interface XvfbOptions {
   /** `WIDTHxHEIGHTxDEPTH`; 1920x1080x24 by default. */
@@ -55,11 +76,6 @@ export function xauthRecord(display: string, cookie: Uint8Array): Buffer {
   ]);
 }
 
-const running = new Set<XvfbSession>();
-function endRunning(): void {
-  for (const session of running) session.endNow();
-}
-
 /**
  * An Xvfb server on a display it picks itself, reported through -displayfd so that no number is
  * guessed. Clients need the cookie in the file named by `env.XAUTHORITY`; TCP is off.
@@ -70,6 +86,7 @@ export class XvfbSession {
   private readonly child: ChildProcess;
   private readonly directory: string;
   private readonly exited: Promise<void>;
+  private unbindExit?: () => void;
   private stopping?: Promise<void>;
   private constructor(
     child: ChildProcess,
@@ -139,11 +156,11 @@ export class XvfbSession {
     }
   }
   private bind(): void {
-    if (!running.size) process.on('exit', endRunning);
-    running.add(this);
+    this.unbindExit ??= onProcessExit(() => this.endNow());
   }
   private unbind(): void {
-    if (running.delete(this) && !running.size) process.off('exit', endRunning);
+    this.unbindExit?.();
+    this.unbindExit = undefined;
   }
   /** @internal For process exit, where nothing can be awaited. */
   endNow(): void {
@@ -180,53 +197,53 @@ function killGroup(child: ChildProcess, signal: NodeJS.Signals): void {
   try {
     process.kill(-child.pid, signal);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    if (!isGroupGone(error)) throw error;
   }
 }
 
 function readDisplay(child: ChildProcess, options: XvfbStartOptions, log: string): Promise<string> {
-  return new Promise<string>((resolve, reject) => {
-    const pipe = child.stdio[3] as Readable;
-    let text = '';
-    const timeout = timeoutValue(options.timeout ?? 10_000);
-    const finish = (settle: () => void) => {
-      clearTimeout(timer);
-      options.signal?.removeEventListener('abort', aborted);
-      child.off('error', failed);
-      child.off('close', closed);
-      pipe.off('data', data);
-      // Nothing more comes, and an open pipe would keep this process alive.
-      pipe.destroy();
-      settle();
-    };
-    const failed = (error: Error) => finish(() => reject(error));
-    const closed = (code: number | null, signal: NodeJS.Signals | null) => {
+  const timeout = timeoutValue(options.timeout ?? 10_000);
+  const pipe = child.stdio[3] as Readable;
+  let text = '';
+  let failed!: (error: Error) => void;
+  let closed!: (code: number | null, signal: NodeJS.Signals | null) => void;
+  let data!: (chunk: Buffer) => void;
+  const reading = new Promise<string>((resolve, reject) => {
+    failed = reject;
+    closed = (code, signal) => {
       void readFile(log, 'utf8')
         .catch(() => '')
         .then((output) =>
-          failed(
+          reject(
             new StealthCdpError(
               `Xvfb exited (${signal ?? code}) before reporting a display: ${output.slice(-2000)}`,
             ),
           ),
         );
     };
-    const aborted = () => failed(abortReason(options.signal!));
-    const data = (chunk: Buffer) => {
+    data = (chunk: Buffer) => {
       text += chunk.toString('latin1');
       const end = text.indexOf('\n');
       if (end < 0) return;
       const number = text.slice(0, end).trim();
-      if (/^\d+$/.test(number)) finish(() => resolve(number));
-      else failed(new StealthCdpError('Xvfb reported an invalid display'));
+      if (/^\d+$/.test(number)) resolve(number);
+      else reject(new StealthCdpError('Xvfb reported an invalid display'));
     };
-    const timer = setTimeout(
-      () => failed(new TimeoutError(`Xvfb did not report a display within ${timeout}ms`)),
-      timeout,
-    );
-    options.signal?.addEventListener('abort', aborted, { once: true });
     child.once('error', failed);
     child.once('close', closed);
     pipe.on('data', data);
   });
+  return bounded(reading, { timeout, signal: options.signal }, 'Xvfb display startup')
+    .catch((error: unknown) => {
+      if (!options.signal?.aborted && error instanceof TimeoutError)
+        throw new TimeoutError(`Xvfb did not report a display within ${timeout}ms`);
+      throw error;
+    })
+    .finally(() => {
+      child.off('error', failed);
+      child.off('close', closed);
+      pipe.off('data', data);
+      // Nothing more comes, and an open pipe would keep this process alive.
+      pipe.destroy();
+    });
 }

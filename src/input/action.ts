@@ -3,7 +3,9 @@ import {
   bounded,
   delay,
   MAX_TIMEOUT,
+  narrower,
   timeoutValue,
+  withSignal,
   type WaitOptions,
 } from '../utils.ts';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -338,10 +340,10 @@ export class InputAction {
     if (this.stepOptions?.signal?.aborted) throw abortReason(this.stepOptions.signal);
     const timeout = Math.min(this.end, this.stepEnd) - performance.now();
     if (timeout <= 0) throw new TimeoutError('Input deadline exceeded');
-    const signals = [this.controller.signal, this.options.signal, this.stepOptions?.signal].filter(
-      (s): s is AbortSignal => !!s,
+    return withSignal(
+      withSignal({ timeout, signal: this.controller.signal }, this.options.signal),
+      this.stepOptions?.signal,
     );
-    return { timeout, signal: AbortSignal.any(signals) };
   }
   waitFor<T>(promise: Promise<T>): Promise<T> {
     try {
@@ -374,14 +376,52 @@ export class InputAction {
     return this.report.phase !== 'running' || !!this.finishing || this.controller.signal.aborted;
   }
   private commandOptions(): WaitOptions {
-    const step = this.step();
-    const limit =
-      this.commandBudget === undefined
-        ? this.stepCommandBudget
-        : this.stepCommandBudget === undefined
-          ? this.commandBudget
-          : Math.min(this.commandBudget, this.stepCommandBudget);
-    return limit === undefined ? step : { ...step, timeout: Math.min(step.timeout!, limit) };
+    return narrower(narrower(this.step(), { timeout: this.commandBudget }), {
+      timeout: this.stepCommandBudget,
+    });
+  }
+  private async sendTracked<M extends Command>(
+    session: Session,
+    method: M,
+    options: WaitOptions,
+    hooks: {
+      confirmed?: () => void;
+      onSent?: () => void;
+      onReplied?: (late: boolean, succeeded: boolean) => void;
+      onLateReply?: (result: Result<M>) => void;
+    },
+    ...params: Params<M>
+  ): Promise<Result<M>> {
+    let observed = false;
+    const confirm =
+      hooks.confirmed &&
+      (() => {
+        if (observed) return;
+        observed = true;
+        hooks.confirmed!();
+      });
+    const realConnection = session.connection instanceof Connection;
+    let acknowledged: (() => void) | undefined;
+    const track = () => {
+      acknowledged ??= this.behavior.coordinator?.trackCommand(session, method, params[0]);
+      hooks.onSent?.();
+    };
+    if (!realConnection) track();
+    const ledgerOptions = this.ledger(
+      options,
+      confirm,
+      realConnection ? track : undefined,
+      (late, succeeded) => {
+        if (succeeded) acknowledged?.();
+        hooks.onReplied?.(late, succeeded);
+      },
+    );
+    if (hooks.onLateReply)
+      ledgerOptions[ON_LATE_REPLY] = hooks.onLateReply as (result: unknown) => void;
+    const result = await session.sendWith(method, ledgerOptions, ...params);
+    confirm?.();
+    acknowledged?.();
+    return result;
   }
   /**
    * Observes a successful reply even when cancellation made the caller stop waiting for it.
@@ -409,35 +449,7 @@ export class InputAction {
   ): Promise<Result<M>> {
     const options = this.commandOptions();
     this.observe(session);
-    let observed = false;
-    const confirm =
-      hooks.confirmed &&
-      (() => {
-        if (observed) return;
-        observed = true;
-        hooks.confirmed!();
-      });
-    const realConnection = session.connection instanceof Connection;
-    let acknowledged: (() => void) | undefined;
-    const track = () => {
-      acknowledged ??= this.behavior.coordinator?.trackCommand(session, method, params[0]);
-      hooks.onSent?.();
-    };
-    if (!realConnection) track();
-    const ledgerOptions = this.ledger(
-      options,
-      confirm,
-      realConnection ? track : undefined,
-      (_late, succeeded) => {
-        if (succeeded) acknowledged?.();
-      },
-    );
-    if (hooks.onLateReply)
-      ledgerOptions[ON_LATE_REPLY] = hooks.onLateReply as (result: unknown) => void;
-    const result = await session.sendWith(method, ledgerOptions, ...params);
-    confirm?.();
-    acknowledged?.();
-    return result;
+    return this.sendTracked(session, method, options, hooks, ...params);
   }
   /**
    * Sends a key or button release. During normal execution (`!cleanup && !this.cleaning`) it
@@ -456,33 +468,31 @@ export class InputAction {
     if (isCleanup || this.cleaning) return this.sendCleanup(session, method, ...params);
     const options = this.commandOptions();
     this.use(session);
-    const realConnection = session.connection instanceof Connection;
-    let sent = !realConnection;
+    let sent = false;
     let replied = false;
     let settled = false;
-    let acknowledged: (() => void) | undefined;
-    const track = () => {
-      sent = true;
-      acknowledged ??= this.behavior.coordinator?.trackCommand(session, method, params[0]);
-    };
-    if (!realConnection) track();
     try {
-      const result = await session.sendWith(
+      const result = await this.sendTracked(
+        session,
         method,
-        this.ledger(options, undefined, realConnection ? track : undefined, (late, succeeded) => {
-          replied = true;
-          if (succeeded) acknowledged?.();
-          else if (late)
-            this.cleanupFailed(
-              new Error(`${method} failed after interruption`),
-              session,
-              composition,
-            );
-        }),
+        options,
+        {
+          onSent: () => {
+            sent = true;
+          },
+          onReplied: (late, succeeded) => {
+            replied = true;
+            if (!succeeded && late)
+              this.cleanupFailed(
+                new Error(`${method} failed after interruption`),
+                session,
+                composition,
+              );
+          },
+        },
         ...params,
       );
       settled = true;
-      acknowledged?.();
       return result;
     } catch (error) {
       const waitEndedAfterSend =
@@ -504,23 +514,9 @@ export class InputAction {
     ...params: Params<M>
   ): Promise<Result<M>> {
     this.use(session);
-    const realConnection = session.connection instanceof Connection;
-    let acknowledged: (() => void) | undefined;
-    const track = () => {
-      acknowledged ??= this.behavior.coordinator?.trackCommand(session, method, params[0]);
-    };
-    if (!realConnection) track();
-    const result = await this.withinCleanup((options) =>
-      session.sendWith(
-        method,
-        this.ledger(options, undefined, realConnection ? track : undefined, (_late, succeeded) => {
-          if (succeeded) acknowledged?.();
-        }),
-        ...params,
-      ),
+    return this.withinCleanup((options) =>
+      this.sendTracked(session, method, options, {}, ...params),
     );
-    acknowledged?.();
-    return result;
   }
   /** Counts an input command as it is sent; the next planned delay counts from now. */
   private sending(method: string, params: unknown): void {
@@ -537,12 +533,15 @@ export class InputAction {
   async releaseObjects(
     session: Session,
     objects: { objectId: string } | { objectGroup: string },
+    bestEffort = false,
   ): Promise<void> {
+    if (bestEffort && session.closed) return;
     try {
       if ('objectId' in objects) await this.sendCleanup(session, 'Runtime.releaseObject', objects);
       else await this.sendCleanup(session, 'Runtime.releaseObjectGroup', objects);
     } catch (error) {
-      if (!session.closed && !isObjectGone(error)) this.cleanupFailed(error, session);
+      if (!bestEffort && !session.closed && !isObjectGone(error))
+        this.cleanupFailed(error, session);
     }
   }
   /**
@@ -550,15 +549,11 @@ export class InputAction {
    * still tracked by `InputAction.cleanup` and `Connection.drain()`, but a release failure never
    * permanently blocks the CDP connection since no physical key/button hold is affected.
    */
-  async releaseReadObjects(
+  releaseReadObjects(
     session: Session,
     objects: { objectId: string } | { objectGroup: string },
   ): Promise<void> {
-    if (session.closed) return;
-    try {
-      if ('objectId' in objects) await this.sendCleanup(session, 'Runtime.releaseObject', objects);
-      else await this.sendCleanup(session, 'Runtime.releaseObjectGroup', objects);
-    } catch {}
+    return this.releaseObjects(session, objects, true);
   }
   /** Records the request ID so that cleanup can wait for this action's own late replies. */
   private ledger(
@@ -760,22 +755,17 @@ export class InputAction {
         previousCommandBudget = this.stepCommandBudget;
       this.stepOptions = {
         ...options,
-        signal:
-          previous?.signal && options.signal
-            ? AbortSignal.any([previous.signal, options.signal])
-            : (options.signal ?? previous?.signal),
+        ...withSignal({ signal: previous?.signal }, options.signal),
         guard: async (checkpoint) => {
           await previous?.guard?.(checkpoint);
           await options.guard?.(checkpoint);
         },
       };
       this.stepEnd = Math.min(previousEnd, end);
-      this.stepCommandBudget =
-        previousCommandBudget === undefined
-          ? commandBudget
-          : commandBudget === undefined
-            ? previousCommandBudget
-            : Math.min(previousCommandBudget, commandBudget);
+      this.stepCommandBudget = narrower(
+        { timeout: previousCommandBudget },
+        { timeout: commandBudget },
+      ).timeout;
       try {
         await this.check();
         await task(this);
@@ -809,14 +799,16 @@ export class InputAction {
     const waiting = bounded(
       // A queued child signal/deadline also stops the containing scope immediately.
       next,
-      {
-        timeout: Math.max(0, Math.min(this.end, end) - performance.now()),
-        signal: AbortSignal.any(
-          [this.controller.signal, this.options.signal, options.signal].filter(
-            (signal): signal is AbortSignal => !!signal,
-          ),
+      withSignal(
+        withSignal(
+          {
+            timeout: Math.max(0, Math.min(this.end, end) - performance.now()),
+            signal: this.controller.signal,
+          },
+          this.options.signal,
         ),
-      },
+        options.signal,
+      ),
       'Input step',
     ).catch((error) => {
       this.interrupt(error);

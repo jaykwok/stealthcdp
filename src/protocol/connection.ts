@@ -17,7 +17,7 @@ import {
   type Listener,
   type WaitOptions,
 } from '../utils.ts';
-import { isAttachmentGone } from './errors.ts';
+import { asDisconnected, isAttachmentGone } from './errors.ts';
 export { SessionEndedError, type EndReason, type SessionEndReason };
 export type Command = keyof ProtocolMapping.Commands;
 export type Event = keyof ProtocolMapping.Events;
@@ -161,6 +161,20 @@ interface DetachedWire {
 }
 const ATTACH_CLEANUP_TIMEOUT = 5000;
 const MAX_DETACHED_WIRES = 512;
+function invalidMetric(
+  receivedAt: number,
+  parsedAt: number,
+  kind: 'response' | 'event' | 'invalid' = 'invalid',
+): Extract<PerformanceObservation, { direction: 'receive' }> {
+  return {
+    direction: 'receive',
+    kind,
+    at: receivedAt,
+    bytes: 0,
+    parseMs: parsedAt - receivedAt,
+    dispatchMs: 0,
+  };
+}
 /**
  * @internal Receives the ID and method of each request a connection creates for its owner, and
  * its session and parameters. Its listeners observe transport dispatch and the reply, including
@@ -410,26 +424,21 @@ export class Connection {
     const timeout = timeoutValue(options.timeout ?? this.timeout);
     if (this.failure) return Promise.reject(this.drainFailure());
     if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
-    return new Promise((resolve, reject) => {
-      const finish = (error?: Error) => {
-        clearTimeout(timer);
-        options.signal?.removeEventListener('abort', abort);
-        this.drainWaiters.delete(check);
-        if (error) reject(error);
-        else resolve();
+    let check!: () => void;
+    const waiting = new Promise<void>((resolve, reject) => {
+      check = () => {
+        if (this.failure) reject(this.drainFailure());
+        else if (idle()) {
+          const error = detachedError?.();
+          if (error) reject(error);
+          else resolve();
+        }
       };
-      const check = () => {
-        if (this.failure) finish(this.drainFailure());
-        else if (idle()) finish(detachedError?.());
-      };
-      const abort = () => finish(abortReason(options.signal!));
-      const timer = setTimeout(
-        () => finish(new TimeoutError(`CDP drain timed out after ${timeout}ms`)),
-        timeout,
-      );
       this.drainWaiters.add(check);
-      options.signal?.addEventListener('abort', abort, { once: true });
       this.notifyDrain();
+    });
+    return bounded(waiting, { timeout, signal: options.signal }, 'CDP drain').finally(() => {
+      this.drainWaiters.delete(check);
     });
   }
   private drainFailure(): DisconnectedError {
@@ -499,9 +508,19 @@ export class Connection {
     }
     return session;
   }
-  /** @internal Used by Browser.attachSession; no page initialization or deduplication. */
-  attachSession(targetId: string, options: WaitOptions = {}): Promise<TargetSession> {
-    let session: TargetSession;
+  private targetIdFor(sessionId: string | undefined): string {
+    if (sessionId === undefined) return '';
+    const session = this.sessions.get(sessionId);
+    return session instanceof TargetSession
+      ? session.targetId
+      : (this.sessionTargets.get(sessionId) ?? '');
+  }
+  private attach<T extends Session>(
+    targetId: string,
+    options: WaitOptions,
+    wrapSession: (id: string) => T,
+  ): Promise<T> {
+    let session!: T;
     return this.requestCommand(
       undefined,
       'Target.attachToTarget',
@@ -515,41 +534,33 @@ export class Connection {
           const ended = this.attachingIds.get(id);
           this.attachingIds.delete(id);
           if (ended) throw new SessionEndedError(ended, targetId, { sessionId: id });
-          session = new TargetSession(this, id, targetId);
-          // A root listener may have made a plain Session for this attachment; events now go here.
-          this.sessions.get(id)?.invalidate(
-            new SessionEndedError('detached', targetId, {
-              sessionId: id,
-              detail: `Session ${id} was replaced by attachSession()`,
-            }),
-          );
-          this.sessionTargets.set(id, targetId);
-          this.sessions.set(id, session);
+          session = wrapSession(id);
         },
       },
     ).then(() => session);
   }
+  /** @internal Used by Browser.attachSession; no page initialization or deduplication. */
+  attachSession(targetId: string, options: WaitOptions = {}): Promise<TargetSession> {
+    return this.attach(targetId, options, (id) => {
+      const session = new TargetSession(this, id, targetId);
+      // A root listener may have made a plain Session for this attachment; events now go here.
+      this.sessions.get(id)?.invalidate(
+        new SessionEndedError('detached', targetId, {
+          sessionId: id,
+          detail: `Session ${id} was replaced by attachSession()`,
+        }),
+      );
+      this.sessionTargets.set(id, targetId);
+      this.sessions.set(id, session);
+      return session;
+    });
+  }
   /** @internal Attaches a plain high-level Session with abandoned-attach cleanup on cancellation. */
   attachPlainSession(targetId: string, options: WaitOptions = {}): Promise<Session> {
-    let session!: Session;
-    return this.requestCommand(
-      undefined,
-      'Target.attachToTarget',
-      [{ targetId, flatten: true }],
-      options,
-      {
-        targetId,
-        accept: (result) => {
-          const id = (result as { sessionId?: string }).sessionId;
-          if (!id) throw new DisconnectedError('Attach response has no sessionId');
-          const ended = this.attachingIds.get(id);
-          this.attachingIds.delete(id);
-          if (ended) throw new SessionEndedError(ended, targetId, { sessionId: id });
-          this.sessionTargets.set(id, targetId);
-          session = this.session(id);
-        },
-      },
-    ).then(() => session);
+    return this.attach(targetId, options, (id) => {
+      this.sessionTargets.set(id, targetId);
+      return this.session(id);
+    });
   }
   /** @internal Cleanup has its own deadline and never uses the cancelled operation signal. */
   async cleanupAttachment(id: string): Promise<void> {
@@ -618,13 +629,7 @@ export class Connection {
       if (session?.closed)
         return Promise.reject(
           session.closeReason ??
-            new SessionEndedError(
-              'detached',
-              session instanceof TargetSession
-                ? session.targetId
-                : (this.sessionTargets.get(sessionId!) ?? ''),
-              { sessionId },
-            ),
+            new SessionEndedError('detached', this.targetIdFor(sessionId), { sessionId }),
         );
       if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
     }
@@ -789,13 +794,7 @@ export class Connection {
     return pending;
   }
   private failTransport(e: unknown): void {
-    const failure =
-      e instanceof DisconnectedError
-        ? e
-        : e instanceof Error
-          ? new DisconnectedError(e.message, { cause: e })
-          : new DisconnectedError(String(e), { cause: e });
-    this.finish(failure);
+    this.finish(asDisconnected(e, 'CDP transport error'));
     try {
       void Promise.resolve(this.transport.close()).catch(() => {});
     } catch {}
@@ -830,15 +829,11 @@ export class Connection {
       };
       if (metrics) {
         parsedAt = performance.now();
-        metric = {
-          direction: 'receive',
-          kind:
-            m.id !== undefined ? 'response' : typeof m.method === 'string' ? 'event' : 'invalid',
-          at: receivedAt,
-          bytes: 0,
-          parseMs: parsedAt - receivedAt,
-          dispatchMs: 0,
-        };
+        metric = invalidMetric(
+          receivedAt,
+          parsedAt,
+          m.id !== undefined ? 'response' : typeof m.method === 'string' ? 'event' : 'invalid',
+        );
       }
       if (m.id !== undefined) {
         const activeWire = this.unanswered.get(m.id);
@@ -953,13 +948,8 @@ export class Connection {
         this.pending.delete(m.id);
         p.cleanup();
         if (detached) {
-          const session = p.sessionId ? this.sessions.get(p.sessionId) : undefined;
-          const targetId =
-            session instanceof TargetSession
-              ? session.targetId
-              : (this.sessionTargets.get(p.sessionId!) ?? '');
           p.reject(
-            new SessionEndedError('detached', targetId, {
+            new SessionEndedError('detached', this.targetIdFor(p.sessionId), {
               sessionId: p.sessionId,
               detail: m.error!.message,
             }),
@@ -1074,28 +1064,14 @@ export class Connection {
     } catch (e) {
       if (metrics && !metric) {
         parsedAt = performance.now();
-        metric = {
-          direction: 'receive',
-          kind: 'invalid',
-          at: receivedAt,
-          bytes: 0,
-          parseMs: parsedAt - receivedAt,
-          dispatchMs: 0,
-        };
+        metric = invalidMetric(receivedAt, parsedAt);
       }
       this.finish(new DisconnectedError(`Malformed CDP message: ${String(e)}`, { cause: e }));
       void this.transport.close();
     } finally {
       if (metrics) {
         const finishedAt = performance.now();
-        metric ??= {
-          direction: 'receive',
-          kind: 'invalid',
-          at: receivedAt,
-          bytes: 0,
-          parseMs: finishedAt - receivedAt,
-          dispatchMs: 0,
-        };
+        metric ??= invalidMetric(receivedAt, finishedAt);
         metric.bytes = Buffer.byteLength(message);
         metric.dispatchMs = finishedAt - parsedAt;
         try {
@@ -1187,6 +1163,27 @@ export class Connection {
     this.retireCrashedSession(id, targetId, watermark, ended);
     if (isNewCrash) this.sessions.get(id)?.noteCrash(ended);
   }
+  private retireSessionRequests(id: string, ended: SessionEndedError, watermark = Infinity): void {
+    for (const [key, p] of this.pending) {
+      if (p.sessionId !== id || key > watermark) continue;
+      this.pending.delete(key);
+      p.cleanup();
+      p.reject(ended);
+    }
+    for (const [reqId, wire] of this.unanswered) {
+      if (wire.sessionId !== id || reqId > watermark) continue;
+      this.unanswered.delete(reqId);
+      if (wire.hasLedger) this.detachedLedger.set(reqId, id);
+      this.recordDetachedWire(reqId, {
+        method: wire.method,
+        sessionId: id,
+        at: wire.at,
+        transportAt: wire.transportAt,
+        ended,
+        replied: wire.replied,
+      });
+    }
+  }
   /**
    * Retires pre-crash pending and unanswered requests (up to `watermark`) for a plain Session
    * without invalidating the session itself, so high-level Tabs can recover by navigating to a new
@@ -1209,36 +1206,16 @@ export class Connection {
         );
       }
     }
-    for (const [key, p] of this.pending) {
-      if (p.sessionId !== id || key > watermark) continue;
-      this.pending.delete(key);
-      p.cleanup();
-      p.reject(ended);
-    }
-    for (const [reqId, wire] of this.unanswered) {
-      if (wire.sessionId !== id || reqId > watermark) continue;
-      this.unanswered.delete(reqId);
-      if (wire.hasLedger) this.detachedLedger.set(reqId, id);
-      this.recordDetachedWire(reqId, {
-        method: wire.method,
-        sessionId: id,
-        at: wire.at,
-        transportAt: wire.transportAt,
-        ended,
-        replied: wire.replied,
-      });
-    }
+    this.retireSessionRequests(id, ended, watermark);
     this.notifyDrain();
   }
   /** @internal */
   detach(id: string, reason?: Error): void {
     const session = this.sessions.get(id);
-    const targetId =
-      session instanceof TargetSession ? session.targetId : (this.sessionTargets.get(id) ?? '');
     const ended =
       reason instanceof SessionEndedError
         ? reason
-        : new SessionEndedError('detached', targetId, {
+        : new SessionEndedError('detached', this.targetIdFor(id), {
             sessionId: id,
             ...(reason ? { cause: reason } : {}),
           });
@@ -1249,25 +1226,7 @@ export class Connection {
     this.sessionTargets.delete(id);
     this.crashStates.delete(id);
     for (const [child, parent] of this.sessionParents) if (parent === id) this.detach(child, ended);
-    for (const [key, p] of this.pending)
-      if (p.sessionId === id) {
-        this.pending.delete(key);
-        p.cleanup();
-        p.reject(ended);
-      }
-    for (const [reqId, wire] of this.unanswered) {
-      if (wire.sessionId !== id) continue;
-      this.unanswered.delete(reqId);
-      if (wire.hasLedger) this.detachedLedger.set(reqId, id);
-      this.recordDetachedWire(reqId, {
-        method: wire.method,
-        sessionId: id,
-        at: wire.at,
-        transportAt: wire.transportAt,
-        ended,
-        replied: wire.replied,
-      });
-    }
+    this.retireSessionRequests(id, ended);
     session?.invalidate(ended);
     this.sessions.delete(id);
     this.routes.delete(id);
@@ -1275,10 +1234,7 @@ export class Connection {
   }
   private finish(reason: Error): void {
     if (this.failure) return;
-    const failure =
-      reason instanceof DisconnectedError
-        ? reason
-        : new DisconnectedError(reason.message || 'CDP connection closed', { cause: reason });
+    const failure = asDisconnected(reason, 'CDP connection closed');
     this.failure = failure;
     for (const p of this.pending.values()) {
       p.cleanup();
@@ -1360,11 +1316,9 @@ export class Session {
   drain(options: DrainOptions = {}): Promise<void> {
     return this.connection.drainSession(this.id, options);
   }
-  on<E extends Event>(method: E, listener: Listener<EventParams<E>>): () => void {
+  private trackSubscription(method: string | undefined, listener: Listener<CdpEvent>): () => void {
     if (this.closed) throw this.closedError();
-    const off = this.connection.subscribe(this.id, method, (e) =>
-      listener(e.params as EventParams<E>),
-    );
+    const off = this.connection.subscribe(this.id, method, listener);
     const dispose = () => {
       off();
       this.subscriptions.delete(dispose);
@@ -1372,16 +1326,12 @@ export class Session {
     this.subscriptions.add(dispose);
     return dispose;
   }
+  on<E extends Event>(method: E, listener: Listener<EventParams<E>>): () => void {
+    return this.trackSubscription(method, (e) => listener(e.params as EventParams<E>));
+  }
   /** Subscribes to every event of this session, in registration order with on(). */
   onAny(listener: Listener<CdpEvent>): () => void {
-    if (this.closed) throw this.closedError();
-    const off = this.connection.subscribe(this.id, undefined, listener);
-    const dispose = () => {
-      off();
-      this.subscriptions.delete(dispose);
-    };
-    this.subscriptions.add(dispose);
-    return dispose;
+    return this.trackSubscription(undefined, listener);
   }
   waitFor<E extends Event>(
     method: E,
@@ -1391,35 +1341,29 @@ export class Session {
     if (this.closed) return Promise.reject(this.closedError());
     if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
     const timeout = timeoutValue(options.timeout ?? this.connection.timeout);
-    return new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        off();
-        offClose();
-        options.signal?.removeEventListener('abort', abort);
-      };
-      const fail = (e: Error) => {
-        cleanup();
-        reject(e);
-      };
-      const abort = () => fail(abortReason(options.signal!));
+    let cleanup!: () => void;
+    const waiting = new Promise<EventParams<E>>((resolve, reject) => {
       const off = this.on(method, (e) => {
         try {
           if (predicate(e)) {
             cleanup();
             resolve(e);
           }
-        } catch (e) {
-          fail(e as Error);
+        } catch (error) {
+          cleanup();
+          reject(error);
         }
       });
-      const offClose = this.disconnected.on(fail);
-      const timer = setTimeout(
-        () => fail(new TimeoutError(`Timed out waiting for ${method}`)),
-        timeout,
-      );
-      options.signal?.addEventListener('abort', abort, { once: true });
+      const offClose = this.disconnected.on((error) => {
+        cleanup();
+        reject(error);
+      });
+      cleanup = () => {
+        off();
+        offClose();
+      };
     });
+    return bounded(waiting, { timeout, signal: options.signal }, method).finally(cleanup);
   }
   /** @internal */
   invalidate(reason: Error): void {
