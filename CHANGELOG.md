@@ -2,6 +2,14 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.2.2 — 2026-12-10
+
+### Fixed
+
+- **Presentation-recovery screenshots no longer block input cleanup or drop follow-up wake-ups**: `InputAction.recoverPresentation()` (`src/input/action.ts`) now dispatches `Page.captureScreenshot` outside `requestLedger` via `requestLedger.exit(...)` (omitting `[REQUEST_LEDGER]` so `hasLedger` is not written into `detachedLedger`), keeping wire-level tracking in `Connection.drain()` while preventing a stalled or detached wake-up screenshot from failing `InputAction.cleanup` and permanently blocking managed input on the connection. Cross-action coalescing uses a per-target-session `WeakMap<Session, Promise<void>>` cleared on reply or local `cleanupBudget` timeout, and `PresentationRecovery` (`src/input/recovery.ts`) re-checks coalesced requests once the shared attempt settles so subsequent stalled inputs still receive a wake-up frame if they remain unanswered.
+- **Best-effort read-only remote object release stays outside the action ledger and cancel wait**: `InputAction.releaseObjects(..., true)` (`releaseReadObjects()`) bypasses `sendCleanup()` and sends `Runtime.releaseObject` / `Runtime.releaseObjectGroup` via `requestLedger.exit(...)` with its own `cleanupBudget` timeout; it only awaits completion while `!this.cleaning` (bounded by the action abort signal) so timeouts, session detaches, or cancellations during or after read-only element probes cannot stall `InputAction.finish()` and block managed input. The best-effort helpers `releaseRemoteObjects()` and `releaseObjectGroup()` (`src/page/runtime.ts`) now also run inside `requestLedger.exit(...)`.
+- **Action cleanup timeout & `InputBlockedError` diagnostics**: Added internal `Connection.outstandingSummary()` (`src/protocol/connection.ts`) so `InputAction.drain()` timeouts append only that action's still-answerable CDP method names and counts (e.g., `(pending: Input.dispatchMouseEvent x1)`) without parameters. Added internal `inputBlockedCause()` (`src/mcp/session.ts`) so MCP `toolError()` (`src/mcp/server.ts`) exposes truncated root causes via `causeMessage` (and `causeError` for bare `InputBlockedError`, retaining `causeError: "InputBlockedError"` when wrapped by `InputActionError`) and background `action-failed` events append the bounded cause while keeping `tabInfo().lastInput` free of `cleanupErrors`.
+
 ## 0.2.1 — 2026-12-10
 
 ### Added

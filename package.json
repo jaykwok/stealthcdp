@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "description": "Agent-native low-trace Chrome/Chromium/Edge automation over CDP without Runtime.enable, with a 6-tool MCP server and zero-token CLI",
   "keywords": [
     "stealthcdp",
