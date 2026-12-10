@@ -15,6 +15,7 @@ import {
   Connection,
   ON_LATE_REPLY,
   REQUEST_LEDGER,
+  requestLedger,
   TargetSession,
   type RequestRecorder,
   type Command,
@@ -130,6 +131,14 @@ class CleanupDeadline {
     this.unwatch?.();
   }
 }
+/**
+ * Target sessions with an unsettled presentation-recovery screenshot attempt. Entries clear in
+ * `.finally()` (on CDP reply or local `cleanupBudget` timeout), so coalescing spans consecutive
+ * actions to limit concurrent screenshots without permanently disabling recovery if one reply never
+ * arrives. Waiters receive the promise and re-check whether their input is still unanswered once it
+ * settles.
+ */
+const inFlightRecoveries = new WeakMap<Session, Promise<void>>();
 export class InputAction {
   readonly report: InputReport;
   readonly end: number;
@@ -149,7 +158,6 @@ export class InputAction {
   private requests = new Map<Connection, Set<number>>();
   private recording = true;
   private recovery?: PresentationRecovery;
-  private inFlightRecoveries = new Set<Session>();
   /** When the action acquired input. */
   private started = 0;
   /**
@@ -227,24 +235,37 @@ export class InputAction {
   /**
    * Draws a frame of the session's page so that Chrome delivers the input it holds back. Chrome
    * captures only top-level targets, so a frame's input recovers through a session of its page.
-   * The screenshot is a request of this action, so cleanup waits for it as well.
+   * Sent outside the action request ledger so a stalled screenshot cannot block cleanup or lock
+   * managed input on the connection; `Connection.drain()` still tracks the request on the wire.
+   * Returns the unsettled attempt promise when coalesced behind an earlier screenshot for `target`.
    */
-  private recoverPresentation(session: Session): void {
+  private recoverPresentation(session: Session): Promise<void> | undefined {
     const target = pages(session).pageSession(session, this.sessions.get(session)) ?? session;
-    if (this.inFlightRecoveries.has(target)) return;
-    this.inFlightRecoveries.add(target);
+    const existing = inFlightRecoveries.get(target);
+    if (existing) return existing;
     this.report.presentationRecoveries++;
     this.note('presentationRecovery');
-    target
-      .sendWith('Page.captureScreenshot', this.ledger({ timeout: this.cleanupBudget }), {
-        format: 'jpeg',
-        quality: 0,
-        optimizeForSpeed: true,
-      })
-      .catch(() => {})
+    const flight = requestLedger
+      .exit(() =>
+        target.sendWith(
+          'Page.captureScreenshot',
+          { timeout: this.cleanupBudget },
+          {
+            format: 'jpeg',
+            quality: 0,
+            optimizeForSpeed: true,
+          },
+        ),
+      )
+      .then(
+        () => {},
+        () => {},
+      )
       .finally(() => {
-        this.inFlightRecoveries.delete(target);
+        inFlightRecoveries.delete(target);
       });
+    inFlightRecoveries.set(target, flight);
+    return undefined;
   }
   retain(release: InputRelease): void {
     this.retained.add(release);
@@ -518,19 +539,39 @@ export class InputAction {
     objects: { objectId: string } | { objectGroup: string },
     bestEffort = false,
   ): Promise<void> {
-    if (bestEffort && session.closed) return;
+    if (bestEffort) {
+      if (session.closed) return;
+      const sending = (
+        'objectId' in objects
+          ? requestLedger.exit(() =>
+              session.sendWith('Runtime.releaseObject', { timeout: this.cleanupBudget }, objects),
+            )
+          : requestLedger.exit(() =>
+              session.sendWith(
+                'Runtime.releaseObjectGroup',
+                { timeout: this.cleanupBudget },
+                objects,
+              ),
+            )
+      ).catch(() => {});
+      // Do not keep an interrupted action's task promise alive waiting on best-effort GC cleanup;
+      // otherwise `finish()` can exceed the shared cleanup deadline and block managed input.
+      if (!this.cleaning)
+        await bounded(sending, { signal: this.controller.signal }).catch(() => {});
+      return;
+    }
     try {
       if ('objectId' in objects) await this.sendCleanup(session, 'Runtime.releaseObject', objects);
       else await this.sendCleanup(session, 'Runtime.releaseObjectGroup', objects);
     } catch (error) {
-      if (!bestEffort && !session.closed && !isObjectGone(error))
-        this.cleanupFailed(error, session);
+      if (!session.closed && !isObjectGone(error)) this.cleanupFailed(error, session);
     }
   }
   /**
    * @internal Best-effort release for read-only probe handles (such as element/pointer probes):
-   * still tracked by `InputAction.cleanup` and `Connection.drain()`, but a release failure never
-   * permanently blocks the CDP connection since no physical key/button hold is affected.
+   * bounded by the cleanup deadline and still tracked on the wire by `Connection.drain()`, but
+   * sent outside this action's request ledger so a protocol error, timeout, or session detach
+   * never permanently blocks managed input on the connection.
    */
   releaseReadObjects(
     session: Session,
@@ -717,7 +758,13 @@ export class InputAction {
         }
       }
     } catch (error) {
-      this.cleanupFailed(error);
+      const summary =
+        ids && error instanceof TimeoutError ? connection.outstandingSummary(ids) : '';
+      this.cleanupFailed(
+        summary && error instanceof TimeoutError
+          ? new TimeoutError(`${error.message} (pending: ${summary})`, { cause: error })
+          : error,
+      );
     }
   }
   perform(

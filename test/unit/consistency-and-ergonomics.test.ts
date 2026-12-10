@@ -761,6 +761,17 @@ test('5. ActionabilityError on setChecked/fill/select, hover & screenshot on dis
   // Connection is NOT InputBlockedError: next input action succeeds!
   await tab.keyboard.insertText('still works');
 
+  // Read-only probe Runtime.releaseObjectGroup timeout (no wire reply) also does NOT block the connection.
+  let hangReleaseOnce = true;
+  chrome.handle('Runtime.releaseObjectGroup', () => {
+    if (hangReleaseOnce) {
+      hangReleaseOnce = false;
+      return NO_REPLY;
+    }
+  });
+  await btnEl.hover({ timeout: 1000, cleanupTimeout: 40 });
+  await tab.keyboard.insertText('still works after timeout');
+
   // Keyboard.type() skips trailing keyDelay on final segment: 3 chars with 50ms delay -> plannedMs === 100.
   tab.setInputPolicy({ mode: 'human', typing: 'insertText', keyDelay: () => 50, pause: [0, 0] });
   const report = await tab.keyboard.type(['a', 'b', 'c']);

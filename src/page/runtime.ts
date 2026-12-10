@@ -1,5 +1,10 @@
 import type { Protocol } from 'devtools-protocol';
-import { ON_LATE_REPLY, type LedgerOptions, type Session } from '../protocol/connection.ts';
+import {
+  ON_LATE_REPLY,
+  requestLedger,
+  type LedgerOptions,
+  type Session,
+} from '../protocol/connection.ts';
 import { isNodeGone } from '../protocol/errors.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
 import type { WaitOptions } from '../utils.ts';
@@ -50,7 +55,9 @@ export function releaseRemoteObjects(
   for (const objectId of objectIds) {
     if (!objectId || seen.has(objectId)) continue;
     seen.add(objectId);
-    void session.sendWith('Runtime.releaseObject', { timeout }, { objectId }).catch(() => {});
+    void requestLedger
+      .exit(() => session.sendWith('Runtime.releaseObject', { timeout }, { objectId }))
+      .catch(() => {});
   }
 }
 
@@ -61,8 +68,8 @@ export function releaseObjectGroup(
   timeout = RELEASE_TIMEOUT,
 ): Promise<void> {
   if (session.closed) return Promise.resolve();
-  return session
-    .sendWith('Runtime.releaseObjectGroup', { timeout }, { objectGroup })
+  return requestLedger
+    .exit(() => session.sendWith('Runtime.releaseObjectGroup', { timeout }, { objectGroup }))
     .then(() => undefined)
     .catch(() => {});
 }

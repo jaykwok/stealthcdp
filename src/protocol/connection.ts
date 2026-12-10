@@ -359,6 +359,16 @@ export class Connection {
       else ledger.delete(id);
     return found;
   }
+  /** @internal Summarizes answerable methods still in `ledger` as `Method xN` without params. */
+  outstandingSummary(ledger: Set<number>): string {
+    const counts = new Map<string, number>();
+    for (const id of ledger) {
+      const method = this.pending.get(id)?.method ?? this.unanswered.get(id)?.method;
+      if (!method) continue;
+      counts.set(method, (counts.get(method) ?? 0) + 1);
+    }
+    return [...counts.entries()].map(([method, count]) => `${method} x${count}`).join(', ');
+  }
   /**
    * @internal Removes the ledger's requests to detached sessions, which are never answered, and
    * returns the IDs of those sessions.

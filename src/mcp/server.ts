@@ -37,6 +37,7 @@ import { z } from 'zod';
 import {
   actWaitOutcomes,
   BrowserMcpSession,
+  inputBlockedCause,
   type BrowserActionContext,
   type SnapshotOptions,
 } from './session.ts';
@@ -343,10 +344,11 @@ export function toolError(
       : error instanceof InputActionError && error.cause instanceof StaleElementError
         ? error.cause
         : undefined;
+  const blockedCause = inputBlockedCause(error);
   const causeError =
     error instanceof InputActionError && error.cause instanceof Error
       ? error.cause.name
-      : undefined;
+      : blockedCause?.name;
   let retryable = false;
   let hint: string | undefined;
   if (error instanceof InputActionError) {
@@ -400,6 +402,7 @@ export function toolError(
       ? { handoffId: error.handoffId }
       : {}),
     ...(causeError ? { causeError } : {}),
+    ...(blockedCause?.message ? { causeMessage: blockedCause.message } : {}),
     ...(error instanceof ModifierReleaseError
       ? {
           clickCompleted: error.clickCompleted,

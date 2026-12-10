@@ -7,20 +7,21 @@ import type { Connection, Session } from '../protocol/connection.ts';
  */
 export class PresentationRecovery {
   private readonly after: number;
-  private readonly recover: (session: Session) => void;
+  private readonly recover: (session: Session) => Promise<void> | undefined;
   private readonly paused: (session: Session) => boolean;
   private readonly timers = new Set<ReturnType<typeof setTimeout>>();
   private readonly recoveredSessions = new WeakSet<Session>();
   private disposed = false;
   /**
    * @param after milliseconds a request may go unanswered before its recovery
-   * @param recover draws a frame of the session's page
+   * @param recover draws a frame of the session's page, returning the in-flight attempt promise
+   *   when coalesced behind an existing recovery screenshot so callers re-check once it settles
    * @param paused whether replies are held for another reason, such as an open dialog, which a
    *   frame would not release; the request is checked again later
    */
   constructor(
     after: number,
-    recover: (session: Session) => void,
+    recover: (session: Session) => Promise<void> | undefined,
     paused: (session: Session) => boolean,
   ) {
     this.after = after;
@@ -36,15 +37,22 @@ export class PresentationRecovery {
     const waitMs = this.recoveredSessions.has(session) ? Math.min(this.after, 25) : this.after;
     const timer = setTimeout(() => {
       this.timers.delete(timer);
-      if (this.disposed || session.closed || !connection.outstanding(new Set([id]))) return;
-      if (this.paused(session)) {
-        this.watch(connection, id, session);
-      } else {
-        this.recoveredSessions.add(session);
-        this.recover(session);
-      }
+      this.attempt(connection, id, session);
     }, waitMs);
     this.timers.add(timer);
+  }
+  private attempt(connection: Connection, id: number, session: Session): void {
+    if (this.disposed || session.closed || !connection.outstanding(new Set([id]))) return;
+    if (this.paused(session)) {
+      this.watch(connection, id, session);
+      return;
+    }
+    const pending = this.recover(session);
+    if (pending) {
+      void pending.then(() => this.attempt(connection, id, session));
+      return;
+    }
+    this.recoveredSessions.add(session);
   }
   dispose(): void {
     this.disposed = true;

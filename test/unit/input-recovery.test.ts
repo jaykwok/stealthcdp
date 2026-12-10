@@ -54,7 +54,7 @@ test('a stalled input command gets one frame and is never sent again', async () 
   t.chrome.assertDone();
 });
 
-test('a command a frame does not release is recovered once; cleanup waits for the frame', async () => {
+test('a command a frame does not release is recovered once; cleanup does not wait for the frame', async () => {
   await using t = await target(20);
   const answer = gate(),
     shotSeen = gate(),
@@ -67,25 +67,161 @@ test('a command a frame does not release is recovered once; cleanup waits for th
     await drawn.promise;
     return { data: '' };
   });
-  const error = await t.mouse.move(1, 1, { timeout: 400, cleanupTimeout: 2000 }).catch((e) => e);
+  const error = await t.mouse.move(1, 1, { timeout: 200, cleanupTimeout: 500 }).catch((e) => e);
   assert.ok(error instanceof InputActionError);
   assert.ok(error.cause instanceof TimeoutError);
   await shotSeen.promise;
   assert.equal(t.screenshots(), 1);
-  let done = false;
-  const cleanup = error.cleanup.then((result) => {
-    done = true;
-    return result;
-  });
   answer.resolve();
-  await sleep(50);
-  assert.equal(done, false);
-  drawn.resolve();
-  const result = await cleanup;
+  const result = await error.cleanup;
   assert.equal(result.status, 'completed');
   assert.equal(result.report.presentationRecoveries, 1);
+  assert.equal(t.browser.input.blocked, undefined);
+  assert.equal(t.browser.connection.unansweredCount, 1);
   assert.equal(t.screenshots(), 1);
   assert.equal(t.inputs(), 1);
+  await t.mouse.move(2, 2);
+  drawn.resolve();
+  await t.browser.connection.drain();
+  assert.equal(t.browser.connection.unansweredCount, 0);
+});
+
+test('stalled recovery screenshot after a completed click does not block managed input', async () => {
+  await using t = await target(20);
+  const shotSeen = gate();
+  t.chrome.handle('Page.captureScreenshot', () => {
+    shotSeen.resolve();
+    return NO_REPLY;
+  });
+  let stallPress = true;
+  t.chrome.handle('Input.dispatchMouseEvent', async (params) => {
+    if (stallPress && params.type === 'mousePressed') {
+      stallPress = false;
+      await shotSeen.promise;
+    }
+  });
+  const report = await t.mouse.click(5, 5, { timeout: 1000, cleanupTimeout: 60 });
+  assert.equal(report.events, 3);
+  assert.equal(report.status, 'completed');
+  assert.equal(report.cleanup, 'completed');
+  assert.equal(report.presentationRecoveries, 1);
+  assert.equal(t.browser.input.blocked, undefined);
+  assert.equal(t.browser.connection.unansweredCount, 1);
+  const next = await t.mouse.click(6, 6, { timeout: 1000, cleanupTimeout: 60 });
+  assert.equal(next.events, 3);
+  assert.equal(next.cleanup, 'completed');
+});
+
+test('recovery screenshots coalesce across consecutive actions while pending and retry after local timeout', async () => {
+  await using t = await target(20);
+  const shots: Array<ReturnType<typeof gate>> = [];
+  const seen = [gate(), gate()];
+  t.chrome.handle('Page.captureScreenshot', async () => {
+    const index = shots.length;
+    const reply = gate();
+    shots.push(reply);
+    seen[index]?.resolve();
+    await reply.promise;
+    return { data: '' };
+  });
+  let mode: 'wait-first' | 'delay' | 'wait-second' = 'wait-first';
+  t.chrome.handle('Input.dispatchMouseEvent', async () => {
+    if (mode === 'wait-first') await seen[0]!.promise;
+    else if (mode === 'delay') await sleep(50);
+    else await seen[1]!.promise;
+  });
+  const first = await t.mouse.move(1, 1, { timeout: 1000, cleanupTimeout: 160 });
+  assert.equal(first.presentationRecoveries, 1);
+  assert.equal(t.screenshots(), 1);
+  // Still inside the first screenshot's local cleanupTimeout window: coalesced across actions.
+  mode = 'delay';
+  const second = await t.mouse.move(2, 2, { timeout: 1000, cleanupTimeout: 160 });
+  assert.equal(second.presentationRecoveries, 0);
+  assert.equal(t.screenshots(), 1);
+  // Once the local attempt times out, a later stalled action may retry even if the wire reply is still absent.
+  await sleep(150);
+  assert.equal(t.browser.connection.unansweredCount, 1);
+  mode = 'wait-second';
+  const third = await t.mouse.move(3, 3, { timeout: 1000, cleanupTimeout: 500 });
+  assert.equal(third.presentationRecoveries, 1);
+  assert.equal(t.screenshots(), 2);
+  for (const shot of shots) shot.resolve();
+  await t.browser.connection.drain();
+  assert.equal(t.browser.connection.unansweredCount, 0);
+});
+
+test('a coalesced follow-up input is re-checked and recovered once the earlier screenshot settles or times out', async () => {
+  await using t = await target(20);
+  const shots: Array<ReturnType<typeof gate>> = [];
+  const seen = [gate(), gate(), gate(), gate()];
+  t.chrome.handle('Page.captureScreenshot', async () => {
+    const index = shots.length;
+    const reply = gate();
+    shots.push(reply);
+    seen[index]?.resolve();
+    await reply.promise;
+    return { data: '' };
+  });
+  let requiredShot = 0;
+  t.chrome.handle('Input.dispatchMouseEvent', async () => {
+    await seen[requiredShot]!.promise;
+  });
+  // Action 1 triggers screenshot #1 and completes while screenshot #1 stays pending.
+  const first = await t.mouse.move(1, 1, { timeout: 1000, cleanupTimeout: 500 });
+  assert.equal(first.presentationRecoveries, 1);
+  // Action 2 genuinely requires screenshot #2 to answer; it stays coalesced until screenshot #1 replies.
+  requiredShot = 1;
+  const secondPending = t.mouse.move(2, 2, { timeout: 1000, cleanupTimeout: 500 });
+  await sleep(50);
+  assert.equal(t.screenshots(), 1);
+  shots[0]!.resolve();
+  const second = await secondPending;
+  assert.equal(second.presentationRecoveries, 1);
+  assert.equal(second.cleanup, 'completed');
+  assert.equal(t.screenshots(), 2);
+  shots[1]!.resolve();
+  await t.browser.connection.drain();
+
+  // Same guarantee when the earlier screenshot ends via local cleanupTimeout while still unanswered on the wire.
+  requiredShot = 2;
+  const third = await t.mouse.move(3, 3, { timeout: 1000, cleanupTimeout: 120 });
+  assert.equal(third.presentationRecoveries, 1);
+  requiredShot = 3;
+  const fourthPending = t.mouse.move(4, 4, { timeout: 1000, cleanupTimeout: 500 });
+  await sleep(45);
+  assert.equal(t.screenshots(), 3);
+  const fourth = await fourthPending;
+  assert.equal(fourth.presentationRecoveries, 1);
+  assert.equal(fourth.cleanup, 'completed');
+  assert.equal(t.screenshots(), 4);
+  assert.equal(t.browser.input.blocked, undefined);
+  shots[2]!.resolve();
+  shots[3]!.resolve();
+  await t.browser.connection.drain();
+});
+
+test('unanswered recovery screenshot does not block sibling input when its session detaches', async () => {
+  await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
+  await using browser = await chrome.connect({ attach: 'none' });
+  const [s1, s2] = await Promise.all(
+    browser.pageTargets.map((page) => browser.attachSession(page.targetId)),
+  );
+  const shotSeen = gate();
+  chrome.handle('Page.captureScreenshot', () => {
+    shotSeen.resolve();
+    return NO_REPLY;
+  });
+  chrome.handle('Input.dispatchMouseEvent', async (_, command) => {
+    if (command.sessionId === s1!.id) await shotSeen.promise;
+  });
+  const mouse1 = new Mouse(s1!);
+  mouse1.behavior.configure({ presentationRecovery: 20 });
+  const report = await mouse1.move(1, 1, { timeout: 1000, cleanupTimeout: 60 });
+  assert.equal(report.cleanup, 'completed');
+  chrome.emit('Target.detachedFromTarget', { sessionId: s1!.id! });
+  await browser.cdp.send('Browser.getVersion');
+  assert.equal(browser.input.blocked, undefined);
+  await new Mouse(s2!).move(2, 2, { timeout: 1000, cleanupTimeout: 60 });
 });
 
 test('a command left unanswered by a cancelled action is still recovered during cleanup', async () => {

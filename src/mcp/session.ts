@@ -28,7 +28,12 @@ import { abortReason, budget, delay, EventHub, normalizeText, type WaitOptions }
 import { defaultMcpLaunchOptions } from './auth.ts';
 import { OperationQueue } from './queue.ts';
 import type { BrowserAllocation } from './pool.ts';
-import { cloneInputPolicy, type InputPolicy } from '../input/behavior.ts';
+import {
+  cloneInputPolicy,
+  InputActionError,
+  InputBlockedError,
+  type InputPolicy,
+} from '../input/behavior.ts';
 import type { DiagnoseEnvironmentOptions, GeoIPResolver } from '../page/diagnostics.ts';
 import {
   axProperty,
@@ -80,6 +85,31 @@ export type {
   NetworkEntry,
   NetworkReadOptions,
 } from './devtools-capture.ts';
+
+/** @internal Extracts and truncates the root cause carried by a bare or wrapped `InputBlockedError`. */
+export function inputBlockedCause(
+  error: unknown,
+  maxLength = 1000,
+): { name?: string; message: string } | undefined {
+  const blocked =
+    error instanceof InputBlockedError
+      ? error
+      : error instanceof InputActionError && error.cause instanceof InputBlockedError
+        ? error.cause
+        : undefined;
+  if (!blocked || blocked.cause === undefined) return undefined;
+  const { cause } = blocked;
+  const raw =
+    cause instanceof Error
+      ? cause.message
+        ? `${cause.name}: ${cause.message}`
+        : cause.name
+      : String(cause);
+  return {
+    ...(cause instanceof Error ? { name: cause.name } : {}),
+    message: raw.slice(0, maxLength),
+  };
+}
 
 export type BrowserActionName =
   | 'open'
@@ -1615,12 +1645,16 @@ export class BrowserMcpSession {
           if (!this.closing) this.recordEvent('action-completed', displayTabId);
         },
         (error: unknown) => {
-          if (!this.closing)
-            this.recordEvent(
-              'action-failed',
-              displayTabId,
-              (error instanceof Error ? error.message : String(error)).slice(0, 2000),
+          if (!this.closing) {
+            const base = error instanceof Error ? error.message : String(error);
+            const blockedCause = inputBlockedCause(error, 1000);
+            const suffix = blockedCause?.message ? ` (${blockedCause.message})` : '';
+            const detail = `${base.slice(0, Math.max(0, 2000 - suffix.length))}${suffix}`.slice(
+              0,
+              2000,
             );
+            this.recordEvent('action-failed', displayTabId, detail);
+          }
         },
       ),
     );

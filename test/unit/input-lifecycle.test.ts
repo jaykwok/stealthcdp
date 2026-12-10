@@ -13,6 +13,8 @@ import {
   type ScopedInput,
 } from '../../src/index.ts';
 import { Connection, createInputScope, type Transport } from '../../src/raw/index.ts';
+import { InputBehavior } from '../../src/input/behavior.ts';
+import { releaseObjectGroup, releaseRemoteObjects } from '../../src/page/runtime.ts';
 class ManualTransport implements Transport {
   onmessage?: (message: string) => void;
   onclose?: (reason: Error) => void;
@@ -733,5 +735,149 @@ test('another connection that closes with every reply in is not a cleanup failur
   } finally {
     await inputConnection.close();
     await otherConnection.close();
+  }
+});
+
+test('releaseReadObjects and best-effort runtime release helpers stay outside the action request ledger', async () => {
+  await using chrome = await ScriptedChrome.start({ pages: [{}, {}] });
+  await using browser = await chrome.connect({ attach: 'none' });
+  const [session, sibling] = await Promise.all(
+    browser.pageTargets.map((page) => browser.attachSession(page.targetId)),
+  );
+  chrome.handle('Runtime.releaseObjectGroup', () => NO_REPLY);
+  chrome.handle('Runtime.releaseObject', () => NO_REPLY);
+  chrome.handle('Input.dispatchMouseEvent', () => {});
+  const behavior = new InputBehavior(
+    (task) => browser.input.run(task),
+    () => {},
+  );
+  behavior.coordinator = browser.input;
+  const mouse = new Mouse(session!, behavior);
+  const report = await behavior.action(
+    'click',
+    { timeout: 1000, cleanupTimeout: 40 },
+    async (action) => {
+      await action.releaseReadObjects(session!, { objectGroup: 'probe-group' });
+      await releaseObjectGroup(session!, 'helper-group', 20);
+      releaseRemoteObjects(session!, ['helper-obj'], 20);
+      await mouse.click(4, 4);
+    },
+  );
+  assert.equal(report.events, 3);
+  assert.equal(report.status, 'completed');
+  assert.equal(report.cleanup, 'completed');
+  assert.equal(browser.input.blocked, undefined);
+  assert.equal(browser.connection.unansweredCount, 3);
+  // A session detaching with an unanswered releaseReadObjects must not fail cleanup either.
+  const detachReport = await behavior.action(
+    'click',
+    { timeout: 1000, cleanupTimeout: 60 },
+    async (action) => {
+      const pending = action.releaseReadObjects(session!, { objectGroup: 'detach-group' });
+      chrome.emit('Target.detachedFromTarget', { sessionId: session!.id! });
+      await pending;
+    },
+  );
+  assert.equal(detachReport.status, 'completed');
+  assert.equal(detachReport.cleanup, 'completed');
+  assert.equal(browser.input.blocked, undefined);
+  await new Mouse(sibling!).move(1, 1);
+});
+
+test('cancelled Element.click() probe does not block managed input when Runtime.releaseObjectGroup hangs', async () => {
+  await using chrome = await ScriptedChrome.start();
+  const probeSent = gate(),
+    probeReply = gate(),
+    firstReleaseSent = gate(),
+    secondReleaseSent = gate();
+  let releaseCount = 0;
+  chrome.handle('Page.bringToFront', () => {});
+  chrome.handle('DOM.scrollIntoViewIfNeeded', () => {});
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('DOM.resolveNode', () => ({ object: { type: 'object', objectId: 'node' } }));
+  chrome.handle('Runtime.callFunctionOn', () => ({ result: { type: 'boolean', value: true } }));
+  chrome.handle('Runtime.releaseObjectGroup', () => {
+    releaseCount++;
+    if (releaseCount === 1) firstReleaseSent.resolve();
+    if (releaseCount === 2) secondReleaseSent.resolve();
+    return NO_REPLY;
+  });
+  chrome.handle('Input.insertText', () => {});
+  await using browser = await chrome.connect();
+  const tab = browser.tabs[0]!;
+  const element = new Element(tab.mainFrame, 1, tab.mainFrame.generation, tab.session);
+
+  // Case 1: cancelled while probe is in flight; probe replies and enters finally during cleanup.
+  chrome.replyOnce('Runtime.callFunctionOn', async () => {
+    probeSent.resolve();
+    await probeReply.promise;
+    return { result: { type: 'boolean', value: true } };
+  });
+  const firstCancel = new AbortController();
+  const firstFailure = interrupted(
+    element.click({ signal: firstCancel.signal, timeout: 1000, cleanupTimeout: 60 }),
+  );
+  await probeSent.promise;
+  firstCancel.abort(new Error('cancel during probe'));
+  probeReply.resolve();
+  const firstError = await firstFailure;
+  await firstReleaseSent.promise;
+  const firstCleanup = await firstError.cleanup;
+  assert.equal(firstError.report.events, 0);
+  assert.equal(firstCleanup.status, 'completed');
+  assert.equal(browser.input.blocked, undefined);
+  await tab.keyboard.insertText('after-probe-cancel');
+
+  // Case 2: cancelled while already awaiting Runtime.releaseObjectGroup in finally.
+  const secondCancel = new AbortController();
+  const secondFailure = interrupted(
+    element.click({ signal: secondCancel.signal, timeout: 1000, cleanupTimeout: 60 }),
+  );
+  await secondReleaseSent.promise;
+  secondCancel.abort(new Error('cancel during release'));
+  const secondError = await secondFailure;
+  const secondCleanup = await secondError.cleanup;
+  assert.equal(secondError.report.events, 0);
+  assert.equal(secondCleanup.status, 'completed');
+  assert.equal(browser.input.blocked, undefined);
+  await tab.keyboard.insertText('after-release-cancel');
+});
+
+test('drain timeout names only this action’s outstanding methods with counts and omits params', async () => {
+  const transport = new ManualTransport();
+  const connection = new Connection(transport);
+  try {
+    const unrelated = connection.root.send('Browser.getVersion').catch(() => {});
+    const scope = createInputScope(connection.session('page'), { pageEvents: false });
+    const error = await interrupted(
+      scope.run(
+        async () => {
+          await connection.root
+            .sendWith('Runtime.evaluate', { timeout: 10 }, { expression: 'SECRET_EVAL_PAYLOAD_1' })
+            .catch(() => {});
+          await connection.root
+            .sendWith('Runtime.evaluate', { timeout: 10 }, { expression: 'SECRET_EVAL_PAYLOAD_2' })
+            .catch(() => {});
+          await connection.root.sendWith('Page.getLayoutMetrics', { timeout: 10 }).catch(() => {});
+        },
+        { cleanupTimeout: 40 },
+      ),
+    );
+    const cleanup = await error.cleanup;
+    assert.equal(cleanup.status, 'failed');
+    const summary = cleanup.report.cleanupErrors[0] ?? '';
+    assert.match(summary, /Input cleanup deadline exceeded/);
+    assert.match(summary, /Runtime\.evaluate x2/);
+    assert.match(summary, /Page\.getLayoutMetrics x1/);
+    assert.doesNotMatch(summary, /SECRET_EVAL_PAYLOAD/);
+    assert.doesNotMatch(summary, /Browser\.getVersion/);
+    const blocked = await interrupted(scope.run(async () => {}));
+    assert.ok(blocked.cause instanceof InputBlockedError);
+    assert.match(String(blocked.cause.cause), /Runtime\.evaluate x2/);
+    assert.match(String(blocked.cause.cause), /Page\.getLayoutMetrics x1/);
+    await connection.close();
+    await unrelated;
+  } finally {
+    await connection.close();
   }
 });

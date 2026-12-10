@@ -10,11 +10,12 @@ import { Browser } from '../../src/browser/browser.ts';
 import { BrowserProcess } from '../../src/browser/launcher.ts';
 import { Element } from '../../src/dom/element.ts';
 import { TimeoutError } from '../../src/errors.ts';
+import { InputActionError, InputBlockedError } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
 import { BrowserPool } from '../../src/mcp/pool.ts';
 import { OperationQueue } from '../../src/mcp/queue.ts';
 import { McpRegistry } from '../../src/mcp/registry.ts';
-import { createBrowserMcpServer } from '../../src/mcp/server.ts';
+import { createBrowserMcpServer, toolError } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
@@ -306,6 +307,88 @@ test('tab info reports the last input without its trace or random state', async 
     completedSegments: 1,
     cleanup: 'failed',
   });
+  await session.dispose();
+});
+
+test('toolError and background action-failed expose truncated InputBlockedError root causes', async () => {
+  const root = new TimeoutError(
+    'Input cleanup deadline exceeded (pending: Input.dispatchMouseEvent x1)',
+  );
+  const blocked = new InputBlockedError('Input cleanup was not confirmed; use a new connection', {
+    cause: root,
+  });
+  const bare = toolError(blocked).structuredContent as Record<string, unknown>;
+  expect(bare.error).toBe('InputBlockedError');
+  expect(bare.causeError).toBe('TimeoutError');
+  expect(bare.causeMessage).toBe(
+    'TimeoutError: Input cleanup deadline exceeded (pending: Input.dispatchMouseEvent x1)',
+  );
+
+  const wrapped = new InputActionError(
+    {
+      action: 'click',
+      status: 'interrupted',
+      seed: 1,
+      randomState: 1,
+      completedSegments: 0,
+      events: 0,
+      dispatched: 0,
+      sent: {
+        moves: 0,
+        wheels: 0,
+        presses: 0,
+        keys: 0,
+        characters: 0,
+        releases: 0,
+        text: 0,
+        composition: 0,
+      },
+      skippedMoves: 0,
+      lateReplies: 0,
+      presentationRecoveries: 0,
+      plannedMs: 0,
+      actualMs: 0,
+      trace: [],
+      cleanupErrors: [],
+      phase: 'done',
+      cleanup: 'completed',
+    },
+    blocked,
+  );
+  const wrappedData = toolError(wrapped).structuredContent as Record<string, unknown>;
+  expect(wrappedData.error).toBe('InputActionError');
+  expect(wrappedData.causeError).toBe('InputBlockedError');
+  expect(wrappedData.causeMessage).toBe(
+    'TimeoutError: Input cleanup deadline exceeded (pending: Input.dispatchMouseEvent x1)',
+  );
+
+  const longBlocked = new InputBlockedError('blocked', { cause: new Error('x'.repeat(2500)) });
+  const longData = toolError(longBlocked).structuredContent as Record<string, unknown>;
+  expect(typeof longData.causeMessage).toBe('string');
+  expect((longData.causeMessage as string).length).toBe(1000);
+
+  const withoutCause = toolError(new InputBlockedError('blocked')).structuredContent as Record<
+    string,
+    unknown
+  >;
+  expect(withoutCause.causeMessage).toBeUndefined();
+
+  const { session, tab, emit } = await opened();
+  emit('Page.javascriptDialogOpening', dialog);
+  const pendingAction = deferred<void>();
+  const outcome = await session.run(free, (signal) =>
+    session.act(tab, { waitFor: 'auto', timeout: 5000, signal }, () => pendingAction.promise),
+  );
+  expect(outcome.summary).toMatchObject({ pending: true });
+  pendingAction.reject(wrapped);
+  const failed = await poll(
+    async () => session.eventLog().events.find((event) => event.type === 'action-failed'),
+    { timeout: 1000 },
+  );
+  expect(failed.error).toContain(
+    'TimeoutError: Input cleanup deadline exceeded (pending: Input.dispatchMouseEvent x1)',
+  );
+  expect((failed.error ?? '').length).toBeLessThanOrEqual(2000);
   await session.dispose();
 });
 
