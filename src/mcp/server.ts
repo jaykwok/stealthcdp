@@ -71,6 +71,7 @@ import { renderConsoleEntries, renderFindElements, renderNetworkEntries } from '
 import { waitForHandoff, type RemoteHandoffOptions } from './handoff.ts';
 import {
   delayPairSchema,
+  fillDelayPairSchema,
   EnrichedStepError,
   executeInteractionStep,
   executeWaitCondition,
@@ -1855,6 +1856,7 @@ function createBrowserMcpServerInternal(
           scroll: z.enum(['auto', 'wheel', 'dom']).optional(),
           activateTab: z.enum(['auto', 'never']).optional(),
           fillCadence: z.enum(['instant', 'chunked', 'auto']).optional(),
+          fillDelay: fillDelayPairSchema.optional(),
           presentationRecovery: z
             .union([z.literal(false), z.number().min(10).max(60_000)])
             .optional(),

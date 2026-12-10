@@ -205,6 +205,7 @@ export const refSchema = z
 export const modifierKeySchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
 export const modifiersSchema = z.array(modifierKeySchema).max(4).optional();
 export const delayPairSchema = numberPair(z.number().min(0).max(3000));
+export const fillDelayPairSchema = numberPair(z.number().min(0).max(10_000));
 export const stepsPairSchema = numberPair(z.number().int().min(1).max(120));
 export const endpointSchema = z.union([
   refSchema,

@@ -20,6 +20,7 @@ await using browser = await Browser.launch({
     wheelProfile: 'trackpad', // 'trackpad' | 'wheel'
     activateTab: 'auto', // 'auto' | 'never'
     fillCadence: 'auto', // 'instant' | 'chunked' | 'auto'
+    fillDelay: [12, 36], // inter-chunk pause range in ms (0..10000) for chunked fill
     targetInset: 0.2,
   },
 });
@@ -66,7 +67,7 @@ await tab.keyboard.compose(async (composition) => {
 
 ## Fill Cadence and Post-Write Verification
 
-`element.fill(value, options)` prepares editable `<input>`, `<textarea>`, and `contenteditable` controls (`clearStrategy: 'auto' | 'dom' | 'shortcut'`), types or inserts text (`cadence: 'instant' | 'chunked'` per call, or `fillCadence: 'auto'` on `InputPolicy`), and `element.readControlValue()` reads back the control's current value (`string | boolean | string[] | null`) in a single isolated-world call. Chunked insertion avoids splitting adjacent to newlines, inside leading indentation, immediately after opening brackets/quotes (`` { ( [ " ' ` ``), or leaving 1-character tail chunks. For hidden/collapsed/clipped virtualized-editor proxy `<textarea>` elements, `readControlValue()` returns `null` and MCP `browser_act` `fill`/`type` omits `value` (reporting `valueOmitted: 'proxy-textarea'`) instead of returning a partial proxy buffer.
+`element.fill(value, options)` prepares editable `<input>`, `<textarea>`, and `contenteditable` controls (`clearStrategy: 'auto' | 'dom' | 'shortcut'`), types or inserts text (`cadence: 'instant' | 'chunked'` per call, or `fillCadence: 'auto'` with optional `fillDelay: [minMs, maxMs]` (`0..10000`, default `[12, 36]`) on `InputPolicy`), and `element.readControlValue()` reads back the control's current value (`string | boolean | string[] | null`) in a single isolated-world call. `fillDelay` only waits between adjacent chunks (single-chunk text has no pause, and long text auto-scales chunk length, so it does not guarantee a fixed character rate); pauses remain bounded by the operation `timeout`, which in MCP is also capped by the host `operationTimeout` (default `30000` ms, CLI `--operation-timeout`). Chunked insertion avoids splitting adjacent to newlines, inside leading indentation, immediately after opening brackets/quotes (`` { ( [ " ' ` ``), or leaving 1-character tail chunks. For hidden/collapsed/clipped virtualized-editor proxy `<textarea>` elements, `readControlValue()` returns `null` and MCP `browser_act` `fill`/`type` omits `value` (reporting `valueOmitted: 'proxy-textarea'`) instead of returning a partial proxy buffer.
 
 ## Interruption Safety, Stall Recovery, and Presentation Leases
 

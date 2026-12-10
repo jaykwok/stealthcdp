@@ -89,6 +89,12 @@ export interface InputPolicy {
    *   code points long, and `'instant'` otherwise.
    */
   fillCadence?: FillPolicyCadence;
+  /**
+   * Inter-chunk pause range `[minMs, maxMs]` (each `0..10000`, default `[12, 36]`) applied between
+   * chunks when `Element.fill()` / `browser_act` (`action: 'fill'`) runs with effective `'chunked'`
+   * cadence. Each pause is still bounded by the operation's `timeout`.
+   */
+  fillDelay?: [number, number];
 }
 /**
  * Where an action calls its guard. The guard runs before each input is sent, and also after a
@@ -297,6 +303,7 @@ const defaults = {
   lateMoves: 'send' as 'send' | 'skip',
   activateTab: 'auto' as 'auto' | 'never',
   fillCadence: 'instant' as FillPolicyCadence,
+  fillDelay: [12, 36] as [number, number],
 } satisfies Omit<ResolvedInputPolicy, 'seed'>;
 function clonePlain<T>(value: T): T {
   if (Array.isArray(value)) return value.map((item) => clonePlain(item)) as T;
@@ -501,6 +508,7 @@ export class InputBehavior {
       });
     }
     validateKeyDelay(next.keyDelay);
+    validateRange(next.fillDelay, 'fillDelay', { min: 0, max: 10_000 });
     if (!Number.isFinite(next.targetInset) || next.targetInset < 0 || next.targetInset > 0.45)
       throw new RangeError('Invalid targetInset');
     const recovery = next.presentationRecovery;
@@ -524,7 +532,14 @@ export class InputBehavior {
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   }
   range(
-    field: 'moveDuration' | 'moveSteps' | 'pause' | 'pressDelay' | 'keyDelay' | 'scrollSteps',
+    field:
+      | 'moveDuration'
+      | 'moveSteps'
+      | 'pause'
+      | 'pressDelay'
+      | 'keyDelay'
+      | 'fillDelay'
+      | 'scrollSteps',
   ): number {
     const range = this.policy[field];
     if (!range) throw new TypeError(`${field} uses automatic planning; no range is configured`);

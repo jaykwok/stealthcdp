@@ -14,6 +14,7 @@ import {
   readElementControlValue,
 } from '../../src/dom/browser-runtime.ts';
 import { ActionBlockedError, ActionabilityError } from '../../src/errors.ts';
+import { InputAction } from '../../src/input/action.ts';
 import { InputActionError, InputBehavior } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
 import { encodePng } from '../../src/mcp/png.ts';
@@ -1469,6 +1470,36 @@ test('Element.fill and browser_act(fill) support chunked human-cadence insertion
   // Invalid cadence fails explicitly
   await expect(el.fill('abc', { cadence: 'bogus' as any })).rejects.toThrow(TypeError);
 
+  // InputPolicy.fillDelay controls the inter-chunk pause passed to InputAction.pace
+  const paces: number[] = [];
+  const paceMock = t.mock.method(InputAction.prototype, 'pace', async (ms: number) => {
+    paces.push(ms);
+  });
+  try {
+    insertedChunks.length = 0;
+    tab.setInputPolicy({ mode: 'human', seed: 7, fillCadence: 'chunked', fillDelay: [250, 500] });
+    await el.fill(code, { cadence: 'chunked' });
+    const chunkPaces = paces.slice(-(insertedChunks.length - 1));
+    expect(insertedChunks.length).toBeGreaterThan(3);
+    expect(chunkPaces.every((ms) => ms >= 250 && ms <= 500)).toBe(true);
+
+    paces.length = 0;
+    insertedChunks.length = 0;
+    tab.setInputPolicy({
+      mode: 'human',
+      seed: 7,
+      pause: [0, 0],
+      pressDelay: [0, 0],
+      fillCadence: 'chunked',
+      fillDelay: [0, 0],
+    });
+    await el.fill(code, { cadence: 'chunked' });
+    expect(paces.every((ms) => ms === 0)).toBe(true);
+  } finally {
+    paceMock.mock.restore();
+    tab.setInputPolicy({ mode: 'instant' });
+  }
+
   // MCP browser_act fill with cadence: 'chunked' also streams multiple insertText chunks
   insertedChunks.length = 0;
   const ref = f.session.addRef(el);
@@ -2207,6 +2238,32 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
       })
     ).isError,
   ).toBe(true);
+
+  // Policy fillDelay round-trips through MCP input_policy and rejects reversed / out-of-range pairs
+  const polDelay = reported(
+    await f.tool('browser_devtools', {
+      action: 'input_policy',
+      subAction: 'set',
+      tabId,
+      policy: { mode: 'human', fillCadence: 'auto', fillDelay: [250, 500] },
+    }),
+  );
+  expect(polDelay.policy.fillDelay).toEqual([250, 500]);
+  for (const bad of [
+    [500, 250],
+    [0, 10_001],
+  ]) {
+    expect(
+      (
+        await f.tool('browser_devtools', {
+          action: 'input_policy',
+          subAction: 'set',
+          tabId,
+          policy: { fillDelay: bad },
+        })
+      ).isError,
+    ).toBe(true);
+  }
 });
 
 test('chunked fill detects mid-fill focus loss and stops without sending remaining chunks', async (t) => {

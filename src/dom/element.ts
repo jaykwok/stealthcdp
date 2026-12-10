@@ -89,8 +89,8 @@ export interface FillOptions extends InputOptions {
   /**
    * Text insertion cadence override (defaults to `tab.inputBehavior.policy.fillCadence`, which
    * defaults to `'instant'`). `'instant'` issues one `Input.insertText`; `'chunked'` streams
-   * indent-safe word chunks via `Input.insertText` with light seeded jitter and mid-insertion focus
-   * checks.
+   * indent-safe word chunks via `Input.insertText` with light seeded jitter (configured via
+   * `InputPolicy.fillDelay`, default `[12, 36]` ms) and mid-insertion focus checks.
    */
   cadence?: FillCadence;
 }
@@ -124,7 +124,6 @@ const operation = new AsyncLocalStorage<() => WaitOptions>();
 /** How long human-mode scrolling wheels toward an element before Chrome finishes. */
 const WHEEL_INTO_VIEW = 3000;
 const DEFAULT_FILL_CHUNK_SIZE: [number, number] = [12, 28];
-const DEFAULT_FILL_DELAY_MS: [number, number] = [12, 36];
 const INTRA_LINE_BREAK_RE = /^[ \t,;)}\].]$/;
 const OPEN_DELIMITER_RE = /^[({["'`]$/;
 const isLineBreakCluster = (cluster: string): boolean =>
@@ -2010,7 +2009,7 @@ export class Element {
           });
           return;
         }
-        const [minDelay, maxDelay] = DEFAULT_FILL_DELAY_MS;
+        const [minDelay, maxDelay] = behavior.policy.fillDelay;
         await this.withIsolatedObject(async (objectId) => {
           const verifyMidFillFocus = async (completedChunks: number, insertedChars: number) => {
             let reply: Protocol.Runtime.CallFunctionOnResponse;

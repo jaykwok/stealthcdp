@@ -195,6 +195,21 @@ test('fillCadence accepts only string modes and splitFillChunks keeps graphemes 
     behavior.configure({ fillCadence: mode });
     expect(behavior.policy.fillCadence).toBe(mode);
   }
+  expect(behavior.policy.fillDelay).toEqual([12, 36]);
+  const delayRange: [number, number] = [3000, 5000];
+  behavior.configure({ fillDelay: delayRange });
+  delayRange[0] = 0;
+  expect(behavior.policy.fillDelay).toEqual([3000, 5000]);
+  behavior.configure({ fillDelay: [0, 0] });
+  expect(behavior.policy.fillDelay).toEqual([0, 0]);
+  for (const bad of [
+    [-1, 10],
+    [200, 100],
+    [0, 10_001],
+    [Number.NaN, 10],
+  ]) {
+    expect(() => behavior.configure({ fillDelay: bad as [number, number] })).toThrow(RangeError);
+  }
   expect(() => behavior.configure({ fillCadence: { mode: 'chunked' } as never })).toThrow(
     TypeError,
   );

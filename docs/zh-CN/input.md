@@ -20,6 +20,7 @@ await using browser = await Browser.launch({
     wheelProfile: 'trackpad', // 'trackpad' | 'wheel'
     activateTab: 'auto', // 'auto' | 'never'
     fillCadence: 'auto', // 'instant' | 'chunked' | 'auto'
+    fillDelay: [12, 36], // 分块 fill 块间停顿区间（ms，0..10000）
     targetInset: 0.2,
   },
 });
@@ -66,7 +67,7 @@ await tab.keyboard.compose(async (composition) => {
 
 ## 填充节奏与写入后状态回读
 
-`element.fill(value, options)` 自动聚焦并清空可编辑 `<input>`、`<textarea>` 与 `contenteditable` 控件（`clearStrategy: 'auto' | 'dom' | 'shortcut'`），单次调用按 `cadence: 'instant' | 'chunked'` 输入文本（`InputPolicy.fillCadence` 支持 `'auto'`）；`element.readControlValue()` 通过单次隔离世界调用回读控件当前值（`string | boolean | string[] | null`）。分块输入会避开换行符前后、行首缩进、开括号/引号（`` { ( [ " ' ` ``）后切分，并避免产生单字符尾块；针对虚拟化编辑器的隐藏/坍缩/裁剪代理 `<textarea>`，`readControlValue()` 返回 `null`，MCP `browser_act` 的 `fill`/`type` 回执也会省略易误导的局部 `value` 并标注 `valueOmitted: 'proxy-textarea'`。
+`element.fill(value, options)` 自动聚焦并清空可编辑 `<input>`、`<textarea>` 与 `contenteditable` 控件（`clearStrategy: 'auto' | 'dom' | 'shortcut'`），单次调用按 `cadence: 'instant' | 'chunked'` 输入文本（`InputPolicy.fillCadence` 支持 `'auto'`，并可通过 `InputPolicy.fillDelay: [minMs, maxMs]` 调整相邻文本块之间的停顿区间，范围 `0..10000`，默认 `[12, 36]`）；`fillDelay` 仅在块与块之间等待（单块文本无停顿，长文本会自动放大块长，因此不保证固定字符速率），且停顿受操作 `timeout` 约束，在 MCP 中还受宿主 `operationTimeout` 封顶（默认 `30000` ms，CLI 对应 `--operation-timeout`）。`element.readControlValue()` 通过单次隔离世界调用回读控件当前值（`string | boolean | string[] | null`）。分块输入会避开换行符前后、行首缩进、开括号/引号（`` { ( [ " ' ` ``）后切分，并避免产生单字符尾块；针对虚拟化编辑器的隐藏/坍缩/裁剪代理 `<textarea>`，`readControlValue()` 返回 `null`，MCP `browser_act` 的 `fill`/`type` 回执也会省略易误导的局部 `value` 并标注 `valueOmitted: 'proxy-textarea'`。
 
 ## 中断安全、卡顿恢复与展示租约
 
