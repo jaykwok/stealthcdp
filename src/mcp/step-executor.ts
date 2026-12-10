@@ -44,6 +44,19 @@ export class ModifierReleaseError extends StealthCdpError {
   }
 }
 
+export function inputWasSent(error: InputActionError): boolean {
+  const { report } = error;
+  return (
+    report.dispatched > 0 ||
+    report.completedSegments > 0 ||
+    report.sent.presses > 0 ||
+    report.sent.keys > 0 ||
+    report.sent.characters > 0 ||
+    report.sent.text > 0 ||
+    report.sent.composition > 0
+  );
+}
+
 export class EnrichedStepError extends Error {
   readonly inner: unknown;
   readonly extra: Record<string, unknown>;
@@ -105,18 +118,19 @@ export function scrollReceipt(
   const moved =
     Math.abs(after.scrollLeft - before.scrollLeft) > 0.5 ||
     Math.abs(after.scrollTop - before.scrollTop) > 0.5;
+  const atLeftX = (m: ScrollMetrics) =>
+    m.scrollLeft < 0
+      ? m.scrollLeft <= -Math.max(0, m.scrollWidth - m.clientWidth) + 1
+      : m.scrollLeft <= 1;
+  const atRightX = (m: ScrollMetrics) =>
+    m.scrollLeft < 0 ? false : m.scrollLeft + m.clientWidth >= m.scrollWidth - 1;
   let noMoveReason: ScrollNoMoveReason | undefined;
   if (!moved && (dx !== 0 || dy !== 0)) {
     const wantX = dx !== 0;
     const wantY = dy !== 0;
     const canScrollX = before.scrollWidth > before.clientWidth + 1;
     const canScrollY = before.scrollHeight > before.clientHeight + 1;
-    const beforeAtEdgeX =
-      dx > 0
-        ? before.scrollLeft + before.clientWidth >= before.scrollWidth - 1
-        : dx < 0
-          ? before.scrollLeft <= 1
-          : true;
+    const beforeAtEdgeX = dx > 0 ? atRightX(before) : dx < 0 ? atLeftX(before) : true;
     const beforeAtEdgeY =
       dy > 0
         ? before.scrollTop + before.clientHeight >= before.scrollHeight - 1
@@ -143,8 +157,8 @@ export function scrollReceipt(
     clientHeight: Math.round(after.clientHeight),
     atTop: after.scrollTop <= 1,
     atBottom: after.scrollTop + after.clientHeight >= after.scrollHeight - 1,
-    atLeft: after.scrollLeft <= 1,
-    atRight: after.scrollLeft + after.clientWidth >= after.scrollWidth - 1,
+    atLeft: atLeftX(after),
+    atRight: atRightX(after),
   };
 }
 
@@ -224,7 +238,6 @@ export const waitConditionFields = {
 
 export const waitConditionSchema = z.strictObject(waitConditionFields);
 export type WaitConditionArgs = z.infer<typeof waitConditionSchema>;
-export type ActEndpoint = z.infer<typeof endpointSchema>;
 
 export const singleStepSchema = z.discriminatedUnion('action', [
   z.strictObject({
@@ -855,10 +868,11 @@ export async function executeInteractionStep(options: {
       try {
         await tab.keyboard.press('Enter', wait);
       } catch (error) {
+        const enterNotSent = error instanceof InputActionError && !inputWasSent(error);
         throw new EnrichedStepError(error, {
           retryable: false,
           textWritten: true,
-          submitted: false,
+          submitted: enterNotSent ? false : 'unknown',
           ...(element ? (value !== null ? { value } : valueOmitted ? { valueOmitted } : {}) : {}),
         });
       }
@@ -931,7 +945,7 @@ export async function executeInteractionStep(options: {
           throw error;
         }
         const receipt: Record<string, unknown> = { action: 'click', clicked: step.ref, point };
-        if (probeArmed && registerFinalize) {
+        if (registerFinalize) {
           registerFinalize(async (ctx) => {
             const snap = ctx.pending || session.dialog(tab.id) ? null : await disarmProbe();
             if (ctx.pending) probeArmed = false;
@@ -1047,6 +1061,8 @@ export async function executeInteractionStep(options: {
     }
 
     case 'type': {
+      if (step.replace && !step.ref)
+        throw new TypeError('type action with replace: true requires ref');
       const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
       const frameGenBefore = resolved?.element.frame.generation;
       const mainGenBefore = tab.mainFrame.generation;

@@ -275,7 +275,10 @@ for (const [name, fn] of exportedEntries) {
     const out = await compiled(40);
     assert.deepEqual({ ...out }, { mutated: false, resources: 0 });
   } else if (name === 'startClickEffectProbe') {
-    const connectedEl = Object.assign(new MockHTMLInputElement(), { isConnected: true });
+    const connectedEl = Object.assign(new MockHTMLInputElement(), {
+      isConnected: true,
+      getRootNode: () => context.document,
+    });
     assert.equal(compiled(connectedEl, { id: 'p1', ttlMs: 500 }), true);
     const finish = vm.runInContext(
       `(${browserRuntime.finishClickEffectProbe.toString()})`,

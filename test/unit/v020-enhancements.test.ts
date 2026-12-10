@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { startClickEffectProbe, finishClickEffectProbe } from '../../src/dom/browser-runtime.ts';
 import type { Protocol } from 'devtools-protocol';
 import { ScriptedChrome, createInputReport } from '../../src/testing/index.ts';
 import { Element } from '../../src/dom/element.ts';
-import { InputActionError } from '../../src/input/behavior.ts';
+import { InputActionError, InputBlockedError } from '../../src/input/behavior.ts';
 import { Keyboard } from '../../src/input/input.ts';
-import { ActionabilityError, StaleElementError } from '../../src/errors.ts';
+import { ActionabilityError, StaleElementError, TimeoutError } from '../../src/errors.ts';
 import { evaluateScript } from '../../src/mcp/evaluate.ts';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
@@ -234,6 +236,13 @@ test('renderSnapshot and renderSnapshotDiff surface activeDialog, gap marker, an
     capped: false,
   };
   const rendered = renderSnapshot(base);
+  assert.match(rendered, /\[1 of 42 nodes \(\+1 pinned\); continue with offset=1\]/);
+  for (const offset of [42, 43]) {
+    const empty = { ...base, nodes: [], offset, nextOffset: null };
+    assert.match(renderSnapshot(empty), new RegExp(`offset=${offset} .*retry with offset=0`));
+    assert.doesNotMatch(renderSnapshot({ ...empty, totalNodes: 0 }), /retry with offset/);
+    assert.match(renderSnapshot({ ...empty, capped: true }), /snapshot a root element/);
+  }
   assert.match(
     rendered,
     /Active dialog: dialog "Confirm approval" \[e55\] \(snapshot with root="e55" to scope\)/,
@@ -256,7 +265,7 @@ test('renderSnapshot and renderSnapshotDiff surface activeDialog, gap marker, an
   const diffText = renderSnapshotDiff(diff);
   assert.match(diffText, /Scroll y=360\/1440 \(50%\)/);
   assert.match(diffText, /Active dialog: dialog "Confirm approval" \[e55\]/);
-  assert.match(diffText, /\[3 of 42 nodes; continue with offset=1\]/);
+  assert.match(diffText, /\[1 of 42 nodes \(\+2 pinned\); continue with offset=1\]/);
 
   const reordered = diffSnapshots(
     { ...base, nodes: [makeNode(1), makeNode(2)] },
@@ -264,6 +273,46 @@ test('renderSnapshot and renderSnapshotDiff surface activeDialog, gap marker, an
   );
   assert.equal(reordered.reordered, true);
   assert.match(renderSnapshotDiff(reordered), /, reordered/);
+
+  const structural = diffSnapshots(
+    { ...base, nodes: [makeNode(1, { depth: 1, childFrameId: 'f1' })] },
+    { ...base, nodes: [makeNode(1, { depth: 3, childFrameId: 'f2' })] },
+  );
+  assert.deepEqual(structural.changed[0]?.changes, ['depth:1->3', 'frame']);
+});
+
+test('click probe observes the document and only the shadow root containing the target', () => {
+  const document = { nodeType: 9, documentElement: {} };
+  for (const targetRoot of [document, { nodeType: 11 }]) {
+    const observed: unknown[] = [];
+    let disconnected = false;
+    const result = runInNewContext(
+      `(${startClickEffectProbe})(el, { id: 'p', ttlMs: 500 }); (${finishClickEffectProbe})('p')`,
+      {
+        el: { getRootNode: () => targetRoot, isConnected: true, nodeType: 1 },
+        document,
+        setTimeout,
+        clearTimeout,
+        MutationObserver: class {
+          observe(root: unknown) {
+            observed.push(root);
+          }
+          takeRecords() {
+            return observed.includes(targetRoot) ? [{}] : [];
+          }
+          disconnect() {
+            disconnected = true;
+          }
+        },
+      },
+    );
+    assert.deepEqual(
+      observed,
+      targetRoot === document ? [document.documentElement] : [document.documentElement, targetRoot],
+    );
+    assert.equal(result.mutated, targetRoot !== document);
+    assert.equal(disconnected, true);
+  }
 });
 
 test('classifyClickObservedChange separates focus-only and none from stronger signals', () => {
@@ -345,6 +394,444 @@ test('scrollReceipt reports honest noMoveReason only when scroll position does n
   const ok = scrollReceipt(mid, moved, 0, 300);
   assert.equal(ok.moved, true);
   assert.equal('noMoveReason' in ok, false);
+  const rtlMid = {
+    scrollLeft: -200,
+    scrollTop: 0,
+    scrollWidth: 1000,
+    scrollHeight: 600,
+    clientWidth: 400,
+    clientHeight: 600,
+  };
+  const rtlMidReceipt = scrollReceipt(rtlMid, rtlMid, -100, 0);
+  assert.equal(rtlMidReceipt.atLeft, false);
+  assert.equal(rtlMidReceipt.atRight, false);
+  assert.equal(rtlMidReceipt.noMoveReason, 'blocked-or-intercepted');
+  const rtlLeftEdge = { ...rtlMid, scrollLeft: -600 };
+  const rtlEdgeReceipt = scrollReceipt(rtlLeftEdge, rtlLeftEdge, -100, 0);
+  assert.equal(rtlEdgeReceipt.atLeft, true);
+  assert.equal(rtlEdgeReceipt.noMoveReason, 'at-boundary');
+});
+
+test('v0.2.1 audit fixes: CLI validation, submit unknown, click wait timeout, probe fallback, InputBlockedError, activeDialog, and waitForTab', async (t) => {
+  // 1. CLI rejects `type --replace` without ref and invalid UTF-8 on `batch --stdin`.
+  await assert.rejects(
+    runCliSubcommand(['type', 'new', '--replace', '--json'], {
+      path: 'unused',
+      token: 'unused',
+    }),
+    TypeError,
+  );
+  async function* badUtf8() {
+    yield Buffer.from([0xff, 0xfe]);
+  }
+  await assert.rejects(
+    runCliSubcommand(
+      ['batch', '--stdin', '--json'],
+      { path: 'unused', token: 'unused' },
+      badUtf8(),
+    ),
+    TypeError,
+  );
+
+  // 2. MCP receipts: Enter failure after dispatch -> submitted: 'unknown'; type replace without ref rejected;
+  //    InputBlockedError -> retryable: false; probe-arm failure + waitFor:'load' timeout keep observedChange:'tab' and newTabs.
+  const chrome = await ScriptedChrome.start();
+  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const lease = manager.create('v021');
+  const server = createBrowserMcpServer({}, { manager, principal: 'v021', leaseId: lease.id });
+  const client = new Client(
+    { name: 'v021-test', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  await server.connect(b);
+  await client.connect(a);
+  t.after(async () => {
+    await client.close().catch(() => {});
+    await server.close().catch(() => {});
+    await manager.close().catch(() => {});
+    await chrome.close().catch(() => {});
+  });
+  chrome.handle('Page.bringToFront', () => {});
+  chrome.handle('DOMSnapshot.captureSnapshot', () => ({ documents: [], strings: [] }));
+  chrome.handle(
+    'Page.getLayoutMetrics',
+    () =>
+      ({
+        cssLayoutViewport: { clientWidth: 800, clientHeight: 600, pageX: 0, pageY: 0 },
+        cssContentSize: { width: 800, height: 600, x: 0, y: 0 },
+      }) as unknown as Protocol.Page.GetLayoutMetricsResponse,
+  );
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['2'],
+      },
+      {
+        nodeId: '2',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 42,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Open' },
+      },
+    ],
+  }));
+  const opened = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', snapshot: true },
+  })) as CallToolResult;
+  const { tabId } = opened.structuredContent as { tabId: string };
+  const ref = (opened.structuredContent as { snapshot: { nodes: Array<{ ref: string }> } }).snapshot
+    .nodes[0]!.ref;
+
+  // type replace without ref fails explicitly in MCP too.
+  const badType = (await client.callTool({
+    name: 'browser_act',
+    arguments: { tabId, steps: [{ action: 'type', text: 'new', replace: true }] },
+  })) as CallToolResult;
+  assert.equal(badType.isError, true);
+
+  // Enter failure after dispatch marks submitted: 'unknown' instead of false.
+  t.mock.method(Keyboard.prototype, 'type', async () => createInputReport({ action: 'type' }));
+  let pressErr: unknown = new InputActionError(
+    createInputReport({ action: 'press', status: 'interrupted', dispatched: 1 }),
+    new Error('keyUp failed'),
+  );
+  t.mock.method(Keyboard.prototype, 'press', async () => {
+    throw pressErr;
+  });
+  const enterUnknown = (await client.callTool({
+    name: 'browser_act',
+    arguments: { tabId, steps: [{ action: 'type', text: 'hi', submit: true }] },
+  })) as CallToolResult;
+  assert.equal(enterUnknown.isError, true);
+  assert.equal((enterUnknown.structuredContent as { submitted?: unknown }).submitted, 'unknown');
+  assert.equal((enterUnknown.structuredContent as { retryable?: unknown }).retryable, false);
+
+  // InputBlockedError wrapped in InputActionError is non-retryable and avoids refresh-refs hint.
+  pressErr = new InputActionError(
+    createInputReport({ action: 'press', status: 'interrupted', dispatched: 0 }),
+    new InputBlockedError('Input cleanup was not confirmed; use a new connection'),
+  );
+  const blockedRes = (await client.callTool({
+    name: 'browser_act',
+    arguments: { tabId, steps: [{ action: 'press_key', key: 'Enter' }] },
+  })) as CallToolResult;
+  const blockedData = blockedRes.structuredContent as { retryable?: boolean; hint?: string };
+  assert.equal(blockedData.retryable, false);
+  assert.match(blockedData.hint ?? '', /new connection/i);
+
+  // Transient cleanup-in-progress InputBlockedError stays non-retryable without asking to reconnect.
+  pressErr = new InputActionError(
+    createInputReport({ action: 'press', status: 'interrupted', dispatched: 0 }),
+    new InputBlockedError('Input cleanup is still in progress'),
+  );
+  const cleaningRes = (await client.callTool({
+    name: 'browser_act',
+    arguments: { tabId, steps: [{ action: 'press_key', key: 'Enter' }] },
+  })) as CallToolResult;
+  const cleaningData = cleaningRes.structuredContent as { retryable?: boolean; hint?: string };
+  assert.equal(cleaningData.retryable, false);
+  assert.match(cleaningData.hint ?? '', /still in progress/i);
+  assert.doesNotMatch(cleaningData.hint ?? '', /new connection/i);
+
+  // Click whose probe fails to arm still preserves observedChange:'tab' and newTabs on waitFor:'load' timeout.
+  t.mock.method(Element.prototype, 'evaluate', async () => {
+    throw new Error('probe failed');
+  });
+  let mainTargetId = '';
+  let openPopup = true;
+  t.mock.method(Element.prototype, 'click', async function (this: Element) {
+    mainTargetId = this.frame.id;
+    if (openPopup) {
+      chrome.addPage({ url: 'https://popup.test', openerId: this.frame.tab.id });
+    }
+    return { x: 10, y: 10 };
+  });
+  const waitTimedOut = (await client.callTool({
+    name: 'browser_act',
+    arguments: {
+      tabId,
+      steps: [{ action: 'click', ref }],
+      waitFor: 'load',
+      timeout: 60,
+    },
+  })) as CallToolResult;
+  assert.equal(waitTimedOut.isError, true);
+  const timeoutData = waitTimedOut.structuredContent as {
+    actionCompleted?: boolean;
+    failedPhase?: string;
+    completedSteps?: number;
+    retryable?: boolean;
+    newTabs?: Array<{ url: string }>;
+    stepResults?: Array<{ observedChange?: string }>;
+  };
+  assert.equal(timeoutData.actionCompleted, true);
+  assert.equal(timeoutData.failedPhase, 'wait');
+  assert.equal(timeoutData.completedSteps, 1);
+  assert.equal(timeoutData.retryable, false);
+  assert.equal(
+    timeoutData.newTabs?.some((nt) => nt.url === 'https://popup.test'),
+    true,
+  );
+  assert.equal(timeoutData.stepResults?.[0]?.observedChange, 'tab');
+
+  // Probe failure with no side effect omits observedChange rather than claiming 'none'.
+  openPopup = false;
+  const quietClick = (await client.callTool({
+    name: 'browser_act',
+    arguments: { tabId, steps: [{ action: 'click', ref }], waitFor: 'none' },
+  })) as CallToolResult;
+  assert.equal(quietClick.isError, undefined);
+  assert.equal(
+    'observedChange' in
+      ((quietClick.structuredContent as { stepResults: Array<Record<string, unknown>> })
+        .stepResults[0] ?? {}),
+    false,
+  );
+
+  // 3. activeDialog skips unfocused zero-area dialogs and prefers in-viewport over offscreen.
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['2', '3'],
+      },
+      {
+        nodeId: '2',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 60,
+        role: { type: 'role', value: 'dialog' },
+        name: { type: 'computedString', value: 'Visible dialog' },
+      },
+      {
+        nodeId: '3',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 61,
+        role: { type: 'role', value: 'dialog' },
+        name: { type: 'computedString', value: 'Offscreen dialog' },
+      },
+    ],
+  }));
+  chrome.handle(
+    'DOMSnapshot.captureSnapshot',
+    () =>
+      ({
+        documents: [
+          {
+            documentURL: 0,
+            frameId: 1,
+            nodes: { parentIndex: [-1, -1], nodeType: [1, 1], backendNodeId: [60, 61] },
+            layout: {
+              nodeIndex: [0, 1],
+              bounds: [
+                [10, 10, 200, 100],
+                [2000, 2000, 200, 100],
+              ],
+              styles: [[], []],
+            },
+          },
+        ],
+        strings: ['about:blank', mainTargetId],
+      }) as unknown as Protocol.DOMSnapshot.CaptureSnapshotResponse,
+  );
+  const inViewSnap = (await client.callTool({
+    name: 'browser_observe',
+    arguments: { tabId, action: 'snapshot', includeBoxes: true },
+  })) as CallToolResult;
+  assert.equal(
+    (inViewSnap.structuredContent as { activeDialog?: { name: string } }).activeDialog?.name,
+    'Visible dialog',
+  );
+  chrome.handle(
+    'DOMSnapshot.captureSnapshot',
+    () =>
+      ({
+        documents: [
+          {
+            documentURL: 0,
+            frameId: 1,
+            nodes: { parentIndex: [-1], nodeType: [1], backendNodeId: [60] },
+            layout: { nodeIndex: [0], bounds: [[10, 10, 0, 0]], styles: [[]] },
+          },
+        ],
+        strings: ['about:blank', mainTargetId],
+      }) as unknown as Protocol.DOMSnapshot.CaptureSnapshotResponse,
+  );
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['2'],
+      },
+      {
+        nodeId: '2',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 60,
+        role: { type: 'role', value: 'dialog' },
+        name: { type: 'computedString', value: 'Collapsed dialog' },
+      },
+    ],
+  }));
+  const zeroSnap = (await client.callTool({
+    name: 'browser_observe',
+    arguments: { tabId, action: 'snapshot', includeBoxes: true },
+  })) as CallToolResult;
+  assert.equal((zeroSnap.structuredContent as { activeDialog?: unknown }).activeDialog, undefined);
+
+  // A 0x0 dialog shell hosting a visible in-viewport descendant (even across an ignored wrapper) keeps activeDialog.
+  chrome.handle(
+    'DOMSnapshot.captureSnapshot',
+    () =>
+      ({
+        documents: [
+          {
+            documentURL: 0,
+            frameId: 1,
+            nodes: { parentIndex: [-1, 0, 1], nodeType: [1, 1, 1], backendNodeId: [60, 61, 62] },
+            layout: {
+              nodeIndex: [0, 2],
+              bounds: [
+                [-100, -100, 0, 0],
+                [10, 10, 80, 32],
+              ],
+              styles: [[], []],
+            },
+          },
+        ],
+        strings: ['about:blank', mainTargetId],
+      }) as unknown as Protocol.DOMSnapshot.CaptureSnapshotResponse,
+  );
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['2'],
+      },
+      {
+        nodeId: '2',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 60,
+        role: { type: 'role', value: 'dialog' },
+        name: { type: 'computedString', value: 'Portal dialog' },
+        childIds: ['3'],
+      },
+      {
+        nodeId: '3',
+        ignored: true,
+        ignoredReasons: [{ name: 'uninteresting', value: { type: 'boolean', value: true } }],
+        parentId: '2',
+        backendDOMNodeId: 61,
+        role: { type: 'role', value: 'generic' },
+        childIds: ['4'],
+      },
+      {
+        nodeId: '4',
+        ignored: false,
+        parentId: '3',
+        backendDOMNodeId: 62,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Save' },
+      },
+    ],
+  }));
+  const portalSnap = (await client.callTool({
+    name: 'browser_observe',
+    arguments: { tabId, action: 'snapshot', includeBoxes: true },
+  })) as CallToolResult;
+  const portalDialog = (
+    portalSnap.structuredContent as { activeDialog?: { name: string; offscreen?: boolean } }
+  ).activeDialog;
+  assert.equal(portalDialog?.name, 'Portal dialog');
+  assert.equal(portalDialog?.offscreen, undefined);
+
+  // Interrupted partial step (interruptedBy) followed by waitFor:'load' timeout stays actionCompleted:false, completedSteps:0.
+  const origAct = BrowserMcpSession.prototype.act;
+  const actMock = t.mock.method(
+    BrowserMcpSession.prototype,
+    'act',
+    async function (this: BrowserMcpSession, ...actArgs: Parameters<typeof origAct>) {
+      return origAct.call(this, actArgs[0], actArgs[1], async () => ({
+        action: 'fill',
+        filled: true,
+        interruptedBy: 'navigated',
+      }));
+    },
+  );
+  try {
+    const partialWaitErr = (await client.callTool({
+      name: 'browser_act',
+      arguments: {
+        tabId,
+        steps: [{ action: 'fill', ref, text: 'draft', submit: true }],
+        waitFor: 'load',
+        timeout: 40,
+      },
+    })) as CallToolResult;
+    assert.equal(partialWaitErr.isError, true);
+    const partialData = partialWaitErr.structuredContent as {
+      actionCompleted?: boolean;
+      failedPhase?: string;
+      stoppedEarly?: boolean;
+      stopReason?: string;
+      completedSteps?: number;
+      stepResults?: unknown[];
+      retryable?: boolean;
+      filled?: boolean;
+    };
+    assert.equal(partialData.actionCompleted, false);
+    assert.equal(partialData.failedPhase, 'wait');
+    assert.equal(partialData.stoppedEarly, true);
+    assert.equal(partialData.stopReason, 'navigated');
+    assert.equal(partialData.completedSteps, 0);
+    assert.deepEqual(partialData.stepResults, []);
+    assert.equal(partialData.retryable, false);
+    assert.equal(partialData.filled, true);
+  } finally {
+    actMock.mock.restore();
+  }
+
+  // 4. browser.waitForTab keeps predicate's own TimeoutError and ignores same-stack events after abort.
+  const rawChrome = await ScriptedChrome.start();
+  const rawBrowser = await rawChrome.connect();
+  t.after(async () => {
+    await rawBrowser.close().catch(() => {});
+    await rawChrome.close().catch(() => {});
+  });
+  const customTimeout = new TimeoutError('predicate boom');
+  const waitingErr = rawBrowser.waitForTab(() => {
+    throw customTimeout;
+  });
+  rawChrome.addPage({ url: 'https://err.test' });
+  await assert.rejects(waitingErr, (err) => err === customTimeout);
+
+  const ac = new AbortController();
+  let predCalls = 0;
+  rawBrowser.tabCreated.on(() => ac.abort());
+  const waitingAborted = rawBrowser.waitForTab(
+    () => {
+      predCalls++;
+      return true;
+    },
+    { signal: ac.signal },
+  );
+  rawChrome.addPage({ url: 'https://abort.test' });
+  await assert.rejects(waitingAborted);
+  assert.equal(predCalls, 0);
 });
 
 test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) with --diff and rejects invalid combos', async () => {

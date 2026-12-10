@@ -2,16 +2,45 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import childProcess from 'node:child_process';
+import { syncBuiltinESMExports } from 'node:module';
 import { Browser, TimeoutError, getStartupDiagnostics } from '../../src/index.ts';
 import { BrowserProcess } from '../../src/browser/launcher.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import { NO_REPLY, ScriptedChrome } from '../../src/testing/index.ts';
+
+test('direct launch requests a hidden window only in headless mode', async (t) => {
+  const observed: Array<boolean | undefined> = [];
+  const stop = new Error('stop before spawning');
+  const mock = t.mock.method(
+    childProcess,
+    'spawn',
+    (_exe: string, _args: string[], options: childProcess.SpawnOptions) => {
+      observed.push(options.windowsHide);
+      throw stop;
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    for (const headless of [undefined, false, true]) {
+      await assert.rejects(
+        Browser.launch({ executablePath: process.execPath, headless }),
+        (err) => err === stop,
+      );
+    }
+  } finally {
+    mock.mock.restore();
+    syncBuiltinESMExports();
+  }
+  assert.deepEqual(observed, [false, false, true]);
+});
 
 test('launch failure reports exited child, PID and bounded stderr, including detached discard status', async () => {
   for (const detached of [false, true]) {
     await assert.rejects(
       Browser.launch({
         executablePath: process.execPath,
+        headless: true,
         transport: 'websocket',
         detached,
         timeout: 10_000,
@@ -35,7 +64,7 @@ test('launch failure reports exited child, PID and bounded stderr, including det
 
 test('default non-detached launch uses pipe transport and retains child diagnostics on early exit', async () => {
   await assert.rejects(
-    Browser.launch({ executablePath: process.execPath, timeout: 10_000 }),
+    Browser.launch({ executablePath: process.execPath, headless: true, timeout: 10_000 }),
     (error) => {
       const info = getStartupDiagnostics(error)!;
       assert.notEqual(info.stage, 'port-file');

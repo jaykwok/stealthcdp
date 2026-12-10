@@ -494,7 +494,7 @@ async function readBatchStepsFromStdin(
         throw new RangeError(`batch --stdin input exceeds ${MAX_STDIN_BATCH_BYTES} bytes`);
       chunks.push(buf);
     }
-    raw = Buffer.concat(chunks).toString('utf8');
+    raw = new TextDecoder('utf-8', { fatal: true }).decode(Buffer.concat(chunks));
   }
   const trimmed = raw.replace(/^\uFEFF/, '').trim();
   if (!trimmed) throw new TypeError('No JSON steps received on stdin');
@@ -844,6 +844,10 @@ export async function runCliSubcommand(
         '--replace': ['replace', 'bool'],
         '--submit': ['submit', 'bool'],
       });
+      if (step.replace && !step.ref)
+        throw new TypeError(
+          'Usage: stealthcdp type <ref> <text> --replace (requires an element ref)',
+        );
       toolName = actStep(step);
       break;
     }

@@ -542,27 +542,30 @@ function splitHashbang(code: string): { hashbang: string; body: string } {
   return { hashbang: code.slice(0, end), body: code.slice(end) };
 }
 
-const CONTINUES_EXPR = new Set(['[', '(', '.', '?', ',', '+', '-', '*', '/', '=']);
+// Tokens that can continue a string expression across a line break. ++/-- start a new statement.
+const CONTINUES_EXPR =
+  /^(?:[[(?,*\/=%<>&|^`]|\.(?!\d)|\+(?!\+)|-(?!-)|!=|(?:in|instanceof)(?![\p{ID_Continue}$\u200c\u200d\\]))/u;
+const LINE_BREAK = /[\r\n\u2028\u2029]/;
 
-/** Detects a leading `'use strict'` / `"use strict"` directive (after any `#!` hashbang). */
+/** Scans the directive prologue of the body returned by splitHashbang(). */
 function hasUseStrictDirective(code: string): boolean {
   const len = code.length;
   const skip = (p: number) => {
     let sawNewline = false;
     while (p < len) {
       const ch = code[p]!;
-      if (ch === '\n' || ch === '\r') {
+      if (LINE_BREAK.test(ch)) {
         sawNewline = true;
         p++;
-      } else if (ch === ' ' || ch === '\t' || ch === '\v' || ch === '\f') {
+      } else if (/\s/u.test(ch)) {
         p++;
       } else if (ch === '/' && code[p + 1] === '/') {
         p += 2;
-        while (p < len && code[p] !== '\n' && code[p] !== '\r') p++;
+        while (p < len && !LINE_BREAK.test(code[p]!)) p++;
       } else if (ch === '/' && code[p + 1] === '*') {
         const close = code.indexOf('*/', p + 2);
         if (close === -1) return { pos: len, sawNewline };
-        if (/[\r\n]/.test(code.slice(p + 2, close))) sawNewline = true;
+        if (LINE_BREAK.test(code.slice(p + 2, close))) sawNewline = true;
         p = close + 2;
       } else break;
     }
@@ -575,7 +578,7 @@ function hasUseStrictDirective(code: string): boolean {
     let end = i + 1;
     while (end < len && code[end] !== quote) {
       if (code[end] === '\n' || code[end] === '\r') return false;
-      end += code[end] === '\\' ? 2 : 1;
+      end += code[end] !== '\\' ? 1 : code.startsWith('\r\n', end + 1) ? 3 : 2;
     }
     if (code[end] !== quote) return false;
     const isStrict = code.slice(i, end + 1) === `${quote}use strict${quote}`;
@@ -585,7 +588,7 @@ function hasUseStrictDirective(code: string): boolean {
     if (next === ';') {
       if (isStrict) return true;
       i = after.pos + 1;
-    } else if (after.sawNewline && !CONTINUES_EXPR.has(next!)) {
+    } else if (after.sawNewline && !CONTINUES_EXPR.test(code.slice(after.pos))) {
       if (isStrict) return true;
       i = after.pos;
     } else return false;

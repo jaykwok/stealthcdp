@@ -67,7 +67,8 @@ async function updateFile(path: string, patch: ProfileSettings): Promise<void> {
  * Merges settings into a profile's `Local State` and `Preferences` and reads each file back to
  * check that every given value is there. Objects merge key by key; other values, arrays included,
  * replace what the file holds, and other keys are kept. Use it only while no browser runs with the
- * profile, for example from the `prepareProfile` launch option. The check covers the files, not
+ * profile, for example from the `prepareProfile` launch option, and serialize concurrent calls
+ * targeting the same profile directory. The check covers the files, not
  * whether a browser version reads or honours a setting.
  */
 export async function updateProfileSettings(

@@ -2258,6 +2258,27 @@ test('real V8 inspector verifies throwOnSideEffect: true and sparse-array argume
         }),
       ).toBe(3);
       // Preserves BOTH default non-strict AND explicit "use strict" / 'use strict' directive semantics under throwOnSideEffect: true!
+      for (const tail of ['% 2', '< "z"', '| 1', '!= 0', 'in ({})', 'instanceof String']) {
+        expect(
+          await world.evaluate(
+            `"use strict"\n${tail}; (function(){return this === globalThis})()`,
+            undefined,
+            { throwOnSideEffect: true },
+          ),
+        ).toBe(true);
+      }
+      for (const prologue of [
+        '"other\\\r\nline"; "use strict";',
+        '"use strict"\n!0;',
+        '"use strict"\n.5;',
+        '// comment\u2028"use strict"\u2029void 0;',
+      ]) {
+        expect(
+          await world.evaluate(`${prologue} (function(){return this === undefined})()`, undefined, {
+            throwOnSideEffect: true,
+          }),
+        ).toBe(true);
+      }
       expect(
         await world.evaluate('(function(){return this === globalThis})()', undefined, {
           throwOnSideEffect: true,

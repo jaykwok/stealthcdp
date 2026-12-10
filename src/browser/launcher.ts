@@ -730,7 +730,7 @@ export class BrowserProcess {
             ? ['ignore', 'ignore', 'pipe', 'pipe', 'pipe']
             : ['ignore', 'ignore', options.detached ? 'ignore' : 'pipe'],
           env: { ...process.env, ...options.env, ...display?.env },
-          windowsHide: true,
+          windowsHide: options.headless === true,
           detached: options.detached === true || process.platform !== 'win32',
         });
       processHandle = new BrowserProcess(

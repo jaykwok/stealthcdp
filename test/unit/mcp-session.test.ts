@@ -1104,17 +1104,11 @@ test('browser_devtools exposes storage_state without stateDir for clear_site_dat
         cssContentSize: { x: 0, y: 0, width: 800, height: 600 },
       }) as any,
   );
-  const browser = await chrome.connect({ attach: 'all' });
-  t.after(() => browser.disconnect());
   const server = createBrowserMcpServer({
     downloadDir: dlDir,
     exposeExistingTabs: true,
-    acquire: async () => ({
-      browser,
-      queue: new OperationQueue(16),
-      release: async () => {},
-    }),
-  } as any);
+    connect: { endpoint: chrome.endpoint },
+  });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'wave0', version: '1' });
   await server.connect(serverTransport);
@@ -1129,13 +1123,28 @@ test('browser_devtools exposes storage_state without stateDir for clear_site_dat
   const actions = (devtools?.inputSchema.properties as any)?.action?.enum as string[];
   expect(actions).toContain('storage_state');
 
+  await client.callTool({ name: 'browser_navigate', arguments: { action: 'open' } });
+  chrome.handle('Storage.clearDataForOrigin', () => undefined);
+  const clearReply = (await client.callTool({
+    name: 'browser_devtools',
+    arguments: {
+      action: 'storage_state',
+      subAction: 'clear_site_data',
+      origins: ['https://unused.test'],
+      types: ['localStorage'],
+    },
+  })) as CallToolResult;
+  if (clearReply.isError) throw new Error(JSON.stringify(clearReply.content));
+  expect(clearReply.structuredContent).toMatchObject({
+    cleared: { origins: ['https://unused.test'] },
+  });
+
   const saveReply = (await client.callTool({
     name: 'browser_devtools',
     arguments: { action: 'storage_state', subAction: 'save', name: 'x' },
   })) as CallToolResult;
   expect(saveReply.isError).toBe(true);
-
-  await client.callTool({ name: 'browser_navigate', arguments: { action: 'tabs' } });
+  expect(JSON.stringify(saveReply.content)).toContain('stateDir');
   for (const badName of ['.', 'CON.png', 'C:foo.png', 'a/b.png']) {
     const reply = (await client.callTool({
       name: 'browser_observe',

@@ -9,7 +9,7 @@ const script = `
   const {spawn} = require('node:child_process');
   const fs = require('node:fs');
   process.on('exit', code => fs.appendFileSync(${JSON.stringify(record + '.error')}, 'exit:' + code));
-  const child = spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], {stdio: ['ignore','ignore','inherit']});
+  const child = spawn(process.execPath, ['-e', ${JSON.stringify(descendant)}], {stdio: ['ignore','ignore','inherit'], windowsHide: true});
   child.on('exit', (code, signal) => fs.appendFileSync(${JSON.stringify(record + '.error')}, 'child-exit:' + code + ':' + signal));
   fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({pid:process.pid, descendant:child.pid}));
   setInterval(() => process.stderr.write('root-noise'), 10);

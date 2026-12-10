@@ -822,27 +822,36 @@ export class Browser {
     if (session.closed)
       return Promise.reject(session.closeReason ?? new DisconnectedError('Session closed'));
     if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
+    let done = false;
+    let predicateError = false;
     let cleanup = () => {};
     const event = new Promise<T>((resolve, reject) => {
       const off = hub.on((e) => {
+        if (done) return;
         try {
           if (predicate(e)) {
             cleanup();
             resolve(e);
           }
         } catch (error) {
+          predicateError = true;
           cleanup();
           reject(error);
         }
       });
       const offClose = session.disconnected.on((error) => {
+        if (done) return;
         cleanup();
         reject(error);
       });
       cleanup = () => {
+        if (done) return;
+        done = true;
+        options.signal?.removeEventListener('abort', cleanup);
         off();
         offClose();
       };
+      options.signal?.addEventListener('abort', cleanup, { once: true });
     });
     return bounded(
       event,
@@ -850,7 +859,7 @@ export class Browser {
       label,
     )
       .catch((error: unknown) => {
-        if (!options.signal?.aborted && error instanceof TimeoutError)
+        if (!predicateError && !options.signal?.aborted && error instanceof TimeoutError)
           throw new TimeoutError(`Timed out waiting for ${label}`);
         throw error;
       })

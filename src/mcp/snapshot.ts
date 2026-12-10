@@ -102,6 +102,7 @@ export interface SnapshotDiff {
   currentNodes: number;
   unchangedCount: number;
   totalNodes?: number;
+  capped?: boolean;
   truncated?: boolean;
   nextOffset?: number | null;
   reordered?: boolean;
@@ -1221,6 +1222,17 @@ function formatActiveDialogLine(dialog: SnapshotLandmark): string {
   return `Active dialog: ${dialog.role}${name}${ref}`;
 }
 
+function continuationLine(
+  nextOffset: number,
+  pageSize: number,
+  total: number,
+  capped = false,
+): string {
+  // Pinned rows can only occur on page zero and do not advance the contiguous offset.
+  const pinned = pageSize > nextOffset ? ` (+${pageSize - nextOffset} pinned)` : '';
+  return `[${nextOffset} of ${total}${capped ? '+' : ''} nodes${pinned}; continue with offset=${nextOffset}]`;
+}
+
 /** Indented, model-friendly rendering of a snapshot, one node per line. */
 export function renderSnapshot(snapshot: Snapshot): string {
   const title = snapshot.title ? ` (${quote(snapshot.title)})` : '';
@@ -1268,9 +1280,18 @@ export function renderSnapshot(snapshot: Snapshot): string {
     );
   if (snapshot.nextOffset !== null)
     lines.push(
-      `[${snapshot.offset + snapshot.nodes.length} of ${snapshot.totalNodes}${snapshot.capped ? '+' : ''} nodes; continue with offset=${snapshot.nextOffset}]`,
+      continuationLine(
+        snapshot.nextOffset,
+        snapshot.nodes.length,
+        snapshot.totalNodes,
+        snapshot.capped,
+      ),
     );
-  else if (snapshot.capped)
+  if (snapshot.totalNodes > 0 && snapshot.offset >= snapshot.totalNodes)
+    lines.push(
+      `[offset=${snapshot.offset} is outside the ${snapshot.totalNodes} available nodes; retry with offset=0]`,
+    );
+  if (snapshot.nextOffset === null && snapshot.capped)
     lines.push(
       `[Stopped at the limit of ${snapshot.totalNodes} nodes; snapshot a root element or another frame for the rest]`,
     );
@@ -1318,6 +1339,8 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
     else lastCommonPrevIdx = prevIdx;
     const changes: string[] = [];
     if (old.role !== node.role) changes.push(`role:${old.role}->${node.role}`);
+    if (old.depth !== node.depth) changes.push(`depth:${old.depth}->${node.depth}`);
+    if (old.childFrameId !== node.childFrameId) changes.push('frame');
     if (old.name !== node.name) changes.push(`name:${quote(old.name)}->${quote(node.name)}`);
     if (old.value !== node.value)
       changes.push(`value:${quote(old.value ?? '')}->${quote(node.value ?? '')}`);
@@ -1353,6 +1376,7 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
     currentNodes: next.nodes.length,
     unchangedCount,
     totalNodes: next.totalNodes,
+    ...(next.capped ? { capped: true } : {}),
     truncated: next.truncated,
     nextOffset: next.nextOffset,
     ...(reordered ? { reordered: true } : {}),
@@ -1389,7 +1413,12 @@ export function renderSnapshotDiff(diff: SnapshotDiff): string {
     lines.push(`  [...${diff.removed.length - maxRemoved} more removed nodes]`);
   if (diff.nextOffset !== undefined && diff.nextOffset !== null)
     lines.push(
-      `[${diff.currentNodes} of ${diff.totalNodes ?? diff.currentNodes} nodes; continue with offset=${diff.nextOffset}]`,
+      continuationLine(
+        diff.nextOffset,
+        diff.currentNodes,
+        diff.totalNodes ?? diff.currentNodes,
+        diff.capped,
+      ),
     );
   else if (diff.truncated)
     lines.push(

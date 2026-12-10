@@ -34,7 +34,12 @@ export {
   type McpProtocolProfile,
 } from './protocol.ts';
 import { z } from 'zod';
-import { BrowserMcpSession, type BrowserActionContext, type SnapshotOptions } from './session.ts';
+import {
+  actWaitOutcomes,
+  BrowserMcpSession,
+  type BrowserActionContext,
+  type SnapshotOptions,
+} from './session.ts';
 export { BrowserMcpSession } from './session.ts';
 import { query } from '../dom/query.ts';
 import { Element } from '../dom/element.ts';
@@ -51,6 +56,7 @@ import {
   checkedInputPolicy,
   cloneInputPolicy,
   InputActionError,
+  InputBlockedError,
   type InputPolicy,
 } from '../input/behavior.ts';
 import { isFrameGone } from '../protocol/errors.ts';
@@ -69,6 +75,7 @@ import {
   executeInteractionStep,
   executeWaitCondition,
   frameIdSchema,
+  inputWasSent,
   ModifierReleaseError,
   refSchema,
   resolveSelector,
@@ -278,17 +285,10 @@ function result(data: Record<string, unknown>, text?: string): CallToolResult {
   };
 }
 
-function inputWasSent(error: InputActionError): boolean {
-  const { report } = error;
-  return (
-    report.dispatched > 0 ||
-    report.completedSegments > 0 ||
-    report.sent.presses > 0 ||
-    report.sent.keys > 0 ||
-    report.sent.characters > 0 ||
-    report.sent.text > 0 ||
-    report.sent.composition > 0
-  );
+function inputBlockedHint(error: InputBlockedError): string {
+  return error.message.includes('still in progress')
+    ? 'Input cleanup is still in progress; wait briefly and inspect page state before acting again.'
+    : 'Input is blocked on this connection; inspect session state or open a new connection instead of refreshing refs.';
 }
 
 function classifyActionabilityHint(
@@ -350,7 +350,10 @@ export function toolError(
   let hint: string | undefined;
   if (error instanceof InputActionError) {
     const sent = inputWasSent(error);
-    if (!sent && error.cause instanceof ActionabilityError) {
+    if (error.cause instanceof InputBlockedError) {
+      retryable = false;
+      hint = inputBlockedHint(error.cause);
+    } else if (!sent && error.cause instanceof ActionabilityError) {
       ({ retryable, hint } = classifyActionabilityHint(error.cause.message, extra?.obscuredBy));
     } else {
       retryable = !sent;
@@ -371,6 +374,9 @@ export function toolError(
     hint = alreadyActed
       ? 'The action already ran; check browser_observe({ action: "snapshot" }) before acting again.'
       : 'Wait for the page condition or increase timeout and retry.';
+  } else if (error instanceof InputBlockedError) {
+    retryable = false;
+    hint = inputBlockedHint(error);
   } else if (error instanceof ActionBlockedError) {
     retryable = false;
     hint = error.hint ?? 'This action was blocked by host policy; do not attempt to bypass it.';
@@ -1412,7 +1418,7 @@ function createBrowserMcpServerInternal(
       'browser_act',
       {
         description:
-          'Perform trusted browser input via steps:[...] (1-20 sequential fail-fast actions: click, click_at, hover, drag, fill, type, press_key, select, check, scroll, upload, dialog, wait; stops on error/navigation/dialog without rollback and marks post-dispatch failures retryable:false). click reports observedChange (navigation/dialog/tab/download/state/dom/resource/focus-only/none) — "none" or "focus-only" only mean input arrived or focus shifted, not that a business action succeeded; scroll reports noMoveReason when moved:false; fill/type/select/check return post-write values when readable. Pass snapshot:true with snapshotMode:"diff" after an initial interactive snapshot for compact updates (activeDialog surfaces modal refs for root scoping). A single-step dialog bypasses the queue to answer pending JS dialogs.',
+          'Perform trusted browser input via steps:[...] (1-20 sequential fail-fast actions: click, click_at, hover, drag, fill, type, press_key, select, check, scroll, upload, dialog, wait; stops on error/navigation/dialog without rollback and marks post-dispatch failures retryable:false). click reports observedChange (navigation/dialog/tab/download/state/dom/resource/focus-only/none) — "dom" can reflect unrelated changes in the target or main frame. Verify the expected outcome before retrying on dom/focus-only/none; scroll reports noMoveReason when moved:false; fill/type/select/check return post-write values when readable. Pass snapshot:true with snapshotMode:"diff" after an initial interactive snapshot for compact updates (activeDialog surfaces modal refs for root scoping). A single-step dialog bypasses the queue to answer pending JS dialogs.',
         inputSchema: actSchema,
         annotations: write,
       },
@@ -1608,14 +1614,48 @@ function createBrowserMcpServerInternal(
                   }
                 }
               } catch (stepError) {
+                const postWait =
+                  stepError && typeof stepError === 'object'
+                    ? actWaitOutcomes.get(stepError)
+                    : undefined;
+                let postPartial: 'navigated' | 'dialog' | 'tabClosed' | undefined;
+                let postPartialFields: Record<string, unknown> | undefined;
+                if (postWait) {
+                  for (const openedTab of postWait.summary.newTabs)
+                    batchNewTabs.set(openedTab.tabId, openedTab);
+                  if (postWait.summary.downloads) {
+                    for (const dl of postWait.summary.downloads)
+                      batchDownloads.set(dl.sequence, dl);
+                  }
+                  const postReceipt = postWait.result as Record<string, unknown> | undefined;
+                  postPartial = postReceipt?.interruptedBy as
+                    'navigated' | 'dialog' | 'tabClosed' | undefined;
+                  if (postPartial) {
+                    const { interruptedBy: _, ...restReceipt } = postReceipt!;
+                    postPartialFields = restReceipt;
+                  } else {
+                    stepResults.push({
+                      index: i,
+                      ...(postReceipt ?? {}),
+                    });
+                  }
+                }
                 return toolError(stepError, {
+                  ...(postPartialFields ?? {}),
+                  ...(postWait
+                    ? {
+                        actionCompleted: !postPartial,
+                        failedPhase: 'wait',
+                        ...(postPartial ? { stoppedEarly: true, stopReason: postPartial } : {}),
+                      }
+                    : {}),
                   failedStepIndex: i,
                   failedStepAction: stepItem.action,
                   completedSteps: stepResults.filter((r) => !r.pending).length,
                   stepResults,
                   ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
                   ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
-                  ...(i > 0 ? { retryable: false } : {}),
+                  ...(i > 0 || postWait ? { retryable: false } : {}),
                 });
               }
             }
@@ -1890,7 +1930,7 @@ function createBrowserMcpServerInternal(
       'browser_devtools',
       {
         description:
-          'Inspect network/console telemetry, tune input or environment settings, track downloads, or save/restore storage state. action="network" (subAction: start|stop|read|clear|body), action="console" (subAction: start|stop|read|clear), action="input_policy" (subAction: get|set), action="environment" (subAction: inspect|diagnose|set|align), action="downloads" (subAction: list|wait, when downloadDir is configured; defaults to ~/Downloads/stealthcdp for launched CLI browsers and saves sanitized original filenames), action="storage_state" (subAction: save|restore|clear_site_data, when stateDir is configured).',
+          'Inspect network/console telemetry, tune input or environment settings, track downloads, or save/restore storage state. action="network" (subAction: start|stop|read|clear|body), action="console" (subAction: start|stop|read|clear), action="input_policy" (subAction: get|set), action="environment" (subAction: inspect|diagnose|set|align), action="downloads" (subAction: list|wait, when downloadDir is configured; defaults to ~/Downloads/stealthcdp for launched CLI browsers and saves sanitized original filenames), action="storage_state" (subAction: save|restore require stateDir, clear_site_data works without it; storage_state is unavailable in read-only mode).',
         inputSchema: devtoolsSchema,
         annotations: config.readOnly ? read : write,
       },

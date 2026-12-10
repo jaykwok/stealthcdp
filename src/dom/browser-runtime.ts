@@ -855,12 +855,15 @@ export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number
       Math.max(500, arg.ttlMs),
     ),
   };
-  entry.mo.observe(root, {
+  const options = {
     childList: true,
     subtree: true,
     attributes: true,
     characterData: true,
-  });
+  };
+  entry.mo.observe(root, options);
+  const targetRoot = el.getRootNode();
+  if (targetRoot.nodeType === 11) entry.mo.observe(targetRoot, options);
   registry.set(arg.id, entry);
   return true;
 }

@@ -272,6 +272,12 @@ export interface ActFinalizeContext {
   pending: boolean;
 }
 
+/** @internal Completed step outcome attached to errors thrown during post-action waits in `act()`. */
+export const actWaitOutcomes = new WeakMap<
+  object,
+  { result?: unknown; summary: ReturnType<BrowserMcpSession['summary']> }
+>();
+
 /** One browser and short-ref registry per MCP connection or lease. */
 export class BrowserMcpSession {
   private browser?: Browser;
@@ -1268,24 +1274,61 @@ export class BrowserMcpSession {
         focusedAncestors.add(cur.nodeId);
       }
     }
+    const dialogDescendantVisibility = (
+      root: Protocol.Accessibility.AXNode,
+    ): { visible: boolean; inViewport: boolean } => {
+      const seen = new Set<string>([root.nodeId]);
+      const stack = [...(root.childIds ?? [])];
+      let visible = false;
+      while (stack.length) {
+        const id = stack.pop()!;
+        if (seen.has(id)) continue;
+        seen.add(id);
+        const child = nodesById.get(id);
+        if (!child || isHiddenIgnored(child)) continue;
+        if (!child.ignored && child.backendDOMNodeId !== undefined) {
+          const cb = box(child);
+          if (cb && cb.width > 0 && cb.height > 0) {
+            visible = true;
+            if (!geometry.viewport || isBoxInViewport(cb, geometry.viewport)) {
+              return { visible: true, inViewport: true };
+            }
+          }
+        }
+        if (child.childIds?.length) stack.push(...child.childIds);
+      }
+      return { visible, inViewport: false };
+    };
     let activeDialogNode: Protocol.Accessibility.AXNode | undefined;
+    let activeDialogOffscreen = false;
     let bestDialogScore = -1;
     for (const candidate of nodes) {
       if (candidate.ignored || isHiddenIgnored(candidate)) continue;
       const role = String(candidate.role?.value ?? '');
       if (!DIALOG_ROLES.has(role)) continue;
       const b = hasBoxes && candidate.backendDOMNodeId !== undefined ? box(candidate) : null;
+      const isFocused = focusedAncestors.has(candidate.nodeId);
+      const zeroOwnBox = b !== null && (b.width <= 0 || b.height <= 0);
+      const desc = zeroOwnBox ? dialogDescendantVisibility(candidate) : undefined;
+      if (zeroOwnBox && !desc!.visible && !isFocused) continue;
       const hasVisibleBox =
         !hasBoxes ||
         candidate.backendDOMNodeId === undefined ||
-        Boolean(b && b.width > 0 && b.height > 0);
+        (zeroOwnBox ? desc!.visible : Boolean(b && b.width > 0 && b.height > 0));
+      const inViewport =
+        hasVisibleBox &&
+        (zeroOwnBox
+          ? desc!.inViewport
+          : !b || !geometry.viewport || isBoxInViewport(b, geometry.viewport));
       const score =
-        (hasVisibleBox ? 4 : 0) +
-        (focusedAncestors.has(candidate.nodeId) ? 2 : 0) +
+        (hasVisibleBox ? 8 : 0) +
+        (inViewport ? 4 : 0) +
+        (isFocused ? 2 : 0) +
         (axProperty(candidate, 'modal') === true ? 1 : 0);
       if (score >= bestDialogScore) {
         bestDialogScore = score;
         activeDialogNode = candidate;
+        activeDialogOffscreen = hasVisibleBox && !inViewport;
       }
     }
     let activeDialog: SnapshotLandmark | undefined;
@@ -1295,7 +1338,6 @@ export class BrowserMcpSession {
     ) {
       const role = String(activeDialogNode.role?.value ?? '');
       const dlgName = String(activeDialogNode.name?.value ?? '').slice(0, 200);
-      const rawBox = box(activeDialogNode);
       activeDialog = {
         ref: activeDialogNode.backendDOMNodeId
           ? this.addRef(
@@ -1308,9 +1350,7 @@ export class BrowserMcpSession {
           : null,
         role,
         name: dlgName,
-        ...(rawBox && geometry.viewport && !isBoxInViewport(rawBox, geometry.viewport)
-          ? { offscreen: true }
-          : {}),
+        ...(activeDialogOffscreen ? { offscreen: true } : {}),
       };
     }
     let landmarks: SnapshotLandmark[] | undefined;
@@ -1470,52 +1510,67 @@ export class BrowserMcpSession {
         return { summary };
       }
       let quiet: SpaQuietOutcome | undefined;
+      let waitError: unknown;
       if (options.waitFor !== 'none') {
-        const begin = performance.now();
-        const grace =
-          options.waitFor === 'auto' || options.waitFor === 'settle'
-            ? Math.min(begin + 250, end)
-            : end;
-        const waitNav = async () => {
-          while (!tab.closed && !crashed && !tab.crashed && !this.dialogs.has(tab.id)) {
-            if (options.signal.aborted) {
-              const cause = abortReason(options.signal);
-              throw new TimeoutError(
-                `Action completed, but the wait for its navigation stopped: ${String(cause)}; the action was not replayed`,
-                { cause },
-              );
+        try {
+          const begin = performance.now();
+          const grace =
+            options.waitFor === 'auto' || options.waitFor === 'settle'
+              ? Math.min(begin + 250, end)
+              : end;
+          const waitNav = async () => {
+            while (!tab.closed && !crashed && !tab.crashed && !this.dialogs.has(tab.id)) {
+              if (options.signal.aborted) {
+                const cause = abortReason(options.signal);
+                throw new TimeoutError(
+                  `Action completed, but the wait for its navigation stopped: ${String(cause)}; the action was not replayed`,
+                  { cause },
+                );
+              }
+              const now = performance.now();
+              if (started && stopped) break;
+              if (now >= end && (started || options.waitFor === 'load'))
+                throw new TimeoutError(
+                  `Action completed, but navigation ${started ? 'did not finish' : 'did not start'} within ${options.timeout}ms; the action was not replayed`,
+                );
+              if (!started && now >= grace) break;
+              await delay(
+                Math.max(0, Math.min(25, (started ? end : grace) - now)),
+                options.signal,
+              ).catch(() => {});
             }
-            const now = performance.now();
-            if (started && stopped) break;
-            if (now >= end && (started || options.waitFor === 'load'))
-              throw new TimeoutError(
-                `Action completed, but navigation ${started ? 'did not finish' : 'did not start'} within ${options.timeout}ms; the action was not replayed`,
+          };
+          await waitNav();
+          if (
+            options.waitFor === 'settle' &&
+            !tab.closed &&
+            !crashed &&
+            !tab.crashed &&
+            !this.dialogs.has(tab.id) &&
+            !options.signal.aborted
+          ) {
+            const remaining = Math.max(0, Math.floor(end - performance.now()));
+            if (remaining >= 40) {
+              quiet = await this.settleSpaQuietWindow(
+                tab,
+                Math.min(remaining, 1500),
+                options.signal,
               );
-            if (!started && now >= grace) break;
-            await delay(
-              Math.max(0, Math.min(25, (started ? end : grace) - now)),
-              options.signal,
-            ).catch(() => {});
+              if (started && !stopped) await waitNav();
+            }
           }
-        };
-        await waitNav();
-        if (
-          options.waitFor === 'settle' &&
-          !tab.closed &&
-          !crashed &&
-          !tab.crashed &&
-          !this.dialogs.has(tab.id) &&
-          !options.signal.aborted
-        ) {
-          const remaining = Math.max(0, Math.floor(end - performance.now()));
-          if (remaining >= 40) {
-            quiet = await this.settleSpaQuietWindow(tab, Math.min(remaining, 1500), options.signal);
-            if (started && !stopped) await waitNav();
-          }
+        } catch (error) {
+          waitError = error;
         }
       }
       const summary = this.summary(tab, before, started && !stopped);
       await options.finalize?.({ quiet, summary, pending: false });
+      if (waitError !== undefined) {
+        if (waitError && typeof waitError === 'object') {
+          actWaitOutcomes.set(waitError, { result: finished.result, summary });
+        }
+        throw waitError;
+      }
       return { ...finished, summary };
     } finally {
       for (const off of offs) off();
