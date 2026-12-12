@@ -640,6 +640,8 @@ export async function runCliSubcommand(
     '--root',
     '--frame',
     '--limit',
+    '--offset',
+    '--ms',
     '--role',
     '--name',
     '--xpath',
@@ -761,6 +763,7 @@ export async function runCliSubcommand(
         '--root': 'root',
         '--frame': 'frameId',
         '--limit': ['limit', 'number'],
+        '--offset': ['offset', 'number'],
       });
       break;
     case 'find': {
@@ -769,6 +772,8 @@ export async function runCliSubcommand(
       pickFlags(flags, toolArgs, {
         '--all-frames': ['allFrames', 'bool'],
         '--exact': ['exact', 'bool'],
+        '--frame': 'frameId',
+        '--limit': ['limit', 'number'],
       });
       if (typeof flags.get('--role') === 'string') {
         toolArgs.role = flags.get('--role');
@@ -790,15 +795,26 @@ export async function runCliSubcommand(
     case 'wait':
       toolName = 'browser_observe';
       toolArgs.action = 'wait';
-      if (typeof flags.get('--text') === 'string') toolArgs.text = flags.get('--text');
-      else if (typeof flags.get('--text-gone') === 'string')
-        toolArgs.textGone = flags.get('--text-gone');
-      else if (typeof flags.get('--url') === 'string') toolArgs.url = flags.get('--url');
-      else if (typeof flags.get('--ref') === 'string') toolArgs.ref = flags.get('--ref');
-      else if (typeof flags.get('--load-state') === 'string')
-        toolArgs.loadState = flags.get('--load-state');
-      else if (positionals[0]) toolArgs.css = positionals[0];
-      pickFlags(flags, toolArgs, { '--state': 'state' });
+      pickFlags(flags, toolArgs, {
+        '--ms': ['ms', 'number'],
+        '--frame': 'frameId',
+        '--css': 'css',
+        '--xpath': 'xpath',
+        '--role': 'role',
+        '--name': 'name',
+        '--exact': ['exact', 'bool'],
+        '--ref': 'ref',
+        '--text': 'text',
+        '--text-gone': 'textGone',
+        '--url': 'url',
+        '--load-state': 'loadState',
+        '--state': 'state',
+      });
+      if (positionals[0]) {
+        if (toolArgs.css !== undefined)
+          throw new TypeError('Pass either a positional css selector or --css, not both');
+        toolArgs.css = positionals[0];
+      }
       break;
     case 'shot':
       toolName = 'browser_observe';

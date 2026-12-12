@@ -109,7 +109,7 @@ export async function workerEnvironmentFixture() {
             ? found
             : undefined;
         },
-        { timeout: 15000 },
+        { timeout: 30000 },
         `${run}: first-script samples from all seven contexts`,
       );
     },

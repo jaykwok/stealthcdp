@@ -180,6 +180,7 @@ export async function markedScreenshot(
     tabId,
     { interactiveOnly: marks === 'interactive', viewportOnly: true, limit: MAX_MARKS },
     { signal },
+    false,
   );
   const viewport = snapshot.viewport!;
   const viewportBox: Box = { x: 0, y: 0, width: viewport.width, height: viewport.height };
@@ -214,6 +215,7 @@ export async function markedScreenshot(
             limit: MAX_MARKS - legend.length,
           },
           { signal },
+          false,
         )
         .catch(() => undefined);
       if (!childSnapshot) continue;

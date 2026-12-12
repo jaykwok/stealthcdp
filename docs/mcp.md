@@ -23,6 +23,8 @@ In writable sessions, the `clear_site_data` subAction of `storage_state` works w
 
 When `browser_evaluate` combines `world: "main"` with an element `ref`, it binds the element via CDP `Runtime.callFunctionOn` to avoid temporary writes to `globalThis`. Because CDP `callFunctionOn` has no synchronous execution timeout parameter, reaching the host deadline only stops waiting—a synchronous script already running in the page may continue executing, so verify page state before retrying side effects.
 
+`browser_act` statically pre-validates all `steps` before dispatching step 0 (covering `hover`, `type` `replace`/`keyDelay`, `press_key` chords and duplicate physical keys, `scroll` option combinations, and `wait` conditions), returning `completedSteps: 0`, `failedStepIndex`, `failedStepAction`, and `retryable: false` with zero input events sent on static parameter errors. Reading `browser://tabs/{tabId}/snapshot` resources or taking Set-of-Marks (`marks`) screenshots does not advance the `diff` snapshot baseline. `browser://state` and `browser_navigate({ action: "tabs" })` expose connection-level `inputBlocked` (`true` only on a permanent unconfirmed-cleanup block, never during transient cleanup); when `inputBlocked` is `true`, open a new browser session/connection instead of refreshing refs.
+
 ## Automatic Dual-Era Protocol Negotiation
 
 Every transport (`stdio`, Streamable HTTP `/mcp`, and local `socket`) negotiates **both** MCP `2026-07-28` and `2025-11-25` / `2025-06-18` (`MCP_SUPPORTED_VERSIONS`) automatically on a single endpoint.
@@ -30,6 +32,9 @@ Every transport (`stdio`, Streamable HTTP `/mcp`, and local `socket`) negotiates
 ```bash
 # Default stdio MCP server (lazy browser launch on first open)
 npx -y --package=stealthcdp stealthcdp-mcp
+
+# Low-context-overhead 3-tool MCP configuration (navigate + observe + act only; ~34% smaller tool schema)
+npx -y --package=stealthcdp stealthcdp-mcp --disable-tool browser_evaluate,browser_devtools,browser_handoff
 
 # Headed browser with human input pacing and remote handoff enabled over HTTP
 STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
@@ -81,9 +86,11 @@ Agents with Bash/terminal access can skip MCP tool schemas entirely and drive a 
 # Start background daemon once (writes restricted 0600 state file)
 stealthcdp daemon start --input-mode human
 
-# Navigate, inspect interactive snapshot, batch-fill & submit, and read console/network
+# Navigate, inspect interactive snapshot (with pagination/diff), wait, batch-fill & submit, and read console/network
 stealthcdp open https://example.com --snap
+stealthcdp snap --limit 200 --offset 200
 stealthcdp snap --diff
+stealthcdp wait --text "Saved" --frame f2
 stealthcdp fill e3 "agent@example.com" --submit --diff
 stealthcdp batch --stdin --diff <<'EOF'
 [{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]

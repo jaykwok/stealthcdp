@@ -348,7 +348,7 @@ async function run(
           { locale: requested.locale },
         );
       record.preparedBeforeNavigation = true;
-      await session.sendWith('Page.navigate', { timeout: 10000 }, { url });
+      await session.sendWith('Page.navigate', { timeout: 30000 }, { url });
     }
     await fixture.wait(name);
     while (tasks.size) await Promise.allSettled([...tasks]);

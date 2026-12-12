@@ -92,7 +92,7 @@ stealthcdp daemon stop
 5. **`browser_devtools`**：`network`、`console`、`input_policy`、`environment`、`downloads` 与 `storage_state`。
 6. **`browser_handoff`**：`request`、`wait`、`cancel`（支持本地可见窗口 `elicit` 或私有远程视图 `remote`，仅在开启人工接管通道时注册）。
 
-详见 [MCP 与 CLI 指南](docs/zh-CN/mcp.md)。
+如需更低上下文开销（仅保留 navigate / observe / act，工具定义约减少 34%），启动 `stealthcdp-mcp` 时可传 `--disable-tool browser_evaluate,browser_devtools,browser_handoff`。详见 [MCP 与 CLI 指南](docs/zh-CN/mcp.md)。
 
 ## 协议卫生与环境一致性
 
