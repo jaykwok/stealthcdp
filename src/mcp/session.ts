@@ -232,6 +232,7 @@ export type TabActivityInfo = TabInfo & {
 export type SessionStatus = {
   connected: boolean;
   owned: boolean;
+  inputBlocked: boolean;
   contextId: string | null;
   queuedOperations: number;
   retainedRefs: number;
@@ -598,9 +599,11 @@ export class BrowserMcpSession {
   }
 
   status(): SessionStatus {
+    const connected = !!this.browser && !this.browser.closed;
     return {
-      connected: !!this.browser && !this.browser.closed,
+      connected,
       owned: this.browser?.owned ?? false,
+      inputBlocked: connected && Boolean(this.browser!.input.blocked),
       contextId: this.allocation?.context?.id ?? null,
       queuedOperations: this.queue.size,
       retainedRefs: this.registry.retainedRefs,
@@ -1118,7 +1121,12 @@ export class BrowserMcpSession {
     }
   }
 
-  async snapshot(tabId: string, options: SnapshotOptions, wait: WaitOptions): Promise<Snapshot> {
+  async snapshot(
+    tabId: string,
+    options: SnapshotOptions,
+    wait: WaitOptions,
+    updateDiffBaseline = true,
+  ): Promise<Snapshot> {
     const rootElement = options.root ? this.element(tabId, options.root) : undefined;
     const rawFrameId = options.frameId ? this.resolveFrameId(options.frameId) : undefined;
     if (rootElement && rawFrameId && rootElement.frame.id !== rawFrameId)
@@ -1431,7 +1439,7 @@ export class BrowserMcpSession {
       totalNodes: out.length,
       capped,
     };
-    if (offset === 0 && !options.root) {
+    if (offset === 0 && !options.root && updateDiffBaseline) {
       this.registry.lastSnapshots.set(
         this.registry.snapshotCacheKey(frame.tab.id, frame.id, options),
         built,

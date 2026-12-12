@@ -92,7 +92,7 @@ The 6 orthogonal MCP tools (`BROWSER_MCP_TOOLS`):
 5. **`browser_devtools`**: `network`, `console`, `input_policy`, `environment`, `downloads`, and `storage_state`.
 6. **`browser_handoff`**: `request`, `wait`, `cancel` (`elicit` visible window or `remote` viewer link; registered only when handoff is enabled).
 
-See [MCP & CLI Guide](docs/mcp.md).
+For minimal context overhead (navigate/observe/act only, ~34% smaller tool schema), start `stealthcdp-mcp` with `--disable-tool browser_evaluate,browser_devtools,browser_handoff`. See [MCP & CLI Guide](docs/mcp.md).
 
 ## Protocol Hygiene & Environment Consistency
 

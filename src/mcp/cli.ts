@@ -233,9 +233,9 @@ CLI thin-client subcommands (talks to local socket daemon, zero tool-schema toke
   stealthcdp open [url] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
   stealthcdp goto <url> [--snap|--diff]  navigate active or --tab <t1> tab
   stealthcdp back | forward | reload | tabs | close [tabId|browser|--all]
-  stealthcdp snap [--full|--viewport|--diff] [--root e12] [--frame f2]
-  stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--all-frames]
-  stealthcdp wait [css] [--text <t>] [--text-gone <t>] [--url <pat>]
+  stealthcdp snap [--full|--viewport|--diff] [--root e12] [--frame f2] [--limit N] [--offset N]
+  stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--frame f2|--all-frames] [--limit N]
+  stealthcdp wait [css] [--ms N] [--frame f2] [--ref e12] [--text <t>] [--text-gone <t>] [--url <pat>] [--load-state <s>] [--state <s>]
   stealthcdp shot [file.png] [--ref e12] [--full-page] [--marks interactive|all]
   stealthcdp click <ref|x,y> | fill <ref> <text> [--submit] | type [ref] <text>
   stealthcdp press <key> | select <ref> <val...> | check <ref> [--uncheck]

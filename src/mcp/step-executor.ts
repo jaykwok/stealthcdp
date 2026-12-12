@@ -15,7 +15,8 @@ import {
 import { hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
 import { ActionabilityError, StealthCdpError, StaleElementError, TimeoutError } from '../errors.ts';
 import { isContextGone, isFrameGone, isNodeGone } from '../protocol/errors.ts';
-import { InputActionError } from '../input/behavior.ts';
+import { InputActionError, validateKeyDelay } from '../input/behavior.ts';
+import { keyDefinition, parseChord } from '../input/input.ts';
 import {
   bounded,
   budget,
@@ -331,6 +332,113 @@ export const singleStepSchema = z.discriminatedUnion('action', [
 
 export type ExecutableStep = z.infer<typeof singleStepSchema>;
 
+/** Validates static wait-condition arguments before executing any poll or delay. */
+export function validateWaitCondition(args: WaitConditionArgs, label = 'wait'): void {
+  if (args.visible !== undefined && args.state !== undefined) {
+    throw new TypeError('Give either "state" or "visible", not both');
+  }
+  const hasCondition =
+    args.ms !== undefined ||
+    args.css !== undefined ||
+    args.xpath !== undefined ||
+    args.role !== undefined ||
+    args.ref !== undefined ||
+    args.text !== undefined ||
+    args.textGone !== undefined ||
+    args.url !== undefined ||
+    args.loadState !== undefined;
+  if (!hasCondition) {
+    throw new TypeError(
+      `${label} requires at least one condition: ms, css, xpath, role, ref, text, textGone, url, or loadState`,
+    );
+  }
+  const locatorCount = [
+    args.css !== undefined,
+    args.xpath !== undefined,
+    args.role !== undefined,
+  ].filter(Boolean).length;
+  if (locatorCount > 1) {
+    throw new TypeError('Provide only one of css, xpath, or role');
+  }
+  if (args.ref !== undefined && locatorCount > 0) {
+    throw new TypeError('Give either "ref" or a selector ("css"/"xpath"/"role"), not both');
+  }
+  if (args.name !== undefined && args.role === undefined) {
+    throw new TypeError('"name" applies only with "role"');
+  }
+  if (args.exact !== undefined && args.role === undefined) {
+    throw new TypeError('"exact" applies only with "role" in wait');
+  }
+  if (
+    (args.state !== undefined || args.visible !== undefined) &&
+    args.ref === undefined &&
+    locatorCount === 0
+  ) {
+    throw new TypeError('"state"/"visible" requires "ref" or a selector ("css"/"xpath"/"role")');
+  }
+}
+
+/** Validates static step parameters before any input event is dispatched in a batch. */
+export function validateInteractionStep(step: ExecutableStep): void {
+  switch (step.action) {
+    case 'hover': {
+      const hasCoords = step.x !== undefined || step.y !== undefined;
+      if (step.ref !== undefined && hasCoords) {
+        throw new TypeError('Give either "ref" or coordinates ("x"/"y"), not both');
+      }
+      if (step.ref === undefined && (step.x === undefined || step.y === undefined)) {
+        throw new TypeError('hover requires either ref or both x and y coordinates');
+      }
+      return;
+    }
+    case 'type': {
+      if (step.replace && !step.ref) {
+        throw new TypeError('type action with replace: true requires ref');
+      }
+      if (step.keyDelay !== undefined) validateKeyDelay(step.keyDelay);
+      return;
+    }
+    case 'press_key': {
+      const seenCodes = new Set<string>();
+      for (const key of parseChord(step.key)) {
+        const def = keyDefinition(key);
+        if (seenCodes.has(def.code)) {
+          throw new TypeError(`Duplicate physical key ${key} in chord ${step.key}`);
+        }
+        seenCodes.add(def.code);
+      }
+      return;
+    }
+    case 'scroll': {
+      const rawDx = step.deltaX ?? 0;
+      const rawDy = step.deltaY ?? 0;
+      const hasDeltas = rawDx !== 0 || rawDy !== 0;
+      const hasCoords = step.x !== undefined || step.y !== undefined;
+      if (step.ref && hasCoords) {
+        throw new TypeError('Give either "ref" or pointer coordinates ("x"/"y"), not both');
+      }
+      if (step.direction && hasDeltas) {
+        throw new TypeError(
+          'Give either "direction" or wheel deltas ("deltaX"/"deltaY"), not both',
+        );
+      }
+      if (step.pages !== undefined && !step.direction) {
+        throw new TypeError('"pages" requires "direction"');
+      }
+      if (step.to === 'intoView' && !step.ref) {
+        throw new TypeError('scroll to="intoView" requires ref');
+      }
+      return;
+    }
+    case 'wait': {
+      validateWaitCondition(step, 'wait step');
+      return;
+    }
+    default:
+      return;
+  }
+}
+
 /** Normalizes flat locator arguments into a `Selector`. Pass `includeText = true` for `find`. */
 export function resolveSelector(
   args: Pick<WaitConditionArgs, 'css' | 'xpath' | 'role' | 'name' | 'exact'> & {
@@ -389,9 +497,7 @@ export async function executeWaitCondition(
   args: WaitConditionArgs,
   waitOptions: { timeout: number; signal: AbortSignal },
 ): Promise<Record<string, unknown>> {
-  if (args.visible !== undefined && args.state !== undefined) {
-    throw new TypeError('Give either "state" or "visible", not both');
-  }
+  validateWaitCondition(args);
   const displayTabId = session.tabAlias(tab.id);
   const openDialog = session.dialog(tab.id);
   if (openDialog) {
@@ -419,7 +525,13 @@ export async function executeWaitCondition(
 
   try {
     if (args.ms !== undefined) {
-      await delay(Math.min(args.ms, waitOptions.timeout), waitSignal);
+      const waitStep = step();
+      const budgetMs = waitStep.timeout;
+      if (budgetMs !== undefined && args.ms > budgetMs) {
+        await delay(budgetMs, waitStep.signal);
+        throw new TimeoutError(`Timed out waiting ${args.ms}ms after ${budgetMs}ms`);
+      }
+      await delay(args.ms, waitStep.signal);
     }
 
     const resolveFrame = async (): Promise<Frame> => {
@@ -979,6 +1091,7 @@ export async function executeInteractionStep(options: {
     }
 
     case 'hover': {
+      validateInteractionStep(step);
       if (step.ref !== undefined) {
         const resolved = await resolveRefWithCandidates(step.ref);
         await guard({ element: resolved.element });
@@ -990,12 +1103,10 @@ export async function executeInteractionStep(options: {
           };
         });
       }
-      if (step.x === undefined || step.y === undefined)
-        throw new TypeError('hover requires either ref or both x and y coordinates');
       await guard();
       await tab.activate();
-      await tab.mouse.move(step.x, step.y, wait);
-      return { receipt: { action: 'hover', point: { x: step.x, y: step.y } } };
+      await tab.mouse.move(step.x!, step.y!, wait);
+      return { receipt: { action: 'hover', point: { x: step.x!, y: step.y! } } };
     }
 
     case 'drag': {
@@ -1062,8 +1173,7 @@ export async function executeInteractionStep(options: {
     }
 
     case 'type': {
-      if (step.replace && !step.ref)
-        throw new TypeError('type action with replace: true requires ref');
+      validateInteractionStep(step);
       const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
       const frameGenBefore = resolved?.element.frame.generation;
       const mainGenBefore = tab.mainFrame.generation;
@@ -1172,18 +1282,10 @@ export async function executeInteractionStep(options: {
     }
 
     case 'scroll': {
+      validateInteractionStep(step);
       const rawDx = step.deltaX ?? 0;
       const rawDy = step.deltaY ?? 0;
       const hasDeltas = rawDx !== 0 || rawDy !== 0;
-      const hasCoords = step.x !== undefined || step.y !== undefined;
-      if (step.ref && hasCoords)
-        throw new TypeError('Give either "ref" or pointer coordinates ("x"/"y"), not both');
-      if (step.direction && hasDeltas)
-        throw new TypeError(
-          'Give either "direction" or wheel deltas ("deltaX"/"deltaY"), not both',
-        );
-      if (step.pages !== undefined && !step.direction)
-        throw new TypeError('"pages" requires "direction"');
 
       const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
       await guard(resolved ? { element: resolved.element } : undefined);

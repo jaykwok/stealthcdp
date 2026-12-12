@@ -23,6 +23,8 @@
 
 当 `browser_evaluate` 同时传入 `world: "main"` 与元素 `ref` 时，会通过 CDP `Runtime.callFunctionOn` 直接绑定元素，以避免向 `globalThis` 写入临时属性。由于 CDP `callFunctionOn` 不支持同步执行超时参数，宿主超时仅表示调用方停止等待，页面里已经开始的同步脚本仍可能继续执行；涉及副作用的操作超时后请先核对页面状态再重试。
 
+`browser_act` 在派发第 0 步之前会对整批 `steps` 做静态参数预校验（覆盖 `hover`、`type` 的 `replace`/`keyDelay`、`press_key` 组合键及重复物理键、`scroll` 参数组合与 `wait` 条件），命中静态参数错误时返回 `completedSteps: 0`、`failedStepIndex`、`failedStepAction` 与 `retryable: false` 且零输入派发。读取 `browser://tabs/{tabId}/snapshot` 资源或执行 Set-of-Marks（`marks`）标注截图不会推进 `diff` 快照基线。`browser://state` 与 `browser_navigate({ action: "tabs" })` 暴露连接级 `inputBlocked`（仅在永久清理失败锁死托管输入时为 `true`，不含瞬态清理）；当其为 `true` 时应新建浏览器会话/连接，而不是反复刷新引用。
+
 ## 单端点双时代协议自动协商
 
 所有传输方式（`stdio`、Streamable HTTP `/mcp` 与本地 `socket`）均在单一端点上自动识别并协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`（`MCP_SUPPORTED_VERSIONS`）。
@@ -30,6 +32,9 @@
 ```bash
 # 默认 stdio MCP 服务（首次调用 open 时按需延迟启动浏览器）
 npx -y --package=stealthcdp stealthcdp-mcp
+
+# 低上下文开销 3 工具精简配置（仅启用 navigate / observe / act，工具定义约减少 34%）
+npx -y --package=stealthcdp stealthcdp-mcp --disable-tool browser_evaluate,browser_devtools,browser_handoff
 
 # 启动有头模式、拟人输入节奏与远程人工接管的 HTTP MCP 服务
 STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
@@ -81,9 +86,11 @@ await httpService.close();
 # 启动后台守护进程（状态文件权限受限为本机当前用户 0600）
 stealthcdp daemon start --input-mode human
 
-# 导航、增量快照、批量填表提交及读取网络/控制台错误
+# 导航、分页/增量快照、等待条件、批量填表提交及读取网络/控制台错误
 stealthcdp open https://example.com --snap
+stealthcdp snap --limit 200 --offset 200
 stealthcdp snap --diff
+stealthcdp wait --text "Saved" --frame f2
 stealthcdp fill e3 "agent@example.com" --submit --diff
 stealthcdp batch --stdin --diff <<'EOF'
 [{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]
