@@ -2,6 +2,19 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.2.4 — 2026-12-13
+
+### Added
+
+- **Ownership-aware `Network.disable()` & MCP capture teardown**: Added `tab.network.disable()` and internal `acquireCapture()` (`src/page/network.ts`) distinguishing explicit `enable()` calls, internal capture leases, listeners (`responses`/`failures`, `waitForResponse`), in-flight config updates (`setExtraHeaders`, `setCacheEnabled(false)`, `setOffline(true)`), and active overrides, sending `Network.disable` only when no holders remain. `DevtoolsCaptureManager` (`src/mcp/devtools-capture.ts`) now tears down `Network` cleanly on `stop`, tab close, and session `dispose()`, rolls back partial `Network.enable` failures without disturbing other holders, and retains idempotent release retries when teardown is deferred or transiently refused.
+- **Factual `DocumentEnvironment` display fields**: Added read-only `window` (`screenX`, `screenY`, `outerWidth`, `outerHeight`), `visibilityState`, and `hasFocus` fields to `DocumentEnvironment` (`src/page/environment.ts`) sampled in the same single isolated-world evaluation.
+- **Headful Xvfb & persistent-profile stealth verification**: Added `AUDIT_XVFB=1` (`benchmarks/audit.ts`, `.github/workflows/test.yml`), `intlLocale` / document `Accept-Language` checks and variant-grouped `exceptionSummary` (`benchmarks/audit/page.js`, `benchmarks/audit-checks.ts`, `benchmarks/audit-report.ts`), full-workflow MCP wire-hygiene offline tests (`test/unit/stealth-v024-hygiene.test.ts`), and persistent-profile / Service Worker restart-update / `Browser.connect({ attach: 'created' })` integration tests (`test/integration/persistent-profile-stealth.test.ts`).
+
+### Fixed
+
+- **Bidirectional Worker `BrowserContext` isolation**: Fixed `Browser.resolveWorkerEnvironment()` (`src/browser/browser.ts`) to resolve Chrome's non-empty `defaultBrowserContextId` through `contextMap` instead of comparing against `defaultContext.id` (`undefined`), stopped `resolveContext()` from aliasing unrecognized foreign context IDs to `defaultContext`, excluded unconfirmed foreign tabs and closing (`BrowserContext.isClosing`, `src/browser/context.ts`) or disposed contexts from Worker override resolution, and aligned `README.md`, `README.zh-CN.md`, `docs/environment.md`, `docs/zh-CN/environment.md`, `docs/api.md`, `docs/zh-CN/api.md`, `docs/benchmarks.md`, and `docs/zh-CN/benchmarks.md` with observed Chromium Worker / `Emulation.setLocaleOverride` boundaries.
+- **Ephemeral incognito `maskHeadless` Client Hints probe**: `Browser.maskHeadless()` (`src/browser/browser.ts`) now samples native UA-CH on `chrome://version` inside a disposable ephemeral `BrowserContext` (`browser.newContext()`) rather than `defaultContext` so persistent `userDataDir` profiles never record `chrome://version` in browsing history, reporting any probe context disposal failure to `browser.errors`.
+
 ## 0.2.3 — 2026-12-13
 
 ### Fixed
