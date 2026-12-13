@@ -446,6 +446,22 @@ export class Browser {
   tabForFrame(frameId: string, tabs: readonly Tab[] = this.tabs): Tab | undefined {
     return tabs.find((tab) => tab.frames.some((frame) => frame.id === frameId));
   }
+  // A download can start before a popup attaches, or after its target has gone.
+  // Never redirect a known target to another context's download directory.
+  private unattachedDownloadContext(frameId: string): BrowserContext | undefined {
+    const info = this.targetInfo.get(frameId);
+    if (info?.browserContextId) return this.contextMap.get(info.browserContextId);
+    if (info?.type === 'page') return this.defaultContext;
+
+    // A vanished target or unmapped subframe leaves only the configured paths.
+    let candidate: BrowserContext | undefined;
+    for (const context of this.contexts) {
+      if (context.closed || context.isClosing || !context.downloadDirectory) continue;
+      if (candidate && candidate.downloadDirectory !== context.downloadDirectory) return;
+      candidate = context;
+    }
+    return candidate;
+  }
   /** @internal Resolves `browserContextId` to its `BrowserContext`, querying CDP when unknown. */
   async resolveContext(
     id: string | undefined,
@@ -498,16 +514,19 @@ export class Browser {
     });
     this.cdp.on('Browser.downloadWillBegin', (e) => {
       const tab = this.tabForFrame(e.frameId);
-      if (!tab?.context.downloadDirectory) return;
+      const context = tab?.context ?? this.unattachedDownloadContext(e.frameId);
+      if (!context?.downloadDirectory) return;
+      if (!tab && (context.closed || context.isClosing || !/^[\w-]+$/.test(e.guid))) return;
       const download = new Download(
-        tab.context,
+        context,
         e.guid,
         e.url,
         e.suggestedFilename,
-        tab.context.downloadDirectory,
+        context.downloadDirectory,
       );
       this.downloads.set(e.guid, download);
-      tab.downloads.emit(download);
+      // Unattributed downloads only need filename finalization, never a tab receipt.
+      tab?.downloads.emit(download);
     });
     this.cdp.on('Browser.downloadProgress', (e) => {
       const download = this.downloads.get(e.guid);

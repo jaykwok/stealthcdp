@@ -129,6 +129,8 @@ await source.dragTo(target, { mode: 'auto' }); // 自动识别 HTML5 draggable �
 
 `tab.network` 提供请求监听与路由改写（仅在注册路由或认证回调时按需启用 `Fetch.enable`；调用 `tab.network.disable()` 可释放显式 `enable()` 持有权，在无剩余监听器、内部采集、额外请求头、禁缓存或离线覆盖时发送 `Network.disable`）。`context.setDownloadDirectory(dir)` 通过 CDP `allowAndName` 启用静默下载，并在完成后于 `dir` 内按清洗后的原始文件名落盘（重名时自动追加 ` (1)`、` (2)` 等后缀），通过 `Download`（`filename`、`path()`、`saveAs()`）访问。
 
+如果下载开始时标签页尚未附着或弹窗已经关闭，StealthCDP 仍可根据目标所属上下文的下载目录恢复文件名。若目标信息已丢失，只有在活跃上下文已配置的下载目录去重后仅有一个时才会恢复文件名。此类下载不触发 `tab.downloads` 事件，也不会使 `tab.waitForDownload()` 返回。
+
 ```ts
 const remove = await tab.network.route(/\/api\/items/, async (route) => {
   if (route.request.request.method === 'POST') {

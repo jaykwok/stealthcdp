@@ -1,4 +1,13 @@
-import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -1059,6 +1068,37 @@ test('BrowserMcpSession configures downloadDir on pre-existing tabs and updates 
   expect(tab.id).toBe(existingId);
   expect(downloadCalls).toHaveLength(1);
 
+  // A popup can disappear before downloadWillBegin. Restore the name without
+  // assigning its download to the opener or consuming the next MCP receipt.
+  await writeFile(join(dlDir, 'manual-guid'), 'manual');
+  await writeFile(join(dlDir, 'report.pdf'), 'original');
+  const popup = chrome.addPage({ openerId: tab.id });
+  chrome.destroyTarget(popup);
+  chrome.emit('Browser.downloadWillBegin', {
+    frameId: popup,
+    guid: 'manual-guid',
+    url: 'https://example.test/report.pdf',
+    suggestedFilename: '../report.pdf',
+  });
+  chrome.emit('Browser.downloadProgress', {
+    guid: 'manual-guid',
+    totalBytes: 6,
+    receivedBytes: 6,
+    state: 'completed',
+  });
+  await poll(
+    async () => {
+      const names = await readdir(dlDir);
+      return names.includes('report (1).pdf') && !names.includes('manual-guid') ? true : undefined;
+    },
+    { timeout: 2000 },
+    'unattributed popup download',
+  );
+  expect(await readFile(join(dlDir, 'report (1).pdf'), 'utf8')).toBe('manual');
+  expect(await readFile(join(dlDir, 'report.pdf'), 'utf8')).toBe('original');
+  expect(session.downloadList()).toEqual([]);
+  expect(session.latestDownload).toBe(0);
+
   // Completed download renames <guid> to sanitized original filename before downloadList/wait settle.
   await writeFile(join(dlDir, 'dl-guid-1'), 'pdf-bytes');
   const waiting = session.waitForDownload(session.tabAlias(tab.id), undefined, { timeout: 2000 });
@@ -1076,14 +1116,13 @@ test('BrowserMcpSession configures downloadDir on pre-existing tabs and updates 
   });
   const entry = await waiting;
   expect(entry).toMatchObject({
+    sequence: 1,
     guid: 'dl-guid-1',
     suggestedFilename: '../invoice.pdf',
     state: 'completed',
     file: 'invoice.pdf',
   });
-  expect(
-    await import('node:fs/promises').then((fs) => fs.readFile(join(dlDir, 'invoice.pdf'), 'utf8')),
-  ).toBe('pdf-bytes');
+  expect(await readFile(join(dlDir, 'invoice.pdf'), 'utf8')).toBe('pdf-bytes');
 });
 
 test('concurrent getBrowser() waits for prepareContext() and shares failure rollback', async (t) => {

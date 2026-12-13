@@ -2,6 +2,12 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.2.5 — 2026-12-13
+
+### Fixed
+
+- **Filename materialization for unattached and transient-popup downloads**: Updated `Browser.downloadWillBegin` (`src/browser/browser.ts`) with `unattachedDownloadContext()` so new downloads triggered from unattached tabs (e.g., manual downloads in shared contexts under `--endpoint` / `attach: 'created'`) or short-lived `window.open` / `target="_blank"` popups that have not finished attaching or already closed still materialize their sanitized Chrome-suggested filename and extension on completion (with collision deduplication ` (1)`, ` (2)`, ...) instead of remaining raw GUIDs on disk. Context lookup prioritizes exact `targetInfo.get(frameId)` resolution and falls back to the configured directory only when all live contexts share a single distinct `downloadDirectory`; unattributed downloads validate `guid` (`/^[\w-]+$/`) and never emit `tab.downloads` or disturb MCP download receipts and wait cursors. Updated bilingual download documentation (`docs/api.md`, `docs/zh-CN/api.md`, `docs/mcp.md`, `docs/zh-CN/mcp.md`) and added offline regression tests (`test/unit/browser-lifecycle.test.ts`, `test/unit/mcp-session.test.ts`).
+
 ## 0.2.4 — 2026-12-13
 
 ### Added

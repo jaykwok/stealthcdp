@@ -1,11 +1,79 @@
 import assert from 'node:assert/strict';
+import { mkdtempDisposable, readFile, writeFile } from 'node:fs/promises';
 import { connect } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
-import { Browser, ProtocolError } from '../../src/index.ts';
+import { Browser, Download, ProtocolError } from '../../src/index.ts';
 import { BrowserProcess } from '../../src/browser/launcher.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { poll } from '../../src/utils.ts';
+
+test('unattached downloads use a known context or a single unambiguous download directory', async (t) => {
+  await using dir = await mkdtempDisposable(join(tmpdir(), 'stealthcdp-download-'));
+  await using chrome = await ScriptedChrome.start({ defaultBrowserContextId: 'default-id' });
+  chrome.handle('Browser.setDownloadBehavior', () => {});
+  await using browser = await chrome.connect({ attach: 'created' });
+  const isolated = await browser.newContext();
+  const unconfigured = await browser.newContext();
+  const otherDir = join(dir.path, 'other');
+  await isolated.setDownloadDirectory(otherDir);
+  const received: Download[] = [];
+  const progress = Download.prototype.progress;
+  t.mock.method(
+    Download.prototype,
+    'progress',
+    function (this: Download, state: Download['status']) {
+      received.push(this);
+      progress.call(this, state);
+    },
+  );
+  const complete = async (
+    frameId: string,
+    guid: string,
+    state: 'completed' | 'canceled' = 'completed',
+  ) => {
+    chrome.emit('Browser.downloadWillBegin', {
+      frameId,
+      guid,
+      url: 'https://example.test/file',
+      suggestedFilename: '附件.pdf',
+    });
+    chrome.emit('Browser.downloadProgress', { guid, state, totalBytes: 1, receivedBytes: 1 });
+    await browser.cdp.send('Browser.getVersion');
+  };
+
+  // A known but unconfigured or foreign context must never borrow the only directory.
+  await complete(chrome.addPage({ browserContextId: unconfigured.id }), 'disabled');
+  await complete(chrome.addPage({ browserContextId: 'unknown' }), 'foreign');
+  await complete('unmapped-child', 'single', 'canceled');
+  assert.deepEqual(
+    received.map((d) => d.guid),
+    ['single'],
+  );
+  assert.equal(received[0]!.status, 'canceled');
+  assert.equal(received[0]!.directory, otherDir);
+
+  await browser.defaultContext.setDownloadDirectory(dir.path);
+  await complete('gone', 'ambiguous');
+  await writeFile(join(otherDir, 'isolated'), 'a');
+  await writeFile(join(dir.path, 'manual'), 'b');
+  await complete(chrome.addPage({ browserContextId: isolated.id }), 'isolated');
+  await complete(chrome.addPage({ browserContextId: 'default-id' }), 'manual');
+  assert.deepEqual(
+    received.map((d) => d.guid),
+    ['single', 'isolated', 'manual'],
+  );
+  assert.equal(await received[1]!.path(), join(otherDir, '附件.pdf'));
+  assert.equal(await received[2]!.path(), join(dir.path, '附件.pdf'));
+  assert.equal(await readFile(join(dir.path, '附件.pdf'), 'utf8'), 'b');
+
+  await isolated.setDownloadDirectory(dir.path);
+  await complete('gone', 'shared', 'canceled');
+  assert.equal(received.at(-1)!.guid, 'shared');
+  assert.equal(browser.tabs.length, 0);
+});
 
 test('a page that closes during the initial attachment does not fail connect()', async () => {
   await using chrome = await ScriptedChrome.start();
