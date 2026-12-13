@@ -26,6 +26,9 @@ export interface DocumentEnvironment extends NavigatorSnapshot {
     colorDepth: number;
   };
   viewport: { width: number; height: number; devicePixelRatio: number };
+  window?: { screenX: number; screenY: number; outerWidth: number; outerHeight: number };
+  visibilityState?: DocumentVisibilityState;
+  hasFocus?: boolean;
   webgl?: { vendor: string; renderer: string } | { error: string };
 }
 export interface EnvironmentReport {
@@ -129,7 +132,7 @@ async function sampleEnvironment(
   const document = await frame.evaluate<DocumentEnvironment>(
     `(async()=>{
     const values=await (${navigatorSnapshot.toString()})();
-    const result={...values,screen:{width:screen.width,height:screen.height,availWidth:screen.availWidth,availHeight:screen.availHeight,colorDepth:screen.colorDepth},viewport:{width:innerWidth,height:innerHeight,devicePixelRatio}};
+    const result={...values,screen:{width:screen.width,height:screen.height,availWidth:screen.availWidth,availHeight:screen.availHeight,colorDepth:screen.colorDepth},viewport:{width:innerWidth,height:innerHeight,devicePixelRatio},window:{screenX,screenY,outerWidth,outerHeight},visibilityState:document.visibilityState,hasFocus:document.hasFocus()};
     ${options.webgl ? `let gl;try {const canvas=document.createElement('canvas');gl=canvas.getContext('webgl');if(!gl)throw Error('WebGL unavailable');const info=gl.getExtension('WEBGL_debug_renderer_info');result.webgl={vendor:String(gl.getParameter(info?info.UNMASKED_VENDOR_WEBGL:gl.VENDOR)),renderer:String(gl.getParameter(info?info.UNMASKED_RENDERER_WEBGL:gl.RENDERER))}}catch(error){result.webgl={error:String(error)}}finally{try{gl?.getExtension('WEBGL_lose_context')?.loseContext()}catch{}}` : ''}
     return result;
   })()`,

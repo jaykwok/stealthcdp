@@ -97,7 +97,7 @@ For minimal context overhead (navigate/observe/act only, ~34% smaller tool schem
 ## Protocol Hygiene & Environment Consistency
 
 - Default launches use `transport: 'pipe'` (no open TCP debugging port), disable `AutomationControlled`, and keep `Runtime`, `Console`, `Debugger`, and whole-document `DOM` domains off.
-- `Tab.setEnvironment()` preserves native HiDPI `devicePixelRatio` when `deviceScaleFactor` is omitted (`0`) and—together with `maskHeadless: true`—synchronizes UA, UA-CH, locale, and timezone across pages, OOPIFs, Dedicated Workers, Shared Workers, and Service Workers before script execution.
+- `Tab.setEnvironment()` preserves native HiDPI `devicePixelRatio` when `deviceScaleFactor` is omitted (`0`) and—together with `maskHeadless: true` (probing native UA-CH in a disposable ephemeral `BrowserContext`)—applies UA, UA-CH, and timezone overrides to pages, OOPIFs, and paused Workers (`Emulation.setLocaleOverride` applies at the page root as shared renderer ICU state; aligning `SharedWorker`/`ServiceWorker` `navigator.userAgent` requires launch-level `userAgent` or `nativeEnvironment`).
 - See [Environment & Protocol Hygiene](docs/environment.md) and [Trusted Input & Pacing](docs/input.md).
 
 ## Development

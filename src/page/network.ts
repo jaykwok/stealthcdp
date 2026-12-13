@@ -135,15 +135,21 @@ export class Network {
   readonly responses: EventHub<Response> = new LazyHub(
     () => {
       // Sends nothing once enabled; each subscription retries a setup that failed.
-      void this.enable().catch((e) => this.tab.reportError(e));
+      void this.enableEach().catch((e) => this.tab.reportError(e));
     },
     (error) => this.tab.reportError(error),
   );
   /** Emits `Network.loadingFailed` events once the Network domain is enabled (does not enable it). */
   readonly failures: EventHub<FailedRequest> = new EventHub((error) => this.tab.reportError(error));
   private wanted = false;
+  private explicitEnabled = false;
+  private captureLeases = 0;
+  private pendingConfigOps = 0;
+  private pendingRelease = false;
   // Retain the in-flight setup too: every caller must wait until CDP has enabled the domain.
   private enabled = new Map<Session, Promise<void>>();
+  private active = new Set<Session>();
+  private disabling = new Map<Session, Promise<void>>();
   private routes: Array<{ pattern: RegExp; handler: (route: Route) => Promise<void> | void }> = [];
   private credentials?: { username: string; password: string };
   private headers: Record<string, string> = {};
@@ -162,6 +168,8 @@ export class Network {
     session.disconnected.on(() => {
       this.configured.delete(session);
       this.enabled.delete(session);
+      this.active.delete(session);
+      this.disabling.delete(session);
       pendingRequests.clear();
       for (const key of this.authAttempts)
         if (key.startsWith(`${session.id}:`)) this.authAttempts.delete(key);
@@ -238,11 +246,117 @@ export class Network {
     if (this.routes.length || this.credentials) await this.updateFetch(session).catch(report);
   }
   get networkEnabled(): boolean {
-    return this.wanted;
+    return this.wanted || this.active.size > 0;
+  }
+  private get hasNonConfigHolders(): boolean {
+    return (
+      this.explicitEnabled ||
+      this.captureLeases > 0 ||
+      this.responses.size > 0 ||
+      this.failures.size > 0 ||
+      Object.keys(this.headers).length > 0 ||
+      !this.cacheEnabled ||
+      this.offline
+    );
+  }
+  private get hasActiveHolders(): boolean {
+    return this.pendingConfigOps > 0 || this.hasNonConfigHolders;
   }
   /** Enables the Network domain on every tab session, now and for later OOPIFs. */
   async enable(): Promise<void> {
-    await this.enableEach();
+    const wasExplicit = this.explicitEnabled;
+    this.explicitEnabled = true;
+    this.pendingRelease = false;
+    try {
+      await this.enableEach();
+    } catch (error) {
+      if (!wasExplicit) this.explicitEnabled = false;
+      throw error;
+    }
+  }
+  /**
+   * Releases an explicit `enable()` call and sends `Network.disable` on active sessions when no
+   * listeners, internal captures, in-flight config updates, extra headers, cache-disable or
+   * offline overrides remain. Returns `true` when the Network domain is left disabled, `false`
+   * when other holders remain.
+   */
+  async disable(): Promise<boolean> {
+    this.explicitEnabled = false;
+    return this.disableIfUnused();
+  }
+  /**
+   * @internal Synchronously claims an internal capture lease and starts enabling Network.
+   * Call `release()` on stop or after cleaning up listeners on a failed start; if `release()`
+   * rejects due to a transient `Network.disable` failure, calling `release()` again retries
+   * teardown without double-decrementing the lease.
+   */
+  acquireCapture(): { ready: Promise<void>; release: () => Promise<boolean> } {
+    this.captureLeases++;
+    this.pendingRelease = false;
+    let released = false;
+    const release = async (): Promise<boolean> => {
+      if (!released) {
+        released = true;
+        this.captureLeases = Math.max(0, this.captureLeases - 1);
+      }
+      return this.disableIfUnused();
+    };
+    return { ready: this.enableEach(), release };
+  }
+  private finishConfigOp(): void {
+    this.pendingConfigOps = Math.max(0, this.pendingConfigOps - 1);
+    if (this.pendingConfigOps === 0 && this.pendingRelease) {
+      this.pendingRelease = false;
+      if (!this.hasActiveHolders && (this.wanted || this.active.size > 0 || this.enabled.size > 0))
+        void this.disableIfUnused().catch((error: unknown) => this.tab.reportError(error));
+    }
+  }
+  private async disableIfUnused(): Promise<boolean> {
+    if (this.hasActiveHolders) {
+      if (this.pendingConfigOps > 0 && !this.hasNonConfigHolders) this.pendingRelease = true;
+      return false;
+    }
+    this.pendingRelease = false;
+    this.wanted = false;
+    const targets = [...new Set([...this.enabled.keys(), ...this.active])];
+    if (!targets.length) return true;
+    const failures: unknown[] = [];
+    for (const session of targets) {
+      if (this.wanted || this.hasActiveHolders) return false;
+      if (session.closed) continue;
+      await this.disableSession(session).catch((error: unknown) => {
+        if (!sessionGone(session, error)) failures.push(error);
+      });
+    }
+    if (failures.length) throw failures[0];
+    return !this.wanted && this.active.size === 0;
+  }
+  private disableSession(session: Session): Promise<void> {
+    const existingDisable = this.disabling.get(session);
+    if (existingDisable) return existingDisable;
+    const pendingEnable = this.enabled.get(session);
+    if (!pendingEnable && !this.active.has(session)) return Promise.resolve();
+    this.enabled.delete(session);
+    const teardown = (async () => {
+      if (pendingEnable) await pendingEnable.catch(() => {});
+      if (!this.active.has(session) || this.wanted || session.closed) return;
+      try {
+        await session.send('Network.disable');
+        this.active.delete(session);
+      } catch (error) {
+        if (sessionGone(session, error)) return;
+        // Chrome did not confirm Network.disable; keep the session marked enabled for retry.
+        if (!this.enabled.has(session)) this.enabled.set(session, Promise.resolve());
+        throw error;
+      }
+    })();
+    this.disabling.set(session, teardown);
+    void teardown
+      .finally(() => {
+        if (this.disabling.get(session) === teardown) this.disabling.delete(session);
+      })
+      .catch(() => {});
+    return teardown;
   }
   /** Runs `step` on each live session in turn, including sessions that join meanwhile. */
   private async eachSession(
@@ -268,15 +382,24 @@ export class Network {
       });
     } catch (error) {
       // A first request that enabled nothing leaves the domain off; an earlier one still stands.
-      if (first && !this.enabled.size) this.wanted = false;
+      if (first && !this.enabled.size && !this.active.size) this.wanted = false;
       throw error;
     }
   }
   private enableSession(session: Session): Promise<void> {
     const existing = this.enabled.get(session);
     if (existing) return existing;
-    const setup = (async () => {
+    const prevDisable = this.disabling.get(session);
+    let setup!: Promise<void>;
+    setup = (async () => {
+      if (prevDisable) await prevDisable.catch(() => {});
+      if (!this.wanted || session.closed) {
+        if (this.enabled.get(session) === setup) this.enabled.delete(session);
+        return;
+      }
       await session.send('Network.enable');
+      this.active.add(session);
+      if (!this.wanted || session.closed) return;
       if (Object.keys(this.headers).length)
         await session.send('Network.setExtraHTTPHeaders', { headers: this.headers });
       if (!this.cacheEnabled)
@@ -387,26 +510,46 @@ export class Network {
         Buffer.from(value).toString('latin1'),
       ]),
     );
-    if (this.wanted || Object.keys(next).length)
-      await this.enableEach((s) => s.send('Network.setExtraHTTPHeaders', { headers: next }));
-    this.headers = next;
+    const needsHold = Object.keys(next).length > 0;
+    if (needsHold) this.pendingConfigOps++;
+    try {
+      if (this.wanted || needsHold)
+        await this.enableEach((s) => s.send('Network.setExtraHTTPHeaders', { headers: next }));
+      this.headers = next;
+    } finally {
+      if (needsHold) this.finishConfigOp();
+    }
   }
   async setCacheEnabled(enabled: boolean): Promise<void> {
-    if (this.wanted || !enabled)
-      await this.enableEach((s) => s.send('Network.setCacheDisabled', { cacheDisabled: !enabled }));
-    this.cacheEnabled = enabled;
+    const needsHold = !enabled;
+    if (needsHold) this.pendingConfigOps++;
+    try {
+      if (this.wanted || needsHold)
+        await this.enableEach((s) =>
+          s.send('Network.setCacheDisabled', { cacheDisabled: !enabled }),
+        );
+      this.cacheEnabled = enabled;
+    } finally {
+      if (needsHold) this.finishConfigOp();
+    }
   }
   async setOffline(offline: boolean): Promise<void> {
-    if (this.wanted || offline)
-      await this.enableEach((s) =>
-        s.send('Network.emulateNetworkConditions', {
-          offline,
-          latency: 0,
-          downloadThroughput: -1,
-          uploadThroughput: -1,
-        }),
-      );
-    this.offline = offline;
+    const needsHold = offline;
+    if (needsHold) this.pendingConfigOps++;
+    try {
+      if (this.wanted || needsHold)
+        await this.enableEach((s) =>
+          s.send('Network.emulateNetworkConditions', {
+            offline,
+            latency: 0,
+            downloadThroughput: -1,
+            uploadThroughput: -1,
+          }),
+        );
+      this.offline = offline;
+    } finally {
+      if (needsHold) this.finishConfigOp();
+    }
   }
   waitForResponse(
     predicate: (response: Response) => boolean,
@@ -416,10 +559,17 @@ export class Network {
     return this.tab.waitEvent(this.responses, predicate, options, 'network response');
   }
   dispose(): void {
+    this.explicitEnabled = false;
+    this.captureLeases = 0;
+    this.pendingConfigOps = 0;
+    this.pendingRelease = false;
+    this.wanted = false;
     this.responses.clear();
     this.failures.clear();
     this.configured.clear();
     this.enabled.clear();
+    this.active.clear();
+    this.disabling.clear();
     this.authAttempts.clear();
   }
 }

@@ -28,7 +28,7 @@ Run these commands on Linux, macOS, or CI runners with Chrome installed:
 # MCP latency, snapshot scaling, and multi-lease pool benchmark
 BENCH_SAMPLES=7 BENCH_ROUNDS=5 npm run bench:mcp
 
-# Differential environment & Worker consistency audit
+# Differential environment & Worker consistency audit (add AUDIT_XVFB=1 on Linux for headful Xvfb)
 AUDIT_REPEATS=2 AUDIT_TRANSPORTS=pipe,websocket npm run bench:audit
 
 # Bounded 20-cycle soak verification

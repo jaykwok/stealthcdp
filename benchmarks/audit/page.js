@@ -14,7 +14,9 @@ async function environment() {
       'webdriver',
     ].map((k) => [k, field(nav[k])]),
   );
-  result.timezone = field(Intl.DateTimeFormat().resolvedOptions().timeZone);
+  const intl = Intl.DateTimeFormat().resolvedOptions();
+  result.timezone = field(intl.timeZone);
+  result.intlLocale = field(intl.locale);
   result.secureContext = field(globalThis.isSecureContext);
   result.display =
     typeof document === 'undefined'

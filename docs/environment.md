@@ -18,7 +18,7 @@ On default automation paths, `stealthcdp` avoids enabling leaky or noisy CDP dom
 `tab.setEnvironment(env)` applies CDP emulation overrides (`Emulation.setDeviceMetricsOverride`, `Emulation.setUserAgentOverride`, `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`, `Emulation.setGeolocationOverride`) across the main frame, child OOPIFs, and Worker targets:
 
 - **HiDPI preservation**: When `viewport.deviceScaleFactor` is omitted, `stealthcdp` passes `0` to `Emulation.setDeviceMetricsOverride` so Chrome preserves the host display's native `window.devicePixelRatio` instead of forcing `1`.
-- **Unified Dedicated, Shared, and Service Worker alignment**: Enabling `maskHeadless: true` on `Browser.launch()` or calling `tab.setEnvironment(...)` automatically enables browser-root and page-level Worker auto-attach (`waitingForDebugger: true`), applying matching `Network.setUserAgentOverride` (with structured `UserAgentMetadata` Client Hints), `Emulation.setTimezoneOverride`, and `Emulation.setLocaleOverride` before Worker script evaluation begins. Manual `browser.attachSession(workerTargetId)` calls (`waitingForDebugger: false`) are never disturbed.
+- **Dedicated, Shared, and Service Worker alignment**: Enabling `maskHeadless: true` on `Browser.launch()` (which samples native Client Hints in a disposable ephemeral `BrowserContext` so persistent profiles never record `chrome://version` in history) or calling `tab.setEnvironment(...)` automatically enables browser-root and page-level Worker auto-attach (`waitingForDebugger: true`), matching both the default browser context and isolated `BrowserContext`s to apply `Emulation.setUserAgentOverride` (with structured `UserAgentMetadata` Client Hints) and `Emulation.setTimezoneOverride` before Worker script evaluation begins. In Chromium, `Emulation.setLocaleOverride` is shared renderer-process ICU state applied at the page root (calling it again on same-process Workers fails with `Another locale override is already in effect`), and aligning `SharedWorker` / `ServiceWorker` `navigator.userAgent` across runtime sessions requires launch-level `userAgent` (`--user-agent`) or `nativeEnvironment`. Manual `browser.attachSession(workerTargetId)` calls (`waitingForDebugger: false`) are never disturbed.
 
 ```ts
 import { Browser } from 'stealthcdp';
@@ -65,6 +65,6 @@ const diagnostics = await tab.diagnoseEnvironment({ worker: true, webgl: true })
 console.log(report.document.timezone, report.differences, diagnostics.frames.length);
 ```
 
-- `inspectEnvironment`: Captures `EnvironmentReport` (`NavigatorSnapshot`, `DocumentEnvironment`, screen/viewport metrics, optional Dedicated Worker snapshot, and optional WebGL renderer info).
+- `inspectEnvironment`: Captures `EnvironmentReport` (`NavigatorSnapshot`, `DocumentEnvironment` including screen/viewport metrics, factual `window` geometry, `visibilityState`, and `hasFocus`, optional Dedicated Worker snapshot, and optional WebGL renderer info).
 - `diagnoseEnvironment`: Cross-checks main document vs Worker UA/languages/timezone, Client Hints brands, viewport/DPR invariants, and optional `fontSelectors` metrics (`EnvironmentDiagnostics`).
 - `alignEnvironment`: Applies `Environment` overrides (and optional `GeoIPResolver` lookup) and returns `EnvironmentVerification` confirming all requested fields took effect.

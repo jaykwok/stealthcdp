@@ -20,16 +20,31 @@ const fields = [
   'hardwareConcurrency',
   'deviceMemory',
   'timezone',
+  'intlLocale',
   'secureContext',
   'clientHints',
 ];
-const required = new Set(fields.filter((f) => !['deviceMemory', 'clientHints'].includes(f)));
+const optional = new Set(['intlLocale']);
+const required = new Set(
+  fields.filter((f) => !['deviceMemory', 'clientHints', 'intlLocale'].includes(f)),
+);
 const contexts = ['dedicated', 'shared', 'service'];
 const properties = ['navigator', 'navigatorOwn', 'window', 'chrome'];
 const names = (value: unknown) => (Array.isArray(value) ? [...value].sort() : undefined);
+const languageTags = (value: string) =>
+  value
+    .split(',')
+    .map((item) => item.split(';')[0]!.trim().toLowerCase())
+    .filter(Boolean);
+
+export interface CheckAuditOptions {
+  /** Require `intlLocale` on every document and Worker sample (enabled for current audit runs). */
+  requireIntlLocale?: boolean;
+}
 
 /** Controlled localhost Chrome fixture invariants, not a bot-detection verdict or timing gate. */
-export function checkAudit(evidence: AuditEvidence) {
+export function checkAudit(evidence: AuditEvidence, options: CheckAuditOptions = {}) {
+  const requireIntlLocale = options.requireIntlLocale === true;
   const failures: AuditFinding[] = [],
     exceptions: AuditFinding[] = [];
   let checks = 0;
@@ -105,7 +120,7 @@ export function checkAudit(evidence: AuditEvidence) {
     const masked = run.variant?.maskHeadless === true;
     const allowed = new Set(
       overridden
-        ? ['userAgent', 'language', 'languages', 'timezone', 'clientHints']
+        ? ['userAgent', 'language', 'languages', 'intlLocale', 'timezone', 'clientHints']
         : masked
           ? ['userAgent', 'clientHints']
           : [],
@@ -179,10 +194,13 @@ export function checkAudit(evidence: AuditEvidence) {
       );
       for (const field of fields) {
         const actual = sample.environment[field];
+        if (actual === undefined && optional.has(field) && !requireIntlLocale) continue;
         const original = baseline?.environment[field];
         check(
           actual?.status === 'observed' ||
-            (!required.has(field) && actual?.status === 'unsupported'),
+            (!required.has(field) &&
+              !(requireIntlLocale && field === 'intlLocale') &&
+              actual?.status === 'unsupported'),
           id,
           phase,
           'environment',
@@ -219,6 +237,18 @@ export function checkAudit(evidence: AuditEvidence) {
           'override',
           'Explicit document timezone was not applied',
         );
+        if (
+          run.variant.environment.locale &&
+          (requireIntlLocale || sample.environment.intlLocale !== undefined)
+        ) {
+          check(
+            sample.environment.intlLocale?.value === run.variant.environment.locale,
+            id,
+            phase,
+            'override',
+            'Explicit document Intl locale was not applied',
+          );
+        }
       } else if (masked && baseline) {
         check(
           sample.environment.userAgent?.value ===
@@ -242,9 +272,18 @@ export function checkAudit(evidence: AuditEvidence) {
         for (const field of fields) {
           const actual = worker.environment?.[field],
             page = sample.environment[field];
+          if (
+            actual === undefined &&
+            page === undefined &&
+            optional.has(field) &&
+            !requireIntlLocale
+          )
+            continue;
           check(
             actual?.status === 'observed' ||
-              (!required.has(field) && actual?.status === 'unsupported'),
+              (!required.has(field) &&
+                !(requireIntlLocale && field === 'intlLocale') &&
+                actual?.status === 'unsupported'),
             id,
             phase,
             'worker',
@@ -339,6 +378,20 @@ export function checkAudit(evidence: AuditEvidence) {
             'headers',
             `${context} HTTP UA differs from its navigator`,
           );
+          if (overridden && context === 'document' && run.variant.environment.acceptLanguage) {
+            const actualAl = request.headers?.['accept-language'];
+            check(
+              typeof actualAl === 'string' &&
+                isDeepStrictEqual(
+                  languageTags(actualAl),
+                  languageTags(String(run.variant.environment.acceptLanguage)),
+                ),
+              id,
+              phase,
+              'headers',
+              'Explicit document HTTP Accept-Language was not applied',
+            );
+          }
           const secChUa = request.headers?.['sec-ch-ua'];
           if (typeof secChUa === 'string') {
             const unescapedSecChUa = secChUa.replace(/\\(.)/g, '$1');
@@ -388,11 +441,18 @@ export function checkAudit(evidence: AuditEvidence) {
       }
     }
   }
+  const exceptionSummary: Record<string, number> = {};
+  for (const e of exceptions) {
+    const group = e.run.replace(/-\d+$/, '');
+    const key = `${group} | ${e.check}: ${e.detail}`;
+    exceptionSummary[key] = (exceptionSummary[key] ?? 0) + 1;
+  }
   return {
     passed: failures.length === 0,
     checks,
     failures,
     exceptions,
+    exceptionSummary,
     policy:
       'Required Chrome localhost samples, scoped cleanup, stable fields/descriptors and per-sample HTTP UA; no display/timing equality or detection claim.',
   };

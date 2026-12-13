@@ -136,6 +136,10 @@ export class BrowserContext {
   get closed(): boolean {
     return this.disposed || this.browser.closed;
   }
+  /** @internal True while `Target.disposeBrowserContext` is in flight. */
+  get isClosing(): boolean {
+    return !!this.closing;
+  }
   /**
    * Read-only snapshot of HTTP(S) origins known to this context: origins previously committed by
    * any frame plus origins currently loaded in open tabs' frames.

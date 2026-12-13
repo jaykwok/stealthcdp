@@ -18,7 +18,7 @@
 `tab.setEnvironment(env)` 在主 Frame、跨域子 OOPIF 与 Worker 目标上同步应用 CDP 覆盖（`Emulation.setDeviceMetricsOverride`、`Emulation.setUserAgentOverride`、`Emulation.setTimezoneOverride`、`Emulation.setLocaleOverride`、`Emulation.setGeolocationOverride`）：
 
 - **保留原生 HiDPI 缩放比**：未显式指定 `viewport.deviceScaleFactor` 时，`stealthcdp` 向 `Emulation.setDeviceMetricsOverride` 传递 `0`，保持宿主显示器原生 `window.devicePixelRatio`，避免被强制重置为 `1`。
-- **Dedicated / Shared / Service Worker 统一对齐**：在 `Browser.launch({ maskHeadless: true })` 或调用 `tab.setEnvironment(...)` 时，自动在浏览器根会话与页面会话启用 Worker 暂停挂载（`waitingForDebugger: true`），在 Worker 脚本首行执行前注入一致的 `Network.setUserAgentOverride`（含结构化 `UserAgentMetadata` Client Hints）、`Emulation.setTimezoneOverride` 与 `Emulation.setLocaleOverride`。调用方手动发起的 `browser.attachSession(workerTargetId)`（`waitingForDebugger: false`）不会被误分离。
+- **Dedicated / Shared / Service Worker 环境对齐**：在 `Browser.launch({ maskHeadless: true })`（在一次性独立隐身 `BrowserContext` 中采样原生 Client Hints，不会向持久化配置目录写入 `chrome://version` 浏览历史）或调用 `tab.setEnvironment(...)` 时，自动在浏览器根会话与页面会话启用 Worker 暂停挂载（`waitingForDebugger: true`），准确匹配默认上下文与独立 `BrowserContext`，在 Worker 脚本首行执行前应用 `Emulation.setUserAgentOverride`（含结构化 `UserAgentMetadata` Client Hints）与 `Emulation.setTimezoneOverride`。在 Chromium 中，`Emulation.setLocaleOverride` 属于渲染进程共享 ICU 状态，统一在页面根会话应用（对同进程 Worker 重复下发会返回 `Another locale override is already in effect`）；若需保证 `SharedWorker` / `ServiceWorker` 的 `navigator.userAgent` 一致，需在启动时配置 `userAgent`（`--user-agent`）或 `nativeEnvironment`。调用方手动发起的 `browser.attachSession(workerTargetId)`（`waitingForDebugger: false`）不会被误分离。
 
 ```ts
 import { Browser } from 'stealthcdp';
@@ -65,6 +65,6 @@ const diagnostics = await tab.diagnoseEnvironment({ worker: true, webgl: true })
 console.log(report.document.timezone, report.differences, diagnostics.frames.length);
 ```
 
-- `inspectEnvironment`：采集 `EnvironmentReport`（`NavigatorSnapshot`、`DocumentEnvironment`、屏幕与视口指标、可选 Dedicated Worker 快照及 WebGL 渲染器信息）。
+- `inspectEnvironment`：采集 `EnvironmentReport`（`NavigatorSnapshot`、包含屏幕/视口、纯事实 `window` 几何、`visibilityState` 与 `hasFocus` 的 `DocumentEnvironment`、可选 Dedicated Worker 快照及 WebGL 渲染器信息）。
 - `diagnoseEnvironment`：交叉核对文档主线程与 Worker 的 UA/语言/时区、Client Hints 品牌列表、视口/DPR 不变量及可选 `fontSelectors` 字体排版指标（`EnvironmentDiagnostics`）。
 - `alignEnvironment`：应用 `Environment` 覆盖（可结合 `GeoIPResolver`）并返回 `EnvironmentVerification` 验证各项指标已生效。

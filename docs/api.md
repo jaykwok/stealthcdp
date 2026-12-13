@@ -127,7 +127,7 @@ await source.dragTo(target, { mode: 'auto' }); // auto-detects HTML5 draggable v
 
 ## Network Interception and Downloads
 
-`tab.network` enables request observation and interception (`Fetch.enable` is activated lazily only when routes or auth handlers are installed). `context.setDownloadDirectory(dir)` configures silent downloads (via CDP `allowAndName`) and materializes completed files under sanitized original filenames inside `dir` (appending ` (1)`, ` (2)`, ... on collision), exposed through `Download` (`filename`, `path()`, `saveAs()`).
+`tab.network` enables request observation and interception (`Fetch.enable` is activated lazily only when routes or auth handlers are installed; `tab.network.disable()` releases an explicit `enable()` call and sends `Network.disable` once no listeners, internal captures, extra headers, cache-disable, or offline overrides remain). `context.setDownloadDirectory(dir)` configures silent downloads (via CDP `allowAndName`) and materializes completed files under sanitized original filenames inside `dir` (appending ` (1)`, ` (2)`, ... on collision), exposed through `Download` (`filename`, `path()`, `saveAs()`).
 
 ```ts
 const remove = await tab.network.route(/\/api\/items/, async (route) => {

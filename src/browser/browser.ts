@@ -95,6 +95,7 @@ export class Browser {
   frontTab?: Tab;
   /** Environment applied to every page session before the tab's own overrides. */
   baseEnvironment: Environment = {};
+  private defaultContextId?: string;
   private workerAutoAttachInstalled = false;
   private workerAutoAttachPromise?: Promise<void>;
   private inputDefault?: InputPolicy;
@@ -290,11 +291,20 @@ export class Browser {
           }))
         : undefined;
     // UA-CH is SecureContext-only and about:blank is not secure; read the native values from
-    // a short-lived WebUI tab so the override keeps client hints consistent with the browser.
-    const ch = await this.defaultContext.withTempTab(
-      async (probe) => (await probe.inspectEnvironment()).document.userAgentData,
-      'chrome://version',
-    );
+    // a short-lived WebUI tab inside an isolated ephemeral BrowserContext so persistent profiles
+    // never record chrome://version in browsing history or recently-closed tabs.
+    const probeContext = await this.newContext();
+    let ch: Record<string, unknown> | undefined;
+    try {
+      ch = await probeContext.withTempTab(
+        async (probe) => (await probe.inspectEnvironment()).document.userAgentData,
+        'chrome://version',
+      );
+    } finally {
+      await probeContext.close().catch((error: unknown) => {
+        if (!this.closed) this.reportError(error);
+      });
+    }
     if (!ch || !Array.isArray(ch.brands))
       throw new StealthCdpError('Cannot read native UA client hints to mask headless Chrome');
     const userAgentMetadata = {
@@ -369,11 +379,23 @@ export class Browser {
         return '';
       }
     })();
-    const candidates = this.tabs.filter(
-      (t) =>
-        t.hasWorkerEnvironmentOverrides &&
-        (info.browserContextId ? t.context.id === info.browserContextId : true),
-    );
+    // Resolve browserContextId through contextMap so Chrome's non-empty defaultBrowserContextId
+    // matches this.defaultContext (whose public id is undefined) while keeping contexts isolated.
+    // Unknown, closing, or already-disposed contexts never inherit overrides, and tabs whose
+    // targetInfo carries an unconfirmed foreign browserContextId never leak into defaultContext.
+    const workerContext = info.browserContextId
+      ? this.contextMap.get(info.browserContextId)
+      : this.defaultContext;
+    if (!workerContext || workerContext.closed || workerContext.isClosing)
+      return this.baseEnvironment;
+    const candidates = this.tabs.filter((t) => {
+      if (!t.hasWorkerEnvironmentOverrides || t.context !== workerContext) return false;
+      if (workerContext === this.defaultContext) {
+        const tabCtxId = this.targetInfo.get(t.id)?.browserContextId;
+        if (tabCtxId && tabCtxId !== this.defaultContextId) return false;
+      }
+      return true;
+    });
     const originMatch = workerOrigin
       ? candidates.find((t) => t.origins.includes(workerOrigin))
       : undefined;
@@ -441,12 +463,18 @@ export class Browser {
       'Target.getBrowserContexts',
       wait,
     );
-    if (defaultBrowserContextId) this.contextMap.set(defaultBrowserContextId, this.defaultContext);
+    if (defaultBrowserContextId) {
+      this.defaultContextId = defaultBrowserContextId;
+      this.contextMap.set(defaultBrowserContextId, this.defaultContext);
+    }
     for (const contextId of browserContextIds)
       if (!this.contextMap.has(contextId))
         this.contextMap.set(contextId, new BrowserContext(this, contextId));
     const resolved = this.contextMap.get(key) ?? this.defaultContext;
-    if (id) this.contextMap.set(key, resolved);
+    // Never cache an unrecognized browserContextId as an alias of defaultContext, so
+    // resolveWorkerEnvironment() cannot confuse foreign or disposed contexts with defaultContext.
+    if (id && (resolved !== this.defaultContext || id === this.defaultContextId))
+      this.contextMap.set(key, resolved);
     return resolved;
   }
   private async initialize(step: () => WaitOptions): Promise<void> {

@@ -4,7 +4,7 @@ import { mkdtemp, readFile } from 'node:fs/promises';
 import { tmpdir, platform, release, arch } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Browser, findExecutable } from '../src/index.ts';
+import { Browser, XvfbSession, findExecutable } from '../src/index.ts';
 import { removeTree, poll } from '../src/utils.ts';
 import { WebSocketTransport } from '../src/transport/websocket.ts';
 import { recordWire, forbiddenAutomaticCommands } from '../test/fixtures/wire.ts';
@@ -14,11 +14,18 @@ import { checkAudit } from './audit-checks.ts';
 
 const repeats = Number(process.env.AUDIT_REPEATS ?? 2);
 assert.ok(Number.isSafeInteger(repeats) && repeats > 0 && repeats <= 20);
-const headless = process.env.AUDIT_HEADFUL !== '1';
+const xvfbRequested = process.env.AUDIT_XVFB === '1';
+const headless = !xvfbRequested && process.env.AUDIT_HEADFUL !== '1';
 const transports = (process.env.AUDIT_TRANSPORTS ?? 'websocket,pipe').split(',');
 assert.ok(transports.every((t) => t === 'pipe' || t === 'websocket'));
 const executable = await findExecutable();
-const fixture = await auditFixture();
+const xvfb = xvfbRequested
+  ? await XvfbSession.start({ screen: process.env.AUDIT_XVFB_SCREEN ?? '1280x960x24' })
+  : undefined;
+const fixture = await auditFixture().catch(async (error: unknown) => {
+  await xvfb?.stop();
+  throw error;
+});
 const runs: Array<Record<string, any>> = [];
 const common = ['--disable-extensions', '--window-size=1000,800'];
 const variants = [
@@ -28,7 +35,12 @@ const variants = [
     name: 'explicit-environment',
     maskHeadless: false,
     args: [] as string[],
-    environment: { userAgent: 'Local-Audit-UA/1.0', locale: 'en-US', timezone: 'UTC' },
+    environment: {
+      userAgent: 'Local-Audit-UA/1.0',
+      locale: 'fr-FR',
+      acceptLanguage: 'fr-FR,fr',
+      timezone: 'America/New_York',
+    },
   },
   { name: 'agent', maskHeadless: false, preset: 'agent' as const, args: [] as string[] },
   {
@@ -77,6 +89,7 @@ async function raw(stage: string, repeat: number) {
     windowsHide: true,
     detached: process.platform !== 'win32',
     stdio: ['ignore', 'ignore', 'pipe'],
+    ...(xvfb ? { env: { ...process.env, ...xvfb.env } } : {}),
   });
   let stderr = '';
   child.stderr?.on('data', (value: Buffer) => {
@@ -191,6 +204,7 @@ try {
           preset: 'preset' in variant ? variant.preset : 'default',
           args: ['--disable-extensions', ...variant.args],
           windowSize: { width: 1000, height: 800 },
+          ...(xvfb ? { env: xvfb.env } : {}),
         });
         try {
           const initialized = audit.messages.length;
@@ -276,7 +290,10 @@ try {
       report.timing.intervalMs = distribution(report.timing.intervalMs);
       report.timing.animationFrameMs = distribution(report.timing.animationFrameMs);
     }
-  const validation = checkAudit({ runs, reports: fixture.reports, requests: fixture.headers });
+  const validation = checkAudit(
+    { runs, reports: fixture.reports, requests: fixture.headers },
+    { requireIntlLocale: true },
+  );
   console.log(
     JSON.stringify(
       {
@@ -295,8 +312,10 @@ try {
           osOcclusion: 'not-controlled',
           otherPlatforms: 'not-tested',
           headful: headless
-            ? 'not-run; opt in with AUDIT_HEADFUL=1 on an idle desktop'
-            : 'observed without physical human input',
+            ? 'not-run; opt in with AUDIT_HEADFUL=1 or AUDIT_XVFB=1'
+            : xvfbRequested
+              ? 'observed on virtual Xvfb display without physical human input'
+              : 'observed without physical human input',
           headlessVsHeadful: 'independent runs required; never treated as equivalent',
           rawBrowserVersion:
             'same executable as D; raw page low/high entropy UA observations, no CDP version query',
@@ -325,4 +344,5 @@ try {
   throw error;
 } finally {
   await fixture.close();
+  await xvfb?.stop();
 }

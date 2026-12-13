@@ -168,8 +168,12 @@ export class DevtoolsCaptureManager {
       entries: NetworkEntry[];
       byRequestId: Map<string, { entry: NetworkEntry; session?: Session }>;
       offs: Array<() => void>;
+      stopped: boolean;
+      pending?: Promise<void>;
+      release?: () => Promise<boolean>;
     }
   >();
+  private pendingDisables = new Map<string, () => Promise<boolean>>();
   private consoles = new Map<string, ConsoleCapture>();
   private runtimeEnabledTabs = new Set<string>();
   private readonly options: {
@@ -186,10 +190,41 @@ export class DevtoolsCaptureManager {
     this.options = options;
   }
 
+  private async runRelease(
+    rawTabId: string,
+    tab: Tab | undefined,
+    release: () => Promise<boolean>,
+    retainIfDeferred = true,
+  ): Promise<void> {
+    try {
+      const disabled = await release();
+      if (disabled) {
+        if (this.pendingDisables.get(rawTabId) === release) this.pendingDisables.delete(rawTabId);
+      } else if (retainIfDeferred && !tab?.closed) {
+        // Keep the idempotent release hook when teardown is deferred (e.g. an in-flight Network
+        // config update) so a later stop/clear can retry if deferred teardown subsequently fails.
+        this.pendingDisables.set(rawTabId, release);
+      }
+    } catch (error) {
+      if (retainIfDeferred && !tab?.closed) {
+        this.pendingDisables.set(rawTabId, release);
+        tab?.reportError?.(error);
+      } else if (this.pendingDisables.get(rawTabId) === release) {
+        this.pendingDisables.delete(rawTabId);
+      }
+    }
+  }
+
   onTabClosed(tabId: string): void {
     this.runtimeEnabledTabs.delete(tabId);
-    for (const off of this.captures.get(tabId)?.offs ?? []) off();
-    this.captures.delete(tabId);
+    this.pendingDisables.delete(tabId);
+    const net = this.captures.get(tabId);
+    if (net) {
+      net.stopped = true;
+      this.captures.delete(tabId);
+      for (const off of net.offs) off();
+      void net.release?.().catch(() => {});
+    }
     const capture = this.consoles.get(tabId);
     if (capture) void stopConsoleCapture(capture);
     this.consoles.delete(tabId);
@@ -206,11 +241,27 @@ export class DevtoolsCaptureManager {
       return !!existing;
     }
     if (action === 'stop') {
-      for (const off of existing?.offs ?? []) off();
+      if (!existing) {
+        const retry = this.pendingDisables.get(rawTabId);
+        if (retry) await this.runRelease(rawTabId, tab, retry);
+        return false;
+      }
+      existing.stopped = true;
       this.captures.delete(rawTabId);
+      for (const off of existing.offs) off();
+      if (existing.pending) await existing.pending.catch(() => {});
+      if (existing.release) {
+        const release = existing.release;
+        existing.release = undefined;
+        await this.runRelease(rawTabId, tab, release);
+      }
       return false;
     }
-    if (existing) return true;
+    this.pendingDisables.delete(rawTabId);
+    if (existing) {
+      if (existing.pending) await existing.pending;
+      return this.captures.get(rawTabId) === existing && !existing.stopped;
+    }
     const entries: NetworkEntry[] = [];
     const byRequestId = new Map<string, { entry: NetworkEntry; session?: Session }>();
     const pushEntry = (entry: NetworkEntry, session?: Session) => {
@@ -262,15 +313,47 @@ export class DevtoolsCaptureManager {
         }),
       );
     }
-    this.captures.set(rawTabId, { entries, byRequestId, offs });
-    try {
-      await tab.network.enable();
-    } catch (error) {
-      for (const off of offs) off();
-      this.captures.delete(rawTabId);
-      throw error;
-    }
-    return true;
+    const capture: {
+      entries: NetworkEntry[];
+      byRequestId: Map<string, { entry: NetworkEntry; session?: Session }>;
+      offs: Array<() => void>;
+      stopped: boolean;
+      pending?: Promise<void>;
+      release?: () => Promise<boolean>;
+    } = { entries, byRequestId, offs, stopped: false };
+    this.captures.set(rawTabId, capture);
+    const acquired = tab.network.acquireCapture?.();
+    if (acquired) capture.release = acquired.release;
+    let startTask!: Promise<void>;
+    startTask = (async () => {
+      try {
+        if (acquired) await acquired.ready;
+        else await tab.network.enable();
+        if (capture.stopped || this.captures.get(rawTabId) !== capture) {
+          if (capture.release) {
+            const rel = capture.release;
+            capture.release = undefined;
+            await this.runRelease(rawTabId, tab, rel);
+          }
+        }
+      } catch (error) {
+        if (this.captures.get(rawTabId) === capture) {
+          this.captures.delete(rawTabId);
+          for (const off of offs) off();
+        }
+        if (capture.release) {
+          const rel = capture.release;
+          capture.release = undefined;
+          await this.runRelease(rawTabId, tab, rel);
+        }
+        throw error;
+      } finally {
+        if (capture.pending === startTask) capture.pending = undefined;
+      }
+    })();
+    capture.pending = startTask;
+    await startTask;
+    return this.captures.get(rawTabId) === capture && !capture.stopped;
   }
 
   readNetwork(tab: Tab, filterOrOptions: string | NetworkReadOptions | undefined, limit = 50) {
@@ -588,10 +671,27 @@ export class DevtoolsCaptureManager {
 
   async clear(): Promise<void> {
     this.runtimeEnabledTabs.clear();
-    for (const capture of this.captures.values()) for (const off of capture.offs) off();
+    const netCaptures = [...this.captures.entries()];
     this.captures.clear();
+    for (const [, capture] of netCaptures) {
+      capture.stopped = true;
+      for (const off of capture.offs) off();
+    }
+    const retries = [...this.pendingDisables.entries()];
+    this.pendingDisables.clear();
     const captures = [...this.consoles.values()];
     this.consoles.clear();
-    await Promise.all(captures.map((state) => stopConsoleCapture(state)));
+    await Promise.allSettled([
+      ...netCaptures.map(async ([rawTabId, capture]) => {
+        if (capture.pending) await capture.pending.catch(() => {});
+        if (capture.release) {
+          const release = capture.release;
+          capture.release = undefined;
+          await this.runRelease(rawTabId, undefined, release, false);
+        }
+      }),
+      ...retries.map(([rawTabId, release]) => this.runRelease(rawTabId, undefined, release, false)),
+      ...captures.map((state) => stopConsoleCapture(state)),
+    ]);
   }
 }

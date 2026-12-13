@@ -23,6 +23,7 @@ export function summarizeAudit(
             phase: r.phase,
             lifecycle: r.lifecycle,
             userAgent: values['user-agent'] ?? null,
+            acceptLanguage: values['accept-language'] ?? null,
             matchesContextNavigator:
               environment?.userAgent?.status === 'observed'
                 ? values['user-agent'] === environment.userAgent.value

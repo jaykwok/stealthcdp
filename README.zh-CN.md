@@ -97,7 +97,7 @@ stealthcdp daemon stop
 ## 协议卫生与环境一致性
 
 - `Browser.launch()` 默认使用 `transport: 'pipe'`（不监听本地 TCP 调试端口），禁用 `AutomationControlled`，且不自动启用 `Runtime`、`Console`、`Debugger` 与全文档 `DOM` 域。
-- `Tab.setEnvironment()` 在未指定 `deviceScaleFactor` 时传递 `0` 以保留宿主原生 HiDPI `devicePixelRatio`；开启 `maskHeadless: true` 或设置 `setEnvironment` 时，自动在页面、OOPIF、Dedicated Worker、Shared Worker 与 Service Worker 首行脚本执行前同步注入一致的 UA、UA-CH、语言与时区覆盖。
+- `Tab.setEnvironment()` 在未指定 `deviceScaleFactor` 时传递 `0` 以保留宿主原生 HiDPI `devicePixelRatio`；配合 `maskHeadless: true`（在一次性独立隐身 `BrowserContext` 中采样原生 UA-CH），在页面、OOPIF 及暂停启动的 Worker 上应用 UA、UA-CH 与时区覆盖（`Emulation.setLocaleOverride` 作为渲染进程共享 ICU 状态在页面根会话应用；对齐 `SharedWorker`/`ServiceWorker` 的 `navigator.userAgent` 需使用启动级 `userAgent` 或 `nativeEnvironment`）。
 - 详见[协议卫生与环境一致性](docs/zh-CN/environment.md)与[可信输入与节奏控制](docs/zh-CN/input.md)。
 
 ## 本地开发与验证

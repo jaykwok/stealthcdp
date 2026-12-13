@@ -28,7 +28,7 @@
 # 运行 MCP 延迟、快照规模与多租约并发池基准
 BENCH_SAMPLES=7 BENCH_ROUNDS=5 npm run bench:mcp
 
-# 运行差分环境与三类 Worker 一致性审计
+# 运行差分环境与三类 Worker 一致性审计（Linux 上可追加 AUDIT_XVFB=1 运行有头 Xvfb 对照）
 AUDIT_REPEATS=2 AUDIT_TRANSPORTS=pipe,websocket npm run bench:audit
 
 # 运行限定 20 轮的快速长稳基线核验
