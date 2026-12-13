@@ -23,15 +23,23 @@ function okStructured(reply: CallToolResult): Record<string, any> {
 test('persistent profile preserves exit cleanliness, storage and Service Worker restart/update while maskHeadless avoids History pollution', async (t) => {
   let swVersion = 1;
   let servedV2 = false;
+  const t0 = performance.now();
+  const swRequests: Array<{ at: number; version: number; swHeader: string | null }> = [];
   const server = await serve({
     hostname: '127.0.0.1',
     port: 0,
     fetch(request: Request): Response {
       const url = new URL(request.url);
       if (url.pathname === '/sw.js') {
-        if (swVersion === 2) servedV2 = true;
+        const version = swVersion;
+        if (version === 2) servedV2 = true;
+        swRequests.push({
+          at: Math.round(performance.now() - t0),
+          version,
+          swHeader: request.headers.get('service-worker'),
+        });
         return new Response(
-          `const SW_VERSION = ${swVersion};
+          `const SW_VERSION = ${version};
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('message', (event) => {
@@ -56,15 +64,21 @@ self.addEventListener('message', (event) => {
   const profile = await mkdtemp(join(tmpdir(), 'stealthcdp-persist-stealth-'));
   t.after(() => removeTree(profile));
 
-  const pingServiceWorker = (tab: Awaited<ReturnType<Browser['newTab']>>) =>
+  const pingServiceWorker = (
+    tab: Awaited<ReturnType<Browser['newTab']>>,
+    options: { timeout?: number } = {},
+  ) =>
     tab.evaluate<{ version: number; ua: string }>(
       `new Promise((resolve, reject) => {
         const ctrl = navigator.serviceWorker.controller;
         if (!ctrl) return reject(new Error('no active service worker controller'));
         const ch = new MessageChannel();
-        ch.port1.onmessage = (e) => resolve(e.data);
+        const timer = setTimeout(() => reject(new Error('service worker ping timed out')), 2000);
+        ch.port1.onmessage = (e) => { clearTimeout(timer); resolve(e.data); };
         ctrl.postMessage('ping', [ch.port2]);
       })`,
+      undefined,
+      options,
     );
 
   // --- Launch 1: maskHeadless: true on persistent profile + write storage + register SW ---
@@ -135,11 +149,35 @@ self.addEventListener('message', (event) => {
 
   // --- Launch 2: verify persisted storage + Service Worker cold restart + live SW update ---
   const launch2Methods: string[] = [];
+  const swEvents: Array<Record<string, unknown>> = [];
+  const launch2Errors: string[] = [];
   const browser2 = await Browser.launch({
     headless: true,
     maskHeadless: false,
     userDataDir: profile,
+    onError: (err) => launch2Errors.push(String(err)),
     observe: { onSend: (e) => launch2Methods.push(e.method) },
+  });
+  browser2.cdp.on('Target.attachedToTarget', (e) => {
+    if (e.targetInfo.type === 'service_worker') {
+      swEvents.push({
+        event: 'attached',
+        at: Math.round(performance.now() - t0),
+        sessionId: e.sessionId,
+        targetId: e.targetInfo.targetId,
+        waitingForDebugger: e.waitingForDebugger,
+        url: e.targetInfo.url,
+      });
+    }
+  });
+  browser2.cdp.on('Target.detachedFromTarget', (e) => {
+    if (swEvents.some((ev) => ev.sessionId === e.sessionId)) {
+      swEvents.push({
+        event: 'detached',
+        at: Math.round(performance.now() - t0),
+        sessionId: e.sessionId,
+      });
+    }
   });
   try {
     const tab = await browser2.newTab();
@@ -173,22 +211,63 @@ self.addEventListener('message', (event) => {
     // Re-invoke reg.update() until the server observes a v2 fetch in case Chromium coalesced the
     // first call into its automatic post-navigation soft-update check while v1 was still served.
     swVersion = 2;
-    const swUpdated = await poll(
-      async () => {
-        if (!servedV2) {
-          await tab.evaluate(`(async () => {
+    let updateCalls = 0;
+    let lastDiag: Record<string, unknown> = {};
+    let swUpdated: { version: number; ua: string };
+    try {
+      swUpdated = await poll(
+        async (step) => {
+          const evalOpts = { timeout: Math.min(3000, step.timeout ?? 3000) };
+          if (!servedV2) {
+            updateCalls++;
+            await tab.evaluate(
+              `(async () => {
+                const reg = await navigator.serviceWorker.getRegistration('/');
+                if (!reg) throw new Error('missing registration');
+                await reg.update();
+              })()`,
+              undefined,
+              evalOpts,
+            );
+          }
+          let pingError: string | undefined;
+          const res = await pingServiceWorker(tab, evalOpts).catch((err: unknown) => {
+            pingError = String(err);
+            return undefined;
+          });
+          lastDiag = { servedV2, updateCalls, ping: res, pingError };
+          return res?.version === 2 ? res : undefined;
+        },
+        { timeout: 15_000 },
+        'Service Worker update to v2',
+        200,
+      );
+    } catch (error) {
+      const regState = await tab
+        .evaluate(
+          `(async () => {
             const reg = await navigator.serviceWorker.getRegistration('/');
-            if (!reg) throw new Error('missing registration');
-            await reg.update();
-          })()`);
-        }
-        const res = await pingServiceWorker(tab).catch(() => undefined);
-        return res?.version === 2 ? res : undefined;
-      },
-      { timeout: 15_000 },
-      'Service Worker update to v2',
-      200,
-    );
+            return {
+              hasReg: !!reg,
+              installing: reg?.installing?.state ?? null,
+              waiting: reg?.waiting?.state ?? null,
+              active: reg?.active?.state ?? null,
+              controller: navigator.serviceWorker.controller?.state ?? null,
+            };
+          })()`,
+          undefined,
+          { timeout: 3000 },
+        )
+        .catch((err: unknown) => ({ error: String(err) }));
+      const targets = await browser2.cdp
+        .sendWith('Target.getTargets', { timeout: 3000 })
+        .then((r) => r.targetInfos.filter((t) => t.type === 'service_worker'))
+        .catch(() => []);
+      throw new Error(
+        `${String(error)}\nSW diagnostics: ${JSON.stringify({ lastDiag, regState, swRequests, swEvents, targets, launch2Errors })}`,
+        { cause: error },
+      );
+    }
     assert.equal(swUpdated.version, 2);
   } finally {
     await browser2.close();
