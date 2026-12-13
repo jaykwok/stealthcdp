@@ -2,6 +2,16 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.2.3 — 2026-12-13
+
+### Fixed
+
+- **Whole-batch static pre-validation & unified `wait` validation**: Added shared `validateWaitCondition()` and `validateInteractionStep()` (`src/mcp/step-executor.ts`) invoked by `browser_act` (`src/mcp/server.ts`) across every step before dispatching step 0. Invalid `hover` targets, `type` `replace: true` without `ref` or inverted `keyDelay` ranges, unsupported or duplicate-code `press_key` chords, conflicting `scroll` arguments (`ref` + coords, `direction` + deltas, `pages` without `direction`, `to: "intoView"` without `ref`), and empty or conflicting `wait` conditions now fail before any input event is sent, returning `completedSteps: 0`, `stepResults: []`, `failedStepIndex`, `failedStepAction`, and `retryable: false`. `executeWaitCondition()` also now throws `TimeoutError` when `ms` exceeds the remaining wait timeout instead of truncating the delay and falsely reporting `matched: true`.
+- **Diff baseline isolation for internal snapshots**: Added internal `updateDiffBaseline = true` on `BrowserMcpSession.snapshot()` (`src/mcp/session.ts`) and passed `false` from MCP `browser://tabs/{tabId}/snapshot` resource reads (`src/mcp/server.ts`) and both main-frame and child-iframe Set-of-Marks (`marks`) screenshots (`src/mcp/marks.ts`) so background resource reads and marked screenshots never overwrite the agent's `diff` baseline.
+- **Connection-level `inputBlocked` in session status**: Exposed `inputBlocked: boolean` on `SessionStatus` (`src/mcp/session.ts`, surfaced via `browser://state` and `browser_navigate({ action: "tabs" })`), reporting `true` only on permanent connection-level managed-input blocks (`browser.input.blocked`) without conflating transient cleanup or exposing internal error details.
+- **CLI thin-client flag parity**: Added `--offset` on `stealthcdp snap`, `--frame` and `--limit` on `stealthcdp find`, and `--ms`, `--frame`, `--css`, `--xpath`, `--role`, `--name`, `--exact` (alongside `--ref`, `--text`, `--text-gone`, `--url`, `--load-state`, `--state`) on `stealthcdp wait` (`src/mcp/cli-client.ts`, `src/mcp/cli.ts`).
+- **Dynamic MCP initialization instructions & low-context docs**: Generated `instructions` in `createBrowserMcpServer` (`src/mcp/server.ts`) dynamically from the actually registered tools (honoring `disabledTools`, `readOnly`, and handoff availability) with a fresh-session workflow starting from `browser_navigate(action="open", snapshot=true)` when available; documented the 3-tool `--disable-tool browser_evaluate,browser_devtools,browser_handoff` low-context setup and new reliability guarantees in `README.md`, `README.zh-CN.md`, `docs/mcp.md`, and `docs/zh-CN/mcp.md`.
+
 ## 0.2.2 — 2026-12-10
 
 ### Fixed
