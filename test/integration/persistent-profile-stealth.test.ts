@@ -22,12 +22,14 @@ function okStructured(reply: CallToolResult): Record<string, any> {
 
 test('persistent profile preserves exit cleanliness, storage and Service Worker restart/update while maskHeadless avoids History pollution', async (t) => {
   let swVersion = 1;
+  let servedV2 = false;
   const server = await serve({
     hostname: '127.0.0.1',
     port: 0,
     fetch(request: Request): Response {
       const url = new URL(request.url);
       if (url.pathname === '/sw.js') {
+        if (swVersion === 2) servedV2 = true;
         return new Response(
           `const SW_VERSION = ${swVersion};
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
@@ -168,19 +170,24 @@ self.addEventListener('message', (event) => {
     assert.equal(swRestarted.version, 1);
 
     // Trigger Service Worker update to v2 and verify live activation under auto-attach.
+    // Re-invoke reg.update() until the server observes a v2 fetch in case Chromium coalesced the
+    // first call into its automatic post-navigation soft-update check while v1 was still served.
     swVersion = 2;
-    await tab.evaluate(`(async () => {
-      const reg = await navigator.serviceWorker.getRegistration('/');
-      if (!reg) throw new Error('missing registration');
-      await reg.update();
-    })()`);
     const swUpdated = await poll(
       async () => {
+        if (!servedV2) {
+          await tab.evaluate(`(async () => {
+            const reg = await navigator.serviceWorker.getRegistration('/');
+            if (!reg) throw new Error('missing registration');
+            await reg.update();
+          })()`);
+        }
         const res = await pingServiceWorker(tab).catch(() => undefined);
         return res?.version === 2 ? res : undefined;
       },
-      { timeout: 10_000 },
+      { timeout: 15_000 },
       'Service Worker update to v2',
+      200,
     );
     assert.equal(swUpdated.version, 2);
   } finally {
