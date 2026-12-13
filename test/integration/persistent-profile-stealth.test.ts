@@ -43,7 +43,11 @@ test('persistent profile preserves exit cleanliness, storage and Service Worker 
 self.addEventListener('install', (event) => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', (event) => event.waitUntil(self.clients.claim()));
 self.addEventListener('message', (event) => {
-  event.ports[0]?.postMessage({ version: SW_VERSION, ua: navigator.userAgent });
+  const port = event.ports[0];
+  if (port) {
+    port.postMessage({ version: SW_VERSION, ua: navigator.userAgent });
+    port.close();
+  }
 });`,
           {
             headers: {
@@ -73,8 +77,15 @@ self.addEventListener('message', (event) => {
         const ctrl = navigator.serviceWorker.controller;
         if (!ctrl) return reject(new Error('no active service worker controller'));
         const ch = new MessageChannel();
-        const timer = setTimeout(() => reject(new Error('service worker ping timed out')), 2000);
-        ch.port1.onmessage = (e) => { clearTimeout(timer); resolve(e.data); };
+        const timer = setTimeout(() => {
+          ch.port1.close();
+          reject(new Error('service worker ping timed out'));
+        }, 2000);
+        ch.port1.onmessage = (e) => {
+          clearTimeout(timer);
+          ch.port1.close();
+          resolve(e.data);
+        };
         ctrl.postMessage('ping', [ch.port2]);
       })`,
       undefined,
@@ -208,14 +219,27 @@ self.addEventListener('message', (event) => {
     assert.equal(swRestarted.version, 1);
 
     // Trigger Service Worker update to v2 and verify live activation under auto-attach.
-    // Re-invoke reg.update() until the server observes a v2 fetch in case Chromium coalesced the
-    // first call into its automatic post-navigation soft-update check while v1 was still served.
+    // Wait passively for controllerchange without pinging the outgoing v1 controller during the
+    // transition: sending postMessage to a lame-duck v1 worker can restart it and keep its idle
+    // timer alive, stalling v2 activation in the waiting ("installed") state.
     swVersion = 2;
+    await tab.evaluate(`(() => {
+      globalThis.__swUpdate = {
+        oldController: navigator.serviceWorker.controller,
+        controllerChanged: false,
+      };
+      navigator.serviceWorker.addEventListener(
+        'controllerchange',
+        () => {
+          globalThis.__swUpdate.controllerChanged = true;
+        },
+        { once: true },
+      );
+    })()`);
     let updateCalls = 0;
     let lastDiag: Record<string, unknown> = {};
-    let swUpdated: { version: number; ua: string };
     try {
-      swUpdated = await poll(
+      await poll(
         async (step) => {
           const evalOpts = { timeout: Math.min(3000, step.timeout ?? 3000) };
           if (!servedV2) {
@@ -230,13 +254,29 @@ self.addEventListener('message', (event) => {
               evalOpts,
             );
           }
-          let pingError: string | undefined;
-          const res = await pingServiceWorker(tab, evalOpts).catch((err: unknown) => {
-            pingError = String(err);
-            return undefined;
-          });
-          lastDiag = { servedV2, updateCalls, ping: res, pingError };
-          return res?.version === 2 ? res : undefined;
+          const state = await tab.evaluate<{
+            changed: boolean;
+            installing: string | null;
+            waiting: string | null;
+            active: string | null;
+          }>(
+            `(async () => {
+              const reg = await navigator.serviceWorker.getRegistration('/');
+              const ctrl = navigator.serviceWorker.controller;
+              const u = globalThis.__swUpdate;
+              const changed = Boolean(u?.controllerChanged || (ctrl && ctrl !== u?.oldController));
+              return {
+                changed,
+                installing: reg?.installing?.state ?? null,
+                waiting: reg?.waiting?.state ?? null,
+                active: reg?.active?.state ?? null,
+              };
+            })()`,
+            undefined,
+            evalOpts,
+          );
+          lastDiag = { servedV2, updateCalls, ...state };
+          return state.changed ? true : undefined;
         },
         { timeout: 15_000 },
         'Service Worker update to v2',
@@ -268,6 +308,7 @@ self.addEventListener('message', (event) => {
         { cause: error },
       );
     }
+    const swUpdated = await pingServiceWorker(tab);
     assert.equal(swUpdated.version, 2);
   } finally {
     await browser2.close();
