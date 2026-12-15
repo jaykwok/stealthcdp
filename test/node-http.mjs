@@ -35,12 +35,16 @@ test('built single-endpoint MCP server negotiates 2026-07-28 and both 2025 revis
         try {
           await client.connect(transport);
           assert.equal(client.getNegotiatedProtocolVersion(), revision);
-          assert.equal((await client.listTools()).tools.length, 5);
+          const listed = (await client.listTools()).tools.map((t) => t.name);
+          assert.ok(listed.includes('browser_tabs'));
+          assert.ok(listed.includes('browser_snapshot'));
+          assert.ok(listed.includes('browser_act'));
+          assert.equal(listed.includes('browser_admin'), false);
           assert.equal(
             (
               await client.callTool({
-                name: 'browser_navigate',
-                arguments: { action: 'tabs' },
+                name: 'browser_tabs',
+                arguments: {},
               })
             ).structuredContent.connected,
             false,

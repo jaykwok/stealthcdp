@@ -20,6 +20,7 @@ async function fixture(t: { after(fn: () => Promise<void>): void }) {
     fetch: () => new Response(page, { headers: { 'content-type': 'text/html' } }),
   });
   const manager = new BrowserSessionManager({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
   });
   t.after(async () => {

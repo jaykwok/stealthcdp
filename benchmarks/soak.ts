@@ -178,7 +178,7 @@ async function call(client: Client, name: string, args: Record<string, unknown> 
 }
 async function find(client: Client, tabId: string, css: string) {
   return (
-    (await call(client, 'browser_observe', { action: 'find', tabId, css })).elements as {
+    (await call(client, 'browser_find', { tabId, target: { css } })).elements as {
       ref: string;
     }[]
   )[0]!.ref;
@@ -286,13 +286,13 @@ async function round(r: Runtime) {
   );
   assert.equal(observed.value, text);
   assert.equal(observed.clicks, r.clicks);
-  await call(r.client, 'browser_observe', { action: 'snapshot', tabId: tabAlias, limit: 100 });
+  await call(r.client, 'browser_snapshot', { tabId: tabAlias, limit: 100 });
   // Single-session tab open + close churn to verify zero retained refs/listeners leak
   const { tabId: churnTabId } = await call(r.client, 'browser_navigate', {
     action: 'open',
     url: fixture.base + '/empty',
   });
-  await call(r.client, 'browser_navigate', { action: 'close_tab', tabId: churnTabId });
+  await call(r.client, 'browser_close_tab', { tabId: churnTabId });
   const mainSession = r.manager.session('soak', r.leaseId);
   assert.ok(mainSession.status().retainedRefs <= 2000);
   assert.ok(mainSession.status().retainedTabAliases <= 128);

@@ -43,6 +43,8 @@ function stdio() {
       '--mcp-transport',
       'stdio',
       '--no-download-dir',
+      '--toolset',
+      'classic',
     ],
     env: Object.fromEntries(
       Object.entries(process.env).filter((p): p is [string, string] => p[1] !== undefined),
@@ -199,7 +201,10 @@ for (const mode of ['http', 'stdio'] as const) {
     const service =
       mode === 'http'
         ? await startBrowserMcpHttpServer({
-            browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+            browser: {
+              toolset: 'classic',
+              launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
+            },
             tokens: { [token]: 'contract' },
             port: 0,
           })
@@ -312,11 +317,16 @@ async function byteBoundary(transport: Transport, modernOnly: boolean) {
 for (const mode of ['stdio', 'embedded', 'socket'] as const) {
   test(`protocol boundary: ${mode} rejects unsupported versions and malformed claims before browser allocation`, async () => {
     const server =
-      mode === 'embedded' ? createBrowserMcpServer({}, undefined, 'modern') : undefined;
+      mode === 'embedded'
+        ? createBrowserMcpServer({ toolset: 'classic' }, undefined, 'modern')
+        : undefined;
     const socket =
       mode === 'socket'
         ? await startBrowserMcpSocketServer({
-            browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+            browser: {
+              toolset: 'classic',
+              launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
+            },
             tokens: { [token]: 'contract' },
           })
         : undefined;
@@ -341,7 +351,7 @@ for (const mode of ['stdio', 'embedded', 'socket'] as const) {
 
 test('modern-only HTTP boundary rejects old versions, sessions and invalid metadata before allocation', async () => {
   const service = await startBrowserMcpHttpServer({
-    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens: { [token]: 'contract' },
     port: 0,
     responseMode: 'json',
@@ -467,6 +477,7 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
     tokens: { [token]: 'contract' },
     port: 0,
     browser: {
+      toolset: 'classic',
       launch: { headless: true },
       environmentDiagnostics: { httpProbe: fixture.base + '/signals/ip', stunServers: [] },
       geoIPResolver: async (address) => {

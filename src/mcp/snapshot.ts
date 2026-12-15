@@ -10,6 +10,12 @@ export interface SnapshotOptions {
   limit: number;
   offset?: number;
   interactiveOnly?: boolean;
+  /** Skip disabled controls in `interactiveOnly` mode to keep actionable fields in budget. */
+  excludeDisabled?: boolean;
+  /** Explicit prior `snapshotId` baseline for `mode: 'diff'`. */
+  since?: string;
+  /** Include pure `offscreen` <-> `in-viewport` scroll churn in diff output (default `false`). */
+  includeViewportChurn?: boolean;
   /** Only nodes whose box intersects the tab viewport. */
   viewportOnly?: boolean;
   /** Include layout boxes (`@x,y WxH` and `node.box`). Defaults to `true`. */
@@ -54,6 +60,10 @@ export interface SnapshotLandmark {
   offscreen?: boolean;
 }
 export type Snapshot = {
+  /** Monotonic snapshot identifier usable as `since` on later `mode: 'diff'` requests. */
+  snapshotId?: string;
+  /** Set when an explicit `since` baseline was unknown, expired, or from another document/frame. */
+  sinceExpired?: boolean;
   tabId: string;
   url: string;
   title?: string;
@@ -89,6 +99,8 @@ export type Snapshot = {
   capped: boolean;
 };
 export interface SnapshotDiff {
+  snapshotId?: string;
+  baselineSnapshotId?: string;
   tabId: string;
   frameId: string;
   url: string;
@@ -319,6 +331,7 @@ export const axProperty = (node: AXNode, name: string) =>
 interface SelectNodesOptions {
   root?: number;
   interactiveOnly?: boolean;
+  excludeDisabled?: boolean;
   domHints?: Pick<
     FrameGeometry,
     'boxes' | 'clickableNodes' | 'pointerCursorNodes' | 'editableNodes' | 'selectedNodes'
@@ -517,6 +530,10 @@ export function selectNodes(
   const selected: SelectedAXNode[] = [];
   const seen = new Set<string>();
   let capped = false;
+  const dialogTextCounts = new Map<string, number>();
+  let totalDialogTextCount = 0;
+  const MAX_DIALOG_TEXT_NODES = 12;
+  const MAX_TOTAL_DIALOG_TEXT_NODES = 48;
   const stack = starts
     .map((node) => ({
       node,
@@ -525,7 +542,7 @@ export function selectNodes(
       inFeedback: false,
       inInteractive: false,
       inEditable: false,
-      inDialog: false,
+      dialogId: undefined as string | undefined,
       inFooter: false,
       suppressStaticText: false,
     }))
@@ -538,7 +555,7 @@ export function selectNodes(
       inFeedback,
       inInteractive,
       inEditable,
-      inDialog,
+      dialogId,
       inFooter,
       suppressStaticText,
     } = item;
@@ -553,7 +570,7 @@ export function selectNodes(
     const live = axProperty(node, 'live');
     const entersFeedback = FEEDBACK_ROLES.has(role) || live === 'polite' || live === 'assertive';
     const nextInFeedback = inFeedback || entersFeedback;
-    const nextInDialog = inDialog || DIALOG_ROLES.has(role);
+    const nextDialogId = DIALOG_ROLES.has(role) ? node.nodeId : dialogId;
     const nextInFooter = inFooter || role === 'contentinfo';
     const axEditable = axProperty(node, 'editable');
     const isEditingHost =
@@ -595,17 +612,47 @@ export function selectNodes(
       include = false;
     if (include && isFoldedMath && !promotedClickable && (suppressStaticText || !effectiveName))
       include = false;
-    if (include && options.interactiveOnly)
+    if (include && options.interactiveOnly) {
+      const perDialogCount = dialogId ? (dialogTextCounts.get(dialogId) ?? 0) : 0;
+      const isTextLike =
+        (role === 'StaticText' && Boolean(rawName.trim())) ||
+        (isFoldedMath && Boolean(effectiveName));
+      const isDialogText =
+        Boolean(dialogId) &&
+        perDialogCount < MAX_DIALOG_TEXT_NODES &&
+        totalDialogTextCount < MAX_TOTAL_DIALOG_TEXT_NODES &&
+        isTextLike;
+      const isFeedbackText = inFeedback && !dialogId && isTextLike;
       include =
         controlInteractive ||
         focusableInteractive ||
         promotedClickable ||
         role === 'Iframe' ||
-        (role === 'dialog' && Boolean(effectiveName)) ||
+        DIALOG_ROLES.has(role) ||
         entersFeedback ||
-        (inFeedback &&
-          ((role === 'StaticText' && Boolean(rawName.trim())) ||
-            (isFoldedMath && Boolean(effectiveName))));
+        isDialogText ||
+        isFeedbackText;
+      if (
+        include &&
+        options.excludeDisabled &&
+        !DIALOG_ROLES.has(role) &&
+        !entersFeedback &&
+        axProperty(node, 'disabled') === true
+      ) {
+        include = false;
+      }
+      if (
+        include &&
+        isDialogText &&
+        dialogId &&
+        !controlInteractive &&
+        !focusableInteractive &&
+        !promotedClickable
+      ) {
+        dialogTextCounts.set(dialogId, perDialogCount + 1);
+        totalDialogTextCount++;
+      }
+    }
     if (include) {
       const domSelected =
         (promotedClickable || SELECTABLE_NATIVE_ROLES.has(role)) && nodeSelected.has(node.nodeId);
@@ -616,7 +663,7 @@ export function selectNodes(
         ...(promotedClickable ? { clickable: true } : {}),
         ...(domSelected ? { selected: true } : {}),
         ...(isFoldedMath && !promotedClickable ? { noRef: true } : {}),
-        ...(nextInDialog ? { inDialog: true } : {}),
+        ...(nextDialogId ? { inDialog: true } : {}),
         ...(nextInFooter ? { inFooter: true } : {}),
       });
     }
@@ -644,13 +691,142 @@ export function selectNodes(
           inFeedback: nextInFeedback,
           inInteractive: nextInInteractive,
           inEditable: nextInEditable,
-          inDialog: nextInDialog,
+          dialogId: nextDialogId,
           inFooter: nextInFooter,
           suppressStaticText: nextSuppressStaticText,
         });
     }
   }
   return { selected, capped, rootFound: starts.length > 0 };
+}
+
+/**
+ * Selects the single most prominent active `dialog`/`alertdialog` AX node from a single AX tree
+ * capture, prioritizing visible boxes, in-viewport bounds, focus containment, `modal: true`, and
+ * document order. Shared between `snapshot()` and `expect.modal` so both agree on the active modal.
+ */
+export function selectActiveDialogNode(
+  nodes: readonly AXNode[],
+  hasBoxes: boolean,
+  box: (node: AXNode) => Box | null,
+  viewport: { width: number; height: number } | null,
+  isBoxInViewport: (b: Box, vp: { width: number; height: number }) => boolean,
+): { node: AXNode; offscreen: boolean; nodesById: Map<string, AXNode> } | undefined {
+  const nodesById = new Map(nodes.map((n) => [n.nodeId, n]));
+  const focusedAncestors = new Set<string>();
+  for (const candidate of nodes) {
+    if (candidate.ignored || axProperty(candidate, 'focused') !== true) continue;
+    for (
+      let cur: AXNode | undefined = candidate;
+      cur && !focusedAncestors.has(cur.nodeId);
+      cur = cur.parentId ? nodesById.get(cur.parentId) : undefined
+    ) {
+      focusedAncestors.add(cur.nodeId);
+    }
+  }
+  const dialogDescendantVisibility = (root: AXNode): { visible: boolean; inViewport: boolean } => {
+    const seen = new Set<string>([root.nodeId]);
+    const stack = [...(root.childIds ?? [])];
+    let visible = false;
+    while (stack.length) {
+      const id = stack.pop()!;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      const child = nodesById.get(id);
+      if (!child || isHiddenIgnored(child)) continue;
+      if (!child.ignored && child.backendDOMNodeId !== undefined) {
+        const cb = box(child);
+        if (cb && cb.width > 0 && cb.height > 0) {
+          visible = true;
+          if (!viewport || isBoxInViewport(cb, viewport)) {
+            return { visible: true, inViewport: true };
+          }
+        }
+      }
+      if (child.childIds?.length) stack.push(...child.childIds);
+    }
+    return { visible, inViewport: false };
+  };
+  let activeDialogNode: AXNode | undefined;
+  let activeDialogOffscreen = false;
+  let bestDialogScore = -1;
+  for (const candidate of nodes) {
+    if (candidate.ignored || isHiddenIgnored(candidate)) continue;
+    const role = String(candidate.role?.value ?? '');
+    if (!DIALOG_ROLES.has(role)) continue;
+    const b = hasBoxes && candidate.backendDOMNodeId !== undefined ? box(candidate) : null;
+    const isFocused = focusedAncestors.has(candidate.nodeId);
+    const zeroOwnBox = b !== null && (b.width <= 0 || b.height <= 0);
+    const desc = zeroOwnBox ? dialogDescendantVisibility(candidate) : undefined;
+    if (zeroOwnBox && !desc!.visible && !isFocused) continue;
+    const hasVisibleBox =
+      !hasBoxes ||
+      candidate.backendDOMNodeId === undefined ||
+      (zeroOwnBox ? desc!.visible : Boolean(b && b.width > 0 && b.height > 0));
+    const inVp =
+      hasVisibleBox &&
+      (zeroOwnBox ? desc!.inViewport : !b || !viewport || isBoxInViewport(b, viewport));
+    const score =
+      (hasVisibleBox ? 8 : 0) +
+      (inVp ? 4 : 0) +
+      (isFocused ? 2 : 0) +
+      (axProperty(candidate, 'modal') === true ? 1 : 0);
+    if (score >= bestDialogScore) {
+      bestDialogScore = score;
+      activeDialogNode = candidate;
+      activeDialogOffscreen = hasVisibleBox && !inVp;
+    }
+  }
+  return activeDialogNode
+    ? { node: activeDialogNode, offscreen: activeDialogOffscreen, nodesById }
+    : undefined;
+}
+
+/**
+ * Bounded substring match over a dialog AX node and its non-hidden descendants without display
+ * truncation (`300`-char name limit or `12`-line interactive display cap).
+ */
+export function axSubtreeContainsText(
+  nodesById: ReadonlyMap<string, AXNode>,
+  root: AXNode,
+  needleLower: string,
+  maxNodes = 2_000,
+  maxChars = 65_536,
+): boolean {
+  const seen = new Set<string>();
+  const stack: AXNode[] = [root];
+  let visited = 0;
+  let scannedChars = 0;
+  while (stack.length > 0 && visited < maxNodes && scannedChars < maxChars) {
+    const cur = stack.pop()!;
+    if (seen.has(cur.nodeId)) continue;
+    seen.add(cur.nodeId);
+    if (isHiddenIgnored(cur)) continue;
+    visited++;
+    if (!cur.ignored) {
+      const role = String(cur.role?.value ?? '');
+      if (role !== 'InlineTextBox') {
+        const name = String(cur.name?.value ?? '');
+        if (name) {
+          const slice = name.slice(0, maxChars - scannedChars);
+          scannedChars += slice.length;
+          if (slice.toLowerCase().includes(needleLower)) return true;
+        }
+        const desc = String(cur.description?.value ?? '');
+        if (desc && scannedChars < maxChars) {
+          const slice = desc.slice(0, maxChars - scannedChars);
+          scannedChars += slice.length;
+          if (slice.toLowerCase().includes(needleLower)) return true;
+        }
+      }
+    }
+    const children = cur.childIds ?? [];
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = nodesById.get(children[i]!);
+      if (child && !seen.has(child.nodeId)) stack.push(child);
+    }
+  }
+  return false;
 }
 
 /**
@@ -882,8 +1058,32 @@ function extractDocumentLayout(
         }
       }
       if (node.isClickable) {
-        clickableNodes.add(id);
-        isDomClick = true;
+        // Avoid promoting static table cells solely from an ancestor table/row delegated listener.
+        let delegatedTableCell = false;
+        if (tag === 'td' || tag === 'th') {
+          let ancestor = node.parent;
+          for (let hops = 0; hops < 4 && ancestor; hops++, ancestor = ancestor.parent) {
+            const aTag = ancestor.tag;
+            if (
+              aTag === 'tr' ||
+              aTag === 'tbody' ||
+              aTag === 'thead' ||
+              aTag === 'tfoot' ||
+              aTag === 'table'
+            ) {
+              if (ancestor.isClickable) {
+                delegatedTableCell = true;
+                break;
+              }
+            } else {
+              break;
+            }
+          }
+        }
+        if (!delegatedTableCell) {
+          clickableNodes.add(id);
+          isDomClick = true;
+        }
       }
     }
     if (selectedNodes && hasDomSelectedSignal(node, selectedClassPattern)) {
@@ -1236,7 +1436,15 @@ function continuationLine(
 /** Indented, model-friendly rendering of a snapshot, one node per line. */
 export function renderSnapshot(snapshot: Snapshot): string {
   const title = snapshot.title ? ` (${quote(snapshot.title)})` : '';
-  const lines = [`Tab ${snapshot.tabId} frame ${snapshot.frameId}: ${snapshot.url}${title}`];
+  const snapTag = snapshot.snapshotId ? ` [${snapshot.snapshotId}]` : '';
+  const lines = [
+    `Tab ${snapshot.tabId} frame ${snapshot.frameId}${snapTag}: ${snapshot.url}${title}`,
+  ];
+  if (snapshot.sinceExpired) {
+    lines.push(
+      'Note: requested "since" snapshot baseline expired or mismatched; returning full snapshot.',
+    );
+  }
   if (snapshot.viewport) {
     lines.push(
       `Viewport ${round(snapshot.viewport.width)}x${round(snapshot.viewport.height)}${formatScrollSummary(snapshot.viewport, snapshot.scroll)}`,
@@ -1307,7 +1515,12 @@ function nodeKey(node: SnapshotNode, unreffedCounts: Map<string, number>): strin
 }
 
 /** Computes a structural delta between two snapshots of the same document generation. */
-export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
+export function diffSnapshots(
+  prev: Snapshot,
+  next: Snapshot,
+  options?: { includeViewportChurn?: boolean },
+): SnapshotDiff {
+  const includeViewportChurn = options?.includeViewportChurn === true;
   const prevCounts = new Map<string, number>();
   const prevByKey = new Map<string, SnapshotNode>();
   const prevOrder = new Map<string, number>();
@@ -1347,11 +1560,13 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
     if (old.placeholder !== node.placeholder) changes.push('placeholder');
     if (old.description !== node.description) changes.push('description');
     if (old.url !== node.url) changes.push('url');
-    if (Boolean(old.offscreen) !== Boolean(node.offscreen))
+    if (includeViewportChurn && Boolean(old.offscreen) !== Boolean(node.offscreen))
       changes.push(node.offscreen ? 'offscreen' : 'in-viewport');
-    const allStates = new Set([...Object.keys(old.states), ...Object.keys(node.states)]);
+    const oldStates = old.states ?? {};
+    const nextStates = node.states ?? {};
+    const allStates = new Set([...Object.keys(oldStates), ...Object.keys(nextStates)]);
     for (const s of allStates) {
-      if (old.states[s] !== node.states[s]) changes.push(`state:${s}`);
+      if (oldStates[s] !== nextStates[s]) changes.push(`state:${s}`);
     }
     if (changes.length) changed.push({ node, changes });
     else unchangedCount++;
@@ -1363,6 +1578,8 @@ export function diffSnapshots(prev: Snapshot, next: Snapshot): SnapshotDiff {
   }
 
   return {
+    ...(next.snapshotId ? { snapshotId: next.snapshotId } : {}),
+    ...(prev.snapshotId ? { baselineSnapshotId: prev.snapshotId } : {}),
     tabId: next.tabId,
     frameId: next.frameId,
     url: next.url,
@@ -1393,9 +1610,12 @@ function renderDiffNodeLine(prefix: '+' | '~', node: SnapshotNode, suffix = ''):
 /** Compact model-friendly rendering of an incremental snapshot diff. */
 export function renderSnapshotDiff(diff: SnapshotDiff): string {
   const title = diff.title ? ` (${quote(diff.title)})` : '';
+  const snapTag = diff.snapshotId
+    ? ` [${diff.baselineSnapshotId ? `${diff.baselineSnapshotId}->` : ''}${diff.snapshotId}]`
+    : '';
   const reorderedTag = diff.reordered ? ', reordered' : '';
   const lines = [
-    `Tab ${diff.tabId} frame ${diff.frameId} diff: ${diff.url}${title}`,
+    `Tab ${diff.tabId} frame ${diff.frameId}${snapTag} diff: ${diff.url}${title}`,
     `Summary: +${diff.added.length} added, ~${diff.changed.length} changed, -${diff.removed.length} removed, =${diff.unchangedCount} unchanged${reorderedTag}${formatScrollSummary(diff.viewport, diff.scroll)}`,
   ];
   if (diff.dialog) lines.push(`Dialog open (${diff.dialog.type}): ${quote(diff.dialog.message)}`);

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { checkedInputPolicy } from '../input/behavior.ts';
 import { EventHub, positiveInt } from '../utils.ts';
-import { BrowserMcpSession, type BrowserMcpOptions } from './session.ts';
+import { BrowserMcpSession, resolveToolsetPolicy, type BrowserMcpOptions } from './session.ts';
 import { BrowserPool } from './pool.ts';
 import { HandoffRegistry } from './handoff.ts';
 import { LEASE_NAME_RE, positiveMs, UUID_RE } from './auth.ts';
@@ -53,6 +53,7 @@ export class BrowserSessionManager {
   readonly limits;
   readonly options: BrowserSessionManagerOptions;
   constructor(options: BrowserSessionManagerOptions = {}) {
+    resolveToolsetPolicy(options);
     // An invalid policy fails here, not after each lease has opened a tab.
     this.options = options.inputPolicy
       ? { ...options, inputPolicy: checkedInputPolicy(options.inputPolicy) }

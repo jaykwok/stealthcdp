@@ -361,6 +361,7 @@ test('connecting with attach:"created" and MCP leaves existing external tabs and
 
     const sent: Array<{ method: string; sessionId?: string; params?: unknown }> = [];
     const manager = new BrowserSessionManager({
+      toolset: 'classic',
       connect: {
         endpoint,
         attach: 'created',

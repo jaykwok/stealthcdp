@@ -1625,7 +1625,7 @@ test('11. Partial clearSiteData retains origins for follow-up allKnown, MCP desc
 
     const browser = await chrome.connect();
     t.mock.method(Browser, 'launch', async () => browser);
-    const server = createBrowserMcpServer({});
+    const server = createBrowserMcpServer({ toolset: 'classic' });
     const client = new Client(
       { name: 'test', version: '1' },
       { versionNegotiation: { mode: { pin: '2026-07-28' } } },

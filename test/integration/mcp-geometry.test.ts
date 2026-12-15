@@ -10,6 +10,7 @@ import { poll } from '../../src/utils.ts';
 test('MCP snapshot boxes match the page layout across scrolled, same-process and cross-process frames', async () => {
   const fixture = await fixtureServer();
   const server = createBrowserMcpServer({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
   });
   const client = new Client(

@@ -17,6 +17,7 @@ for (const transport of ['pipe', 'websocket'] as const)
     const fixture = await fixtureServer();
     const directory = await mkdtemp(join(tmpdir(), 'stealthcdp-mcp-additions-'));
     const server = createBrowserMcpServer({
+      toolset: 'classic',
       launch: { transport, headless: process.env.STEALTHCDP_HEADFUL !== '1' },
       stateDir: directory,
     });
@@ -172,6 +173,7 @@ test('MCP snapshots mask a password field whose other attributes mention "type"'
       ),
   });
   const server = createBrowserMcpServer({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
   });
   const client = new Client(
@@ -211,6 +213,7 @@ test('MCP storage state names belong to the authenticated principal', async () =
   const fixture = await fixtureServer();
   const directory = await mkdtemp(join(tmpdir(), 'stealthcdp-mcp-principals-'));
   const manager = new BrowserSessionManager({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     stateDir: directory,
   });
@@ -324,6 +327,7 @@ test('MCP download wait runs beside the triggering click, before or after it', a
   });
   const directory = await mkdtemp(join(tmpdir(), 'stealthcdp-mcp-downloads-'));
   const server = createBrowserMcpServer({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
     downloadDir: directory,
   });
@@ -498,6 +502,7 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     },
   });
   const server = createBrowserMcpServer({
+    toolset: 'classic',
     launch: {
       headless: process.env.STEALTHCDP_HEADFUL !== '1',
       transport: 'pipe',
@@ -685,7 +690,8 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
       expect(blockedWheel.isError).toBe(true);
       await call('browser_evaluate', {
         tabId,
-        script: "document.querySelector('#frame-host .cover').remove()",
+        script:
+          "document.querySelector('#frame-host .cover').remove(); await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));",
       });
       const moved = await call('browser_act', {
         tabId,

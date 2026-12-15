@@ -51,6 +51,8 @@ export interface BrowserMcpHttpOptions {
   requireLeaseHeader?: boolean;
   responseMode?: 'auto' | 'json' | 'sse';
   onError?: (error: Error) => void;
+  /** Authenticated `POST /admin/shutdown` callback for graceful loopback daemon shutdown. */
+  onShutdown?: () => void;
 }
 
 export interface BrowserMcpHttpService {
@@ -244,6 +246,7 @@ function httpService(options: BrowserMcpHttpOptions): {
   const endpoints = new Map<string, Endpoint>();
   const lifetime = new AbortController();
   let closed = false,
+    shuttingDown = false,
     closing: Promise<void> | undefined;
   const operation = manager.limits.operationTimeout;
   const timeout = positiveMs(
@@ -424,6 +427,22 @@ function httpService(options: BrowserMcpHttpOptions): {
         });
       if (original.headers.has('last-event-id'))
         return error(400, 'Stream resumption is unsupported; do not replay actions');
+      if (url.pathname === '/admin/shutdown') {
+        if (original.method !== 'POST') return error(405, 'Method not allowed');
+        if (!options.onShutdown) return error(404, 'Shutdown endpoint is not enabled');
+        if (!shuttingDown) {
+          shuttingDown = true;
+          const trigger = options.onShutdown;
+          setTimeout(() => {
+            try {
+              trigger();
+            } catch (cause) {
+              report(cause);
+            }
+          }, 0);
+        }
+        return Response.json({ ok: true, shuttingDown: true, pid: process.pid }, { status: 202 });
+      }
       let body: unknown;
       if (original.method === 'POST') {
         const parsed = await readJsonBody(original, {

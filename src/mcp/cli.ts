@@ -4,7 +4,14 @@ import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { RemoteHandoffOptions } from './handoff.ts';
-import { serveBrowserMcpStdio, type BrowserMcpOptions } from './server.ts';
+import {
+  BROWSER_MCP_TOOLSETS,
+  serveBrowserMcpStdio,
+  type BrowserMcpExtension,
+  type BrowserMcpOptions,
+  type BrowserMcpToolset,
+} from './server.ts';
+import { resolveToolsetPolicy } from './session.ts';
 import { startBrowserMcpHttpServer } from './http.ts';
 import { startBrowserMcpSocketServer } from './socket.ts';
 import type { BrowserSessionManagerOptions } from './manager.ts';
@@ -56,11 +63,22 @@ const LAUNCH_STRINGS: Record<string, 'executablePath' | 'userDataDir' | 'userAge
   '--lang': 'lang',
 };
 
-const OPTION_STRINGS: Record<string, 'uploadDir' | 'downloadDir' | 'stateDir'> = {
+const OPTION_STRINGS: Record<string, 'uploadDir' | 'downloadDir' | 'stateDir' | 'scriptDir'> = {
   '--upload-dir': 'uploadDir',
   '--download-dir': 'downloadDir',
   '--state-dir': 'stateDir',
+  '--script-dir': 'scriptDir',
 };
+
+const VALID_EXTENSIONS = new Set<string>([
+  'downloads',
+  'evaluate',
+  'run_script',
+  'network',
+  'console',
+  'handoff',
+  'admin',
+]);
 
 const FLAGS = [
   '--http',
@@ -81,6 +99,8 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
   const launch: LaunchOptions = defaultMcpLaunchOptions();
   const options: BrowserMcpOptions = { launch };
   const disabled: string[] = [];
+  const extensions: BrowserMcpExtension[] = [];
+  let extensionsConfigured = false;
   let endpoint: string | undefined;
   let transport: ParsedServerCliOptions['transport'] = 'stdio',
     port = 3100,
@@ -147,7 +167,22 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
           .map((name) => name.trim())
           .filter(Boolean),
       );
-    else if (Object.hasOwn(OPTION_STRINGS, option)) options[OPTION_STRINGS[option]!] = value;
+    else if (option === '--toolset' && (BROWSER_MCP_TOOLSETS as readonly string[]).includes(value))
+      options.toolset = value as BrowserMcpToolset;
+    else if (option === '--extensions') {
+      extensionsConfigured = true;
+      if (value.trim() === 'none') {
+        extensions.length = 0;
+      } else {
+        const parts = value
+          .split(',')
+          .map((name) => name.trim())
+          .filter(Boolean);
+        if (!parts.length || parts.some((p) => !VALID_EXTENSIONS.has(p)))
+          throw new TypeError(`Invalid --extensions value: ${value}`);
+        extensions.push(...(parts as BrowserMcpExtension[]));
+      }
+    } else if (Object.hasOwn(OPTION_STRINGS, option)) options[OPTION_STRINGS[option]!] = value;
     else if (option === '--state-key-env' && ENV_NAME_RE.test(value)) {
       const key = process.env[value];
       if (!key) throw new TypeError(`Set ${value} to the passphrase of the state directory`);
@@ -170,6 +205,7 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
   if (launch.virtualDisplay && launch.headless === true)
     throw new TypeError('--virtual-display requires headful mode; do not combine with --headless');
   if (disabled.length) options.disabledTools = disabled;
+  if (extensionsConfigured) options.extensions = [...new Set(extensions)];
   if (endpoint) {
     if (args.some((v) => LAUNCH_ONLY.includes(v)))
       throw new TypeError('--endpoint cannot be combined with launch options');
@@ -178,7 +214,13 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
   }
   if (noDownloadDir && options.downloadDir !== undefined)
     throw new TypeError('--no-download-dir cannot be combined with --download-dir');
-  if (!noDownloadDir && !options.readOnly && !options.connect && options.downloadDir === undefined)
+  if (
+    !noDownloadDir &&
+    !options.readOnly &&
+    options.toolset !== 'inspect' &&
+    !options.connect &&
+    options.downloadDir === undefined
+  )
     options.downloadDir = join(homedir(), 'Downloads', 'stealthcdp');
   if (args.includes('--port') && transport !== 'http')
     throw new TypeError('--port requires --mcp-transport http');
@@ -190,6 +232,7 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
     throw new TypeError('--socket-path requires --mcp-transport socket');
   if (options.remoteHandoff && transport !== 'http')
     throw new TypeError('--remote-handoff requires --mcp-transport http');
+  resolveToolsetPolicy(options);
   return {
     browser: { ...options, ...limits },
     transport,
@@ -220,9 +263,12 @@ Server mode (when invoked without a subcommand):
   --proxy URL                         upstream proxy
   --user-agent UA | --lang LOCALE | --window-size WxH | --preset agent|default
   --input-policy instant|human        default per-tab input policy
-  --read-only                         observation, navigation and read-only devtools only
+  --toolset agent|inspect|classic     MCP toolset (default agent; read-only defaults to inspect)
+  --extensions NAME[,NAME]|none       agent extensions (default: downloads,evaluate,handoff; opt-in: run_script,network,console,admin; use "none" for core 10 only)
+  --read-only                         strictly read-only (defaults to inspect toolset)
   --disable-tool NAME[,NAME]          omit specific tools
   --upload-dir DIR | --download-dir DIR (default ~/Downloads/stealthcdp for launched browsers) | --no-download-dir
+  --script-dir DIR                    sandboxed directory for whitelisted .js/.mjs scripts
   --state-dir DIR | --state-key-env NAME
   --remote-handoff | --remote-handoff-link-in-result | --allow-handoff
   --allow-network-body | --allow-console-runtime
@@ -231,16 +277,19 @@ Server mode (when invoked without a subcommand):
 
 CLI thin-client subcommands (talks to local socket daemon, zero tool-schema tokens):
   stealthcdp open [url] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
-  stealthcdp goto <url> [--snap|--diff]  navigate active or --tab <t1> tab
-  stealthcdp back | forward | reload | tabs | close [tabId|browser|--all]
-  stealthcdp snap [--full|--viewport|--diff] [--root e12] [--frame f2] [--limit N] [--offset N]
+  stealthcdp goto <url> [--reload] [--snap|--diff]  navigate active or --tab <t1> tab
+  stealthcdp back | forward | reload | tabs [--filter <pat>] | close [tabId|browser|--all]
+  stealthcdp snap [--full|--viewport|--diff] [--since sN] [--exclude-disabled] [--root e12] [--frame f2] [--limit N] [--offset N]
   stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--frame f2|--all-frames] [--limit N]
+  stealthcdp read <ref...>               batch-read live values/states of 1-20 refs
   stealthcdp wait [css] [--ms N] [--frame f2] [--ref e12] [--text <t>] [--text-gone <t>] [--url <pat>] [--load-state <s>] [--state <s>]
   stealthcdp shot [file.png] [--ref e12] [--full-page] [--marks interactive|all]
   stealthcdp click <ref|x,y> | fill <ref> <text> [--submit] | type [ref] <text>
   stealthcdp press <key> | select <ref> <val...> | check <ref> [--uncheck]
   stealthcdp hover <ref|x,y> | drag <from> <to> | scroll [up|down|top|bottom]
-  stealthcdp dialog <accept|dismiss> [prompt] | batch '<jsonSteps>'|--stdin [--snap|--diff] | eval '<js>'
+  stealthcdp dialog <accept|dismiss> [prompt] | batch '<jsonSteps>'|--stdin [--snap|--diff]
+  stealthcdp eval ['<js>'] [--script-file <f>] [--save-as <name>] [--overwrite] [--arg <json>] [--main]
+  stealthcdp downloads [list|wait|get] [--after N] [--filter <pat>] [--id <id>]
   stealthcdp net [start|stop|read|clear|body] | console [start|stop|read|clear]
   stealthcdp daemon start|stop|status`;
 
@@ -313,6 +362,7 @@ export async function main(args: string[]): Promise<void> {
         : {}),
       ...(options.sessionIdleMs !== undefined ? { sessionIdleMs: options.sessionIdleMs } : {}),
       onError,
+      onShutdown: close,
     });
     logListening('HTTP', `${server.url}/mcp`);
     handle = server;

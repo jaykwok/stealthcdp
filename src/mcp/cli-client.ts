@@ -25,6 +25,7 @@ export const CLI_SUBCOMMANDS = new Set([
   'close',
   'snap',
   'find',
+  'read',
   'wait',
   'shot',
   'click',
@@ -39,6 +40,7 @@ export const CLI_SUBCOMMANDS = new Set([
   'dialog',
   'batch',
   'eval',
+  'downloads',
   'net',
   'console',
   'daemon',
@@ -428,9 +430,23 @@ async function ensureDaemon(launchFlags: string[] = []): Promise<DaemonRecord> {
     const cliEntry = fileURLToPath(
       new URL(import.meta.url.endsWith('.ts') ? './cli.ts' : './cli.js', import.meta.url),
     );
+    const hasCustomToolsetOrExtensions = launchFlags.some(
+      (flag) => flag === '--extensions' || flag === '--toolset' || flag === '--read-only',
+    );
+    const daemonExtensionFlags = hasCustomToolsetOrExtensions
+      ? []
+      : ['--extensions', 'downloads,evaluate,network,console,admin'];
     const child = spawn(
       process.execPath,
-      [cliEntry, '--mcp-transport', 'socket', '--socket-path', sockPath, ...launchFlags],
+      [
+        cliEntry,
+        '--mcp-transport',
+        'socket',
+        '--socket-path',
+        sockPath,
+        ...daemonExtensionFlags,
+        ...launchFlags,
+      ],
       {
         detached: true,
         windowsHide: true,
@@ -617,8 +633,10 @@ export async function runCliSubcommand(
     '--viewport',
     '--diff',
     '--boxes',
+    '--exclude-disabled',
     '--exact',
     '--all-frames',
+    '--visible',
     '--full-page',
     '--right',
     '--double',
@@ -629,6 +647,8 @@ export async function runCliSubcommand(
     '--stdin',
     '--errors',
     '--runtime',
+    '--reload',
+    '--overwrite',
   ]);
 
   const valueFlags = new Set([
@@ -639,6 +659,7 @@ export async function runCliSubcommand(
     '--token-env',
     '--root',
     '--frame',
+    '--since',
     '--limit',
     '--offset',
     '--ms',
@@ -657,6 +678,11 @@ export async function runCliSubcommand(
     '--mode',
     '--amount',
     '--arg',
+    '--script-file',
+    '--save-as',
+    '--encoding',
+    '--after',
+    '--id',
     '--filter',
     '--request-id',
   ]);
@@ -720,6 +746,7 @@ export async function runCliSubcommand(
       toolName = 'browser_navigate';
       toolArgs.action = 'goto';
       toolArgs.url = positionals[0];
+      if (flags.get('--reload')) toolArgs.reloadIfSameDocument = true;
       break;
     case 'back':
     case 'forward':
@@ -728,38 +755,43 @@ export async function runCliSubcommand(
       toolArgs.action = cmd;
       break;
     case 'tabs':
-      toolName = 'browser_navigate';
-      toolArgs.action = 'tabs';
+      toolName = 'browser_tabs';
+      delete toolArgs.tabId;
+      delete toolArgs.timeout;
+      pickFlags(flags, toolArgs, { '--filter': 'filter' });
       break;
     case 'close':
-      toolName = 'browser_navigate';
       if (flags.get('--all') || positionals[0] === 'browser') {
         if (tabId !== undefined)
           throw new TypeError('Cannot combine --tab with browser/--all in close');
-        toolArgs.action = 'close_browser';
+        toolName = 'browser_admin';
+        toolArgs.command = { action: 'close_browser' };
         delete toolArgs.tabId;
       } else if (positionals[0] || tabId !== undefined) {
         if (positionals[0] && tabId !== undefined && positionals[0] !== tabId)
           throw new TypeError('Pass either a positional tabId or --tab <id>, not both');
-        toolArgs.action = 'close_tab';
+        toolName = 'browser_close_tab';
         toolArgs.tabId = positionals[0] ?? tabId;
       } else {
-        toolArgs.action = 'close_browser';
+        toolName = 'browser_admin';
+        toolArgs.command = { action: 'close_browser' };
         delete toolArgs.tabId;
       }
       break;
     case 'snap':
-      toolName = 'browser_observe';
-      toolArgs.action = 'snapshot';
-      toolArgs.mode = flags.get('--diff')
-        ? 'diff'
-        : flags.get('--full')
-          ? 'full'
-          : flags.get('--viewport')
-            ? 'viewport'
-            : 'interactive';
+      toolName = 'browser_snapshot';
+      toolArgs.mode =
+        flags.get('--diff') || typeof flags.get('--since') === 'string'
+          ? 'diff'
+          : flags.get('--full')
+            ? 'full'
+            : flags.get('--viewport')
+              ? 'viewport'
+              : 'interactive';
       pickFlags(flags, toolArgs, {
         '--boxes': ['includeBoxes', 'bool'],
+        '--exclude-disabled': ['excludeDisabled', 'bool'],
+        '--since': 'since',
         '--root': 'root',
         '--frame': 'frameId',
         '--limit': ['limit', 'number'],
@@ -767,58 +799,103 @@ export async function runCliSubcommand(
       });
       break;
     case 'find': {
-      toolName = 'browser_observe';
-      toolArgs.action = 'find';
+      toolName = 'browser_find';
       pickFlags(flags, toolArgs, {
         '--all-frames': ['allFrames', 'bool'],
-        '--exact': ['exact', 'bool'],
+        '--visible': ['visible', 'bool'],
         '--frame': 'frameId',
         '--limit': ['limit', 'number'],
       });
+      const exact = flags.get('--exact') ? { exact: true } : {};
       if (typeof flags.get('--role') === 'string') {
-        toolArgs.role = flags.get('--role');
-        if (typeof flags.get('--name') === 'string') toolArgs.name = flags.get('--name');
-        else if (positionals[0]) toolArgs.name = positionals[0];
+        const name = typeof flags.get('--name') === 'string' ? flags.get('--name') : positionals[0];
+        toolArgs.target = {
+          role: flags.get('--role'),
+          ...(name !== undefined ? { name } : {}),
+          ...exact,
+        };
       } else if (typeof flags.get('--xpath') === 'string') {
-        toolArgs.xpath = flags.get('--xpath');
+        toolArgs.target = { xpath: flags.get('--xpath') };
       } else if (typeof flags.get('--text') === 'string') {
-        toolArgs.text = flags.get('--text');
+        toolArgs.target = { text: flags.get('--text'), ...exact };
       } else if (typeof flags.get('--css') === 'string') {
-        toolArgs.css = flags.get('--css');
+        toolArgs.target = { css: flags.get('--css') };
       } else if (positionals[0]) {
-        toolArgs.css = positionals[0];
+        toolArgs.target = { css: positionals[0] };
       } else {
         throw new TypeError('Usage: stealthcdp find <css> | --text <t> | --role <r> [--name <n>]');
       }
       break;
     }
-    case 'wait':
-      toolName = 'browser_observe';
-      toolArgs.action = 'wait';
-      pickFlags(flags, toolArgs, {
-        '--ms': ['ms', 'number'],
-        '--frame': 'frameId',
-        '--css': 'css',
-        '--xpath': 'xpath',
-        '--role': 'role',
-        '--name': 'name',
-        '--exact': ['exact', 'bool'],
-        '--ref': 'ref',
-        '--text': 'text',
-        '--text-gone': 'textGone',
-        '--url': 'url',
-        '--load-state': 'loadState',
-        '--state': 'state',
-      });
-      if (positionals[0]) {
-        if (toolArgs.css !== undefined)
-          throw new TypeError('Pass either a positional css selector or --css, not both');
-        toolArgs.css = positionals[0];
+    case 'read':
+      if (!positionals.length) throw new TypeError('Usage: stealthcdp read <ref...>');
+      toolName = 'browser_read';
+      toolArgs.refs = positionals;
+      break;
+    case 'wait': {
+      toolName = 'browser_wait';
+      if (typeof flags.get('--ms') === 'string') {
+        toolArgs.ms = Number(flags.get('--ms'));
+      }
+      const frameOpt =
+        typeof flags.get('--frame') === 'string' ? { frameId: flags.get('--frame') } : {};
+      const stateOpt =
+        typeof flags.get('--state') === 'string' ? { state: flags.get('--state') } : {};
+      const exactOpt = flags.get('--exact') ? { exact: true } : {};
+      const cssArg =
+        typeof flags.get('--css') === 'string' ? (flags.get('--css') as string) : undefined;
+      if (positionals[0] && cssArg !== undefined) {
+        throw new TypeError('Pass either a positional css selector or --css, not both');
+      }
+      const effectiveCss = cssArg ?? positionals[0];
+      const condCandidates: Array<Record<string, unknown>> = [];
+      if (typeof flags.get('--role') === 'string') {
+        const name = typeof flags.get('--name') === 'string' ? flags.get('--name') : undefined;
+        condCandidates.push({
+          target: {
+            role: flags.get('--role'),
+            ...(name !== undefined ? { name } : {}),
+            ...exactOpt,
+          },
+          ...stateOpt,
+          ...frameOpt,
+        });
+      }
+      if (typeof flags.get('--xpath') === 'string') {
+        condCandidates.push({ target: { xpath: flags.get('--xpath') }, ...stateOpt, ...frameOpt });
+      }
+      if (effectiveCss !== undefined) {
+        condCandidates.push({ target: { css: effectiveCss }, ...stateOpt, ...frameOpt });
+      }
+      if (typeof flags.get('--text') === 'string') {
+        condCandidates.push({
+          target: { text: flags.get('--text'), ...exactOpt },
+          ...stateOpt,
+          ...frameOpt,
+        });
+      }
+      if (typeof flags.get('--ref') === 'string') {
+        condCandidates.push({ ref: flags.get('--ref'), ...stateOpt, ...frameOpt });
+      }
+      if (typeof flags.get('--url') === 'string') {
+        condCandidates.push({ url: flags.get('--url'), ...frameOpt });
+      }
+      if (typeof flags.get('--text-gone') === 'string') {
+        condCandidates.push({ textGone: flags.get('--text-gone'), ...frameOpt });
+      }
+      if (typeof flags.get('--load-state') === 'string') {
+        condCandidates.push({ loadState: flags.get('--load-state'), ...frameOpt });
+      }
+      if (condCandidates.length > 1) {
+        throw new TypeError('Specify only one wait condition per stealthcdp wait invocation');
+      }
+      if (condCandidates.length === 1) {
+        toolArgs.condition = condCandidates[0];
       }
       break;
+    }
     case 'shot':
-      toolName = 'browser_observe';
-      toolArgs.action = 'screenshot';
+      toolName = 'browser_screenshot';
       shotOutputPath = positionals[0];
       pickFlags(flags, toolArgs, {
         '--full-page': ['fullPage', 'bool'],
@@ -913,12 +990,9 @@ export async function runCliSubcommand(
       if (verb !== 'accept' && verb !== 'dismiss') {
         throw new TypeError(`Usage: stealthcdp dialog <accept|dismiss> [prompt] (got: ${verb})`);
       }
-      const step: Record<string, unknown> = {
-        action: 'dialog',
-        accept: verb === 'accept',
-      };
-      if (positionals[1] !== undefined) step.promptText = positionals[1];
-      toolName = actStep(step);
+      toolName = 'browser_dialog';
+      toolArgs.accept = verb === 'accept';
+      if (positionals[1] !== undefined) toolArgs.promptText = positionals[1];
       break;
     }
     case 'batch': {
@@ -933,33 +1007,79 @@ export async function runCliSubcommand(
         : parseBatchStepsJson(positionals[0]!);
       break;
     }
-    case 'eval':
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp eval <script>');
+    case 'eval': {
+      const scriptFile = flags.get('--script-file');
+      if (!positionals[0] && typeof scriptFile !== 'string')
+        throw new TypeError('Usage: stealthcdp eval <script> | --script-file <file>');
       toolName = 'browser_evaluate';
-      toolArgs.script = positionals[0];
+      if (positionals[0]) toolArgs.script = positionals[0];
+      if (typeof scriptFile === 'string') toolArgs.scriptFile = scriptFile;
       pickFlags(flags, toolArgs, { '--ref': 'ref', '--arg': ['arg', 'json'] });
       if (flags.get('--main')) toolArgs.world = 'main';
+      if (typeof flags.get('--save-as') === 'string') {
+        const encoding = flags.get('--encoding');
+        toolArgs.saveAs = {
+          name: flags.get('--save-as'),
+          ...(flags.get('--overwrite') ? { overwrite: true } : {}),
+          ...(typeof encoding === 'string' ? { encoding } : {}),
+        };
+      }
       break;
-    case 'net':
-      toolName = 'browser_devtools';
-      toolArgs.action = 'network';
-      toolArgs.subAction = positionals[0] ?? 'read';
+    }
+    case 'downloads': {
+      const sub = positionals[0] ?? 'list';
+      if (sub !== 'list' && sub !== 'wait' && sub !== 'get') {
+        throw new TypeError(`Usage: stealthcdp downloads [list|wait|get] (got: ${sub})`);
+      }
+      toolName = 'browser_downloads';
+      toolArgs.action = sub;
       pickFlags(flags, toolArgs, {
+        '--after': ['after', 'number'],
         '--filter': 'filter',
-        '--errors': ['onlyErrors', 'bool'],
-        '--request-id': 'requestId',
+        '--id': 'id',
       });
       break;
-    case 'console':
-      toolName = 'browser_devtools';
-      toolArgs.action = 'console';
-      toolArgs.subAction = positionals[0] ?? 'read';
-      pickFlags(flags, toolArgs, {
-        '--filter': 'filter',
-        '--errors': ['onlyErrors', 'bool'],
-        '--runtime': ['includeRuntime', 'bool'],
-      });
+    }
+    case 'net': {
+      const sub = positionals[0] ?? 'read';
+      if (sub === 'start' || sub === 'stop' || sub === 'clear') {
+        toolName = 'browser_capture';
+        toolArgs.channel = 'network';
+        toolArgs.action = sub;
+      } else if (sub === 'body') {
+        toolName = 'browser_response_body';
+        pickFlags(flags, toolArgs, { '--request-id': 'requestId' });
+      } else if (sub === 'read') {
+        toolName = 'browser_network';
+        delete toolArgs.timeout;
+        pickFlags(flags, toolArgs, {
+          '--filter': 'filter',
+          '--errors': ['onlyErrors', 'bool'],
+        });
+      } else {
+        throw new TypeError(`Usage: stealthcdp net [start|stop|read|clear|body] (got: ${sub})`);
+      }
       break;
+    }
+    case 'console': {
+      const sub = positionals[0] ?? 'read';
+      if (sub === 'start' || sub === 'stop' || sub === 'clear') {
+        toolName = 'browser_capture';
+        toolArgs.channel = 'console';
+        toolArgs.action = sub;
+        pickFlags(flags, toolArgs, { '--runtime': ['includeRuntime', 'bool'] });
+      } else if (sub === 'read') {
+        toolName = 'browser_console';
+        delete toolArgs.timeout;
+        pickFlags(flags, toolArgs, {
+          '--filter': 'filter',
+          '--errors': ['onlyErrors', 'bool'],
+        });
+      } else {
+        throw new TypeError(`Usage: stealthcdp console [start|stop|read|clear] (got: ${sub})`);
+      }
+      break;
+    }
     default:
       throw new TypeError(`Unknown CLI subcommand: ${cmd}`);
   }
@@ -978,10 +1098,22 @@ export async function runCliSubcommand(
   const client = new Client({ name: 'stealthcdp-cli', version: PACKAGE.version });
   try {
     await client.connect(transport);
-    const reply = (await client.callTool({
-      name: toolName,
-      arguments: toolArgs,
-    })) as CallToolResult;
+    let reply: CallToolResult;
+    try {
+      reply = (await client.callTool({
+        name: toolName,
+        arguments: toolArgs,
+      })) as CallToolResult;
+    } catch (callError) {
+      const msg = callError instanceof Error ? callError.message : String(callError);
+      if (/Tool browser_[a-z_]+ not found/i.test(msg)) {
+        throw new Error(
+          `Connected daemon does not expose "${toolName}". Ensure the daemon uses the agent toolset with the required extensions and matches StealthCDP ${PACKAGE.version}; run "stealthcdp daemon stop" to restart it after upgrading.`,
+          { cause: callError },
+        );
+      }
+      throw callError;
+    }
 
     const imageBlock = reply.content.find(
       (c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image',

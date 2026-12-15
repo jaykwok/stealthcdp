@@ -93,7 +93,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Log.disable', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager(options);
+  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(

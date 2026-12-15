@@ -95,6 +95,7 @@ test('CLI close honors --tab without closing the whole browser and supports --al
   const token = 'd'.repeat(40);
   const socketServer = await startBrowserMcpSocketServer({
     tokens: { [token]: 'cli-close-user' },
+    browser: { extensions: ['admin'] },
   });
   t.after(() => socketServer.close());
 

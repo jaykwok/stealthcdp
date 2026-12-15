@@ -67,7 +67,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Runtime.releaseObject', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager(options);
+  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -1357,7 +1357,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   assert.equal(reported(readNet).entries.length, 1);
   assert.match(
     replyText(readNet),
-    /Network \(1 of 1 matching entries\):\n- \[req-compact-1\] POST 201 Fetch application\/json https:\/\/api\.test\/v1\/orders/,
+    /Network \(1 of 1 matching entries\):\n- \[req-compact-1\] POST 201 1000ms Fetch application\/json https:\/\/api\.test\/v1\/orders/,
   );
   await f.tool('browser_devtools', { action: 'network', subAction: 'stop', tabId });
 

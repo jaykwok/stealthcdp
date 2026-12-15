@@ -97,7 +97,7 @@ test('browser_observe wait pierces closed Shadow DOM via IsolatedWorldPool witho
   t.after(() => browser.close().catch(() => {}));
   t.mock.method(Browser, 'launch', async () => browser);
 
-  const manager = new BrowserSessionManager({});
+  const manager = new BrowserSessionManager({ toolset: 'classic' });
   t.after(() => manager.close());
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
@@ -178,6 +178,7 @@ test('stealthcdp zero-token CLI subcommands communicate over local socket daemon
   const token = 'c'.repeat(40);
   const socketServer = await startBrowserMcpSocketServer({
     tokens: { [token]: 'cli-user' },
+    browser: { extensions: ['admin'] },
   });
   t.after(() => socketServer.close());
 

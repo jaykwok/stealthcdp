@@ -783,6 +783,7 @@ export interface ClickEffectSnapshot {
   stateChanged: boolean;
   focusChanged: boolean;
   urlChanged: boolean;
+  dialogOpened?: boolean;
 }
 
 /** Records pre-click DOM/focus/control baseline inside the isolated world (auto-expiring). */
@@ -816,6 +817,22 @@ export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number
       e.getAttribute?.('aria-checked') ?? null,
     ]);
   };
+  const visibleDialogs = (): Set<globalThis.Element> => {
+    const found = new Set<globalThis.Element>();
+    try {
+      const list = document.querySelectorAll(
+        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+      );
+      for (let i = 0; i < list.length; i++) {
+        const d = list[i]!;
+        const cs = getComputedStyle(d);
+        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+        const rect = d.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) found.add(d);
+      }
+    } catch {}
+    return found;
+  };
   type ProbeEntry = {
     el: Node;
     mo: MutationObserver;
@@ -823,6 +840,7 @@ export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number
     activeBefore: globalThis.Element | null;
     stateBefore: string;
     urlBefore: string;
+    dialogsBefore: Set<globalThis.Element>;
     timer: ReturnType<typeof setTimeout>;
   };
   const registry = ((
@@ -845,6 +863,7 @@ export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number
     activeBefore: deepActive(),
     stateBefore: readState(el),
     urlBefore: typeof location === 'object' && location ? String(location.href ?? '') : '',
+    dialogsBefore: visibleDialogs(),
     timer: setTimeout(
       () => {
         try {
@@ -877,6 +896,7 @@ export function finishClickEffectProbe(id: string): ClickEffectSnapshot | null {
     activeBefore: globalThis.Element | null;
     stateBefore: string;
     urlBefore: string;
+    dialogsBefore: Set<globalThis.Element>;
     timer: ReturnType<typeof setTimeout>;
   };
   const registry = (globalThis as { __scdpClickProbes?: Map<string, ProbeEntry> })
@@ -913,11 +933,29 @@ export function finishClickEffectProbe(id: string): ClickEffectSnapshot | null {
     ]);
   };
   const urlNow = typeof location === 'object' && location ? String(location.href ?? '') : '';
+  let dialogOpened = false;
+  try {
+    const list = document.querySelectorAll(
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+    );
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i]!;
+      if (entry.dialogsBefore.has(d)) continue;
+      const cs = getComputedStyle(d);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const rect = d.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        dialogOpened = true;
+        break;
+      }
+    }
+  } catch {}
   return {
     mutated: entry.mutated,
     stateChanged: !entry.el.isConnected || readState(entry.el) !== entry.stateBefore,
     focusChanged: cur !== entry.activeBefore,
     urlChanged: urlNow !== entry.urlBefore,
+    dialogOpened,
   };
 }
 
@@ -1069,4 +1107,133 @@ export function waitForFrameInPage(arg: {
     };
     rafId = requestAnimationFrame(tick);
   });
+}
+
+export interface ElementReadState {
+  tag: string;
+  visible: boolean;
+  enabled: boolean;
+  disabled: boolean;
+  readonly: boolean;
+  value?: string;
+  checked?: boolean;
+  selected?: boolean;
+  selectedIndex?: number;
+  selectedText?: string;
+  href?: string;
+  text: string;
+}
+
+/**
+ * Reads structured control state, visibility, and bounded text from a resolved element inside an
+ * isolated world without touching `globalThis`. Masks password input values as `'••••'`.
+ */
+export function readElementStateInPage(el: Node): ElementReadState | null {
+  if (!el || el.nodeType !== 1 || !el.isConnected) return null;
+  const node = el as HTMLElement & {
+    type?: unknown;
+    value?: unknown;
+    checked?: unknown;
+    selected?: unknown;
+    selectedIndex?: unknown;
+    options?: HTMLOptionsCollection;
+    disabled?: unknown;
+    readOnly?: unknown;
+    href?: unknown;
+  };
+  const tag = String(node.tagName || '').toLowerCase();
+  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
+  const rect =
+    typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
+  const visible = Boolean(
+    (!cs ||
+      (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse')) &&
+    (!rect || rect.width > 0 || rect.height > 0),
+  );
+  const ariaDisabled = node.getAttribute?.('aria-disabled') === 'true';
+  let fieldsetDisabled = false;
+  if (typeof node.closest === 'function') {
+    const fs = node.closest('fieldset[disabled]');
+    if (fs) {
+      const firstLegend = fs.querySelector('legend');
+      fieldsetDisabled = !(firstLegend && firstLegend.contains(node));
+    }
+  }
+  const disabled = Boolean(node.disabled === true || ariaDisabled || fieldsetDisabled);
+  const readonly = Boolean(
+    node.readOnly === true || node.getAttribute?.('aria-readonly') === 'true',
+  );
+  const out: ElementReadState = {
+    tag,
+    visible,
+    enabled: !disabled,
+    disabled,
+    readonly,
+    text: String(node.innerText ?? node.textContent ?? '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 500),
+  };
+  const inputType = typeof node.type === 'string' ? node.type.toLowerCase() : '';
+  if (tag === 'input' || tag === 'textarea' || tag === 'select') {
+    if (tag === 'input' && inputType === 'password') {
+      const raw = typeof node.value === 'string' ? node.value : '';
+      out.value = raw ? '••••' : '';
+    } else if (typeof node.value === 'string') {
+      out.value = node.value.slice(0, 1000);
+    }
+  }
+  if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
+    out.checked = Boolean(node.checked);
+  } else {
+    const ariaChecked = node.getAttribute?.('aria-checked');
+    if (ariaChecked === 'true' || ariaChecked === 'false') out.checked = ariaChecked === 'true';
+  }
+  if (tag === 'option') {
+    out.selected = Boolean(node.selected);
+  } else {
+    const ariaSelected = node.getAttribute?.('aria-selected');
+    if (ariaSelected === 'true' || ariaSelected === 'false') out.selected = ariaSelected === 'true';
+  }
+  if (tag === 'select' && typeof node.selectedIndex === 'number') {
+    out.selectedIndex = node.selectedIndex;
+    const opt = node.options?.[node.selectedIndex];
+    if (opt)
+      out.selectedText = String(opt.text ?? '')
+        .trim()
+        .slice(0, 200);
+  }
+  if (typeof node.href === 'string' && node.href) {
+    out.href = node.href.slice(0, 2000);
+  } else {
+    const rawHref = node.getAttribute?.('href');
+    if (rawHref) out.href = rawHref.slice(0, 2000);
+  }
+  return out;
+}
+
+export interface ElementValueCheck {
+  connected: boolean;
+  matches: boolean;
+  isPassword: boolean;
+  length: number;
+  preview?: string;
+}
+
+/** Compares an element's full string value against `expected` without truncating or leaking password values. */
+export function checkElementValueInPage(el: Node, expected: string): ElementValueCheck {
+  if (!el || el.nodeType !== 1 || !el.isConnected) {
+    return { connected: false, matches: false, isPassword: false, length: 0 };
+  }
+  const e = el as HTMLElement & { value?: unknown; type?: unknown };
+  const tag = String(e.tagName ?? '').toLowerCase();
+  const isPassword = tag === 'input' && String(e.type ?? '').toLowerCase() === 'password';
+  const actual = typeof e.value === 'string' ? e.value : String(e.textContent ?? '');
+  return {
+    connected: true,
+    matches: actual === expected,
+    isPassword,
+    length: actual.length,
+    ...(!isPassword && actual.length <= 120 ? { preview: actual } : {}),
+  };
 }

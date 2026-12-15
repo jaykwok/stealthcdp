@@ -49,7 +49,10 @@ for (const version of ['2026-07-28']) {
     t.after(() => audit.restore());
     const server = await startBrowserMcpSocketServer({
       tokens: { [token]: 'alice', [bob]: 'bob' },
-      browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' } },
+      browser: {
+        toolset: 'classic',
+        launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
+      },
     });
     let current: Client | undefined;
     try {
@@ -138,7 +141,7 @@ for (const version of ['2026-07-28'])
     const fixture = await fixtureServer();
     t.after(() => fixture.server.stop());
     const server = await startBrowserMcpSocketServer({
-      browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+      browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
       tokens: { [token]: 'alice' },
     });
     t.after(() => server.close());
@@ -268,7 +271,7 @@ test('socket pending-request and output limits close the exchange without unboun
   const fixture = await fixtureServer();
   t.after(() => fixture.server.stop());
   const server = await startBrowserMcpSocketServer({
-    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens: { [token]: 'alice' },
     maxRequestsPerConnection: 1,
   });

@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
-import { lstat, realpath } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Protocol } from 'devtools-protocol';
 import { Browser, type ConnectOptions } from '../browser/browser.ts';
@@ -14,6 +15,7 @@ import {
   describeElement,
   diagnoseObstructionInFrame,
   observeSpaQuietWindow,
+  readElementStateInPage,
   type SpaQuietOutcome,
 } from '../dom/browser-runtime.ts';
 import { decodeAttributes, hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
@@ -26,6 +28,7 @@ import {
 } from '../errors.ts';
 import { abortReason, budget, delay, EventHub, normalizeText, type WaitOptions } from '../utils.ts';
 import { defaultMcpLaunchOptions } from './auth.ts';
+import { validateScriptDirIsolation } from './scripts.ts';
 import { OperationQueue } from './queue.ts';
 import type { BrowserAllocation } from './pool.ts';
 import {
@@ -37,14 +40,14 @@ import {
 import type { DiagnoseEnvironmentOptions, GeoIPResolver } from '../page/diagnostics.ts';
 import {
   axProperty,
-  DIALOG_ROLES,
+  axSubtreeContainsText,
   diffSnapshots,
   frameGeometry,
   frameViewportClip,
   intersectBox,
-  isHiddenIgnored,
   LANDMARK_ROLES,
   scrollClipOrigins,
+  selectActiveDialogNode,
   sliceWithFocus,
   inViewport,
   renderSnapshot,
@@ -149,6 +152,68 @@ export interface BrowserActionContext {
   readonly signal: AbortSignal;
 }
 
+export type BrowserMcpToolset = 'agent' | 'inspect' | 'classic';
+export type BrowserMcpExtension =
+  'downloads' | 'evaluate' | 'run_script' | 'network' | 'console' | 'handoff' | 'admin';
+
+/** Case-insensitive substring match, or anchored `*` glob when `pattern` contains `*`. */
+export function matchesPattern(value: string, pattern: string): boolean {
+  if (!pattern) return true;
+  if (!pattern.includes('*')) return value.toLowerCase().includes(pattern.toLowerCase());
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp(`^${escaped}$`, 'i').test(value);
+}
+
+async function measureDownloadFile(
+  filePath: string,
+): Promise<{ sizeBytes: number; sha256: string } | undefined> {
+  try {
+    const info = await stat(filePath);
+    if (!info.isFile()) return undefined;
+    const hash = createHash('sha256');
+    await new Promise<void>((done, fail) => {
+      const stream = createReadStream(filePath);
+      stream.on('data', (chunk) => hash.update(chunk));
+      stream.once('end', () => done());
+      stream.once('error', fail);
+    });
+    return { sizeBytes: info.size, sha256: hash.digest('hex') };
+  } catch {
+    return undefined;
+  }
+}
+
+const LEGACY_CLASSIC_ONLY_TOOLS = new Set(['browser_observe', 'browser_devtools']);
+
+/**
+ * Single source of truth for effective toolset, read-only enforcement, legacy `disabledTools`
+ * rejection, and `scriptDir` isolation against agent-writable directories.
+ */
+export function resolveToolsetPolicy(
+  options: Pick<
+    BrowserMcpOptions,
+    'toolset' | 'readOnly' | 'disabledTools' | 'scriptDir' | 'downloadDir' | 'stateDir'
+  >,
+): { toolset: BrowserMcpToolset; effectiveReadOnly: boolean } {
+  if (options.readOnly && options.toolset === 'agent') {
+    throw new TypeError(
+      'readOnly: true cannot be combined with toolset: "agent"; omit toolset (defaults to "inspect") or use "inspect" / "classic"',
+    );
+  }
+  const toolset: BrowserMcpToolset = options.toolset ?? (options.readOnly ? 'inspect' : 'agent');
+  const effectiveReadOnly = options.readOnly === true || toolset === 'inspect';
+  if (toolset !== 'classic' && options.disabledTools?.length) {
+    const legacy = options.disabledTools.filter((name) => LEGACY_CLASSIC_ONLY_TOOLS.has(name));
+    if (legacy.length) {
+      throw new TypeError(
+        `disabledTools contains classic-only tool name(s) (${legacy.join(', ')}) while using toolset="${toolset}"; disable the corresponding agent tool names, configure extensions, or pass toolset: "classic"`,
+      );
+    }
+  }
+  validateScriptDirIsolation(options);
+  return { toolset, effectiveReadOnly };
+}
+
 export interface BrowserMcpOptions {
   /** Lazy launch; mutually exclusive with connect. */
   launch?: LaunchOptions;
@@ -168,9 +233,15 @@ export interface BrowserMcpOptions {
   geoIPResolver?: GeoIPResolver;
   /** Files upload steps may send; tools pass names relative to this directory. */
   uploadDir?: string;
-  /** Enables downloads in browser_devtools; completed files are saved under sanitized original filenames. */
+  /** Enables downloads; completed files are saved under sanitized original filenames. */
   downloadDir?: string;
-  /** Enables storage_state in browser_devtools. Named JSON files live in a subdirectory per principal. */
+  /** Read-only allowlisted directory for `browser_evaluate({ scriptFile })` / `browser_run_script`. */
+  scriptDir?: string;
+  /** MCP toolset preset: `'agent'` (default 10 core tools + extensions), `'inspect'` (strict 6 read-only), or `'classic'` (legacy 6-tool compatibility). */
+  toolset?: BrowserMcpToolset;
+  /** Explicit extension list for `'agent'`/`'inspect'` toolsets (intersected with host permissions). */
+  extensions?: readonly BrowserMcpExtension[];
+  /** Enables storage_state. Named JSON files live in a subdirectory per principal. */
   stateDir?: string;
   /** Encrypts the files of stateDir with this 32-byte key or passphrase. */
   stateKey?: Uint8Array | string;
@@ -251,7 +322,36 @@ export interface DownloadEntry {
   suggestedFilename: string;
   state: 'inProgress' | 'completed' | 'canceled';
   file: string;
+  /** Full resolved path inside `downloadDir` when finalized. */
+  path?: string;
+  sizeBytes?: number;
+  sha256?: string;
 }
+export type ReadRefItem =
+  | {
+      ref: string;
+      found: true;
+      frameId: string;
+      role?: string;
+      name?: string;
+      tag: string;
+      visible: boolean;
+      enabled: boolean;
+      disabled: boolean;
+      readonly: boolean;
+      value?: string;
+      checked?: boolean;
+      selected?: boolean;
+      selectedIndex?: number;
+      selectedText?: string;
+      href?: string;
+      text: string;
+    }
+  | {
+      ref: string;
+      found: false;
+      reason: 'stale';
+    };
 export interface ElementDescription {
   ref: string;
   frameId: string;
@@ -341,22 +441,27 @@ export class BrowserMcpSession {
   private downloadCursors = new Map<string, number>();
   private downloadContexts = new WeakMap<BrowserContext, Promise<void>>();
   readonly options: SessionOptions;
+  readonly effectiveToolset: BrowserMcpToolset;
+  readonly effectiveReadOnly: boolean;
 
-  constructor(options: SessionOptions) {
+  constructor(options: SessionOptions = {}) {
     const cap =
       typeof options.allowNetworkBody === 'object' ? options.allowNetworkBody.maxBytes : undefined;
     if (cap !== undefined && (!Number.isSafeInteger(cap) || cap < 0))
       throw new RangeError('allowNetworkBody.maxBytes must be a non-negative safe integer');
+    const policy = resolveToolsetPolicy(options);
     this.options = options;
+    this.effectiveToolset = policy.toolset;
+    this.effectiveReadOnly = policy.effectiveReadOnly;
     if (options.launch && options.connect)
       throw new TypeError('Choose launch or connect, not both');
     if (options.connect && !options.acquire)
       throw new TypeError('Connecting to a browser requires a browser pool');
     this.queue = new OperationQueue(options.queueLimit ?? 32);
     this.devtools = new DevtoolsCaptureManager({
-      readOnly: options.readOnly,
-      allowNetworkBody: options.allowNetworkBody,
-      allowConsoleRuntime: options.allowConsoleRuntime,
+      readOnly: this.effectiveReadOnly,
+      allowNetworkBody: this.effectiveReadOnly ? false : options.allowNetworkBody,
+      allowConsoleRuntime: this.effectiveReadOnly ? false : options.allowConsoleRuntime,
     });
   }
 
@@ -453,13 +558,22 @@ export class BrowserMcpSession {
     return this.track(Promise.resolve().then(() => task(combined)));
   }
 
+  /** True once a browser launch or external connection has been attached to this session. */
+  get started(): boolean {
+    return this.browser !== undefined;
+  }
+
   async getBrowser(signal: AbortSignal): Promise<Browser> {
     signal.throwIfAborted();
     if (this.opening) return this.opening;
     if (this.browser) {
       if (this.browser.closed)
         throw new DisconnectedError(
-          'Browser disconnected; call browser_navigate({ action: "close_browser" }) before reopening',
+          this.effectiveToolset === 'inspect'
+            ? 'Browser disconnected; restart the read-only MCP session to reconnect'
+            : this.effectiveToolset === 'agent'
+              ? 'Browser disconnected; close or reset the browser session before reopening'
+              : 'Browser disconnected; call browser_navigate({ action: "close_browser" }) before reopening',
         );
       return this.browser;
     }
@@ -482,7 +596,7 @@ export class BrowserMcpSession {
           });
         }
         if (combined.aborted) throw abortReason(combined);
-        if (this.options.downloadDir) {
+        if (this.options.downloadDir && !this.effectiveReadOnly) {
           const contexts = new Set<BrowserContext>();
           if (allocation?.context) {
             contexts.add(allocation.context);
@@ -556,8 +670,26 @@ export class BrowserMcpSession {
             const off = download.updates.on(() => {
               if (download.status === 'inProgress') return;
               off();
-              entry.state = download.status;
-              entry.file = download.filename;
+              const finalStatus = download.status;
+              const finalFile = download.filename;
+              const fullPath = join(download.directory, finalFile);
+              if (finalStatus === 'completed') {
+                void this.track(
+                  measureDownloadFile(fullPath).then((stats) => {
+                    entry.file = finalFile;
+                    entry.path = fullPath;
+                    if (stats) {
+                      entry.sizeBytes = stats.sizeBytes;
+                      entry.sha256 = stats.sha256;
+                    }
+                    entry.state = finalStatus;
+                    this.changed('download', tab.id);
+                  }),
+                );
+                return;
+              }
+              entry.state = finalStatus;
+              entry.file = finalFile;
               this.changed('download', tab.id);
             });
             this.changed('download', tab.id);
@@ -661,12 +793,20 @@ export class BrowserMcpSession {
     return { probes, activeTab };
   }
 
+  private noOpenTabsMessage(): string {
+    if (this.effectiveToolset === 'inspect') {
+      return 'No accessible open tabs in read-only inspect mode; connect to a browser with an open tab (with exposeExistingTabs enabled) or check browser_tabs';
+    }
+    if (this.effectiveToolset === 'agent') {
+      return 'No open tabs; call browser_navigate({ action: "open" }) or browser_tabs';
+    }
+    return 'No open tabs; call browser_navigate({ action: "open" }) or browser_navigate({ action: "tabs" })';
+  }
+
   async resolveActiveTab(signal?: AbortSignal): Promise<Tab> {
     const liveTabs = this.tabs();
     if (!liveTabs.length) {
-      throw new DisconnectedError(
-        'No open tabs; call browser_navigate({ action: "open" }) or browser_navigate({ action: "tabs" })',
-      );
+      throw new DisconnectedError(this.noOpenTabsMessage());
     }
     if (liveTabs.length === 1) {
       const only = liveTabs[0]!;
@@ -676,9 +816,7 @@ export class BrowserMcpSession {
     const { activeTab } = await this.probeTabActivity(liveTabs, signal);
     const resolved = activeTab ?? liveTabs.at(-1);
     if (!resolved) {
-      throw new DisconnectedError(
-        'No open tabs; call browser_navigate({ action: "open" }) or browser_navigate({ action: "tabs" })',
-      );
+      throw new DisconnectedError(this.noOpenTabsMessage());
     }
     return resolved;
   }
@@ -757,7 +895,7 @@ export class BrowserMcpSession {
 
   private prepareContext(context: BrowserContext): Promise<void> {
     const dir = this.options.downloadDir;
-    if (!dir) return Promise.resolve();
+    if (!dir || this.effectiveReadOnly) return Promise.resolve();
     const existing = this.downloadContexts.get(context);
     if (existing) return existing;
     const task = context.setDownloadDirectory(dir).catch((error) => {
@@ -871,7 +1009,9 @@ export class BrowserMcpSession {
     const tab = this.tabs().find((t) => t.id === raw);
     if (!tab)
       throw new DisconnectedError(
-        'Unknown or closed tab; call browser_navigate({ action: "tabs" })',
+        this.effectiveToolset === 'classic'
+          ? 'Unknown or closed tab; call browser_navigate({ action: "tabs" })'
+          : 'Unknown or closed tab; call browser_tabs',
       );
     return tab;
   }
@@ -882,7 +1022,9 @@ export class BrowserMcpSession {
     const frame = rawFrame ? tab.frames.find((f) => f.id === rawFrame) : tab.mainFrame;
     if (!frame)
       throw new StaleElementError(
-        'Unknown frame; refresh browser_navigate({ action: "tabs" }) or browser_observe({ action: "snapshot" })',
+        this.effectiveToolset === 'classic'
+          ? 'Unknown frame; refresh browser_navigate({ action: "tabs" }) or browser_observe({ action: "snapshot" })'
+          : 'Unknown frame; refresh browser_tabs or browser_snapshot',
         { reason: 'frame-detached' },
       );
     return frame;
@@ -1121,6 +1263,91 @@ export class BrowserMcpSession {
     }
   }
 
+  /**
+   * Single-capture active modal probe used by `expect.modal`: selects the active dialog and checks
+   * any requested text against its un-truncated AX subtree within the same AX tree capture.
+   */
+  async findActiveModal(
+    tabId: string,
+    frameId: string | undefined,
+    needleLower: string | undefined,
+    wait: WaitOptions,
+  ): Promise<{ modal: SnapshotLandmark; frameId: string } | undefined> {
+    const frame = this.frame(tabId, frameId);
+    const session = frame.session;
+    const generation = frame.generation;
+    const step = budget(wait, 'Active modal probe');
+    const assertCurrent = () => {
+      if (frame.detached || frame.session !== session || frame.generation !== generation)
+        throw new StaleElementError('Frame changed while checking active modal', {
+          reason: frame.detached ? 'frame-detached' : 'context-gone',
+        });
+    };
+    const [{ nodes }, geometry] = await Promise.all([
+      session.sendWith('Accessibility.getFullAXTree', step(), { frameId: frame.id }),
+      frameGeometry(frame, step(), {
+        selectedClassPattern: this.options.selectedClassPattern,
+      }).catch((error: unknown): FrameGeometry => {
+        if (wait.signal?.aborted || error instanceof TimeoutError) throw error;
+        return {
+          boxes: new Map<number, Box>(),
+          viewport: null,
+          scroll: null,
+          title: null,
+          snapshotInputTypes: undefined,
+        };
+      }),
+    ]);
+    assertCurrent();
+    const box = (node: Protocol.Accessibility.AXNode) =>
+      (node.backendDOMNodeId !== undefined && geometry.boxes.get(node.backendDOMNodeId)) || null;
+    let subframeClip: Box | null | undefined;
+    if (geometry.viewport && frame !== frame.tab.mainFrame) {
+      subframeClip = await frameViewportClip(frame, geometry.viewport, step).catch(
+        (error: unknown) => {
+          if (wait.signal?.aborted || error instanceof TimeoutError) throw error;
+          return {
+            x: 0,
+            y: 0,
+            width: geometry.viewport!.width,
+            height: geometry.viewport!.height,
+          };
+        },
+      );
+      assertCurrent();
+    }
+    const isBoxInViewport = (b: Box, vp: { width: number; height: number }): boolean =>
+      subframeClip !== undefined
+        ? subframeClip !== null && intersectBox(b, subframeClip) !== null
+        : inViewport(b, vp);
+    const picked = selectActiveDialogNode(
+      nodes,
+      geometry.boxes.size > 0,
+      box,
+      geometry.viewport,
+      isBoxInViewport,
+    );
+    if (!picked) return undefined;
+    if (needleLower && !axSubtreeContainsText(picked.nodesById, picked.node, needleLower)) {
+      return undefined;
+    }
+    step();
+    const role = String(picked.node.role?.value ?? '');
+    const dlgName = String(picked.node.name?.value ?? '').slice(0, 200);
+    const modal: SnapshotLandmark = {
+      ref: picked.node.backendDOMNodeId
+        ? this.addRef(new Element(frame, picked.node.backendDOMNodeId, generation, session), {
+            role,
+            name: dlgName,
+          })
+        : null,
+      role,
+      name: dlgName,
+      ...(picked.offscreen ? { offscreen: true } : {}),
+    };
+    return { modal, frameId: this.frameAlias(frame.id) };
+  }
+
   async snapshot(
     tabId: string,
     options: SnapshotOptions,
@@ -1159,6 +1386,7 @@ export class BrowserMcpSession {
     const { selected, capped, rootFound } = selectNodes(nodes, {
       root: rootElement?.backendNodeId,
       interactiveOnly: options.interactiveOnly,
+      excludeDisabled: options.excludeDisabled,
       domHints: geometry,
     });
     if (rootElement && !rootFound)
@@ -1300,75 +1528,15 @@ export class BrowserMcpSession {
       });
     const truncated = nextOffset !== null || capped;
     const hasBoxes = geometry.boxes.size > 0;
-    const nodesById = new Map(nodes.map((n) => [n.nodeId, n]));
-    const focusedAncestors = new Set<string>();
-    for (const candidate of nodes) {
-      if (candidate.ignored || axProperty(candidate, 'focused') !== true) continue;
-      for (
-        let cur: Protocol.Accessibility.AXNode | undefined = candidate;
-        cur && !focusedAncestors.has(cur.nodeId);
-        cur = cur.parentId ? nodesById.get(cur.parentId) : undefined
-      ) {
-        focusedAncestors.add(cur.nodeId);
-      }
-    }
-    const dialogDescendantVisibility = (
-      root: Protocol.Accessibility.AXNode,
-    ): { visible: boolean; inViewport: boolean } => {
-      const seen = new Set<string>([root.nodeId]);
-      const stack = [...(root.childIds ?? [])];
-      let visible = false;
-      while (stack.length) {
-        const id = stack.pop()!;
-        if (seen.has(id)) continue;
-        seen.add(id);
-        const child = nodesById.get(id);
-        if (!child || isHiddenIgnored(child)) continue;
-        if (!child.ignored && child.backendDOMNodeId !== undefined) {
-          const cb = box(child);
-          if (cb && cb.width > 0 && cb.height > 0) {
-            visible = true;
-            if (!geometry.viewport || isBoxInViewport(cb, geometry.viewport)) {
-              return { visible: true, inViewport: true };
-            }
-          }
-        }
-        if (child.childIds?.length) stack.push(...child.childIds);
-      }
-      return { visible, inViewport: false };
-    };
-    let activeDialogNode: Protocol.Accessibility.AXNode | undefined;
-    let activeDialogOffscreen = false;
-    let bestDialogScore = -1;
-    for (const candidate of nodes) {
-      if (candidate.ignored || isHiddenIgnored(candidate)) continue;
-      const role = String(candidate.role?.value ?? '');
-      if (!DIALOG_ROLES.has(role)) continue;
-      const b = hasBoxes && candidate.backendDOMNodeId !== undefined ? box(candidate) : null;
-      const isFocused = focusedAncestors.has(candidate.nodeId);
-      const zeroOwnBox = b !== null && (b.width <= 0 || b.height <= 0);
-      const desc = zeroOwnBox ? dialogDescendantVisibility(candidate) : undefined;
-      if (zeroOwnBox && !desc!.visible && !isFocused) continue;
-      const hasVisibleBox =
-        !hasBoxes ||
-        candidate.backendDOMNodeId === undefined ||
-        (zeroOwnBox ? desc!.visible : Boolean(b && b.width > 0 && b.height > 0));
-      const inViewport =
-        hasVisibleBox &&
-        (zeroOwnBox
-          ? desc!.inViewport
-          : !b || !geometry.viewport || isBoxInViewport(b, geometry.viewport));
-      const score =
-        (hasVisibleBox ? 8 : 0) +
-        (inViewport ? 4 : 0) +
-        (isFocused ? 2 : 0) +
-        (axProperty(candidate, 'modal') === true ? 1 : 0);
-      if (score >= bestDialogScore) {
-        bestDialogScore = score;
-        activeDialogNode = candidate;
-        activeDialogOffscreen = hasVisibleBox && !inViewport;
-      }
-    }
+    const pickedDialog = selectActiveDialogNode(
+      nodes,
+      hasBoxes,
+      box,
+      geometry.viewport,
+      isBoxInViewport,
+    );
+    const activeDialogNode = pickedDialog?.node;
+    const activeDialogOffscreen = pickedDialog?.offscreen ?? false;
     let activeDialog: SnapshotLandmark | undefined;
     if (
       activeDialogNode &&
@@ -1440,7 +1608,7 @@ export class BrowserMcpSession {
       capped,
     };
     if (offset === 0 && !options.root && updateDiffBaseline) {
-      this.registry.lastSnapshots.set(
+      this.registry.recordSnapshot(
         this.registry.snapshotCacheKey(frame.tab.id, frame.id, options),
         built,
       );
@@ -1463,15 +1631,73 @@ export class BrowserMcpSession {
       resolvedFrame.id,
       options,
     );
+    const explicitSince = options.since;
     const prev =
       !options.root && (options.offset ?? 0) === 0
-        ? this.registry.lastSnapshots.get(cacheKey)
+        ? explicitSince
+          ? this.registry.lookupSnapshot(explicitSince, cacheKey)
+          : this.registry.lastSnapshots.get(cacheKey)
         : undefined;
     const current = await this.snapshot(tabId, options, wait);
     if (prev && prev.generation === current.generation) {
-      return { isDiff: true, diff: diffSnapshots(prev, current), snapshot: current };
+      return {
+        isDiff: true,
+        diff: diffSnapshots(prev, current, { includeViewportChurn: options.includeViewportChurn }),
+        snapshot: current,
+      };
+    }
+    if (explicitSince) {
+      return { isDiff: false, snapshot: { ...current, sinceExpired: true } };
     }
     return { isDiff: false, snapshot: current };
+  }
+
+  async readRefs(
+    tabId: string,
+    refs: readonly string[],
+    wait: WaitOptions,
+  ): Promise<ReadRefItem[]> {
+    const step = budget(wait, 'Reading refs');
+    const results: ReadRefItem[] = [];
+    for (const ref of refs) {
+      let element: Element;
+      try {
+        element = this.element(tabId, ref);
+        element.assertValid();
+      } catch (error) {
+        if (error instanceof StaleElementError) {
+          results.push({ ref, found: false, reason: 'stale' });
+          continue;
+        }
+        throw error;
+      }
+      const meta = this.refMeta(ref);
+      try {
+        const state = await element.evaluate(readElementStateInPage, undefined, {
+          world: 'isolated',
+          ...step(),
+        });
+        if (!state || typeof state !== 'object') {
+          results.push({ ref, found: false, reason: 'stale' });
+          continue;
+        }
+        results.push({
+          ref,
+          found: true,
+          frameId: this.frameAlias(element.frame.id),
+          ...(meta?.role ? { role: meta.role } : {}),
+          ...(meta?.name ? { name: meta.name } : {}),
+          ...state,
+        });
+      } catch (error) {
+        if (error instanceof StaleElementError) {
+          results.push({ ref, found: false, reason: 'stale' });
+          continue;
+        }
+        throw error;
+      }
+    }
+    return results;
   }
 
   static snapshotText(snapshot: Snapshot): string {
@@ -1488,6 +1714,8 @@ export class BrowserMcpSession {
       waitFor: WaitFor;
       timeout: number;
       signal: AbortSignal;
+      /** Optional child frame targeted by the step so subframe reloads are also awaited. */
+      watchFrame?: Frame;
       finalize?: (ctx: ActFinalizeContext) => Promise<void> | void;
     },
     action: () => Promise<T>,
@@ -1495,6 +1723,10 @@ export class BrowserMcpSession {
     result?: T;
     summary: ReturnType<BrowserMcpSession['summary']> & { pending?: boolean };
   }> {
+    const watchFrame =
+      options.watchFrame && !options.watchFrame.detached && options.watchFrame !== tab.mainFrame
+        ? options.watchFrame
+        : undefined;
     const before = {
       tabAlias: this.tabAlias(tab.id),
       openerTabId: this.openerAlias(tab),
@@ -1504,15 +1736,17 @@ export class BrowserMcpSession {
       tabs: new Set(this.tabs().map((t) => t.id)),
       downloadSeq: this.downloadSequence,
     };
-    let started = false,
-      stopped = false,
+    let anyStarted = false,
       crashed = tab.crashed === true,
       dialogOpened!: () => void;
+    const loadingFrames = new Set<string>();
     const dialog = new Promise<undefined>((resolve) => {
       dialogOpened = () => resolve(undefined);
     });
     if (this.dialogs.has(tab.id)) dialogOpened();
     const end = performance.now() + options.timeout;
+    const watchedFrameIds = new Set<string>([tab.mainFrame.id]);
+    if (watchFrame) watchedFrameIds.add(watchFrame.id);
     const offs = [
       tab.session.on('Page.javascriptDialogOpening', () => dialogOpened()),
       tab.session.crashed
@@ -1523,27 +1757,47 @@ export class BrowserMcpSession {
             crashed = true;
           }),
       tab.session.on('Page.frameStartedLoading', (e) => {
-        if (e.frameId === tab.mainFrame.id) {
-          started = true;
-          stopped = false;
+        if (watchedFrameIds.has(e.frameId)) {
+          anyStarted = true;
+          loadingFrames.add(e.frameId);
         }
       }),
       tab.session.on('Page.frameStoppedLoading', (e) => {
-        if (e.frameId === tab.mainFrame.id) stopped = true;
+        if (watchedFrameIds.has(e.frameId)) loadingFrames.delete(e.frameId);
       }),
       tab.framesManager.changes.on(({ frame, sameDocument, restored }) => {
-        if (frame === tab.mainFrame && (sameDocument || restored)) {
-          started = true;
-          stopped = true;
+        if (frame.detached) {
+          loadingFrames.delete(frame.id);
+          return;
+        }
+        if ((frame === tab.mainFrame || frame === watchFrame) && (sameDocument || restored)) {
+          anyStarted = true;
+          loadingFrames.delete(frame.id);
         }
       }),
     ];
+    if (watchFrame && watchFrame.session !== tab.session && !watchFrame.session.closed) {
+      offs.push(
+        watchFrame.session.on('Page.frameStartedLoading', (e) => {
+          if (e.frameId === watchFrame.id) {
+            anyStarted = true;
+            loadingFrames.add(e.frameId);
+          }
+        }),
+        watchFrame.session.on('Page.frameStoppedLoading', (e) => {
+          if (e.frameId === watchFrame.id) loadingFrames.delete(e.frameId);
+        }),
+        watchFrame.session.disconnected.on(() => {
+          loadingFrames.delete(watchFrame.id);
+        }),
+      );
+    }
     try {
       const running = action();
       const finished = await Promise.race([running.then((result) => ({ result })), dialog]);
       if (!finished) {
         this.settleInBackground(tab.id, running);
-        const summary = { ...this.summary(tab, before, started && !stopped), pending: true };
+        const summary = { ...this.summary(tab, before, loadingFrames.size > 0), pending: true };
         await options.finalize?.({ summary, pending: true });
         return { summary };
       }
@@ -1566,14 +1820,14 @@ export class BrowserMcpSession {
                 );
               }
               const now = performance.now();
-              if (started && stopped) break;
-              if (now >= end && (started || options.waitFor === 'load'))
+              if (anyStarted && loadingFrames.size === 0) break;
+              if (now >= end && (anyStarted || options.waitFor === 'load'))
                 throw new TimeoutError(
-                  `Action completed, but navigation ${started ? 'did not finish' : 'did not start'} within ${options.timeout}ms; the action was not replayed`,
+                  `Action completed, but navigation ${anyStarted ? 'did not finish' : 'did not start'} within ${options.timeout}ms; the action was not replayed`,
                 );
-              if (!started && now >= grace) break;
+              if (!anyStarted && now >= grace) break;
               await delay(
-                Math.max(0, Math.min(25, (started ? end : grace) - now)),
+                Math.max(0, Math.min(25, (anyStarted ? end : grace) - now)),
                 options.signal,
               ).catch(() => {});
             }
@@ -1593,15 +1847,16 @@ export class BrowserMcpSession {
                 tab,
                 Math.min(remaining, 1500),
                 options.signal,
+                watchFrame,
               );
-              if (started && !stopped) await waitNav();
+              if (loadingFrames.size > 0) await waitNav();
             }
           }
         } catch (error) {
           waitError = error;
         }
       }
-      const summary = this.summary(tab, before, started && !stopped);
+      const summary = this.summary(tab, before, loadingFrames.size > 0);
       await options.finalize?.({ quiet, summary, pending: false });
       if (waitError !== undefined) {
         if (waitError && typeof waitError === 'object') {
@@ -1619,17 +1874,26 @@ export class BrowserMcpSession {
     tab: Tab,
     maxMs: number,
     signal: AbortSignal,
+    watchFrame?: Frame,
   ): Promise<SpaQuietOutcome | undefined> {
+    const targetFrame = watchFrame && !watchFrame.detached ? watchFrame : tab.mainFrame;
     const interrupt = new AbortController();
     const offs = [
       tab.session.on('Page.javascriptDialogOpening', () => interrupt.abort()),
       tab.session.on('Page.frameStartedLoading', (e) => {
-        if (e.frameId === tab.mainFrame.id) interrupt.abort();
+        if (e.frameId === tab.mainFrame.id || e.frameId === targetFrame.id) interrupt.abort();
       }),
     ];
+    if (targetFrame.session !== tab.session && !targetFrame.session.closed) {
+      offs.push(
+        targetFrame.session.on('Page.frameStartedLoading', (e) => {
+          if (e.frameId === targetFrame.id) interrupt.abort();
+        }),
+      );
+    }
     try {
       const combined = AbortSignal.any([signal, interrupt.signal]);
-      const outcome = await tab.mainFrame
+      const outcome = await targetFrame
         .evaluate(observeSpaQuietWindow, Math.max(40, Math.floor(maxMs)), {
           world: 'isolated',
           timeout: maxMs + 250,
@@ -1748,13 +2012,30 @@ export class BrowserMcpSession {
     return this.browser.defaultContext;
   }
 
-  downloadList(): DownloadEntry[] {
+  downloadList(options: { tabId?: string; filter?: string } = {}): DownloadEntry[] {
     if (!this.options.downloadDir)
       throw new Error('Downloads are disabled; the host must configure a download directory');
     const tabs = new Set(this.tabs().map((t) => t.id));
+    const rawFilterTab = options.tabId ? this.resolveTabId(options.tabId) : undefined;
+    const filter = options.filter;
     return this.downloads
       .filter((d) => tabs.has(d.tabId) || d.state !== 'inProgress')
+      .filter((d) => !rawFilterTab || d.tabId === rawFilterTab)
+      .filter(
+        (d) =>
+          !filter || matchesPattern(d.file, filter) || matchesPattern(d.suggestedFilename, filter),
+      )
       .map((d) => ({ ...d, tabId: this.tabAlias(d.tabId) }));
+  }
+
+  getDownload(id: string): DownloadEntry | undefined {
+    if (!this.options.downloadDir)
+      throw new Error('Downloads are disabled; the host must configure a download directory');
+    const numeric = /^\d+$/.test(id) ? Number(id) : undefined;
+    const entry = this.downloads.find(
+      (d) => d.guid === id || (numeric !== undefined && d.sequence === numeric),
+    );
+    return entry ? { ...entry, tabId: this.tabAlias(entry.tabId) } : undefined;
   }
 
   get latestDownload(): number {
@@ -1765,12 +2046,18 @@ export class BrowserMcpSession {
     tabId: string,
     after: number | undefined,
     wait: WaitOptions,
+    options: { filter?: string; advanceCursor?: boolean } = {},
   ): Promise<DownloadEntry> {
     const tab = this.tab(tabId);
     const { browser, id: rawTabId } = tab;
     this.downloadList();
     const cursor = after ?? this.downloadCursors.get(rawTabId) ?? 0;
-    const next = () => this.downloads.find((d) => d.tabId === rawTabId && d.sequence > cursor);
+    const filter = options.filter;
+    const matches = (d: DownloadEntry) =>
+      d.tabId === rawTabId &&
+      d.sequence > cursor &&
+      (!filter || matchesPattern(d.file, filter) || matchesPattern(d.suggestedFilename, filter));
+    const next = () => this.downloads.find(matches);
     const settled = () => {
       const entry = next();
       return entry && entry.state !== 'inProgress' ? entry : undefined;
@@ -1783,14 +2070,17 @@ export class BrowserMcpSession {
         const pending = next();
         if (error instanceof TimeoutError && pending)
           throw new TimeoutError(
-            `Download ${pending.sequence} (${pending.guid}) is still in progress; call browser_devtools({ tabId: "${this.tabAlias(rawTabId)}", action: "downloads", subAction: "wait" }) again to continue`,
+            `Download ${pending.sequence} (${pending.guid}) is still in progress; retry wait to continue`,
           );
         throw error;
       }
-    this.downloadCursors.set(
-      rawTabId,
-      Math.max(entry!.sequence, this.downloadCursors.get(rawTabId) ?? 0),
-    );
+    const shouldAdvance = options.advanceCursor ?? (after === undefined && !filter);
+    if (shouldAdvance) {
+      this.downloadCursors.set(
+        rawTabId,
+        Math.max(entry!.sequence, this.downloadCursors.get(rawTabId) ?? 0),
+      );
+    }
     return { ...entry!, tabId: this.tabAlias(entry!.tabId) };
   }
 

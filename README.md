@@ -1,6 +1,6 @@
 # StealthCDP
 
-Agent-native, low-trace Chrome, Chromium, and Edge automation over the Chrome DevTools Protocol (CDP), with zero WebDriver, zero `Runtime.enable`, zero `DOM.getDocument`, a clean [`stealthcdp/raw`](docs/raw-sessions.md) subpath, a 6-tool [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28) server (`stealthcdp-mcp`), and a zero-token `stealthcdp` CLI.
+Agent-native, low-trace Chrome, Chromium, and Edge automation over the Chrome DevTools Protocol (CDP), with zero WebDriver, zero `Runtime.enable`, zero `DOM.getDocument`, a clean [`stealthcdp/raw`](docs/raw-sessions.md) subpath, an intent-split [Model Context Protocol](https://modelcontextprotocol.io/specification/2026-07-28) server (`stealthcdp-mcp`), and a zero-token `stealthcdp` CLI.
 
 [简体中文](README.zh-CN.md)
 
@@ -9,14 +9,14 @@ If you like StealthCDP, please give it a ⭐ on [GitHub](https://github.com/jayk
 - **Quiet CDP.** Never sends `Runtime.enable`, `Runtime.addBinding`, `Console.enable`, `Debugger.enable`, or `DOM.getDocument` on default paths. Resolves main and isolated execution worlds via `DOM.describeNode` + `DOM.resolveNode`, scopes `Target.setAutoAttach` without leaking page-observable inspector agents, and leaves Chrome's sandbox and site isolation on.
 - **Frames and Shadow DOM.** Same-process and out-of-process iframes (OOPIFs) route through dedicated CDP sessions. CSS (including the `>>>` shadow-piercing combinator), XPath, text, and native ARIA `{ role, name }` queries pierce open and closed Shadow DOM.
 - **Trusted, realistic input.** Actions verify visibility, stability, and hit-testing without replaying already-dispatched input. Optional seeded `human` mode drives Mulberry32 reproducible Fitts/minimum-jerk trajectories, micro-tremor, HTML5 & pointer drags, and grapheme-segmented keyboard typing.
-- **Agent-native 6-tool MCP & zero-token CLI.** `stealthcdp` exposes 6 orthogonal MCP tools (`browser_navigate`, `browser_observe`, `browser_act`, `browser_evaluate`, `browser_devtools`, `browser_handoff`), automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 25 shell subcommands (`stealthcdp open|snap|fill|batch|...`) plus `daemon` lifecycle controls for zero-schema-token CLI workflows.
+- **Agent-native MCP toolsets & zero-token CLI.** `stealthcdp` defaults to the intent-split **`agent` toolset** (10 core tools + host-gated extensions such as `browser_downloads`, `browser_evaluate`, `browser_run_script`, and `browser_admin`), auto-switches `--read-only` to the strict 6-tool **`inspect` toolset**, keeps `--toolset classic` for 6-tool compatibility, automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 27 shell subcommands (`stealthcdp open|snap|read|fill|batch|downloads|...`) plus `daemon` lifecycle controls for zero-schema-token CLI workflows.
 
 ## Architecture
 
 ```mermaid
 flowchart TD
   app["Your code"] --> api["stealthcdp<br/>Browser · Context · Tab · Element · Locator"]
-  agent["AI agent"] -->|"6-tool MCP or CLI"| mcp["stealthcdp / stealthcdp-mcp"]
+  agent["AI agent"] -->|"MCP toolsets or CLI"| mcp["stealthcdp / stealthcdp-mcp"]
   mcp --> api
   rawApp["Protocol code"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
   api --> input["Input layer<br/>queue · checks · cleanup"]
@@ -29,7 +29,7 @@ flowchart TD
 
 ## Requirements
 
-- Node.js `>=24.22.0`.
+- Node.js `>=26.15.0`.
 - Chrome, Chromium, or Microsoft Edge on Windows, macOS, or Linux (auto-detected or configured via `CHROME_PATH` / `executablePath`).
 - A display for headed mode, `headless: true` (`--headless`) on headless servers, or `XvfbSession` (`--virtual-display`) on Linux.
 
@@ -83,16 +83,13 @@ stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click"
 stealthcdp daemon stop
 ```
 
-The 6 orthogonal MCP tools (`BROWSER_MCP_TOOLS`):
+The default **`agent` toolset** (`AGENT_MCP_TOOLS`, 10 core tools) plus host-gated extensions:
 
-1. **`browser_navigate`**: `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close_tab`, `close_browser` (with optional `snapshot: true`).
-2. **`browser_observe`**: `snapshot` (`interactive`, `diff`, `viewport`, `full`, with `activeDialog` anchoring and lossless tail pinning on truncated first pages), `find` (CSS/`>>>`/XPath/text/ARIA `role`), `wait` (selector/ref/closed-shadow text/URL/loadState), `screenshot` (including `marks: 'interactive' | 'all'`).
-3. **`browser_act`**: Sequential fail-fast `steps: [...]` execution (`click`, `click_at`, `hover`, `drag`, `fill`, `type`, `press_key`, `select`, `check`, `scroll`, `upload`, `dialog`, `wait`; stops on error/navigation/dialog without rollback) with `observedChange` on clicks, `noMoveReason` on unmoved scrolls, `pendingSteps`, and post-write control value readback.
-4. **`browser_evaluate`**: Runs async JS in `world: 'isolated'` by default (pass `world: 'main'` explicitly for page globals), with optional `ref` bound as `el` (`Runtime.callFunctionOn` directly in `world: 'main'`, zero `globalThis` writes).
-5. **`browser_devtools`**: `network`, `console`, `input_policy`, `environment`, `downloads`, and `storage_state`.
-6. **`browser_handoff`**: `request`, `wait`, `cancel` (`elicit` visible window or `remote` viewer link; registered only when handoff is enabled).
+1. **Observation (`INSPECT_MCP_TOOLS`, also used standalone for `--read-only` / `toolset: 'inspect'`)**: `browser_tabs` (with optional `filter`), `browser_snapshot` (defaults to `mode: 'interactive'`, supports `since: 'sN'` explicit baselines, `excludeDisabled`, ARIA modal body text retention, and scroll-churn-free `diff`), `browser_find` (structured `target: { role | css | text | xpath }`), `browser_read` (batch-reads live values/checked/selected state for 1–20 refs with password masking), `browser_wait` (structured `condition` or `ms`), and `browser_screenshot` (`marks: 'interactive' | 'all'`).
+2. **Navigation & interaction**: `browser_navigate` (`open`, `goto` with `reloadIfSameDocument`, `back`, `forward`, `reload`, optional `expect` and `snapshot: true`), `browser_act` (1–20 fail-fast `steps`, automatic child-iframe reload watching, and declarative `expect` for `modal`, `download`, `newTab`, `ref`+`value`+`stableMs`, or wait conditions), `browser_dialog` (interrupt-queue JS dialog handling), and `browser_close_tab` (explicit `tabId`, rejects `"active"`).
+3. **Host-gated extensions (`--extensions`, or `--extensions none` for core-only)**: `downloads` (`browser_downloads`), `evaluate` (`browser_evaluate`, supporting inline JS or sandboxed `--script-dir` `scriptFile` + `saveAs` up to 12 MiB decoded), and `handoff` (`browser_handoff`) are enabled by default when their host prerequisites exist; `run_script` (`browser_run_script`), `network` (`browser_network` / `browser_capture` / `browser_response_body`), `console` (`browser_console`), and discriminated-union `admin` (`browser_admin`) are opt-in.
 
-For minimal context overhead (navigate/observe/act only, ~34% smaller tool schema), start `stealthcdp-mcp` with `--disable-tool browser_evaluate,browser_devtools,browser_handoff`. See [MCP & CLI Guide](docs/mcp.md).
+Pass `--toolset classic` (or `toolset: 'classic'`) if an existing client still targets the legacy 6-tool surface (`BROWSER_MCP_TOOLS`). See [MCP & CLI Guide](docs/mcp.md).
 
 ## Protocol Hygiene & Environment Consistency
 
@@ -121,7 +118,7 @@ All guides are maintained in English and [Simplified Chinese](README.zh-CN.md) w
 | [Trusted Input](docs/input.md) ([中文](docs/zh-CN/input.md))                     | `InputPolicy`, Mulberry32 `human` trajectories, `Mouse`, `Keyboard`, IME `Composition`, `PresentationLease`                      |
 | [Environment & Workers](docs/environment.md) ([中文](docs/zh-CN/environment.md)) | Protocol hygiene, HiDPI viewport, Dedicated/Shared/Service Worker alignment, `ProxyForwarder`, `XvfbSession`, diagnostics        |
 | [Raw CDP Sessions](docs/raw-sessions.md) ([中文](docs/zh-CN/raw-sessions.md))    | `stealthcdp/raw`, `attach: 'none'`, `TargetSession`, `IsolatedWorldPool`, closed Shadow DOM, `DOMSnapshot`, `hitTestPoint`       |
-| [MCP & CLI](docs/mcp.md) ([中文](docs/zh-CN/mcp.md))                             | 6-tool MCP surface, automatic dual-era `/mcp` & `stdio` & `socket`, zero-token CLI subcommands, security guards                  |
+| [MCP & CLI](docs/mcp.md) ([中文](docs/zh-CN/mcp.md))                             | Intent-split `agent`/`inspect`/`classic` MCP toolsets, `expect`, `--script-dir`/`saveAs`, zero-token CLI, security guards        |
 | [Benchmarks & Audits](docs/benchmarks.md) ([中文](docs/zh-CN/benchmarks.md))     | `bench:mcp`, `bench:audit`, `bench:worker-environment`, `bench:ax-subtree`, `test:soak`                                          |
 
 Release history is recorded in [CHANGELOG.md](CHANGELOG.md).

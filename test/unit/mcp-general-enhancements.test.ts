@@ -41,7 +41,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Runtime.releaseObject', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager(options);
+  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id }, 'modern');
   const client = new Client(
@@ -1394,7 +1394,7 @@ test('MCP schemas omit prefixItems/items:false, flatten browser_observe(find), a
   ).toBe(true);
 
   // 3. Zero-config InMemoryTransport client connects to createCompatibleBrowserMcpServer without versionNegotiation config
-  const compatServer = createBrowserMcpServer();
+  const compatServer = createBrowserMcpServer({ toolset: 'classic' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await compatServer.connect(b);
   const zeroConfigClient = new Client({ name: 'zero-config', version: '1.0.0' });
@@ -1416,7 +1416,7 @@ test('MCP schemas omit prefixItems/items:false, flatten browser_observe(find), a
   expect(compatTabs).toMatchObject({ connected: false, tabs: [], activeTabId: null });
 
   // Pinned modern (2026-07-28) client also works against createCompatibleBrowserMcpServer
-  const modernOverAuto = createBrowserMcpServer();
+  const modernOverAuto = createBrowserMcpServer({ toolset: 'classic' });
   const [c, d] = InMemoryTransport.createLinkedPair();
   await modernOverAuto.connect(d);
   const pinnedModern = new Client(

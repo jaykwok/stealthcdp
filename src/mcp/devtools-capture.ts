@@ -14,6 +14,7 @@ export interface NetworkEntry {
   type: string;
   mimeType: string;
   fromCache: boolean;
+  durationMs?: number;
   failed?: boolean;
   errorText?: string;
   canceled?: boolean;
@@ -275,7 +276,7 @@ export class DevtoolsCaptureManager {
     };
     const offs: Array<() => void> = [];
     offs.push(
-      tab.network.responses.on(({ event, method, session }) => {
+      tab.network.responses.on(({ event, method, durationMs, session }) => {
         pushEntry(
           {
             requestId: event.requestId ?? '',
@@ -286,6 +287,7 @@ export class DevtoolsCaptureManager {
             type: event.type,
             mimeType: event.response.mimeType.slice(0, 200),
             fromCache: !!(event.response.fromDiskCache || event.response.fromServiceWorker),
+            ...(durationMs !== undefined ? { durationMs } : {}),
           },
           session ?? tab.session,
         );
@@ -293,7 +295,7 @@ export class DevtoolsCaptureManager {
     );
     if (tab.network.failures?.on) {
       offs.push(
-        tab.network.failures.on(({ event, url, method, session }) => {
+        tab.network.failures.on(({ event, url, method, durationMs, session }) => {
           pushEntry(
             {
               requestId: event.requestId ?? '',
@@ -304,6 +306,7 @@ export class DevtoolsCaptureManager {
               type: event.type,
               mimeType: '',
               fromCache: false,
+              ...(durationMs !== undefined ? { durationMs } : {}),
               failed: true,
               errorText: (event.errorText ?? 'Failed').slice(0, 500),
               ...(event.canceled ? { canceled: true } : {}),

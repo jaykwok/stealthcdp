@@ -1511,14 +1511,16 @@ export class Element {
   private async waitForFrameBeforeNextNotch(until: number): Promise<boolean> {
     const left = until - performance.now();
     if (left <= 0) return false;
-    const rafCap = Math.min(50, Math.max(1, Math.floor(left)));
+    // Wait two animation frames (bounded by rafCap) so compositor-queued wheel scrolls commit to
+    // the main thread and dispatch scroll listeners (e.g. dynamic modals) before re-probing.
+    const rafCap = Math.min(150, Math.max(1, Math.floor(left)));
     const hiddenCap = Math.min(16, rafCap);
     try {
       return await this.withIsolatedObject(async (objectId) => {
         const res = await this.send(this.session, 'Runtime.callFunctionOn', {
           objectId,
           functionDeclaration:
-            'function(rafCap,hiddenCap){if(!this.isConnected)return false;return new Promise(resolve=>{const vis=typeof document!=="undefined"&&typeof document.visibilityState==="string"?document.visibilityState:"visible";if(vis!=="visible"||typeof requestAnimationFrame!=="function"){setTimeout(()=>resolve(true),hiddenCap);return;}let done=false,rafId=0;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(rafId&&typeof cancelAnimationFrame==="function"){try{cancelAnimationFrame(rafId);}catch{}}resolve(true);};const timer=setTimeout(finish,rafCap);rafId=requestAnimationFrame(finish);});}',
+            'function(rafCap,hiddenCap){if(!this.isConnected)return false;return new Promise(resolve=>{const vis=typeof document!=="undefined"&&typeof document.visibilityState==="string"?document.visibilityState:"visible";if(vis!=="visible"||typeof requestAnimationFrame!=="function"){setTimeout(()=>resolve(true),hiddenCap);return;}let done=false,rafId=0,remaining=2;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(rafId&&typeof cancelAnimationFrame==="function"){try{cancelAnimationFrame(rafId);}catch{}}resolve(true);};const tick=()=>{rafId=0;if(done)return;if(--remaining<=0){finish();return;}rafId=requestAnimationFrame(tick);};const timer=setTimeout(finish,rafCap);rafId=requestAnimationFrame(tick);});}',
           arguments: [{ value: rafCap }, { value: hiddenCap }],
           awaitPromise: true,
           returnByValue: true,

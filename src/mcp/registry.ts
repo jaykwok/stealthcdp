@@ -5,6 +5,7 @@ import type { Snapshot, SnapshotOptions } from './snapshot.ts';
 
 const MAX_REFS = 2000;
 const MAX_FRAME_ALIASES = 2000;
+const MAX_SNAPSHOT_HISTORY = 32;
 
 export interface RefMeta {
   readonly role?: string;
@@ -83,6 +84,8 @@ export class McpRegistry {
   readonly titles = new Map<string, string>();
   readonly openers = new Map<string, string>();
   readonly lastSnapshots = new Map<string, Snapshot>();
+  private snapshotCounter = 0;
+  private snapshotHistory = new Map<string, { cacheKey: string; snapshot: Snapshot }>();
 
   get retainedRefs(): number {
     return this.refs.size;
@@ -185,16 +188,41 @@ export class McpRegistry {
   snapshotCacheKey(
     tabId: string,
     frameId: string,
-    options: Pick<SnapshotOptions, 'interactiveOnly' | 'viewportOnly' | 'includeBoxes' | 'limit'>,
+    options: Pick<
+      SnapshotOptions,
+      'interactiveOnly' | 'excludeDisabled' | 'viewportOnly' | 'includeBoxes' | 'limit'
+    >,
   ): string {
     const boxes = options.includeBoxes !== false ? 1 : 0;
-    return `${tabId}|${frameId}|${options.interactiveOnly ? 1 : 0}|${options.viewportOnly ? 1 : 0}|${boxes}|${options.limit}`;
+    return `${tabId}|${frameId}|${options.interactiveOnly ? 1 : 0}|${options.excludeDisabled ? 1 : 0}|${options.viewportOnly ? 1 : 0}|${boxes}|${options.limit}`;
+  }
+
+  recordSnapshot(cacheKey: string, snapshot: Snapshot): string {
+    const id = `s${++this.snapshotCounter}`;
+    snapshot.snapshotId = id;
+    this.lastSnapshots.set(cacheKey, snapshot);
+    this.snapshotHistory.set(id, { cacheKey, snapshot });
+    while (this.snapshotHistory.size > MAX_SNAPSHOT_HISTORY) {
+      const oldest = this.snapshotHistory.keys().next().value;
+      if (!oldest) break;
+      this.snapshotHistory.delete(oldest);
+    }
+    return id;
+  }
+
+  lookupSnapshot(snapshotId: string, cacheKey: string): Snapshot | undefined {
+    const entry = this.snapshotHistory.get(snapshotId);
+    if (!entry || entry.cacheKey !== cacheKey) return undefined;
+    return entry.snapshot;
   }
 
   clearFrameSnapshots(tabId: string, frameId: string): void {
     const prefix = `${tabId}|${frameId}|`;
     for (const key of this.lastSnapshots.keys()) {
       if (key.startsWith(prefix)) this.lastSnapshots.delete(key);
+    }
+    for (const [id, entry] of this.snapshotHistory) {
+      if (entry.cacheKey.startsWith(prefix)) this.snapshotHistory.delete(id);
     }
   }
 
@@ -209,6 +237,9 @@ export class McpRegistry {
     }
     for (const key of this.lastSnapshots.keys()) {
       if (key.startsWith(`${tabId}|`)) this.lastSnapshots.delete(key);
+    }
+    for (const [id, entry] of this.snapshotHistory) {
+      if (entry.cacheKey.startsWith(`${tabId}|`)) this.snapshotHistory.delete(id);
     }
     const keepTabs = new Set<string>();
     for (const tab of remainingTabs) keepTabs.add(tab.id);
@@ -234,5 +265,6 @@ export class McpRegistry {
     this.titles.clear();
     this.openers.clear();
     this.lastSnapshots.clear();
+    this.snapshotHistory.clear();
   }
 }

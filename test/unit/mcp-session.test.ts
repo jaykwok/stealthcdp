@@ -564,7 +564,7 @@ async function connected(t: TestContext, options: BrowserSessionManagerOptions =
   fake.tab.context = context;
   browser.newContext = async () => context;
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager(options);
+  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -1227,6 +1227,7 @@ test('browser_devtools exposes storage_state without stateDir for clear_site_dat
       }) as any,
   );
   const server = createBrowserMcpServer({
+    toolset: 'classic',
     downloadDir: dlDir,
     exposeExistingTabs: true,
     connect: { endpoint: chrome.endpoint },

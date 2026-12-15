@@ -128,7 +128,7 @@ try {
   assert.ok(!opened.isError, JSON.stringify(opened));
   const tabId = (opened.structuredContent as Record<string, unknown>).tabId;
   assert.equal(typeof tabId, 'string');
-  const before = await call('browser_observe', { action: 'snapshot', tabId });
+  const before = await call('browser_snapshot', { tabId, mode: 'full' });
   assert.ok(!before.isError, JSON.stringify(before));
   evidence.before = before.structuredContent;
   console.log(
@@ -142,7 +142,7 @@ try {
     (result.structuredContent as Record<string, unknown>)?.completed,
     answer === 'accept',
   );
-  const after = await call('browser_observe', { action: 'snapshot', tabId });
+  const after = await call('browser_snapshot', { tabId, mode: 'full' });
   assert.ok(!after.isError, JSON.stringify(after));
   evidence.after = after.structuredContent;
   if (answer === 'accept') {

@@ -1,4 +1,4 @@
-// Built-package raw-session acceptance, including the minimum supported Node.js 24.22.0.
+// Built-package raw-session acceptance, including the minimum supported Node.js 26.15.0.
 import assert from 'node:assert/strict';
 import { rm } from 'node:fs/promises';
 import { Browser, SessionEndedError } from 'stealthcdp';

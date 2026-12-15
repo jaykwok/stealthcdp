@@ -63,7 +63,11 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
           ? await startBrowserMcpHttpServer({
               tokens,
               port: 0,
-              browser: { launch: { headless: true, transport: 'pipe' }, humanInteraction: true },
+              browser: {
+                toolset: 'classic',
+                launch: { headless: true, transport: 'pipe' },
+                humanInteraction: true,
+              },
             })
           : undefined;
       t.after(() => service?.close());
@@ -87,6 +91,8 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
               '--browser-transport',
               'pipe',
               '--allow-handoff',
+              '--toolset',
+              'classic',
             ],
             stderr: 'pipe',
           });
@@ -255,7 +261,7 @@ test('compatible stdio still serves modern request envelopes', async () => {
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
-        args: [cli],
+        args: [cli, '--toolset', 'classic'],
         stderr: 'pipe',
       }),
     );
@@ -272,6 +278,7 @@ test('HTTP compatibility sessions: principal/lease isolation, capacity, DELETE a
     port: 0,
     maxSessionsPerLease: 1,
     sessionIdleMs: 500,
+    browser: { toolset: 'classic' },
   });
   const client = clientFor('2025-11-25'),
     transport = httpTransport(service);
@@ -395,7 +402,7 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
     tokens,
     port: 0,
     sessionIdleMs: 500,
-    browser: { launch: { headless: true, transport: 'pipe' } },
+    browser: { toolset: 'classic', launch: { headless: true, transport: 'pipe' } },
   });
   t.after(() => service.close());
   const first = clientFor('2025-11-25'),

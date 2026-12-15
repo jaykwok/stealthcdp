@@ -329,8 +329,8 @@ try {
             (
               result(
                 await client.callTool({
-                  name: 'browser_observe',
-                  arguments: { action: 'find', tabId, css },
+                  name: 'browser_find',
+                  arguments: { tabId, target: { css } },
                 }),
               ).elements as { ref: string }[]
             )[0]!.ref;
@@ -380,8 +380,8 @@ try {
                 }
                 const snapshot = result(
                   await r.client.callTool({
-                    name: 'browser_observe',
-                    arguments: { action: 'snapshot', tabId: r.tabId },
+                    name: 'browser_snapshot',
+                    arguments: { tabId: r.tabId, mode: 'full' },
                   }),
                 );
                 if (workload === 'mixed') assert.ok(JSON.stringify(snapshot).includes(text));

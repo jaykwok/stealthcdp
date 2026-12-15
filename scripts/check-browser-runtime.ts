@@ -292,10 +292,34 @@ for (const [name, fn] of exportedEntries) {
         stateChanged: false,
         focusChanged: false,
         urlChanged: false,
+        dialogOpened: false,
       },
     );
   } else if (name === 'finishClickEffectProbe') {
     assert.equal(compiled('missing'), null);
+  } else if (name === 'readElementStateInPage') {
+    const input = Object.assign(new MockHTMLInputElement(), {
+      tagName: 'INPUT',
+      type: 'password',
+      value: 's3cr3t',
+      disabled: false,
+      readOnly: false,
+      isConnected: true,
+    });
+    const st = compiled(input);
+    assert.equal(st.tag, 'input');
+    assert.equal(st.value, '••••');
+  } else if (name === 'checkElementValueInPage') {
+    const pwd = Object.assign(new MockHTMLInputElement(), {
+      tagName: 'INPUT',
+      type: 'password',
+      value: 's3cr3t',
+      isConnected: true,
+    });
+    const checked = compiled(pwd, 's3cr3t');
+    assert.equal(checked.matches, true);
+    assert.equal(checked.isPassword, true);
+    assert.equal(checked.preview, undefined);
   } else if (name === 'pageFetch') {
     const res = await compiled({
       id: 'f1',

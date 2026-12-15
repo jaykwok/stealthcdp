@@ -97,7 +97,7 @@ export function classifyClickObservedChange(
   snap: ClickEffectSnapshot | null,
   frameNavigated: boolean,
 ): ClickObservedChange | undefined {
-  if (ctx.summary.dialog || ctx.pending) return 'dialog';
+  if (ctx.summary.dialog || ctx.pending || snap?.dialogOpened) return 'dialog';
   if (ctx.summary.tabClosed || ctx.summary.newTabs.length > 0) return 'tab';
   if (ctx.summary.downloads && ctx.summary.downloads.length > 0) return 'download';
   if (ctx.summary.navigated || frameNavigated || snap?.urlChanged) return 'navigation';

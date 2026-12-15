@@ -436,7 +436,10 @@ test('v0.2.1 audit fixes: CLI validation, submit unknown, click wait timeout, pr
   // 2. MCP receipts: Enter failure after dispatch -> submitted: 'unknown'; type replace without ref rejected;
   //    InputBlockedError -> retryable: false; probe-arm failure + waitFor:'load' timeout keep observedChange:'tab' and newTabs.
   const chrome = await ScriptedChrome.start();
-  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const manager = new BrowserSessionManager({
+    toolset: 'classic',
+    connect: { endpoint: chrome.endpoint },
+  });
   const lease = manager.create('v021');
   const server = createBrowserMcpServer({}, { manager, principal: 'v021', leaseId: lease.id });
   const client = new Client(
@@ -922,7 +925,10 @@ test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) wi
 
 test('browser_observe interactive -> mode="diff" reuses cached baseline and prefers focused modal activeDialog', async () => {
   const chrome = await ScriptedChrome.start();
-  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const manager = new BrowserSessionManager({
+    toolset: 'classic',
+    connect: { endpoint: chrome.endpoint },
+  });
   const lease = manager.create('audit');
   const server = createBrowserMcpServer({}, { manager, principal: 'audit', leaseId: lease.id });
   const client = new Client(

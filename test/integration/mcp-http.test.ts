@@ -83,6 +83,7 @@ for (const version of ['2026-07-28'])
         port: 0,
         responseMode,
         browser: {
+          toolset: 'classic',
           launch: {
             headless: process.env.STEALTHCDP_HEADFUL !== '1',
             transport: 'pipe',
@@ -264,7 +265,7 @@ function statusWithHost(url: string, headers: Record<string, string>): Promise<n
 }
 test('HTTP guards reject origin/host/auth, forged leases/sessions, metadata mismatch and oversized bodies', async () => {
   const server = await startBrowserMcpHttpServer({
-    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens,
     port: 0,
     maxRequestBodySize: 4096,
@@ -356,6 +357,7 @@ test('HTTP guards reject origin/host/auth, forged leases/sessions, metadata mism
 
 test('injected InMemory adapters close only request resources; lease retirement removes owned context', async () => {
   const manager = new BrowserSessionManager({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     browserIdleMs: 1,
     sweepIntervalMs: 60000,
@@ -397,6 +399,7 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   const fixture = await fixtureServer();
   t.after(() => fixture.server.stop());
   const manager = new BrowserSessionManager({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     queueLimit: 1,
     operationTimeout: 12000, // includes a cold Chrome launch on slow CI runners
@@ -712,6 +715,7 @@ for (const version of ['2026-07-28'])
       port: 0,
       responseMode: 'sse',
       browser: {
+        toolset: 'classic',
         launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
         operationTimeout: 12000, // includes a cold Chrome launch on slow CI runners
       },
@@ -754,7 +758,7 @@ for (const version of ['2026-07-28'])
 
 test('HTTP request quota and raw header mirror mismatch do not reach browser actions', async () => {
   const server = await startBrowserMcpHttpServer({
-    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens,
     port: 0,
     responseMode: 'sse',
@@ -946,6 +950,7 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
     // Also bounds the first browser_navigate(open), which includes a cold browser start.
     requestTimeout: 8000,
     browser: {
+      toolset: 'classic',
       launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
       operationTimeout: 20000,
     },

@@ -78,7 +78,7 @@ try {
         }
         assert.equal(client.protocolVersion, '2025-11-25');
         const tools = await client.listTools();
-        assert.ok(tools.some((tool) => tool.name === 'browser_observe'));
+        assert.ok(tools.some((tool) => tool.name === 'browser_snapshot'));
         const invoke = (name, args = {}, options) =>
           connection
             ? connection.callTool(name, args, options)
@@ -95,20 +95,17 @@ try {
           script: `document.body.innerHTML='<button id="go">Go</button><input id="text">'; globalThis.clicks=0; document.querySelector('#go').onclick=()=>globalThis.clicks++;`,
         });
         const find = async (css) =>
-          (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref;
+          (await call('browser_find', { tabId, target: { css } })).elements[0].ref;
         const stale = await find('#go');
         await call('browser_act', {
           tabId,
           steps: [{ action: 'fill', ref: await find('#text'), text: 'Pi 中文😀' }],
         });
-        assert.match(
-          JSON.stringify(await call('browser_observe', { action: 'snapshot', tabId })),
-          /Pi 中文😀/,
-        );
+        assert.match(JSON.stringify(await call('browser_snapshot', { tabId })), /Pi 中文😀/);
         const abort = new AbortController();
         const waiting = invoke(
-          'browser_observe',
-          { action: 'wait', tabId, css: '#never', timeout: 10000 },
+          'browser_wait',
+          { tabId, condition: { target: { css: '#never' } }, timeout: 10000 },
           { signal: abort.signal },
         );
         const rejected = assert.rejects(waiting);
@@ -130,9 +127,9 @@ try {
           1,
         );
         assert.equal((await invoke('browser_handoff', { tabId })).isError, true);
-        const image = (
-          await invoke('browser_observe', { action: 'screenshot', tabId })
-        ).content.find((c) => c.type === 'image');
+        const image = (await invoke('browser_screenshot', { tabId })).content.find(
+          (c) => c.type === 'image',
+        );
         assert.equal(image.type, 'image');
         await call('browser_navigate', { action: 'goto', tabId, url: 'about:blank' });
         assert.equal(
@@ -140,7 +137,7 @@ try {
             .isError,
           true,
         );
-        await call('browser_navigate', { action: 'close_browser' });
+        await call('browser_close_tab', { tabId });
         if (!connection) assert.ok(requests.includes('notifications/cancelled'));
         report.compatible.push({
           transport: kind,

@@ -1,0 +1,342 @@
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { mkdir, open, realpath } from 'node:fs/promises';
+import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { sanitizeDownloadFilename } from '../browser/download.ts';
+import { writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
+
+export const MAX_SCRIPT_FILE_BYTES = 64 * 1024;
+/** Raw decoded byte limit for `saveAs` artifacts (matches the 16 MiB base64/JSON wire cap). */
+export const MAX_ARTIFACT_BYTES = 12 * 1024 * 1024;
+
+export interface SavedArtifact {
+  file: string;
+  path: string;
+  sizeBytes: number;
+  sha256: string;
+  mediaType: string;
+}
+
+export interface SaveArtifactOptions {
+  name: string;
+  overwrite?: boolean;
+  encoding?: 'auto' | 'utf8' | 'base64';
+}
+
+const MEDIA_TYPES: Record<string, string> = {
+  '.json': 'application/json; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.csv': 'text/csv; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.pdf': 'application/pdf',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xls': 'application/vnd.ms-excel',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.zip': 'application/zip',
+  '.bin': 'application/octet-stream',
+};
+
+function normalizeForCompare(p: string): string {
+  const resolved = resolve(p);
+  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
+}
+
+function isSameOrInside(root: string, target: string): boolean {
+  const rel = relative(normalizeForCompare(root), normalizeForCompare(target));
+  if (rel === '' || rel === '.') return true;
+  if (rel === '..' || isAbsolute(rel)) return false;
+  if (rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) return false;
+  return true;
+}
+
+function isStrictlyInside(realRoot: string, target: string): boolean {
+  const rel = relative(normalizeForCompare(realRoot), normalizeForCompare(target));
+  if (!rel || rel === '.' || rel === '..' || isAbsolute(rel)) return false;
+  if (rel.startsWith(`..${sep}`) || rel.startsWith('../') || rel.startsWith('..\\')) return false;
+  return true;
+}
+
+function maybeRealpathSync(dir: string): string {
+  try {
+    return realpathSync(resolve(dir));
+  } catch {
+    return resolve(dir);
+  }
+}
+
+/**
+ * Returns true if two directory paths are identical or one is nested inside the other
+ * (comparing both logical `resolve()` paths and existing `realpathSync()` paths).
+ */
+export function directoriesOverlap(dirA: string, dirB: string): boolean {
+  const resA = resolve(dirA);
+  const resB = resolve(dirB);
+  if (isSameOrInside(resA, resB) || isSameOrInside(resB, resA)) return true;
+  const realA = maybeRealpathSync(resA);
+  const realB = maybeRealpathSync(resB);
+  return isSameOrInside(realA, realB) || isSameOrInside(realB, realA);
+}
+
+/** Validates at startup that `scriptDir` does not overlap any agent-writable directory. */
+export function validateScriptDirIsolation(options: {
+  scriptDir?: string;
+  downloadDir?: string;
+  stateDir?: string;
+}): void {
+  if (!options.scriptDir) return;
+  for (const [label, writableDir] of [
+    ['downloadDir', options.downloadDir],
+    ['stateDir', options.stateDir],
+  ] as const) {
+    if (writableDir && directoriesOverlap(options.scriptDir, writableDir)) {
+      throw new TypeError(
+        `scriptDir must not overlap writable ${label}; isolate trusted scripts from agent-writable directories`,
+      );
+    }
+  }
+}
+
+/** Validates static `saveAs` arguments before executing any page script. */
+export function validateSaveArtifactOptions(
+  downloadDir: string | undefined,
+  effectiveReadOnly: boolean | undefined,
+  options: SaveArtifactOptions,
+): void {
+  if (!downloadDir || effectiveReadOnly) {
+    throw new Error('Saving artifacts requires downloadDir and non-readOnly mode');
+  }
+  if (!options.name || sanitizeDownloadFilename(options.name, '') !== options.name) {
+    throw new TypeError('saveAs.name must be a plain file name without path separators');
+  }
+  if (
+    options.encoding !== undefined &&
+    options.encoding !== 'auto' &&
+    options.encoding !== 'utf8' &&
+    options.encoding !== 'base64'
+  ) {
+    throw new TypeError(`Invalid saveAs.encoding: ${String(options.encoding)}`);
+  }
+}
+
+function inferMediaType(filename: string, fallback: string): string {
+  const ext = extname(filename).toLowerCase();
+  return MEDIA_TYPES[ext] ?? fallback;
+}
+
+/**
+ * Resolves and reads a `.js` or `.mjs` script file strictly inside the host-configured `scriptDir`.
+ * Rejects path traversal, absolute paths, symlink escapes, writable-directory overlaps,
+ * non-regular files, non-JS realpath targets, and oversized files.
+ */
+export async function resolveScriptFile(
+  scriptDir: string | undefined,
+  scriptFile: string,
+  forbiddenDirs: ReadonlyArray<string | undefined> = [],
+): Promise<string> {
+  if (!scriptDir) {
+    throw new Error('Running script files requires the host to configure scriptDir');
+  }
+  if (
+    !scriptFile ||
+    scriptFile.length > 500 ||
+    // eslint-disable-next-line no-control-regex -- intentionally reject control chars in relative file paths
+    /[\x00-\x1f\x7f]/.test(scriptFile) ||
+    isAbsolute(scriptFile) ||
+    scriptFile.startsWith('/') ||
+    scriptFile.startsWith('\\') ||
+    /^[A-Za-z]:/.test(scriptFile)
+  ) {
+    throw new TypeError('scriptFile must be a relative .js or .mjs path inside scriptDir');
+  }
+  const segments = scriptFile.split(/[\\/]/);
+  if (segments.some((part) => !part || part === '.' || part === '..')) {
+    throw new TypeError('scriptFile must not contain empty, ".", or ".." path segments');
+  }
+  const ext = extname(scriptFile).toLowerCase();
+  if (ext !== '.js' && ext !== '.mjs') {
+    throw new TypeError('scriptFile must end with .js or .mjs');
+  }
+
+  let realDir: string;
+  try {
+    realDir = await realpath(resolve(scriptDir));
+  } catch {
+    throw new Error('Configured scriptDir does not exist or is unreadable');
+  }
+
+  for (const forbidden of forbiddenDirs) {
+    if (!forbidden) continue;
+    const realForbidden = await realpath(resolve(forbidden)).catch(() => resolve(forbidden));
+    if (isSameOrInside(realForbidden, realDir) || isSameOrInside(realDir, realForbidden)) {
+      throw new TypeError('scriptDir overlaps an agent-writable directory');
+    }
+  }
+
+  const candidate = resolve(realDir, ...segments);
+  if (!isStrictlyInside(realDir, candidate)) {
+    throw new TypeError('scriptFile escapes scriptDir');
+  }
+
+  let realTarget: string;
+  try {
+    realTarget = await realpath(candidate);
+  } catch {
+    throw new Error(`Script file not found: ${scriptFile}`);
+  }
+  if (!isStrictlyInside(realDir, realTarget)) {
+    throw new TypeError('scriptFile resolves outside scriptDir');
+  }
+  const realExt = extname(realTarget).toLowerCase();
+  if (realExt !== '.js' && realExt !== '.mjs') {
+    throw new TypeError('Resolved scriptFile target must end with .js or .mjs');
+  }
+  for (const forbidden of forbiddenDirs) {
+    if (!forbidden) continue;
+    const realForbidden = await realpath(resolve(forbidden)).catch(() => resolve(forbidden));
+    if (isSameOrInside(realForbidden, realTarget)) {
+      throw new TypeError('Resolved scriptFile lies inside an agent-writable directory');
+    }
+  }
+
+  const handle = await open(realTarget, 'r');
+  try {
+    const info = await handle.stat();
+    if (!info.isFile()) {
+      throw new TypeError('scriptFile must be a regular file');
+    }
+    if (info.size > MAX_SCRIPT_FILE_BYTES) {
+      throw new RangeError(`Script file exceeds ${MAX_SCRIPT_FILE_BYTES} bytes`);
+    }
+    const source = await handle.readFile({ encoding: 'utf8' });
+    if (!source.trim()) {
+      throw new TypeError('Script file is empty');
+    }
+    return source;
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
+
+function splitStemExt(filename: string): { stem: string; ext: string } {
+  const dot = filename.lastIndexOf('.');
+  if (dot <= 0) return { stem: filename, ext: '' };
+  return { stem: filename.slice(0, dot), ext: filename.slice(dot) };
+}
+
+/**
+ * Encodes an evaluated value (JSON, UTF-8 string, base64 string, or binary packet) into bytes
+ * and saves it strictly inside `downloadDir` with atomic/exclusive creation and SHA-256 metadata.
+ */
+export async function saveEvaluateArtifact(
+  downloadDir: string | undefined,
+  effectiveReadOnly: boolean | undefined,
+  evaluated:
+    | { type: 'undefined' }
+    | { type: 'json'; value: unknown }
+    | { type: 'binary'; base64: string; mediaType?: string },
+  options: SaveArtifactOptions,
+): Promise<SavedArtifact> {
+  validateSaveArtifactOptions(downloadDir, effectiveReadOnly, options);
+
+  let bytes: Buffer;
+  let mediaType: string;
+  const encoding = options.encoding ?? 'auto';
+
+  if (evaluated.type === 'binary') {
+    bytes = Buffer.from(evaluated.base64, 'base64');
+    mediaType = evaluated.mediaType || inferMediaType(options.name, 'application/octet-stream');
+  } else if (evaluated.type === 'undefined') {
+    throw new TypeError('Script returned undefined; return data to save with saveAs');
+  } else {
+    const val = evaluated.value;
+    if (encoding === 'base64') {
+      if (typeof val !== 'string') {
+        throw new TypeError('saveAs encoding="base64" requires the script to return a string');
+      }
+      const cleaned = val.replace(/\s+/g, '');
+      if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+        throw new TypeError('Script did not return valid base64 text');
+      }
+      bytes = Buffer.from(cleaned, 'base64');
+      mediaType = inferMediaType(options.name, 'application/octet-stream');
+    } else if (encoding === 'utf8') {
+      if (typeof val !== 'string') {
+        throw new TypeError('saveAs encoding="utf8" requires the script to return a string');
+      }
+      bytes = Buffer.from(val, 'utf8');
+      mediaType = inferMediaType(options.name, 'text/plain; charset=utf-8');
+    } else if (typeof val === 'string') {
+      bytes = Buffer.from(val, 'utf8');
+      mediaType = inferMediaType(options.name, 'text/plain; charset=utf-8');
+    } else {
+      bytes = Buffer.from(JSON.stringify(val, null, 2), 'utf8');
+      mediaType = inferMediaType(options.name, 'application/json; charset=utf-8');
+    }
+  }
+
+  if (bytes.byteLength > MAX_ARTIFACT_BYTES) {
+    throw new RangeError(`Artifact exceeds ${MAX_ARTIFACT_BYTES} bytes`);
+  }
+
+  const resolvedDir = resolve(downloadDir!);
+  await mkdir(resolvedDir, { recursive: true });
+  const realDir = await realpath(resolvedDir);
+
+  const checkDest = (fileName: string): string => {
+    const dest = resolve(realDir, fileName);
+    const rel = relative(normalizeForCompare(realDir), normalizeForCompare(dest));
+    if (
+      !rel ||
+      rel === '.' ||
+      rel === '..' ||
+      rel.includes('/') ||
+      rel.includes('\\') ||
+      rel.includes(sep) ||
+      isAbsolute(rel)
+    ) {
+      throw new TypeError('saveAs.name must stay directly inside downloadDir');
+    }
+    return dest;
+  };
+
+  let finalName = options.name;
+  let finalPath = checkDest(finalName);
+
+  if (options.overwrite) {
+    await writeFileAtomic(finalPath, bytes, 0o600);
+  } else {
+    const { stem, ext } = splitStemExt(options.name);
+    let written = false;
+    for (let attempt = 0; attempt <= 1000; attempt++) {
+      finalName = attempt === 0 ? options.name : `${stem} (${attempt})${ext}`;
+      finalPath = checkDest(finalName);
+      try {
+        await writeExclusiveFile(finalPath, bytes, 0o600);
+        written = true;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
+        throw error;
+      }
+    }
+    if (!written) {
+      throw new Error(`Could not allocate unique file name for ${options.name}`);
+    }
+  }
+
+  const sha256 = createHash('sha256').update(bytes).digest('hex');
+  return {
+    file: finalName,
+    path: finalPath,
+    sizeBytes: bytes.byteLength,
+    sha256,
+    mediaType,
+  };
+}

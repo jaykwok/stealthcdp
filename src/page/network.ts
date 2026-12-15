@@ -75,6 +75,8 @@ export interface Response {
   event: Protocol.Network.ResponseReceivedEvent;
   /** HTTP request method recorded from `Network.requestWillBeSent`, when observed. */
   method?: string;
+  /** Elapsed milliseconds from `Network.requestWillBeSent` to `Network.responseReceived`, when observed. */
+  durationMs?: number;
   /** CDP session that observed the response (main page or OOPIF). */
   session?: Session;
   body(): Promise<Buffer>;
@@ -83,6 +85,8 @@ export interface FailedRequest {
   event: Protocol.Network.LoadingFailedEvent;
   url?: string;
   method?: string;
+  /** Elapsed milliseconds from `Network.requestWillBeSent` to `Network.loadingFailed`, when observed. */
+  durationMs?: number;
   session: Session;
 }
 /** Derives a safe narrow CDP Fetch glob pattern when `re` is a plain anchored URL prefix. */
@@ -164,7 +168,26 @@ export class Network {
   async configure(session: Session): Promise<void> {
     if (session.closed || this.configured.has(session)) return;
     this.configured.add(session);
-    const pendingRequests = new Map<string, { url: string; method: string }>();
+    const pendingRequests = new Map<
+      string,
+      { url: string; method: string; startedAt: number; timestamp?: number }
+    >();
+    const elapsedMs = (
+      req: { startedAt: number; timestamp?: number } | undefined,
+      timestamp: number | undefined,
+    ): number | undefined => {
+      if (!req) return undefined;
+      if (
+        typeof req.timestamp === 'number' &&
+        typeof timestamp === 'number' &&
+        Number.isFinite(req.timestamp) &&
+        Number.isFinite(timestamp) &&
+        timestamp >= req.timestamp
+      ) {
+        return Math.round((timestamp - req.timestamp) * 1000);
+      }
+      return Math.max(0, Math.round(performance.now() - req.startedAt));
+    };
     session.disconnected.on(() => {
       this.configured.delete(session);
       this.enabled.delete(session);
@@ -178,6 +201,8 @@ export class Network {
       pendingRequests.set(event.requestId, {
         url: event.request.url,
         method: event.request.method,
+        startedAt: performance.now(),
+        timestamp: event.timestamp,
       });
       if (pendingRequests.size > 1000) pendingRequests.delete(pendingRequests.keys().next().value!);
     });
@@ -186,9 +211,11 @@ export class Network {
     });
     session.on('Network.responseReceived', (event) => {
       const req = pendingRequests.get(event.requestId);
+      const durationMs = elapsedMs(req, event.timestamp);
       this.responses.emit({
         event,
         method: req?.method,
+        ...(durationMs !== undefined ? { durationMs } : {}),
         session,
         body: async () => {
           const r = await session.send('Network.getResponseBody', { requestId: event.requestId });
@@ -199,10 +226,12 @@ export class Network {
     session.on('Network.loadingFailed', (event) => {
       const req = pendingRequests.get(event.requestId);
       pendingRequests.delete(event.requestId);
+      const durationMs = elapsedMs(req, event.timestamp);
       this.failures.emit({
         event,
         url: req?.url,
         method: req?.method,
+        ...(durationMs !== undefined ? { durationMs } : {}),
         session,
       });
     });

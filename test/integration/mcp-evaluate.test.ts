@@ -23,6 +23,7 @@ for (const transport of ['pipe', 'websocket'] as const) {
     const wire = recordWire(transport);
     t.after(() => wire.restore());
     const manager = new BrowserSessionManager({
+      toolset: 'classic',
       launch: { transport, headless: process.env.STEALTHCDP_HEADFUL !== '1' },
     });
     const first = manager.create('first'),

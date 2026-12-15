@@ -1,7 +1,7 @@
 {
   "name": "stealthcdp",
-  "version": "0.2.5",
-  "description": "Agent-native low-trace Chrome/Chromium/Edge automation over CDP without Runtime.enable, with a 6-tool MCP server and zero-token CLI",
+  "version": "0.3.0",
+  "description": "Agent-native low-trace Chrome/Chromium/Edge automation over CDP without Runtime.enable, with intent-split MCP toolsets and zero-token CLI",
   "keywords": [
     "stealthcdp",
     "cdp",
@@ -26,7 +26,7 @@
   "type": "module",
   "license": "Apache-2.0",
   "engines": {
-    "node": ">=24.22.0"
+    "node": ">=26.15.0"
   },
   "exports": {
     ".": {
@@ -93,7 +93,7 @@
   "dependencies": {
     "@modelcontextprotocol/client": "2.3.1",
     "@modelcontextprotocol/server": "2.3.1",
-    "@types/node": "24.19.2",
+    "@types/node": "26.6.12",
     "@types/ws": "8.18.2",
     "devtools-protocol": "0.0.1718299",
     "proxy-chain": "3.0.1",

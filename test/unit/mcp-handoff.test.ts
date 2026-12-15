@@ -286,21 +286,21 @@ test('input maps to CDP in order, with the frame geometry', async (t) => {
 test('other tools are refused during a handoff, and work again after it', async (t) => {
   const f = await fixture(t);
   const { handoffId, url } = await start(f);
-  const { reply, data } = await f.tool('browser_observe', { action: 'snapshot', tabId: f.tabId });
+  const { reply, data } = await f.tool('browser_snapshot', { tabId: f.tabId });
   expect(reply.isError).toBe(true);
   expect(data.error).toBe('HandoffActiveError');
   expect(data.message).toContain(handoffId);
   expect((await f.tool('browser_handoff', { tabId: f.tabId, mode: 'remote' })).reply.isError).toBe(
     true,
   );
-  expect((await f.tool('browser_navigate', { action: 'tabs' })).reply.isError).toBeFalsy();
+  expect((await f.tool('browser_tabs', {})).reply.isError).toBeFalsy();
   const { cookie } = await f.open(url);
   const waited = await f.tool('browser_handoff', { action: 'wait', handoffId, timeout: 20 });
   expect(waited.data).toMatchObject({ state: 'active', connected: true });
   await f.post(`/handoff/${handoffId}/done`, cookie);
   const ended = await f.tool('browser_handoff', { action: 'wait', handoffId, timeout: 1000 });
   expect(ended.data).toMatchObject({ state: 'ended', reason: 'completed', tabId: f.tabId });
-  expect((await f.tool('browser_navigate', { action: 'tabs' })).reply.isError).toBeFalsy();
+  expect((await f.tool('browser_tabs', {})).reply.isError).toBeFalsy();
   expect(f.session.remote).toBeUndefined();
   // The cookie of an ended handoff opens nothing.
   expect((await f.get(`/handoff/${handoffId}`, { cookie })).status).toBe(403);

@@ -43,7 +43,7 @@ try {
       }),
     );
     const { tools } = await client.listTools();
-    assert.ok(tools.some((t) => t.name === 'browser_observe'));
+    assert.ok(tools.some((t) => t.name === 'browser_snapshot'));
     const opened = await client.callTool({
       name: 'browser_navigate',
       arguments: { action: 'open', url },
@@ -51,8 +51,8 @@ try {
     assert.ok(!opened.isError, JSON.stringify(opened.content));
     const tabId = opened.structuredContent.tabId;
     const snapshot = await client.callTool({
-      name: 'browser_observe',
-      arguments: { action: 'snapshot', tabId },
+      name: 'browser_snapshot',
+      arguments: { tabId },
     });
     assert.match(snapshot.content[0].text, /button "Go" \[e\d+\]/);
     const ref = /button "Go" \[(e\d+)\]/.exec(snapshot.content[0].text)[1];
@@ -62,8 +62,8 @@ try {
     });
     assert.ok(!clicked.isError, JSON.stringify(clicked.content));
     await client.callTool({
-      name: 'browser_navigate',
-      arguments: { action: 'close_browser' },
+      name: 'browser_close_tab',
+      arguments: { tabId },
     });
   } finally {
     await client.close().catch(() => {});

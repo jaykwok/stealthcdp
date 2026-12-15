@@ -61,6 +61,8 @@ for (const mode of ['websocket', 'pipe'] as const) {
         'stdio',
         '--browser-transport',
         mode,
+        '--toolset',
+        'classic',
       ],
       env: Object.fromEntries(
         Object.entries(process.env).filter(
@@ -288,6 +290,7 @@ test('MCP embedding: no Runtime.enable on wire; disconnect cleans owned profile'
     return result;
   });
   const server = createBrowserMcpServer({
+    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     leaseIdleMs: 10,
     sweepIntervalMs: 5,
