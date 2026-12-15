@@ -306,7 +306,7 @@ test('socket pending-request and output limits close the exchange without unboun
   const limited = await startBrowserMcpSocketServer({
     browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens: { [token]: 'alice' },
-    maxOutputBufferSize: 1024,
+    maxOutputBufferSize: 2048,
   });
   let small: Client | undefined;
   try {
