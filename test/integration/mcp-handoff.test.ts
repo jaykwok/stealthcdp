@@ -14,7 +14,6 @@ test('a remote handoff shows real frames and clicks the real page', async (t) =>
     port: 0,
     tokens: { ['z'.repeat(32)]: 'alice' },
     browser: {
-      toolset: 'classic',
       launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
       remoteHandoff: { linkInResult: true },
     },

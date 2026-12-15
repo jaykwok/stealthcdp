@@ -1,6 +1,6 @@
-// Compile-time / static check gate (`npm run check`): verifies that every exported function in
-// `src/dom/browser-runtime.ts` is 100% self-contained when serialized via `.toString()` into a
-// clean browser-like V8 context with ZERO access to Node.js or module-level bindings.
+// Isolated VM smoke-check gate (`npm run check`): serializes every exported function in
+// `src/dom/browser-runtime.ts` via `.toString()` into a clean browser-like V8 context without
+// Node.js or module-level bindings and exercises representative call paths.
 import assert from 'node:assert/strict';
 import vm from 'node:vm';
 import * as browserRuntime from '../src/dom/browser-runtime.ts';

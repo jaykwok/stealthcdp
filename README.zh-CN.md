@@ -9,7 +9,7 @@
 - **静默纯净的 CDP 协议栈。** 默认路径绝不发送 `Runtime.enable`、`Runtime.addBinding`、`Console.enable`、`Debugger.enable` 或 `DOM.getDocument`。通过 `DOM.describeNode` + `DOM.resolveNode` 定位主世界与隔离世界，精准收窄 `Target.setAutoAttach` 范围而不暴露任何页面可观测的调试代理，并全程保留 Chrome 沙箱与站点隔离。
 - **全帧与闭合 Shadow DOM 支持。** 同进程与跨进程 `<iframe>`（OOPIF）自动路由至独立 CDP 会话；CSS（含 `>>>` Shadow 穿透组合符）、XPath、文本与原生 ARIA `{ role, name }` 查询均可穿透 open 与 closed Shadow DOM。
 - **可信且拟人的交互输入。** 动作执行前校验可见性、稳定性与坐标命中，已发出的输入绝不重放。可选 `human` 模式由 32 位 Mulberry32 种子驱动，生成可复现的 Fitts/最小加加速度曲线轨迹、微颤、HTML5 与指针拖拽及字素级键盘输入。
-- **Agent 原生 MCP 工具集与零 Token CLI。** `stealthcdp` 默认采用按意图拆分的 **`agent` 工具集**（10 个核心工具 + 按宿主能力门控的 `browser_downloads`、`browser_evaluate`、`browser_run_script`、`browser_admin` 等扩展），`--read-only` 自动收敛为严格只读的 6 工具 **`inspect` 工具集**，保留 `--toolset classic` 兼容旧 6 工具面；在单一 `stdio`、`/mcp` 与 `socket` 端点上自动协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`，并提供 27 个本地守护进程子命令（`stealthcdp open|snap|read|fill|batch|downloads|...`）与 `daemon` 生命周期管理。
+- **Agent 原生 MCP 工具集与零 Token CLI。** `stealthcdp` 默认采用按意图拆分的 **`agent` 工具集**（10 个核心工具 + 按宿主能力门控的 `browser_downloads`、`browser_evaluate`、`browser_run_script`、`browser_admin` 等扩展），`--read-only` 自动收敛为严格只读的 6 工具 **`inspect` 工具集**；在单一 `stdio`、`/mcp` 与 `socket` 端点上自动协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`，并提供 27 个本地守护进程子命令（`stealthcdp open|snap|read|fill|batch|downloads|...`）与 `daemon` 生命周期管理。
 
 ## 架构概览
 
@@ -79,6 +79,7 @@ stealthcdp --http --port 3100 --input-mode human --remote-handoff
 # 基于本地鉴权 Socket 守护进程的零 Token CLI 工作流
 stealthcdp daemon start --input-mode human
 stealthcdp open https://example.com --snap
+# 交互表单时请将 e3/e5 替换为当前页面快照返回的实际引用
 stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click","ref":"e5"}]' --diff
 stealthcdp daemon stop
 ```
@@ -89,7 +90,7 @@ stealthcdp daemon stop
 2. **导航与交互**：`browser_navigate`（`open`、支持 `reloadIfSameDocument` 的 `goto`、`back`、`forward`、`reload`，可选 `expect` 与 `snapshot: true`）、`browser_act`（1–20 步遇错即停 `steps`，自动监听目标子 iframe 重载，支持声明式 `expect` 校验 `modal`/`download`/`newTab`/`ref`+`value`+`stableMs` 或等待条件）、`browser_dialog`（插队队列处理原生 JS 弹窗）与 `browser_close_tab`（必须传显式 `tabId`，拒绝 `"active"`）。
 3. **宿主门控扩展（`--extensions`，或 `--extensions none` 仅启用核心工具）**：在满足宿主前提时默认启用 `downloads`（`browser_downloads`）、`evaluate`（`browser_evaluate`，支持内联脚本或 `--script-dir` 白名单 `scriptFile` + 单产物 12 MiB 解码上限的 `saveAs` 直落盘）与 `handoff`（`browser_handoff`）；`run_script`（`browser_run_script`）、`network`（`browser_network` / `browser_capture` / `browser_response_body`）、`console`（`browser_console`）及严格判别联合 `admin`（`browser_admin`）为显式按需启用。
 
-若既有客户端仍依赖旧版 6 工具面（`BROWSER_MCP_TOOLS`），可传 `--toolset classic`（或 `toolset: 'classic'`）平滑迁移。详见 [MCP 与 CLI 指南](docs/zh-CN/mcp.md)。
+完整工具清单（`BROWSER_MCP_TOOLS`）、`expect` 声明式核验与安全沙箱详见 [MCP 与 CLI 指南](docs/zh-CN/mcp.md)。
 
 ## 协议卫生与环境一致性
 
@@ -101,7 +102,7 @@ stealthcdp daemon stop
 
 ```sh
 npm ci
-npm run check            # 源码与测试类型检查、browser-runtime 纯净性校验与双语文档对齐校验
+npm run check            # 源码与测试类型检查、browser-runtime VM 隔离执行校验与双语文档对齐校验
 npm test                 # 基于 ScriptedChrome 的离线单元测试
 npm run test:integration # 真实 Chrome 集成测试（在 CI 或非受限环境执行）
 npm run test:dist        # 构建产物打包验证与 HTTP / 原始会话冒烟测试
@@ -118,7 +119,7 @@ npm run format:check
 | [可信输入](docs/zh-CN/input.md)（[EN](docs/input.md)）                    | `InputPolicy`、Mulberry32 拟人轨迹、`Mouse`、`Keyboard`、IME `Composition`、`PresentationLease`                                |
 | [环境与 Worker](docs/zh-CN/environment.md)（[EN](docs/environment.md)）   | 协议卫生、HiDPI 视口、三类 Worker 统一对齐、`ProxyForwarder`、`XvfbSession`、一致性诊断                                        |
 | [原始 CDP 会话](docs/zh-CN/raw-sessions.md)（[EN](docs/raw-sessions.md)） | `stealthcdp/raw`、`attach: 'none'`、`TargetSession`、`IsolatedWorldPool`、闭合 Shadow DOM、`DOMSnapshot`、`hitTestPoint`       |
-| [MCP 与 CLI](docs/zh-CN/mcp.md)（[EN](docs/mcp.md)）                      | 按意图拆分的 `agent`/`inspect`/`classic` MCP 工具集、`expect`、`--script-dir`/`saveAs`、零 Token CLI 与安全沙箱                |
+| [MCP 与 CLI](docs/zh-CN/mcp.md)（[EN](docs/mcp.md)）                      | 按意图拆分的 `agent`/`inspect` MCP 工具集、`expect`、`--script-dir`/`saveAs`、零 Token CLI 与安全沙箱                          |
 | [性能基准与审计](docs/zh-CN/benchmarks.md)（[EN](docs/benchmarks.md)）    | `bench:mcp`、`bench:audit`、`bench:worker-environment`、`bench:ax-subtree`、`test:soak`                                        |
 
 版本变更记录见 [CHANGELOG.md](CHANGELOG.md)。

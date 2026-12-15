@@ -66,7 +66,7 @@ async function call(client: Client, name: string, args: Record<string, unknown> 
   return data(await client.callTool({ name, arguments: args }));
 }
 async function ref(client: Client, tabId: unknown, css = '#name') {
-  return (await call(client, 'browser_observe', { action: 'find', tabId, css })).elements as {
+  return (await call(client, 'browser_find', { tabId, target: { css } })).elements as {
     ref: string;
   }[];
 }
@@ -83,7 +83,7 @@ for (const version of ['2026-07-28'])
         port: 0,
         responseMode,
         browser: {
-          toolset: 'classic',
+          extensions: ['evaluate', 'handoff', 'admin'],
           launch: {
             headless: process.env.STEALTHCDP_HEADFUL !== '1',
             transport: 'pipe',
@@ -99,7 +99,7 @@ for (const version of ['2026-07-28'])
       client = connected.client;
       expect(client.getNegotiatedProtocolVersion()).toBe(version);
       expect((await client.listTools()).tools.length).toBe(
-        process.env.STEALTHCDP_HEADFUL === '1' ? 6 : 5,
+        process.env.STEALTHCDP_HEADFUL === '1' ? 13 : 12,
       );
       expect((await client.listResources()).resources.map((r) => r.uri)).toEqual([
         'browser://state',
@@ -114,20 +114,20 @@ for (const version of ['2026-07-28'])
         tabId,
         steps: [{ action: 'fill', ref: observed, text: 'HTTP 中文😀' }],
       });
-      const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
+      const snapshot = await call(client, 'browser_snapshot', { tabId });
       expect(JSON.stringify(snapshot)).toContain('HTTP 中文😀');
       await call(client, 'browser_act', {
         tabId,
         steps: [{ action: 'click', ref: (await ref(client, tabId, '#delayed'))[0]!.ref }],
       });
-      await call(client, 'browser_observe', { action: 'wait', tabId, css: '#later' });
+      await call(client, 'browser_wait', { tabId, condition: { target: { css: '#later' } } });
       expect(
-        JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
+        JSON.stringify(await call(client, 'browser_snapshot', { tabId, mode: 'full' })),
       ).toContain('ready');
       const otherId = await lease(server, bob);
       const other = await clientFor(server, otherId, version, bob);
       try {
-        expect((await call(other.client, 'browser_navigate', { action: 'tabs' })).tabs).toEqual([]);
+        expect((await call(other.client, 'browser_tabs')).tabs).toEqual([]);
         expect(
           (
             await other.client.callTool({
@@ -161,8 +161,8 @@ for (const version of ['2026-07-28'])
       const controller = new AbortController();
       const waiting = client.callTool(
         {
-          name: 'browser_observe',
-          arguments: { action: 'wait', tabId, css: '#never', timeout: 5000 },
+          name: 'browser_wait',
+          arguments: { tabId, condition: { target: { css: '#never' } }, timeout: 5000 },
         },
         { signal: controller.signal },
       );
@@ -193,7 +193,7 @@ for (const version of ['2026-07-28'])
       ).toBe(true);
       const targetTab = await poll(
         async () => {
-          const tabs = (await call(client!, 'browser_navigate', { action: 'tabs' })).tabs as {
+          const tabs = (await call(client!, 'browser_tabs')).tabs as {
             frames: { frameId: string }[];
             tabId: string;
           }[];
@@ -206,11 +206,10 @@ for (const version of ['2026-07-28'])
       expect(targetTab.frames.length).toBe(4);
       for (const child of targetTab.frames) {
         const frameId = child.frameId;
-        const found = await call(client, 'browser_observe', {
-          action: 'find',
+        const found = await call(client, 'browser_find', {
           tabId,
           frameId,
-          css: '#closed-input',
+          target: { css: '#closed-input' },
         });
         await call(client, 'browser_act', {
           tabId,
@@ -222,8 +221,7 @@ for (const version of ['2026-07-28'])
             },
           ],
         });
-        const frameSnapshot = await call(client, 'browser_observe', {
-          action: 'snapshot',
+        const frameSnapshot = await call(client, 'browser_snapshot', {
           tabId,
           frameId,
         });
@@ -244,11 +242,9 @@ for (const version of ['2026-07-28'])
       await client.close();
       const reconnected = await clientFor(server, id, version);
       client = reconnected.client;
-      expect(JSON.stringify(await call(client, 'browser_navigate', { action: 'tabs' }))).toContain(
-        String(tabId),
-      );
-      await call(client, 'browser_navigate', { action: 'close_browser' });
-      expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(false);
+      expect(JSON.stringify(await call(client, 'browser_tabs'))).toContain(String(tabId));
+      await call(client, 'browser_admin', { command: { action: 'close_browser' } });
+      expect((await call(client, 'browser_tabs')).connected).toBe(false);
     });
   }
 
@@ -265,7 +261,7 @@ function statusWithHost(url: string, headers: Record<string, string>): Promise<n
 }
 test('HTTP guards reject origin/host/auth, forged leases/sessions, metadata mismatch and oversized bodies', async () => {
   const server = await startBrowserMcpHttpServer({
-    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens,
     port: 0,
     maxRequestBodySize: 4096,
@@ -320,8 +316,8 @@ test('HTTP guards reject origin/host/auth, forged leases/sessions, metadata mism
       id: 1,
       method: 'tools/call',
       params: {
-        name: 'browser_navigate',
-        arguments: { action: 'tabs' },
+        name: 'browser_tabs',
+        arguments: {},
         _meta: {
           'io.modelcontextprotocol/protocolVersion': '2026-07-28',
           'io.modelcontextprotocol/clientInfo': { name: 'x', version: '1' },
@@ -335,7 +331,7 @@ test('HTTP guards reject origin/host/auth, forged leases/sessions, metadata mism
         ...headers,
         'mcp-protocol-version': '2026-07-28',
         'mcp-method': 'wrong',
-        'mcp-name': 'browser_navigate',
+        'mcp-name': 'browser_tabs',
       },
       body: JSON.stringify(body),
     });
@@ -357,7 +353,6 @@ test('HTTP guards reject origin/host/auth, forged leases/sessions, metadata mism
 
 test('injected InMemory adapters close only request resources; lease retirement removes owned context', async () => {
   const manager = new BrowserSessionManager({
-    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     browserIdleMs: 1,
     sweepIntervalMs: 60000,
@@ -380,9 +375,7 @@ test('injected InMemory adapters close only request resources; lease retirement 
     await first.client.close();
     await first.server.close();
     const second = await connect();
-    expect(
-      JSON.stringify(await call(second.client, 'browser_navigate', { action: 'tabs' })),
-    ).toContain(String(tabId));
+    expect(JSON.stringify(await call(second.client, 'browser_tabs'))).toContain(String(tabId));
     await second.client.close();
     await second.server.close();
     await manager.release('trusted', id);
@@ -399,7 +392,6 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   const fixture = await fixtureServer();
   t.after(() => fixture.server.stop());
   const manager = new BrowserSessionManager({
-    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     queueLimit: 1,
     operationTimeout: 12000, // includes a cold Chrome launch on slow CI runners
@@ -426,8 +418,8 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   const button = (await ref(client, tabId, '#delayed'))[0]!.ref;
   const session = manager.session('alice', id);
   const active = client.callTool({
-    name: 'browser_observe',
-    arguments: { action: 'wait', tabId, css: '#never', timeout: 4000 },
+    name: 'browser_wait',
+    arguments: { tabId, condition: { target: { css: '#never' } }, timeout: 4000 },
   });
   await poll(async () => (session.status().queuedOperations >= 1 ? true : undefined), {
     timeout: 5000,
@@ -454,7 +446,7 @@ test('HTTP queue cancellation, operation deadlines, bounded requests and active 
   await manager.sweep();
   expect(manager.list('alice')).toHaveLength(1);
   expect((await active).isError).toBe(true);
-  const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
+  const snapshot = await call(client, 'browser_snapshot', { tabId, mode: 'full' });
   expect(JSON.stringify(snapshot)).not.toContain('ready');
   await sleep(140);
   await manager.sweep();
@@ -715,7 +707,6 @@ for (const version of ['2026-07-28'])
       port: 0,
       responseMode: 'sse',
       browser: {
-        toolset: 'classic',
         launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
         operationTimeout: 12000, // includes a cold Chrome launch on slow CI runners
       },
@@ -734,8 +725,8 @@ for (const version of ['2026-07-28'])
     const response = await rawTool(
       server,
       id,
-      'browser_observe',
-      { action: 'wait', tabId, css: '#never', timeout: 5000 },
+      'browser_wait',
+      { tabId, condition: { target: { css: '#never' } }, timeout: 5000 },
       version,
       connected.transport.sessionId,
     );
@@ -753,12 +744,12 @@ for (const version of ['2026-07-28'])
       { timeout: 5000 },
       'modern stream cancellation',
     );
-    expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(true);
+    expect((await call(client, 'browser_tabs')).connected).toBe(true);
   });
 
 test('HTTP request quota and raw header mirror mismatch do not reach browser actions', async () => {
   const server = await startBrowserMcpHttpServer({
-    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens,
     port: 0,
     responseMode: 'sse',
@@ -770,15 +761,14 @@ test('HTTP request quota and raw header mirror mismatch do not reach browser act
     client = (await clientFor(server, id)).client;
     await client.listTools();
     const { tabId } = await call(client, 'browser_navigate', { action: 'open' });
-    const response = await rawTool(server, id, 'browser_observe', {
-      action: 'wait',
+    const response = await rawTool(server, id, 'browser_wait', {
       tabId,
-      css: '#never',
+      condition: { target: { css: '#never' } },
       timeout: 5000,
     });
     const reader = response.body!.getReader();
     await reader.read();
-    expect((await rawTool(server, id, 'browser_navigate', { action: 'tabs' })).status).toBe(429);
+    expect((await rawTool(server, id, 'browser_tabs', {})).status).toBe(429);
     await reader.cancel();
     await poll(async () => (server.manager.list('alice')[0]?.active === 0 ? true : undefined), {
       timeout: 5000,
@@ -792,7 +782,7 @@ test('HTTP request quota and raw header mirror mismatch do not reach browser act
         accept: 'application/json, text/event-stream',
         'mcp-protocol-version': '2026-07-28',
         'mcp-method': 'tools/call',
-        'mcp-name': 'browser_observe',
+        'mcp-name': 'browser_snapshot',
         'mcp-param-tab-id': 'wrong-tab',
       },
       body: JSON.stringify({
@@ -800,8 +790,8 @@ test('HTTP request quota and raw header mirror mismatch do not reach browser act
         id: 1,
         method: 'tools/call',
         params: {
-          name: 'browser_observe',
-          arguments: { action: 'snapshot', tabId },
+          name: 'browser_snapshot',
+          arguments: { tabId },
           _meta: {
             'io.modelcontextprotocol/protocolVersion': '2026-07-28',
             'io.modelcontextprotocol/clientInfo': { name: 'x', version: '1' },
@@ -950,7 +940,6 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
     // Also bounds the first browser_navigate(open), which includes a cold browser start.
     requestTimeout: 8000,
     browser: {
-      toolset: 'classic',
       launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
       operationTimeout: 20000,
     },
@@ -961,10 +950,9 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
     client = (await clientFor(server, id)).client;
     await client.listTools();
     const { tabId } = await call(client, 'browser_navigate', { action: 'open' });
-    const response = await rawTool(server, id, 'browser_observe', {
-      action: 'wait',
+    const response = await rawTool(server, id, 'browser_wait', {
       tabId,
-      css: '#never',
+      condition: { target: { css: '#never' } },
       timeout: 16000,
     });
     expect([200, 499]).toContain(response.status);
@@ -974,7 +962,7 @@ test('HTTP JSON request deadline cancels waiting work before its longer operatio
         server.manager.session('alice', id).status().queuedOperations === 0 ? true : undefined,
       { timeout: 5000 },
     );
-    expect((await call(client, 'browser_navigate', { action: 'tabs' })).connected).toBe(true);
+    expect((await call(client, 'browser_tabs')).connected).toBe(true);
   } finally {
     await client?.close();
     await server.close();

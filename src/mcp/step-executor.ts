@@ -202,7 +202,7 @@ export const frameIdSchema = z
 export const refSchema = z
   .string()
   .regex(/^e\d{1,9}$/)
-  .describe('Element ref such as "e12" from browser_observe snapshot/find');
+  .describe('Element ref such as "e12" from a previous observation');
 export const modifierKeySchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
 export const modifiersSchema = z.array(modifierKeySchema).max(4).optional();
 export const delayPairSchema = numberPair(z.number().min(0).max(3000));
@@ -487,8 +487,8 @@ function computeScrollDelta(
 }
 
 /**
- * Shared wait-condition evaluator for both `browser_observe({ action: 'wait' })` and `browser_act`
- * `wait` steps. Pierces open AND closed Shadow DOM for `text` / `textGone` using `session.worldPool`,
+ * Shared wait-condition evaluator for both `browser_wait` and `browser_act` `wait` steps.
+ * Pierces open AND closed Shadow DOM for `text` / `textGone` using `session.worldPool`,
  * and interrupts immediately when a JavaScript dialog opens.
  */
 export async function executeWaitCondition(
@@ -1301,7 +1301,8 @@ export async function executeInteractionStep(options: {
       if (onlyIntoView) {
         if (!resolved) throw new TypeError('scroll to="intoView" requires ref');
         await tab.withInput(async () => {
-          await bounded(tab.activate(), stepBudget(), 'Activating tab');
+          const activateWait = stepBudget();
+          await bounded(tab.activate(), activateWait, 'Activating tab');
           await resolved.element.scrollIntoView(stepBudget());
         });
         return {
@@ -1424,7 +1425,8 @@ export async function executeInteractionStep(options: {
             );
           }
           return tab.withInput(async () => {
-            await bounded(tab.activate(), stepBudget(), 'Activating tab');
+            const activateWait = stepBudget();
+            await bounded(tab.activate(), activateWait, 'Activating tab');
             await tab.mouse.move(anchor.x, anchor.y, stepBudget());
             return tab.mouse.wheel(dx, dy, {
               ...stepBudget(),
@@ -1465,7 +1467,8 @@ export async function executeInteractionStep(options: {
             : readDocumentScrollMetrics(tab, stepBudget());
         dispatchWheel = (dx, dy) =>
           tab.withInput(async () => {
-            await bounded(tab.activate(), stepBudget(), 'Activating tab');
+            const activateWait = stepBudget();
+            await bounded(tab.activate(), activateWait, 'Activating tab');
             if (step.x !== undefined || step.y !== undefined)
               await tab.mouse.move(
                 step.x ?? tab.mouse.position.x,

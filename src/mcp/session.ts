@@ -152,7 +152,7 @@ export interface BrowserActionContext {
   readonly signal: AbortSignal;
 }
 
-export type BrowserMcpToolset = 'agent' | 'inspect' | 'classic';
+export type BrowserMcpToolset = 'agent' | 'inspect';
 export type BrowserMcpExtension =
   'downloads' | 'evaluate' | 'run_script' | 'network' | 'console' | 'handoff' | 'admin';
 
@@ -183,11 +183,50 @@ async function measureDownloadFile(
   }
 }
 
+export const INSPECT_MCP_TOOLS = [
+  'browser_tabs',
+  'browser_snapshot',
+  'browser_find',
+  'browser_read',
+  'browser_wait',
+  'browser_screenshot',
+] as const;
+
+export const AGENT_MCP_TOOLS = [
+  ...INSPECT_MCP_TOOLS,
+  'browser_navigate',
+  'browser_act',
+  'browser_dialog',
+  'browser_close_tab',
+] as const;
+
+export const AGENT_EXTENSION_TOOLS = [
+  'browser_downloads',
+  'browser_evaluate',
+  'browser_run_script',
+  'browser_network',
+  'browser_console',
+  'browser_capture',
+  'browser_response_body',
+  'browser_handoff',
+  'browser_admin',
+] as const;
+
+export const BROWSER_MCP_TOOLS = [...AGENT_MCP_TOOLS, ...AGENT_EXTENSION_TOOLS] as const;
+
+export const BROWSER_MCP_TOOLSETS = ['agent', 'inspect'] as const;
+
+export type InspectMcpToolName = (typeof INSPECT_MCP_TOOLS)[number];
+export type AgentMcpToolName = (typeof AGENT_MCP_TOOLS)[number];
+export type AgentExtensionToolName = (typeof AGENT_EXTENSION_TOOLS)[number];
+export type BrowserMcpToolName = (typeof BROWSER_MCP_TOOLS)[number];
+
+const KNOWN_MCP_TOOLS = new Set<string>(BROWSER_MCP_TOOLS);
 const LEGACY_CLASSIC_ONLY_TOOLS = new Set(['browser_observe', 'browser_devtools']);
 
 /**
- * Single source of truth for effective toolset, read-only enforcement, legacy `disabledTools`
- * rejection, and `scriptDir` isolation against agent-writable directories.
+ * Single source of truth for effective toolset, read-only enforcement, `disabledTools`
+ * validation, and `scriptDir` isolation against agent-writable directories.
  */
 export function resolveToolsetPolicy(
   options: Pick<
@@ -195,18 +234,37 @@ export function resolveToolsetPolicy(
     'toolset' | 'readOnly' | 'disabledTools' | 'scriptDir' | 'downloadDir' | 'stateDir'
   >,
 ): { toolset: BrowserMcpToolset; effectiveReadOnly: boolean } {
+  if (
+    options.toolset !== undefined &&
+    options.toolset !== 'agent' &&
+    options.toolset !== 'inspect'
+  ) {
+    const raw = String(options.toolset);
+    if (raw === 'classic') {
+      throw new TypeError(
+        'toolset: "classic" was removed in v0.3.1; migrate to toolset: "agent" (default) or "inspect" (read-only), or pin stealthcdp@0.2.5',
+      );
+    }
+    throw new TypeError(`Invalid toolset: ${JSON.stringify(raw)}; expected "agent" or "inspect"`);
+  }
   if (options.readOnly && options.toolset === 'agent') {
     throw new TypeError(
-      'readOnly: true cannot be combined with toolset: "agent"; omit toolset (defaults to "inspect") or use "inspect" / "classic"',
+      'readOnly: true cannot be combined with toolset: "agent"; omit toolset (defaults to "inspect") or use toolset: "inspect"',
     );
   }
   const toolset: BrowserMcpToolset = options.toolset ?? (options.readOnly ? 'inspect' : 'agent');
   const effectiveReadOnly = options.readOnly === true || toolset === 'inspect';
-  if (toolset !== 'classic' && options.disabledTools?.length) {
+  if (options.disabledTools?.length) {
     const legacy = options.disabledTools.filter((name) => LEGACY_CLASSIC_ONLY_TOOLS.has(name));
     if (legacy.length) {
       throw new TypeError(
-        `disabledTools contains classic-only tool name(s) (${legacy.join(', ')}) while using toolset="${toolset}"; disable the corresponding agent tool names, configure extensions, or pass toolset: "classic"`,
+        `disabledTools contains removed legacy tool name(s) (${legacy.join(', ')}); disable the corresponding agent tool names or configure extensions`,
+      );
+    }
+    const unknown = options.disabledTools.filter((name) => !KNOWN_MCP_TOOLS.has(name));
+    if (unknown.length) {
+      throw new TypeError(
+        `disabledTools contains unknown tool name(s) (${unknown.join(', ')}); valid tools: ${BROWSER_MCP_TOOLS.join(', ')}`,
       );
     }
   }
@@ -237,7 +295,7 @@ export interface BrowserMcpOptions {
   downloadDir?: string;
   /** Read-only allowlisted directory for `browser_evaluate({ scriptFile })` / `browser_run_script`. */
   scriptDir?: string;
-  /** MCP toolset preset: `'agent'` (default 10 core tools + extensions), `'inspect'` (strict 6 read-only), or `'classic'` (legacy 6-tool compatibility). */
+  /** MCP toolset preset: `'agent'` (default 10 core tools + extensions) or `'inspect'` (strict 6 read-only observation tools). */
   toolset?: BrowserMcpToolset;
   /** Explicit extension list for `'agent'`/`'inspect'` toolsets (intersected with host permissions). */
   extensions?: readonly BrowserMcpExtension[];
@@ -247,11 +305,11 @@ export interface BrowserMcpOptions {
   stateKey?: Uint8Array | string;
   /** Tool names that are not registered. */
   disabledTools?: string[];
-  /** Registers only observation, navigation/lifecycle and read-only devtools. */
+  /** Shortcut for strictly read-only mode (defaults to `toolset: 'inspect'`). */
   readOnly?: boolean;
-  /** Host opt-in allowing browser_devtools({ action: 'network', subAction: 'body' }). */
+  /** Host opt-in allowing `browser_response_body`. */
   allowNetworkBody?: boolean | { maxBytes?: number };
-  /** Host opt-in allowing browser_devtools({ action: 'console', subAction: 'start', includeRuntime: true }). */
+  /** Host opt-in allowing `browser_capture({ channel: 'console', action: 'start', includeRuntime: true })`. */
   allowConsoleRuntime?: boolean;
   /** Optional host policy hook invoked before state-mutating or navigation actions. */
   beforeAction?: (ctx: BrowserActionContext) => void | Promise<void>;
@@ -571,9 +629,7 @@ export class BrowserMcpSession {
         throw new DisconnectedError(
           this.effectiveToolset === 'inspect'
             ? 'Browser disconnected; restart the read-only MCP session to reconnect'
-            : this.effectiveToolset === 'agent'
-              ? 'Browser disconnected; close or reset the browser session before reopening'
-              : 'Browser disconnected; call browser_navigate({ action: "close_browser" }) before reopening',
+            : 'Browser disconnected; close or reset the browser session before reopening',
         );
       return this.browser;
     }
@@ -793,14 +849,24 @@ export class BrowserMcpSession {
     return { probes, activeTab };
   }
 
+  private toolDisabled(name: string): boolean {
+    return this.options.disabledTools?.includes(name) === true;
+  }
+
   private noOpenTabsMessage(): string {
+    const hasTabs = !this.toolDisabled('browser_tabs');
     if (this.effectiveToolset === 'inspect') {
-      return 'No accessible open tabs in read-only inspect mode; connect to a browser with an open tab (with exposeExistingTabs enabled) or check browser_tabs';
+      return hasTabs
+        ? 'No accessible open tabs in read-only inspect mode; connect to a browser with an open tab (with exposeExistingTabs enabled) or check browser_tabs'
+        : 'No accessible open tabs in read-only inspect mode; connect to a browser with an open tab (with exposeExistingTabs enabled)';
     }
-    if (this.effectiveToolset === 'agent') {
+    const hasNavigate = !this.toolDisabled('browser_navigate');
+    if (hasNavigate && hasTabs) {
       return 'No open tabs; call browser_navigate({ action: "open" }) or browser_tabs';
     }
-    return 'No open tabs; call browser_navigate({ action: "open" }) or browser_navigate({ action: "tabs" })';
+    if (hasNavigate) return 'No open tabs; call browser_navigate({ action: "open" })';
+    if (hasTabs) return 'No open tabs; check browser_tabs';
+    return 'No open tabs are available in this session';
   }
 
   async resolveActiveTab(signal?: AbortSignal): Promise<Tab> {
@@ -1009,8 +1075,8 @@ export class BrowserMcpSession {
     const tab = this.tabs().find((t) => t.id === raw);
     if (!tab)
       throw new DisconnectedError(
-        this.effectiveToolset === 'classic'
-          ? 'Unknown or closed tab; call browser_navigate({ action: "tabs" })'
+        this.toolDisabled('browser_tabs')
+          ? 'Unknown or closed tab'
           : 'Unknown or closed tab; call browser_tabs',
       );
     return tab;
@@ -1020,13 +1086,16 @@ export class BrowserMcpSession {
     const tab = this.tab(tabId);
     const rawFrame = frameId ? this.resolveFrameId(frameId) : undefined;
     const frame = rawFrame ? tab.frames.find((f) => f.id === rawFrame) : tab.mainFrame;
-    if (!frame)
+    if (!frame) {
+      const hintTools = [
+        ...(this.toolDisabled('browser_tabs') ? [] : ['browser_tabs']),
+        ...(this.toolDisabled('browser_snapshot') ? [] : ['browser_snapshot']),
+      ];
       throw new StaleElementError(
-        this.effectiveToolset === 'classic'
-          ? 'Unknown frame; refresh browser_navigate({ action: "tabs" }) or browser_observe({ action: "snapshot" })'
-          : 'Unknown frame; refresh browser_tabs or browser_snapshot',
+        hintTools.length ? `Unknown frame; refresh ${hintTools.join(' or ')}` : 'Unknown frame',
         { reason: 'frame-detached' },
       );
+    }
     return frame;
   }
 
@@ -1044,6 +1113,10 @@ export class BrowserMcpSession {
 
   refMeta(ref: string): RefMeta | undefined {
     return this.registry.getRefMeta(ref);
+  }
+
+  hasRef(tab: Tab, ref: string): boolean {
+    return this.registry.hasRef(tab, ref);
   }
 
   lookupRef(tabId: string, ref: string): { tab: Tab; element: Element; meta?: RefMeta } {
@@ -1283,9 +1356,10 @@ export class BrowserMcpSession {
           reason: frame.detached ? 'frame-detached' : 'context-gone',
         });
     };
+    const captureWait = step();
     const [{ nodes }, geometry] = await Promise.all([
-      session.sendWith('Accessibility.getFullAXTree', step(), { frameId: frame.id }),
-      frameGeometry(frame, step(), {
+      session.sendWith('Accessibility.getFullAXTree', captureWait, { frameId: frame.id }),
+      frameGeometry(frame, captureWait, {
         selectedClassPattern: this.options.selectedClassPattern,
       }).catch((error: unknown): FrameGeometry => {
         if (wait.signal?.aborted || error instanceof TimeoutError) throw error;
@@ -2007,7 +2081,9 @@ export class BrowserMcpSession {
     if (this.allocation?.context) return this.allocation.context;
     if (!this.browser || this.browser.closed)
       throw new DisconnectedError(
-        'No browser yet; call browser_navigate({ action: "open" }) first',
+        this.effectiveToolset === 'inspect' || this.toolDisabled('browser_navigate')
+          ? 'No browser is connected yet'
+          : 'No browser yet; call browser_navigate({ action: "open" }) first',
       );
     return this.browser.defaultContext;
   }
@@ -2088,8 +2164,13 @@ export class BrowserMcpSession {
     return this.devtools.captureNetwork(this.tab(tabId), action);
   }
 
-  captured(tabId: string, filterOrOptions: string | NetworkReadOptions | undefined, limit = 50) {
-    return this.devtools.readNetwork(this.tab(tabId), filterOrOptions, limit);
+  captured(
+    tabId: string,
+    filterOrOptions: string | NetworkReadOptions | undefined,
+    limit = 50,
+    canStartCapture?: boolean,
+  ) {
+    return this.devtools.readNetwork(this.tab(tabId), filterOrOptions, limit, canStartCapture);
   }
 
   networkBody(
@@ -2097,8 +2178,9 @@ export class BrowserMcpSession {
     requestId: string,
     maxBytes?: number,
     wait: WaitOptions = {},
+    canStartCapture?: boolean,
   ): Promise<NetworkBodyResult> {
-    return this.devtools.networkBody(this.tab(tabId), requestId, maxBytes, wait);
+    return this.devtools.networkBody(this.tab(tabId), requestId, maxBytes, wait, canStartCapture);
   }
 
   consoleCapture(
@@ -2110,8 +2192,8 @@ export class BrowserMcpSession {
     return this.devtools.consoleCapture(this.tab(tabId), action, options, wait);
   }
 
-  consoleRead(tabId: string, options: ConsoleReadOptions) {
-    return this.devtools.consoleRead(this.tab(tabId), options);
+  consoleRead(tabId: string, options: ConsoleReadOptions, canStartCapture?: boolean) {
+    return this.devtools.consoleRead(this.tab(tabId), options, canStartCapture);
   }
 
   /** @internal Returns a reusable `IsolatedWorldPool` for `cdpSession`. */

@@ -7,7 +7,7 @@ import { test } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
-import { Browser } from '../../src/index.ts';
+import { Browser, Element } from '../../src/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import {
   AGENT_MCP_TOOLS,
@@ -177,24 +177,28 @@ test('default toolset is agent (10 core + slim opt-in extensions); readOnly/insp
   assert.ok(!inspectNames.includes('browser_capture'));
   assert.ok(!inspectNames.includes('browser_response_body'));
 
-  // 6. P1-1: legacy disabledTools names throw TypeError on non-classic toolsets, still accepted on classic.
+  // 6. Legacy toolset:'classic' and legacy disabledTools names are rejected with migration hints.
   assert.throws(
     () => createBrowserMcpServer({ disabledTools: ['browser_devtools'] }),
-    /classic-only tool name/,
+    /removed legacy tool name/,
   );
   assert.throws(
     () => createBrowserMcpServer({ disabledTools: ['browser_observe'] }),
-    /classic-only tool name/,
+    /removed legacy tool name/,
   );
   assert.throws(
     () => createBrowserMcpServer({ toolset: 'inspect', disabledTools: ['browser_observe'] }),
-    /classic-only tool name/,
+    /removed legacy tool name/,
   );
-  const classicDisabled = createBrowserMcpServer({
-    toolset: 'classic',
-    disabledTools: ['browser_devtools', 'browser_observe'],
-  });
-  t.after(() => classicDisabled.close());
+  assert.throws(
+    () => createBrowserMcpServer({ toolset: 'classic' as never }),
+    /toolset: "classic" was removed/,
+  );
+  assert.throws(() => parseServerArgs(['--toolset', 'classic']), /toolset: "classic" was removed/);
+  assert.throws(
+    () => createBrowserMcpServer({ disabledTools: ['browser_eval'] }),
+    /unknown tool name/,
+  );
 
   // 7. run_script extension grants curated script execution without inline browser_evaluate.
   const curated = await agentFixture(t, {
@@ -296,50 +300,350 @@ test('browser_admin storage_clear_site_data requires explicit domains/origins or
   assert.equal(explicitAll.isError, undefined, JSON.stringify(explicitAll.content));
 });
 
-test('classic P0: browser_devtools rejects mismatched action/subAction pairs before launching Chrome or touching state', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-p0-state-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  let launched = 0;
-  t.mock.method(Browser, 'launch', async () => {
-    launched++;
-    throw new Error('Browser.launch must never run for invalid subAction pairings');
+test('v0.3.1 consistency guard: no removed legacy tool names leak into schemas, instructions, or capture errors', async (t) => {
+  const f = await agentFixture(t, {
+    extensions: ['downloads', 'evaluate', 'network', 'console', 'admin'],
   });
-
-  const server = createBrowserMcpServer({
-    toolset: 'classic',
-    stateDir: dir,
-    downloadDir: dir,
-  });
-  const client = new Client(
-    { name: 'p0-classic', version: '1' },
-    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  const tools = (await f.client.listTools()).tools;
+  const serializedTools = JSON.stringify(tools);
+  assert.doesNotMatch(
+    serializedTools,
+    /browser_observe|browser_devtools/,
+    'registered tool schemas and descriptions must not reference removed legacy tool names',
   );
-  const [a, b] = InMemoryTransport.createLinkedPair();
-  await server.connect(b);
-  await client.connect(a);
-  t.after(async () => {
-    await client.close().catch(() => {});
-    await server.close().catch(() => {});
-  });
+  const instructions = f.client.getInstructions() ?? '';
+  assert.doesNotMatch(instructions, /browser_observe|browser_devtools/);
 
-  const invalidPairs: Array<Record<string, unknown>> = [
-    { action: 'storage_state', subAction: 'read', name: 'prod' },
-    { action: 'environment', subAction: 'read', environment: { timezone: 'UTC' } },
-    { action: 'downloads', subAction: 'clear' },
-    { action: 'input_policy', subAction: 'read' },
-    { action: 'network', subAction: 'save' },
-    { action: 'console', subAction: 'body' },
-  ];
-  for (const args of invalidPairs) {
-    const res = (await client.callTool({
-      name: 'browser_devtools',
-      arguments: args,
-    })) as CallToolResult;
-    assert.equal(res.isError, true, `expected error for ${JSON.stringify(args)}`);
-    assert.equal(reported(res).error, 'TypeError');
-    assert.match(String(reported(res).message), /Invalid subAction/);
+  // Devtools capture-off errors must direct agents to browser_capture, not removed browser_devtools.
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const netOff = await f.tool('browser_network', { tabId });
+  assert.equal(netOff.isError, true);
+  assert.match(String(reported(netOff).message), /browser_capture/);
+  assert.doesNotMatch(String(reported(netOff).message), /browser_devtools/);
+
+  const conOff = await f.tool('browser_console', { tabId });
+  assert.equal(conOff.isError, true);
+  assert.match(String(reported(conOff).message), /browser_capture/);
+  assert.doesNotMatch(String(reported(conOff).message), /browser_devtools/);
+
+  // When browser_capture is absent (inspect + network/console or disabledTools), neither descriptions nor capture-off errors suggest calling browser_capture.
+  const inspectNet = await agentFixture(t, {
+    toolset: 'inspect',
+    extensions: ['network', 'console'],
+  });
+  const inspectTools = (await inspectNet.client.listTools()).tools;
+  assert.equal(
+    inspectTools.some((tool) => tool.name === 'browser_capture'),
+    false,
+  );
+  assert.doesNotMatch(
+    JSON.stringify(inspectTools),
+    /browser_capture|browser_observe|browser_devtools/,
+    'inspect tool descriptions must not instruct agents to call unregistered browser_capture',
+  );
+
+  const noCapture = await agentFixture(t, {
+    extensions: ['network', 'console'],
+    disabledTools: ['browser_capture'],
+  });
+  const noCapTools = (await noCapture.client.listTools()).tools;
+  assert.doesNotMatch(
+    JSON.stringify(noCapTools),
+    /browser_capture|browser_observe|browser_devtools/,
+    'descriptions when browser_capture is disabled must not suggest calling browser_capture',
+  );
+  const { tabId: ncTab } = reported(await noCapture.tool('browser_navigate', { action: 'open' }));
+  const ncNetOff = await noCapture.tool('browser_network', { tabId: ncTab });
+  assert.equal(ncNetOff.isError, true);
+  assert.doesNotMatch(String(reported(ncNetOff).message), /browser_capture/);
+  assert.match(String(reported(ncNetOff).message), /Network capture is off for this session/);
+
+  const ncConOff = await noCapture.tool('browser_console', { tabId: ncTab });
+  assert.equal(ncConOff.isError, true);
+  assert.doesNotMatch(String(reported(ncConOff).message), /browser_capture/);
+  assert.match(String(reported(ncConOff).message), /Console capture is off for this session/);
+
+  // Disabling core tools must not leak disabled tool names into instructions, schemas, or no-tab errors.
+  const noTabsRead = await agentFixture(t, { disabledTools: ['browser_tabs', 'browser_read'] });
+  const ntrInstructions = noTabsRead.client.getInstructions() ?? '';
+  assert.doesNotMatch(ntrInstructions, /browser_tabs|browser_read/);
+
+  const noNavTabs = await agentFixture(t, { disabledTools: ['browser_navigate', 'browser_tabs'] });
+  assert.doesNotMatch(noNavTabs.client.getInstructions() ?? '', /browser_navigate|browser_tabs/);
+  const noTabSnap = await noNavTabs.tool('browser_snapshot', {});
+  assert.equal(noTabSnap.isError, true);
+  assert.doesNotMatch(String(reported(noTabSnap).message), /browser_navigate|browser_tabs/);
+
+  const inspectTrimmed = await agentFixture(t, {
+    toolset: 'inspect',
+    disabledTools: ['browser_tabs', 'browser_find'],
+  });
+  assert.doesNotMatch(inspectTrimmed.client.getInstructions() ?? '', /browser_tabs|browser_find/);
+  assert.doesNotMatch(
+    JSON.stringify((await inspectTrimmed.client.listTools()).tools),
+    /browser_tabs|browser_find/,
+  );
+  const inspectNoTab = await inspectTrimmed.tool('browser_snapshot', {});
+  assert.equal(inspectNoTab.isError, true);
+  assert.doesNotMatch(String(reported(inspectNoTab).message), /browser_tabs|browser_find/);
+
+  const noSnapFind = await agentFixture(t, { disabledTools: ['browser_snapshot', 'browser_find'] });
+  assert.doesNotMatch(
+    JSON.stringify((await noSnapFind.client.listTools()).tools),
+    /browser_snapshot|browser_find/,
+  );
+
+  // Tool descriptions must match actually enabled host capabilities (scriptDir, downloadDir, single-channel capture).
+  const bareAgent = await agentFixture(t, { extensions: ['evaluate', 'network'] });
+  const bareTools = (await bareAgent.client.listTools()).tools;
+  const evalDesc = bareTools.find((tool) => tool.name === 'browser_evaluate')?.description ?? '';
+  assert.doesNotMatch(evalDesc, /scriptFile|saveAs/);
+  const actDesc = bareTools.find((tool) => tool.name === 'browser_act')?.description ?? '';
+  assert.doesNotMatch(actDesc, /download/);
+  assert.match(actDesc, /non-wait input step/);
+  const netOnlyCap = bareTools.find((tool) => tool.name === 'browser_capture');
+  assert.ok(netOnlyCap);
+  assert.match(netOnlyCap.description ?? '', /network/);
+  assert.doesNotMatch(netOnlyCap.description ?? '', /console/);
+  assert.equal(
+    'includeRuntime' in
+      ((netOnlyCap.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}),
+    false,
+  );
+
+  const consoleOnlyCap = await agentFixture(t, { extensions: ['console'] });
+  const conCapTool = (await consoleOnlyCap.client.listTools()).tools.find(
+    (tool) => tool.name === 'browser_capture',
+  );
+  assert.ok(conCapTool);
+  assert.match(conCapTool.description ?? '', /console/);
+  assert.doesNotMatch(conCapTool.description ?? '', /network/);
+  // P2-2: includeRuntime is omitted from browser_capture schema unless host sets allowConsoleRuntime.
+  assert.equal(
+    'includeRuntime' in
+      ((conCapTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}),
+    false,
+  );
+  const consoleRuntimeCap = await agentFixture(t, {
+    extensions: ['console'],
+    allowConsoleRuntime: true,
+  });
+  const conRtTool = (await consoleRuntimeCap.client.listTools()).tools.find(
+    (tool) => tool.name === 'browser_capture',
+  );
+  assert.equal(
+    'includeRuntime' in
+      ((conRtTool?.inputSchema as { properties?: Record<string, unknown> }).properties ?? {}),
+    true,
+  );
+
+  // P1-2: Without uploadDir, browser_act omits upload from schema/description and rejects multi-step upload batches with ZERO input dispatched.
+  assert.doesNotMatch(actDesc, /\bupload\b/);
+  const bareActTool = bareTools.find((tool) => tool.name === 'browser_act');
+  assert.doesNotMatch(JSON.stringify(bareActTool?.inputSchema), /"upload"/);
+  const { tabId: bareTab } = reported(await bareAgent.tool('browser_navigate', { action: 'open' }));
+  bareAgent.chrome.commands.length = 0;
+  const uploadBlocked = await bareAgent.tool('browser_act', {
+    tabId: bareTab,
+    steps: [
+      { action: 'press_key', key: 'Enter' },
+      { action: 'upload', ref: 'e1', files: ['x.txt'] },
+    ],
+  });
+  assert.equal(uploadBlocked.isError, true);
+  assert.equal(
+    bareAgent.chrome.commands.filter((c) => c.method.startsWith('Input.')).length,
+    0,
+    'disallowed upload step in batch must reject before dispatching any prior input',
+  );
+
+  const scriptOnlyDir = await mkdtemp(join(tmpdir(), 'stealthcdp-runscript-nosave-'));
+  t.after(() => rm(scriptOnlyDir, { recursive: true, force: true }));
+  const scriptOnly = await agentFixture(t, {
+    scriptDir: scriptOnlyDir,
+    extensions: ['run_script'],
+  });
+  const runScriptDesc =
+    (await scriptOnly.client.listTools()).tools.find((tool) => tool.name === 'browser_run_script')
+      ?.description ?? '';
+  assert.doesNotMatch(runScriptDesc, /saveAs/);
+
+  // Batch preflight: unknown ref (step/drag/expect) and missing upload file reject with ZERO input dispatched.
+  const uploadDir = await mkdtemp(join(tmpdir(), 'stealthcdp-preflight-up-'));
+  t.after(() => rm(uploadDir, { recursive: true, force: true }));
+  const preflight = await agentFixture(t, { uploadDir, extensions: ['admin'] });
+  const { tabId: pfTab } = reported(await preflight.tool('browser_navigate', { action: 'open' }));
+  const pfSessionTab = preflight.session.tab(pfTab);
+  const validRef = preflight.session.addRef(
+    new Element(
+      pfSessionTab.mainFrame,
+      11,
+      pfSessionTab.mainFrame.generation,
+      pfSessionTab.session,
+    ),
+  );
+  preflight.chrome.commands.length = 0;
+  const badUploadFile = await preflight.tool('browser_act', {
+    tabId: pfTab,
+    steps: [
+      { action: 'press_key', key: 'Enter' },
+      { action: 'upload', ref: validRef, files: ['missing.txt'] },
+    ],
+  });
+  assert.equal(badUploadFile.isError, true);
+  assert.equal(reported(badUploadFile).completedSteps, 0);
+  assert.equal(reported(badUploadFile).failedStepIndex, 1);
+  assert.equal(reported(badUploadFile).failedStepAction, 'upload');
+  assert.equal(preflight.chrome.commands.filter((c) => c.method.startsWith('Input.')).length, 0);
+
+  for (const [label, args, expectField] of [
+    [
+      'click unknown ref',
+      {
+        tabId: pfTab,
+        steps: [
+          { action: 'press_key', key: 'Enter' },
+          { action: 'click', ref: 'e999' },
+        ],
+      },
+      { failedStepIndex: 1, failedStepAction: 'click' },
+    ],
+    [
+      'drag unknown to ref',
+      {
+        tabId: pfTab,
+        steps: [
+          { action: 'press_key', key: 'Enter' },
+          { action: 'drag', from: validRef, to: { ref: 'e999' } },
+        ],
+      },
+      { failedStepIndex: 1, failedStepAction: 'drag' },
+    ],
+    [
+      'expect unknown ref',
+      {
+        tabId: pfTab,
+        steps: [{ action: 'press_key', key: 'Enter' }],
+        expect: { ref: 'e999', state: 'hidden' },
+      },
+      { failedPhase: 'expect' },
+    ],
+  ] as const) {
+    preflight.chrome.commands.length = 0;
+    const res = await preflight.tool('browser_act', args);
+    assert.equal(res.isError, true, label);
+    assert.equal(reported(res).completedSteps, 0, label);
+    for (const [k, v] of Object.entries(expectField)) {
+      assert.equal(reported(res)[k], v, `${label}: ${k}`);
+    }
+    assert.equal(
+      preflight.chrome.commands.filter((c) => c.method.startsWith('Input.')).length,
+      0,
+      `${label} must not dispatch any input`,
+    );
   }
-  assert.equal(launched, 0, 'invalid subAction pairings must fail before launching Chrome');
+
+  // Static capability trimming on browser_admin (geoIPResolver & stateDir) and browser_handoff (local-only matrix).
+  const adminTool = (await preflight.client.listTools()).tools.find(
+    (tool) => tool.name === 'browser_admin',
+  );
+  assert.ok(adminTool);
+  assert.doesNotMatch(adminTool.description ?? '', /storage_save|storage_restore/);
+  const commandSchema = (
+    adminTool.inputSchema as { properties?: { command?: { oneOf?: unknown[]; anyOf?: unknown[] } } }
+  ).properties?.command;
+  const alignVariant = (commandSchema?.oneOf ?? commandSchema?.anyOf ?? []).find(
+    (v: any) => v?.properties?.action?.const === 'environment_align',
+  ) as { properties?: Record<string, unknown>; required?: string[] } | undefined;
+  assert.ok(alignVariant);
+  assert.equal('geoip' in (alignVariant.properties ?? {}), false);
+  assert.ok(alignVariant.required?.includes('environment'));
+
+  const localOnlyHandoff = await agentFixture(t, { humanInteraction: true });
+  const localHandoffTool = (await localOnlyHandoff.client.listTools()).tools.find(
+    (tool) => tool.name === 'browser_handoff',
+  );
+  assert.ok(localHandoffTool);
+  const lhProps =
+    (localHandoffTool.inputSchema as { properties?: Record<string, unknown> }).properties ?? {};
+  assert.equal('handoffId' in lhProps, false);
+  assert.equal('resumeCondition' in lhProps, false);
+  assert.doesNotMatch(localHandoffTool.description ?? '', /remote|viewer link|wait|cancel/i);
+
+  // Close budget evaluation order & upload preflight timeout without orphaned rejection.
+  let delayGuard = false;
+  const closeFixture = await agentFixture(t, {
+    extensions: ['admin'],
+    beforeAction: async () => {
+      if (delayGuard) await new Promise((r) => setTimeout(r, 50));
+    },
+  });
+  const { tabId: closeTabId } = reported(
+    await closeFixture.tool('browser_navigate', { action: 'open' }),
+  );
+  delayGuard = true;
+  closeFixture.chrome.commands.length = 0;
+  const closeGuardExpired = await closeFixture.tool('browser_close_tab', {
+    tabId: closeTabId,
+    timeout: 15,
+  });
+  assert.equal(closeGuardExpired.isError, true);
+  assert.equal(reported(closeGuardExpired).error, 'TimeoutError');
+  assert.equal(
+    closeFixture.chrome.commands.filter((c) => c.method === 'Target.closeTarget').length,
+    0,
+    'expired beforeAction budget must not dispatch Target.closeTarget',
+  );
+
+  let releaseCalls = 0;
+  const origRelease = closeFixture.session.release.bind(closeFixture.session);
+  t.mock.method(closeFixture.session, 'release', async () => {
+    releaseCalls++;
+    return origRelease();
+  });
+  const closeBrowserExpired = await closeFixture.tool('browser_admin', {
+    command: { action: 'close_browser' },
+    timeout: 15,
+  });
+  assert.equal(closeBrowserExpired.isError, true);
+  assert.equal(reported(closeBrowserExpired).error, 'TimeoutError');
+  assert.equal(releaseCalls, 0, 'expired beforeAction budget must not call session.release()');
+  delayGuard = false;
+
+  // Dispatched close_tab that times out waiting for CDP reply reports retryable: false.
+  closeFixture.chrome.handle('Target.closeTarget', () => new Promise(() => {}));
+  const closeReplyTimeout = await closeFixture.tool('browser_close_tab', {
+    tabId: closeTabId,
+    timeout: 25,
+  });
+  assert.equal(closeReplyTimeout.isError, true);
+  assert.equal(reported(closeReplyTimeout).error, 'TimeoutError');
+  assert.equal(reported(closeReplyTimeout).retryable, false);
+
+  // Upload preflight timeout evaluates waitStep() before starting uploadPaths() (zero unhandledRejection, retryable: true).
+  const unhandled: unknown[] = [];
+  const onUnhandled = (reason: unknown) => unhandled.push(reason);
+  process.on('unhandledRejection', onUnhandled);
+  t.after(() => process.off('unhandledRejection', onUnhandled));
+  t.mock.method(preflight.session, 'uploadPaths', async () => {
+    await new Promise((r) => setTimeout(r, 60));
+    throw new Error('late upload rejection');
+  });
+  const uploadTimeout = await preflight.tool('browser_act', {
+    tabId: pfTab,
+    timeout: 15,
+    steps: [
+      { action: 'press_key', key: 'Enter' },
+      { action: 'upload', ref: validRef, files: ['slow.txt'] },
+    ],
+  });
+  await new Promise((r) => setTimeout(r, 90));
+  assert.equal(uploadTimeout.isError, true);
+  assert.equal(reported(uploadTimeout).error, 'TimeoutError');
+  assert.equal(reported(uploadTimeout).completedSteps, 0);
+  assert.equal(reported(uploadTimeout).retryable, true);
+  assert.match(String(reported(uploadTimeout).hint ?? ''), /No steps were dispatched/);
+  assert.equal(unhandled.length, 0);
 });
 
 test('diffSnapshots suppresses viewport churn by default, retains ARIA modal text, and supports explicit since baselines', async (t) => {
@@ -1282,18 +1586,18 @@ test('POST /admin/shutdown is idempotent & enforces Bearer auth; CLI subcommands
   assert.equal(dlOut.exitCode, 0, dlOut.stderr);
   assert.deepEqual((dlOut.data as { downloads: unknown[] }).downloads, []);
 
-  // CLI connected to a classic-toolset daemon surfaces an actionable upgrade/restart hint.
-  const classicSock = await startBrowserMcpSocketServer({
+  // CLI connected to a daemon missing the required tool surfaces an actionable restart hint.
+  const restrictedSock = await startBrowserMcpSocketServer({
     tokens: { [token]: 'cli-user' },
-    browser: { toolset: 'classic' },
+    browser: { extensions: [] },
   });
-  t.after(() => classicSock.close());
+  t.after(() => restrictedSock.close());
   await assert.rejects(
     () =>
-      runCliSubcommand(['tabs'], {
-        path: classicSock.path,
+      runCliSubcommand(['net', 'read'], {
+        path: restrictedSock.path,
         token,
-        leaseId: 'v030-cli-classic',
+        leaseId: 'v031-cli-restricted',
       }),
     /stealthcdp daemon stop/,
   );

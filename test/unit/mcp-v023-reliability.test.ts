@@ -87,7 +87,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Page.getLayoutMetrics', () => layoutMetrics);
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
+  const manager = new BrowserSessionManager(options);
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -146,7 +146,7 @@ test('batch steps pre-validate statically before dispatching any input and wait 
   );
   assert.equal(inputCount(), 0);
 
-  // `wait` with only `state` (no target condition) must fail in both browser_act and browser_observe.
+  // `wait` with only `state` (no target condition) fails in browser_act, and empty/orphan browser_wait fails cleanly.
   const emptyActWait = await f.tool('browser_act', {
     tabId,
     steps: [{ action: 'wait', state: 'visible' }],
@@ -158,13 +158,15 @@ test('batch steps pre-validate statically before dispatching any input and wait 
   assert.equal(reported(emptyActWait).completedSteps, 0);
   assert.equal(reported(emptyActWait).retryable, false);
 
-  const emptyObserveWait = await f.tool('browser_observe', {
-    action: 'wait',
+  const emptyWait = await f.tool('browser_wait', { tabId });
+  assert.equal(emptyWait.isError, true);
+  assert.equal(reported(emptyWait).error, 'TypeError');
+
+  const orphanWait = await f.tool('browser_wait', {
     tabId,
-    state: 'visible',
+    condition: { state: 'visible' },
   });
-  assert.equal(emptyObserveWait.isError, true);
-  assert.equal(reported(emptyObserveWait).error, 'TypeError');
+  assert.equal(orphanWait.isError, true);
 
   // Orphan `state` with `ms` or conflicting selectors also fail statically before input dispatch.
   const orphanState = await f.tool('browser_act', {
@@ -203,14 +205,13 @@ test('batch steps pre-validate statically before dispatching any input and wait 
   assert.equal(inputCount(), 0);
 
   // `wait` with `ms` exceeding `timeout` must fail with TimeoutError instead of falsely matching.
-  const shortObserveWait = await f.tool('browser_observe', {
-    action: 'wait',
+  const shortWait = await f.tool('browser_wait', {
     tabId,
     ms: 500,
     timeout: 20,
   });
-  assert.equal(shortObserveWait.isError, true);
-  assert.equal(reported(shortObserveWait).error, 'TimeoutError');
+  assert.equal(shortWait.isError, true);
+  assert.equal(reported(shortWait).error, 'TimeoutError');
 
   const shortActWait = await f.tool('browser_act', {
     tabId,
@@ -299,26 +300,21 @@ test('MCP resource snapshots and marked screenshots do not clobber the diff base
   f.chrome.handle('Page.captureScreenshot', () => ({ data: tinyPng.toString('base64') }));
 
   // 1. Resource read must not advance interactive diff baseline.
-  const initial = reported(
-    await f.tool('browser_observe', { action: 'snapshot', tabId, mode: 'interactive' }),
-  );
+  const initial = reported(await f.tool('browser_snapshot', { tabId, mode: 'interactive' }));
   assert.equal(initial.nodes[0].name, 'Save');
 
   label = 'Edited';
   const resSnap = await f.client.readResource({ uri: `browser://tabs/${tabId}/snapshot` });
   assert.match((resSnap.contents[0] as { text: string }).text, /Edited/);
 
-  const diffAfterResource = reported(
-    await f.tool('browser_observe', { action: 'snapshot', tabId, mode: 'diff' }),
-  );
+  const diffAfterResource = reported(await f.tool('browser_snapshot', { tabId, mode: 'diff' }));
   assert.ok(diffAfterResource.diff, 'diff should still compare against pre-resource baseline');
   assert.equal(diffAfterResource.diff.changed.length, 1);
   assert.equal(diffAfterResource.diff.changed[0].node.name, 'Edited');
 
   // 2. Marked screenshot (`marks: "all"`, `includeFrames: true`) must not advance main or child-frame diff baselines.
   const vpInitial = reported(
-    await f.tool('browser_observe', {
-      action: 'snapshot',
+    await f.tool('browser_snapshot', {
       tabId,
       mode: 'viewport',
       limit: 500,
@@ -330,8 +326,7 @@ test('MCP resource snapshots and marked screenshots do not clobber the diff base
     true,
   );
   const childInitial = reported(
-    await f.tool('browser_observe', {
-      action: 'snapshot',
+    await f.tool('browser_snapshot', {
       tabId,
       frameId: childAlias,
       mode: 'viewport',
@@ -346,8 +341,7 @@ test('MCP resource snapshots and marked screenshots do not clobber the diff base
 
   label = 'Published';
   childLabel = 'Child Published';
-  const shot = await f.tool('browser_observe', {
-    action: 'screenshot',
+  const shot = await f.tool('browser_screenshot', {
     tabId,
     marks: 'all',
     includeFrames: true,
@@ -362,93 +356,191 @@ test('MCP resource snapshots and marked screenshots do not clobber the diff base
     true,
   );
 
-  const diffAfterMarks = reported(
-    await f.tool('browser_observe', {
-      action: 'snapshot',
+  // Verify both public MCP explicit `since` baseline and internal `lastSnapshots` baseline stay intact after marks screenshot.
+  const mcpDiffAfterMarks = reported(
+    await f.tool('browser_snapshot', {
       tabId,
-      mode: 'diff',
-      viewportOnly: true,
-      interactiveOnly: false,
+      mode: 'viewport',
+      since: vpInitial.snapshotId,
       includeBoxes: true,
       limit: 500,
     }),
   );
-  assert.ok(diffAfterMarks.diff, 'diff should still compare against pre-marks baseline');
-  assert.equal(diffAfterMarks.diff.changed.length, 1);
-  assert.equal(diffAfterMarks.diff.changed[0].node.name, 'Published');
+  assert.ok(
+    mcpDiffAfterMarks.diff,
+    'MCP browser_snapshot(since) should still diff against pre-marks baseline',
+  );
+  assert.equal(mcpDiffAfterMarks.diff.changed.length, 1);
+  assert.equal(mcpDiffAfterMarks.diff.changed[0].node.name, 'Published');
 
-  const childDiffAfterMarks = reported(
-    await f.tool('browser_observe', {
-      action: 'snapshot',
+  const mcpChildDiffAfterMarks = reported(
+    await f.tool('browser_snapshot', {
       tabId,
       frameId: childAlias,
-      mode: 'diff',
-      viewportOnly: true,
-      interactiveOnly: false,
+      mode: 'viewport',
+      since: childInitial.snapshotId,
       includeBoxes: true,
       limit: 499,
     }),
   );
-  assert.ok(childDiffAfterMarks.diff, 'child iframe diff should keep its pre-marks baseline');
+  assert.ok(
+    mcpChildDiffAfterMarks.diff,
+    'MCP child-frame browser_snapshot(since) should keep its pre-marks baseline',
+  );
+  assert.equal(mcpChildDiffAfterMarks.diff.changed.length, 1);
+  assert.equal(mcpChildDiffAfterMarks.diff.changed[0].node.name, 'Child Published');
+
+  // Re-baseline and repeat once more for internal lastSnapshots check without explicit `since`.
+  label = 'Published v2';
+  childLabel = 'Child Published v2';
+  const shot2 = await f.tool('browser_screenshot', {
+    tabId,
+    marks: 'all',
+    includeFrames: true,
+  });
+  assert.equal(shot2.isError, undefined);
+
+  const diffAfterMarks = await f.session.snapshotDiff(
+    tabId,
+    {
+      interactiveOnly: false,
+      viewportOnly: true,
+      includeBoxes: true,
+      limit: 500,
+    },
+    { timeout: 5000 },
+  );
+  assert.equal(diffAfterMarks.isDiff, true, 'diff should still compare against pre-marks baseline');
+  assert.equal(diffAfterMarks.diff.changed.length, 1);
+  assert.equal(diffAfterMarks.diff.changed[0]!.node.name, 'Published v2');
+
+  const childDiffAfterMarks = await f.session.snapshotDiff(
+    tabId,
+    {
+      frameId: childAlias,
+      interactiveOnly: false,
+      viewportOnly: true,
+      includeBoxes: true,
+      limit: 499,
+    },
+    { timeout: 5000 },
+  );
+  assert.equal(
+    childDiffAfterMarks.isDiff,
+    true,
+    'child iframe diff should keep its pre-marks baseline',
+  );
   assert.equal(childDiffAfterMarks.diff.changed.length, 1);
-  assert.equal(childDiffAfterMarks.diff.changed[0].node.name, 'Child Published');
+  assert.equal(childDiffAfterMarks.diff.changed[0]!.node.name, 'Child Published v2');
 });
 
 test('dynamic MCP instructions reflect registered tools and stay aligned with tools/list', async (t) => {
-  // Default headless server (5 tools, no browser_handoff)
+  // Default headless server (10 agent tools + browser_evaluate, no browser_handoff)
   const standard = await scriptedMcp(t);
-  const standardTools = (await standard.client.listTools()).tools.map((tool) => tool.name);
+  const standardToolObjs = (await standard.client.listTools()).tools;
+  const standardTools = standardToolObjs.map((tool) => tool.name);
   const standardInstructions = standard.client.getInstructions() ?? '';
   assert.deepEqual(standardTools, [
+    'browser_tabs',
+    'browser_snapshot',
+    'browser_find',
+    'browser_read',
+    'browser_wait',
+    'browser_screenshot',
     'browser_navigate',
-    'browser_observe',
     'browser_act',
+    'browser_dialog',
+    'browser_close_tab',
     'browser_evaluate',
-    'browser_devtools',
   ]);
   for (const name of standardTools) assert.match(standardInstructions, new RegExp(name));
-  assert.doesNotMatch(standardInstructions, /browser_handoff/);
+  assert.doesNotMatch(standardInstructions, /browser_handoff|browser_admin|browser_capture/);
   assert.match(standardInstructions, /browser_navigate\(action="open", snapshot=true\)/);
-  assert.match(standardInstructions, /mode="interactive"/);
+  assert.match(standardInstructions, /browser_snapshot/);
 
-  // readOnly server (3 tools)
+  // readOnly server exposes strictly the 6 inspect tools (and only read-only network/console when explicitly requested)
   const readOnly = await scriptedMcp(t, { readOnly: true });
-  const roTools = (await readOnly.client.listTools()).tools.map((tool) => tool.name);
+  const roToolObjs = (await readOnly.client.listTools()).tools;
+  const roTools = roToolObjs.map((tool) => tool.name);
   const roInstructions = readOnly.client.getInstructions() ?? '';
-  assert.deepEqual(roTools, ['browser_navigate', 'browser_observe', 'browser_devtools']);
+  assert.deepEqual(roTools, [
+    'browser_tabs',
+    'browser_snapshot',
+    'browser_find',
+    'browser_read',
+    'browser_wait',
+    'browser_screenshot',
+  ]);
   for (const name of roTools) assert.match(roInstructions, new RegExp(name));
-  assert.doesNotMatch(roInstructions, /browser_act|browser_evaluate|browser_handoff/);
+  assert.doesNotMatch(
+    roInstructions,
+    /browser_navigate|browser_act|browser_dialog|browser_close_tab|browser_evaluate|browser_handoff/,
+  );
 
-  // Low-context 3-tool configuration via disabledTools
+  const roWithExt = await scriptedMcp(t, {
+    readOnly: true,
+    extensions: ['network', 'console', 'evaluate', 'admin', 'handoff'],
+  });
+  assert.deepEqual(
+    (await roWithExt.client.listTools()).tools.map((tool) => tool.name),
+    [
+      'browser_tabs',
+      'browser_snapshot',
+      'browser_find',
+      'browser_read',
+      'browser_wait',
+      'browser_screenshot',
+      'browser_network',
+      'browser_console',
+    ],
+  );
+
+  // Trimmed configuration via disabledTools removes tools from both tools/list and instructions
   const core = await scriptedMcp(t, {
-    disabledTools: ['browser_evaluate', 'browser_devtools', 'browser_handoff'],
+    disabledTools: [
+      'browser_evaluate',
+      'browser_find',
+      'browser_read',
+      'browser_wait',
+      'browser_screenshot',
+      'browser_dialog',
+      'browser_close_tab',
+      'browser_handoff',
+    ],
   });
   const coreTools = (await core.client.listTools()).tools;
   const coreInstructions = core.client.getInstructions() ?? '';
   assert.deepEqual(
     coreTools.map((tool) => tool.name),
-    ['browser_navigate', 'browser_observe', 'browser_act'],
+    ['browser_tabs', 'browser_snapshot', 'browser_navigate', 'browser_act'],
   );
-  assert.doesNotMatch(coreInstructions, /browser_evaluate|browser_devtools|browser_handoff/);
+  assert.doesNotMatch(
+    coreInstructions,
+    /browser_evaluate|browser_find|browser_read|browser_wait|browser_screenshot|browser_dialog|browser_close_tab|browser_handoff/,
+  );
 
-  // Remote handoff enabled -> includes browser_handoff
-  const handoff = await scriptedMcp(t, { remoteHandoff: true });
+  // Local handoff enabled -> includes browser_handoff; remoteHandoff without HTTP origin does not register browser_handoff
+  const noOriginRemote = await scriptedMcp(t, { remoteHandoff: true });
+  assert.ok(
+    !(await noOriginRemote.client.listTools()).tools.some(
+      (tool) => tool.name === 'browser_handoff',
+    ),
+  );
+  const handoff = await scriptedMcp(t, { humanInteraction: true });
   const handoffTools = (await handoff.client.listTools()).tools.map((tool) => tool.name);
   const handoffInstructions = handoff.client.getInstructions() ?? '';
   assert.ok(handoffTools.includes('browser_handoff'));
   assert.match(handoffInstructions, /browser_handoff/);
 
   // Lightweight schema-size efficiency regression guard (ceiling, not brittle exact equality)
-  const standardBytes = Buffer.byteLength(
-    JSON.stringify((await standard.client.listTools()).tools),
-    'utf8',
-  );
+  const standardBytes = Buffer.byteLength(JSON.stringify(standardToolObjs), 'utf8');
+  const roBytes = Buffer.byteLength(JSON.stringify(roToolObjs), 'utf8');
   const coreBytes = Buffer.byteLength(JSON.stringify(coreTools), 'utf8');
-  assert.ok(standardBytes < 26_000, `standard tools schema unexpectedly large: ${standardBytes} B`);
-  assert.ok(coreBytes < 16_500, `3-tool core schema unexpectedly large: ${coreBytes} B`);
+  assert.ok(standardBytes < 40_000, `standard tools schema unexpectedly large: ${standardBytes} B`);
+  assert.ok(roBytes < 16_000, `inspect tools schema unexpectedly large: ${roBytes} B`);
   assert.ok(
     coreBytes <= standardBytes * 0.75,
-    `3-tool core (${coreBytes} B) should save >=25% vs standard (${standardBytes} B)`,
+    `trimmed core (${coreBytes} B) should save >=25% vs standard (${standardBytes} B)`,
   );
 });
 
@@ -463,7 +555,7 @@ test('SessionStatus and browser://state expose permanent connection-level inputB
 
   assert.equal(f.session.status().inputBlocked, false);
   assert.equal((await readState()).inputBlocked, false);
-  assert.equal(reported(await f.tool('browser_navigate', { action: 'tabs' })).inputBlocked, false);
+  assert.equal(reported(await f.tool('browser_tabs')).inputBlocked, false);
 
   // Transient cleanup-in-progress must NOT report permanent inputBlocked.
   f.browser.input.cleaningStarted();
@@ -482,7 +574,7 @@ test('SessionStatus and browser://state expose permanent connection-level inputB
   ).text;
   assert.equal(JSON.parse(stateText).inputBlocked, true);
   assert.doesNotMatch(stateText, /SECRET_CLEANUP_DETAIL/);
-  assert.equal(reported(await f.tool('browser_navigate', { action: 'tabs' })).inputBlocked, true);
+  assert.equal(reported(await f.tool('browser_tabs')).inputBlocked, true);
 });
 
 test('CLI thin client supports snap --offset, find --frame/--limit, wait --ms/--frame, and snapshot size stays compact', async (t) => {

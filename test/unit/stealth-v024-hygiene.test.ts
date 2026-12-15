@@ -93,7 +93,10 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Log.disable', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
+  const manager = new BrowserSessionManager({
+    extensions: ['downloads', 'evaluate', 'handoff', 'network', 'console', 'admin'],
+    ...options,
+  });
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -458,12 +461,12 @@ test('Network.disable respects ownership across MCP capture, explicit enable, wa
   const count = (method: string) => chrome.commands.filter((c) => c.method === method).length;
 
   // 1. Exclusive MCP capture start -> stop sends Network.enable then Network.disable.
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   assert.equal(tab.network.networkEnabled, true);
   assert.equal(count('Network.enable'), 1);
   assert.equal(count('Network.disable'), 0);
 
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(tab.network.networkEnabled, false);
   assert.equal(count('Network.disable'), 1);
 
@@ -476,8 +479,8 @@ test('Network.disable respects ownership across MCP capture, explicit enable, wa
   await tab.network.enable();
   assert.equal(tab.network.networkEnabled, true);
   const disablesBefore = count('Network.disable');
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(count('Network.disable'), disablesBefore);
   assert.equal(tab.network.networkEnabled, true);
   // Explicit user disable() releases it cleanly.
@@ -490,9 +493,9 @@ test('Network.disable respects ownership across MCP capture, explicit enable, wa
   const waiter = tab.network
     .waitForResponse(() => false, { signal: abortWait.signal, timeout: 5000 })
     .catch(() => {});
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   const disablesBeforeWaiterStop = count('Network.disable');
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(count('Network.disable'), disablesBeforeWaiterStop);
   assert.equal(tab.network.networkEnabled, true);
   abortWait.abort(new Error('done'));
@@ -502,9 +505,9 @@ test('Network.disable respects ownership across MCP capture, explicit enable, wa
 
   // 4. Extra HTTP headers keep Network enabled across MCP stop.
   await tab.network.setExtraHeaders({ 'x-stealth': '1' });
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   const disablesBeforeHeadersStop = count('Network.disable');
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(count('Network.disable'), disablesBeforeHeadersStop);
   assert.equal(await tab.network.disable(), false);
   await tab.network.setExtraHeaders({});
@@ -513,17 +516,17 @@ test('Network.disable respects ownership across MCP capture, explicit enable, wa
 
   // 5. Cache disabled and offline mode each keep Network enabled across MCP stop.
   await tab.network.setCacheEnabled(false);
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   const disablesBeforeCacheStop = count('Network.disable');
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(count('Network.disable'), disablesBeforeCacheStop);
   await tab.network.setCacheEnabled(true);
   assert.equal(await tab.network.disable(), true);
 
   await tab.network.setOffline(true);
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   const disablesBeforeOfflineStop = count('Network.disable');
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(count('Network.disable'), disablesBeforeOfflineStop);
   await tab.network.setOffline(false);
   assert.equal(await tab.network.disable(), true);
@@ -658,10 +661,10 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
     return undefined;
   });
   chrome.commands.length = 0;
-  const startFail = await tool('browser_devtools', {
+  const startFail = await tool('browser_capture', {
     tabId,
-    action: 'network',
-    subAction: 'start',
+    channel: 'network',
+    action: 'start',
   });
   assert.equal(startFail.isError, true);
   assert.equal(tab.network.responses.size, 0);
@@ -695,10 +698,10 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
   });
   await tab.network.configure(oopif3);
   chrome.commands.length = 0;
-  const startFailWithHolder = await tool('browser_devtools', {
+  const startFailWithHolder = await tool('browser_capture', {
     tabId,
-    action: 'network',
-    subAction: 'start',
+    channel: 'network',
+    action: 'start',
   });
   assert.equal(startFailWithHolder.isError, true);
   assert.equal(tab.network.networkEnabled, true);
@@ -712,7 +715,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
   assert.equal(await tab.network.disable(), true);
 
   // 3. Transient Network.disable failure on MCP stop is retried on subsequent stop and recovers cleanly.
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   let failDisableOnce = true;
   chrome.handle('Network.disable', () => {
     if (failDisableOnce) {
@@ -721,9 +724,9 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
     }
     return undefined;
   });
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(tab.network.networkEnabled, true);
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(tab.network.networkEnabled, false);
 
   // 4. In-flight setExtraHeaders / setCacheEnabled(false) / setOffline(true) vs concurrent MCP stop.
@@ -749,7 +752,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
     },
   ]) {
     // 4a. Config succeeds after stop ran mid-flight -> Network MUST stay enabled and propagate to new OOPIFs.
-    await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+    await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
     let releaseConfig: (() => void) | undefined;
     chrome.replyOnce(
       scenario.method,
@@ -761,7 +764,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
     const applying = scenario.apply();
     await poll(async () => (releaseConfig ? true : undefined), { timeout: 2000 });
     const disablesBefore = chrome.commands.filter((c) => c.method === 'Network.disable').length;
-    await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+    await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
     assert.equal(
       chrome.commands.filter((c) => c.method === 'Network.disable').length,
       disablesBefore,
@@ -786,7 +789,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
     assert.equal(await tab.network.disable(), true);
 
     // 4b. Config fails after stop ran mid-flight -> pendingRelease tears down Network cleanly.
-    await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+    await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
     let rejectConfig: ((err: Error) => void) | undefined;
     chrome.replyOnce(
       scenario.method,
@@ -797,7 +800,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
     );
     const failingApply = scenario.apply();
     await poll(async () => (rejectConfig ? true : undefined), { timeout: 2000 });
-    await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+    await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
     rejectConfig!(new Error(`${scenario.name} rejected`));
     await assert.rejects(() => failingApply);
     await poll(async () => (!tab.network.networkEnabled ? true : undefined), { timeout: 2000 });
@@ -806,7 +809,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
 
   // 5. Deferred teardown failure (config rejects AND subsequent async Network.disable rejects once)
   //    is recoverable via a subsequent MCP stop.
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'start' });
   let rejectHeaders: ((err: Error) => void) | undefined;
   chrome.replyOnce(
     'Network.setExtraHTTPHeaders',
@@ -817,7 +820,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
   );
   const pendingHeaders = tab.network.setExtraHeaders({ 'x-double-fail': '1' });
   await poll(async () => (rejectHeaders ? true : undefined), { timeout: 2000 });
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
 
   let failDeferredDisableOnce = true;
   chrome.handle('Network.disable', () => {
@@ -837,7 +840,7 @@ test('MCP Network capture rolls back partial enable failures, retries failed sto
   assert.equal(tab.network.networkEnabled, true);
 
   // Subsequent MCP stop retries the retained idempotent release hook and finishes teardown cleanly.
-  await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  await tool('browser_capture', { tabId, channel: 'network', action: 'stop' });
   assert.equal(tab.network.networkEnabled, false);
   assert.equal(chrome.commands.filter((c) => c.method === 'Network.disable').length, 2);
 });
@@ -1018,15 +1021,15 @@ test('MCP full workflow (open/goto/observe/click/fill/press_key/scroll/evaluate/
   await okTool('browser_navigate', { action: 'goto', tabId, url: 'https://app.test/form' });
 
   // 1. Observe: snapshot -> diff -> find -> wait -> marked screenshot
-  const snap1 = await okTool('browser_observe', { tabId, action: 'snapshot', mode: 'interactive' });
+  const snap1 = await okTool('browser_snapshot', { tabId, mode: 'interactive' });
   assert.equal(snap1.nodes?.length, 2);
   const buttonRef = snap1.nodes[0].ref as string;
   const inputRef = snap1.nodes[1].ref as string;
   buttonName = 'Saved';
-  await okTool('browser_observe', { tabId, action: 'snapshot', mode: 'diff' });
-  await okTool('browser_observe', { tabId, action: 'find', role: 'button', name: 'Saved' });
-  await okTool('browser_observe', { tabId, action: 'wait', ms: 1 });
-  await okTool('browser_observe', { tabId, action: 'screenshot', marks: 'interactive' });
+  await okTool('browser_snapshot', { tabId, mode: 'diff' });
+  await okTool('browser_find', { tabId, target: { role: 'button', name: 'Saved' } });
+  await okTool('browser_wait', { tabId, ms: 1 });
+  await okTool('browser_screenshot', { tabId, marks: 'interactive' });
 
   // 2. Act: click + fill + press_key + scroll + main/isolated evaluate
   await okTool('browser_act', {
@@ -1053,17 +1056,17 @@ test('MCP full workflow (open/goto/observe/click/fill/press_key/scroll/evaluate/
   });
   assert.equal(mainEval.value, 'OK');
 
-  // 3. Devtools: start -> read -> stop for both network and console (non-runtime)
-  await okTool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
-  await okTool('browser_devtools', { tabId, action: 'network', subAction: 'read' });
-  await okTool('browser_devtools', { tabId, action: 'network', subAction: 'stop' });
+  // 3. Telemetry capture: start -> read -> stop for both network and console (non-runtime)
+  await okTool('browser_capture', { tabId, channel: 'network', action: 'start' });
+  await okTool('browser_network', { tabId });
+  await okTool('browser_capture', { tabId, channel: 'network', action: 'stop' });
 
-  await okTool('browser_devtools', { tabId, action: 'console', subAction: 'start' });
-  await okTool('browser_devtools', { tabId, action: 'console', subAction: 'read' });
-  await okTool('browser_devtools', { tabId, action: 'console', subAction: 'stop' });
+  await okTool('browser_capture', { tabId, channel: 'console', action: 'start' });
+  await okTool('browser_console', { tabId });
+  await okTool('browser_capture', { tabId, channel: 'console', action: 'stop' });
 
   // 4. Restart network capture and verify session.dispose() also sends Network.disable on teardown.
-  await okTool('browser_devtools', { tabId, action: 'network', subAction: 'start' });
+  await okTool('browser_capture', { tabId, channel: 'network', action: 'start' });
   const disablesBeforeDispose = chrome.commands.filter(
     (c) => c.method === 'Network.disable',
   ).length;

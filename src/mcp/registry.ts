@@ -155,6 +155,12 @@ export class McpRegistry {
     return this.refs.get(ref)?.meta;
   }
 
+  /** Read-only check that `ref` exists and belongs to `tab` without modifying LRU order or validating DOM liveness. */
+  hasRef(tab: Tab, ref: string): boolean {
+    const stored = this.refs.get(ref);
+    return stored !== undefined && stored.element.frame.tab.id === tab.id;
+  }
+
   lookupRef(tab: Tab, ref: string): StoredRef {
     const stored = this.refs.get(ref);
     if (!stored || stored.element.frame.tab.id !== tab.id)

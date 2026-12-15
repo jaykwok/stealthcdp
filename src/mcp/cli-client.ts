@@ -96,14 +96,24 @@ const SNAP_COMMANDS = new Set([
 
 type FlagSpec = string | readonly [key: string, kind: 'bool' | 'number' | 'json'];
 
+function parseNumberFlag(flag: string, raw: string): number {
+  const trimmed = raw.trim();
+  const num = Number(trimmed);
+  if (!trimmed || !Number.isFinite(num)) {
+    throw new TypeError(`Invalid numeric value for ${flag}: ${raw}`);
+  }
+  return num;
+}
+
 function pickFlags(
-  flags: ReadonlyMap<string, string | boolean>,
+  flags: Map<string, string | boolean>,
   target: Record<string, unknown>,
   map: Record<string, FlagSpec>,
 ): void {
   for (const [flag, spec] of Object.entries(map)) {
     const value = flags.get(flag);
     if (value === undefined) continue;
+    flags.delete(flag);
     if (typeof spec === 'string') {
       if (typeof value === 'string') target[spec] = value;
       continue;
@@ -112,7 +122,7 @@ function pickFlags(
     if (kind === 'bool') {
       if (value) target[key] = true;
     } else if (typeof value === 'string') {
-      target[key] = kind === 'number' ? Number(value) : JSON.parse(value);
+      target[key] = kind === 'number' ? parseNumberFlag(flag, value) : JSON.parse(value);
     }
   }
 }
@@ -552,6 +562,11 @@ export async function runCliSubcommand(
   if (cmd === 'daemon') {
     const sub = rest[0] ?? 'status';
     if (sub === 'status') {
+      if (rest.length > 1) {
+        throw new TypeError(
+          `stealthcdp daemon status does not accept extra arguments: ${rest.slice(1).join(' ')}`,
+        );
+      }
       const rec = await readDaemonRecord();
       const alive = rec ? await probeSocketConnection({ path: rec.path, token: rec.token }) : false;
       const info =
@@ -559,6 +574,11 @@ export async function runCliSubcommand(
       return { exitCode: 0, stdout: JSON.stringify(info), data: info };
     }
     if (sub === 'stop') {
+      if (rest.length > 1) {
+        throw new TypeError(
+          `stealthcdp daemon stop does not accept extra arguments: ${rest.slice(1).join(' ')}`,
+        );
+      }
       const statePath = daemonStatePath();
       try {
         await lstat(dirname(statePath));
@@ -617,10 +637,13 @@ export async function runCliSubcommand(
 
   let tabId: string | undefined;
   let leaseId = connection?.leaseId ?? 'cli';
+  let leaseSet = false;
   let timeout: number | undefined;
   let jsonOut = false;
   let socketPath = connection?.path;
+  let socketPathSet = false;
   let tokenEnv = 'STEALTHCDP_MCP_TOKEN';
+  let tokenEnvSet = false;
   let snapAfter = false;
   const flags = new Map<string, string | boolean>();
   const positionals: string[] = [];
@@ -691,17 +714,35 @@ export async function runCliSubcommand(
     const arg = rest[i]!;
     if (arg === '--json') jsonOut = true;
     else if (arg === '--snap') snapAfter = true;
-    else if (boolFlags.has(arg)) flags.set(arg, true);
-    else if (arg.startsWith('--')) {
+    else if (boolFlags.has(arg)) {
+      if (flags.has(arg)) throw new TypeError(`Duplicate option: ${arg}`);
+      flags.set(arg, true);
+    } else if (arg.startsWith('--')) {
       if (!valueFlags.has(arg)) throw new TypeError(`Unknown option: ${arg}`);
       const val = rest[++i];
       if (val === undefined) throw new TypeError(`Missing value for ${arg}`);
-      if (arg === '--tab') tabId = val;
-      else if (arg === '--lease') leaseId = val;
-      else if (arg === '--timeout') timeout = Number(val);
-      else if (arg === '--socket-path') socketPath = val;
-      else if (arg === '--token-env') tokenEnv = val;
-      else flags.set(arg, val);
+      if (arg === '--tab') {
+        if (tabId !== undefined) throw new TypeError('Duplicate option: --tab');
+        tabId = val;
+      } else if (arg === '--lease') {
+        if (leaseSet) throw new TypeError('Duplicate option: --lease');
+        leaseSet = true;
+        leaseId = val;
+      } else if (arg === '--timeout') {
+        if (timeout !== undefined) throw new TypeError('Duplicate option: --timeout');
+        timeout = parseNumberFlag(arg, val);
+      } else if (arg === '--socket-path') {
+        if (socketPathSet) throw new TypeError('Duplicate option: --socket-path');
+        socketPathSet = true;
+        socketPath = val;
+      } else if (arg === '--token-env') {
+        if (tokenEnvSet) throw new TypeError('Duplicate option: --token-env');
+        tokenEnvSet = true;
+        tokenEnv = val;
+      } else {
+        if (flags.has(arg)) throw new TypeError(`Duplicate option: ${arg}`);
+        flags.set(arg, val);
+      }
     } else {
       positionals.push(arg);
     }
@@ -710,19 +751,14 @@ export async function runCliSubcommand(
     throw new TypeError('--stdin is only supported with stealthcdp batch');
   if (flags.get('--diff') && cmd !== 'snap' && !SNAP_COMMANDS.has(cmd))
     throw new TypeError('--diff is only supported on snap, navigation, and interaction commands');
+  if (snapAfter && !SNAP_COMMANDS.has(cmd))
+    throw new TypeError('--snap is only supported on navigation and interaction commands');
 
-  let resolvedConn: CliConnectionOverride;
-  if (connection) {
-    resolvedConn = { ...connection, leaseId };
-  } else if (socketPath) {
-    const token = process.env[tokenEnv];
-    if (!token || token.length < 32)
-      throw new TypeError(`Set ${tokenEnv} (>=32 chars) when using --socket-path`);
-    resolvedConn = { path: socketPath, token, leaseId };
-  } else {
-    const daemon = await ensureDaemon();
-    resolvedConn = { path: daemon.path, token: daemon.token, leaseId };
-  }
+  const takeFlag = (name: string): string | boolean | undefined => {
+    const value = flags.get(name);
+    if (value !== undefined) flags.delete(name);
+    return value;
+  };
 
   let toolName: string;
   const toolArgs: Record<string, unknown> = {};
@@ -735,59 +771,100 @@ export async function runCliSubcommand(
     return 'browser_act';
   };
 
+  const assertMaxPositionals = (max: number, usage: string): void => {
+    if (positionals.length > max) {
+      throw new TypeError(`Unexpected extra argument(s) in stealthcdp ${cmd}; usage: ${usage}`);
+    }
+  };
+
   switch (cmd) {
     case 'open':
+      assertMaxPositionals(1, 'stealthcdp open [url]');
       toolName = 'browser_navigate';
       toolArgs.action = 'open';
       if (positionals[0]) toolArgs.url = positionals[0];
       break;
     case 'goto':
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp goto <url>');
+      if (!positionals[0] || positionals.length > 1)
+        throw new TypeError('Usage: stealthcdp goto <url>');
       toolName = 'browser_navigate';
       toolArgs.action = 'goto';
       toolArgs.url = positionals[0];
-      if (flags.get('--reload')) toolArgs.reloadIfSameDocument = true;
+      if (takeFlag('--reload')) toolArgs.reloadIfSameDocument = true;
       break;
     case 'back':
     case 'forward':
     case 'reload':
+      assertMaxPositionals(0, `stealthcdp ${cmd}`);
       toolName = 'browser_navigate';
       toolArgs.action = cmd;
       break;
     case 'tabs':
+      assertMaxPositionals(0, 'stealthcdp tabs [--filter <pat>]');
+      if (tabId !== undefined)
+        throw new TypeError('Option --tab is not supported by stealthcdp tabs');
+      if (timeout !== undefined)
+        throw new TypeError('Option --timeout is not supported by stealthcdp tabs');
       toolName = 'browser_tabs';
       delete toolArgs.tabId;
       delete toolArgs.timeout;
       pickFlags(flags, toolArgs, { '--filter': 'filter' });
       break;
-    case 'close':
-      if (flags.get('--all') || positionals[0] === 'browser') {
-        if (tabId !== undefined)
-          throw new TypeError('Cannot combine --tab with browser/--all in close');
+    case 'close': {
+      const closeAll = takeFlag('--all') === true;
+      if (flags.size > 0) {
+        throw new TypeError(`Option ${[...flags.keys()][0]} is not supported by stealthcdp close`);
+      }
+      if (positionals.length > 1) {
+        throw new TypeError('Usage: stealthcdp close <tabId> | --tab <tabId> | browser | --all');
+      }
+      if (closeAll) {
+        if (positionals.length > 0 || tabId !== undefined) {
+          throw new TypeError('Cannot combine --all with a tabId or browser target in close');
+        }
+        toolName = 'browser_admin';
+        toolArgs.command = { action: 'close_browser' };
+        delete toolArgs.tabId;
+      } else if (positionals[0] === 'browser') {
+        if (tabId !== undefined) {
+          throw new TypeError('Cannot combine --tab with browser in close');
+        }
         toolName = 'browser_admin';
         toolArgs.command = { action: 'close_browser' };
         delete toolArgs.tabId;
       } else if (positionals[0] || tabId !== undefined) {
-        if (positionals[0] && tabId !== undefined && positionals[0] !== tabId)
+        if (positionals[0] && tabId !== undefined) {
           throw new TypeError('Pass either a positional tabId or --tab <id>, not both');
+        }
+        const targetTab = positionals[0] ?? tabId!;
+        if (targetTab === 'active') {
+          throw new TypeError(
+            'stealthcdp close requires an explicit tabId such as "t1", not "active"',
+          );
+        }
         toolName = 'browser_close_tab';
-        toolArgs.tabId = positionals[0] ?? tabId;
+        toolArgs.tabId = targetTab;
       } else {
-        toolName = 'browser_admin';
-        toolArgs.command = { action: 'close_browser' };
-        delete toolArgs.tabId;
+        throw new TypeError('Usage: stealthcdp close <tabId> | --tab <tabId> | browser | --all');
       }
       break;
-    case 'snap':
+    }
+    case 'snap': {
+      assertMaxPositionals(0, 'stealthcdp snap [--full|--viewport|--diff] [--since sN]');
+      const wantDiff = takeFlag('--diff') === true;
+      const wantFull = takeFlag('--full') === true;
+      const wantViewport = takeFlag('--viewport') === true;
+      if ([wantDiff, wantFull, wantViewport].filter(Boolean).length > 1) {
+        throw new TypeError('Specify at most one of --diff, --full, or --viewport in snap');
+      }
       toolName = 'browser_snapshot';
-      toolArgs.mode =
-        flags.get('--diff') || typeof flags.get('--since') === 'string'
-          ? 'diff'
-          : flags.get('--full')
-            ? 'full'
-            : flags.get('--viewport')
-              ? 'viewport'
-              : 'interactive';
+      toolArgs.mode = wantDiff
+        ? 'diff'
+        : wantFull
+          ? 'full'
+          : wantViewport
+            ? 'viewport'
+            : 'interactive';
       pickFlags(flags, toolArgs, {
         '--boxes': ['includeBoxes', 'bool'],
         '--exclude-disabled': ['excludeDisabled', 'bool'],
@@ -798,7 +875,9 @@ export async function runCliSubcommand(
         '--offset': ['offset', 'number'],
       });
       break;
+    }
     case 'find': {
+      assertMaxPositionals(1, 'stealthcdp find <css> | --text <t> | --role <r> [--name <n>]');
       toolName = 'browser_find';
       pickFlags(flags, toolArgs, {
         '--all-frames': ['allFrames', 'bool'],
@@ -806,24 +885,47 @@ export async function runCliSubcommand(
         '--frame': 'frameId',
         '--limit': ['limit', 'number'],
       });
-      const exact = flags.get('--exact') ? { exact: true } : {};
-      if (typeof flags.get('--role') === 'string') {
-        const name = typeof flags.get('--name') === 'string' ? flags.get('--name') : positionals[0];
+      const exactFlag = takeFlag('--exact') === true;
+      const exact = exactFlag ? { exact: true } : {};
+      const roleVal = takeFlag('--role');
+      const nameVal = takeFlag('--name');
+      const xpathVal = takeFlag('--xpath');
+      const textVal = takeFlag('--text');
+      const cssVal = takeFlag('--css');
+      const positionalCss = roleVal === undefined ? positionals[0] : undefined;
+      const primaryCount = [roleVal, xpathVal, textVal, cssVal, positionalCss].filter(
+        (v) => v !== undefined,
+      ).length;
+      if (primaryCount === 0) {
+        throw new TypeError('Usage: stealthcdp find <css> | --text <t> | --role <r> [--name <n>]');
+      }
+      if (primaryCount > 1) {
+        throw new TypeError('Specify only one locator in stealthcdp find');
+      }
+      if (nameVal !== undefined && roleVal === undefined) {
+        throw new TypeError('Option --name requires --role in stealthcdp find');
+      }
+      if (roleVal !== undefined && nameVal !== undefined && positionals[0] !== undefined) {
+        throw new TypeError('Pass either --name or a positional role name, not both');
+      }
+      if (exactFlag && roleVal === undefined && textVal === undefined) {
+        throw new TypeError('Option --exact requires --role or --text in stealthcdp find');
+      }
+      if (typeof roleVal === 'string') {
+        const name = typeof nameVal === 'string' ? nameVal : positionals[0];
         toolArgs.target = {
-          role: flags.get('--role'),
+          role: roleVal,
           ...(name !== undefined ? { name } : {}),
           ...exact,
         };
-      } else if (typeof flags.get('--xpath') === 'string') {
-        toolArgs.target = { xpath: flags.get('--xpath') };
-      } else if (typeof flags.get('--text') === 'string') {
-        toolArgs.target = { text: flags.get('--text'), ...exact };
-      } else if (typeof flags.get('--css') === 'string') {
-        toolArgs.target = { css: flags.get('--css') };
-      } else if (positionals[0]) {
-        toolArgs.target = { css: positionals[0] };
+      } else if (typeof xpathVal === 'string') {
+        toolArgs.target = { xpath: xpathVal };
+      } else if (typeof textVal === 'string') {
+        toolArgs.target = { text: textVal, ...exact };
+      } else if (typeof cssVal === 'string') {
+        toolArgs.target = { css: cssVal };
       } else {
-        throw new TypeError('Usage: stealthcdp find <css> | --text <t> | --role <r> [--name <n>]');
+        toolArgs.target = { css: positionalCss };
       }
       break;
     }
@@ -833,27 +935,55 @@ export async function runCliSubcommand(
       toolArgs.refs = positionals;
       break;
     case 'wait': {
+      assertMaxPositionals(1, 'stealthcdp wait [css] [--ms N] [--text <t>] ...');
       toolName = 'browser_wait';
-      if (typeof flags.get('--ms') === 'string') {
-        toolArgs.ms = Number(flags.get('--ms'));
+      const msVal = takeFlag('--ms');
+      if (typeof msVal === 'string') {
+        toolArgs.ms = parseNumberFlag('--ms', msVal);
       }
-      const frameOpt =
-        typeof flags.get('--frame') === 'string' ? { frameId: flags.get('--frame') } : {};
-      const stateOpt =
-        typeof flags.get('--state') === 'string' ? { state: flags.get('--state') } : {};
-      const exactOpt = flags.get('--exact') ? { exact: true } : {};
-      const cssArg =
-        typeof flags.get('--css') === 'string' ? (flags.get('--css') as string) : undefined;
+      const frameVal = takeFlag('--frame');
+      const stateVal = takeFlag('--state');
+      const frameOpt = typeof frameVal === 'string' ? { frameId: frameVal } : {};
+      const stateOpt = typeof stateVal === 'string' ? { state: stateVal } : {};
+      const exactFlag = takeFlag('--exact') === true;
+      const exactOpt = exactFlag ? { exact: true } : {};
+      const cssFlag = takeFlag('--css');
+      const cssArg = typeof cssFlag === 'string' ? cssFlag : undefined;
       if (positionals[0] && cssArg !== undefined) {
         throw new TypeError('Pass either a positional css selector or --css, not both');
       }
       const effectiveCss = cssArg ?? positionals[0];
       const condCandidates: Array<Record<string, unknown>> = [];
-      if (typeof flags.get('--role') === 'string') {
-        const name = typeof flags.get('--name') === 'string' ? flags.get('--name') : undefined;
+      const roleVal = takeFlag('--role');
+      const nameVal = takeFlag('--name');
+      const xpathVal = takeFlag('--xpath');
+      const textVal = takeFlag('--text');
+      const refVal = takeFlag('--ref');
+      const urlVal = takeFlag('--url');
+      const textGoneVal = takeFlag('--text-gone');
+      const loadStateVal = takeFlag('--load-state');
+      if (nameVal !== undefined && roleVal === undefined) {
+        throw new TypeError('Option --name requires --role in stealthcdp wait');
+      }
+      if (exactFlag && roleVal === undefined && textVal === undefined) {
+        throw new TypeError('Option --exact requires --role or --text in stealthcdp wait');
+      }
+      const hasElementTarget =
+        roleVal !== undefined ||
+        xpathVal !== undefined ||
+        effectiveCss !== undefined ||
+        textVal !== undefined ||
+        refVal !== undefined;
+      if (stateVal !== undefined && !hasElementTarget) {
+        throw new TypeError(
+          'Option --state applies only with --role, --xpath, --css, --text, or --ref in stealthcdp wait',
+        );
+      }
+      if (typeof roleVal === 'string') {
+        const name = typeof nameVal === 'string' ? nameVal : undefined;
         condCandidates.push({
           target: {
-            role: flags.get('--role'),
+            role: roleVal,
             ...(name !== undefined ? { name } : {}),
             ...exactOpt,
           },
@@ -861,33 +991,41 @@ export async function runCliSubcommand(
           ...frameOpt,
         });
       }
-      if (typeof flags.get('--xpath') === 'string') {
-        condCandidates.push({ target: { xpath: flags.get('--xpath') }, ...stateOpt, ...frameOpt });
+      if (typeof xpathVal === 'string') {
+        condCandidates.push({ target: { xpath: xpathVal }, ...stateOpt, ...frameOpt });
       }
       if (effectiveCss !== undefined) {
         condCandidates.push({ target: { css: effectiveCss }, ...stateOpt, ...frameOpt });
       }
-      if (typeof flags.get('--text') === 'string') {
+      if (typeof textVal === 'string') {
         condCandidates.push({
-          target: { text: flags.get('--text'), ...exactOpt },
+          target: { text: textVal, ...exactOpt },
           ...stateOpt,
           ...frameOpt,
         });
       }
-      if (typeof flags.get('--ref') === 'string') {
-        condCandidates.push({ ref: flags.get('--ref'), ...stateOpt, ...frameOpt });
+      if (typeof refVal === 'string') {
+        condCandidates.push({ ref: refVal, ...stateOpt, ...frameOpt });
       }
-      if (typeof flags.get('--url') === 'string') {
-        condCandidates.push({ url: flags.get('--url'), ...frameOpt });
+      if (typeof urlVal === 'string') {
+        condCandidates.push({ url: urlVal, ...frameOpt });
       }
-      if (typeof flags.get('--text-gone') === 'string') {
-        condCandidates.push({ textGone: flags.get('--text-gone'), ...frameOpt });
+      if (typeof textGoneVal === 'string') {
+        condCandidates.push({ textGone: textGoneVal, ...frameOpt });
       }
-      if (typeof flags.get('--load-state') === 'string') {
-        condCandidates.push({ loadState: flags.get('--load-state'), ...frameOpt });
+      if (typeof loadStateVal === 'string') {
+        condCandidates.push({ loadState: loadStateVal, ...frameOpt });
       }
       if (condCandidates.length > 1) {
         throw new TypeError('Specify only one wait condition per stealthcdp wait invocation');
+      }
+      if (msVal !== undefined && (condCandidates.length > 0 || frameVal !== undefined)) {
+        throw new TypeError('Option --ms cannot be combined with wait conditions or --frame');
+      }
+      if (msVal === undefined && condCandidates.length === 0) {
+        throw new TypeError(
+          'Usage: stealthcdp wait [css] | --ms <n> | --ref <e> | --text <t> | --text-gone <t> | --url <pat> | --load-state <s>',
+        );
       }
       if (condCandidates.length === 1) {
         toolArgs.condition = condCandidates[0];
@@ -895,6 +1033,7 @@ export async function runCliSubcommand(
       break;
     }
     case 'shot':
+      assertMaxPositionals(1, 'stealthcdp shot [file.png]');
       toolName = 'browser_screenshot';
       shotOutputPath = positionals[0];
       pickFlags(flags, toolArgs, {
@@ -905,14 +1044,15 @@ export async function runCliSubcommand(
       });
       break;
     case 'click': {
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp click <ref|x,y>');
+      if (!positionals[0] || positionals.length > 1)
+        throw new TypeError('Usage: stealthcdp click <ref|x,y>');
       const target = parseEndpointArg(positionals[0]);
       const step: Record<string, unknown> =
         'ref' in target
           ? { action: 'click', ref: target.ref }
           : { action: 'click_at', x: target.x, y: target.y };
-      if (flags.get('--right')) step.button = 'right';
-      if (flags.get('--double')) step.clickCount = 2;
+      if (takeFlag('--right')) step.button = 'right';
+      if (takeFlag('--double')) step.clickCount = 2;
       toolName = actStep(step);
       break;
     }
@@ -945,7 +1085,8 @@ export async function runCliSubcommand(
       break;
     }
     case 'press':
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp press <key>');
+      if (!positionals[0] || positionals.length > 1)
+        throw new TypeError('Usage: stealthcdp press <key>');
       toolName = actStep({ action: 'press_key', key: positionals[0] });
       break;
     case 'select':
@@ -953,19 +1094,21 @@ export async function runCliSubcommand(
       toolName = actStep({ action: 'select', ref: positionals[0], values: positionals.slice(1) });
       break;
     case 'check':
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp check <ref> [--uncheck]');
+      if (!positionals[0] || positionals.length > 1)
+        throw new TypeError('Usage: stealthcdp check <ref> [--uncheck]');
       toolName = actStep({
         action: 'check',
         ref: positionals[0],
-        checked: !flags.get('--uncheck'),
+        checked: !takeFlag('--uncheck'),
       });
       break;
     case 'hover':
-      if (!positionals[0]) throw new TypeError('Usage: stealthcdp hover <ref|x,y>');
+      if (!positionals[0] || positionals.length > 1)
+        throw new TypeError('Usage: stealthcdp hover <ref|x,y>');
       toolName = actStep({ action: 'hover', ...parseEndpointArg(positionals[0]) });
       break;
     case 'drag': {
-      if (positionals.length < 2)
+      if (positionals.length !== 2)
         throw new TypeError('Usage: stealthcdp drag <fromRef|x,y> <toRef|x,y>');
       const step: Record<string, unknown> = {
         action: 'drag',
@@ -977,6 +1120,7 @@ export async function runCliSubcommand(
       break;
     }
     case 'scroll': {
+      assertMaxPositionals(1, 'stealthcdp scroll [up|down|left|right|top|bottom|intoView]');
       const dir = positionals[0] ?? 'down';
       const step: Record<string, unknown> = ['top', 'bottom', 'intoView'].includes(dir)
         ? { action: 'scroll', to: dir }
@@ -986,20 +1130,26 @@ export async function runCliSubcommand(
       break;
     }
     case 'dialog': {
-      const verb = positionals[0] ?? 'accept';
+      const verb = positionals[0];
       if (verb !== 'accept' && verb !== 'dismiss') {
-        throw new TypeError(`Usage: stealthcdp dialog <accept|dismiss> [prompt] (got: ${verb})`);
+        throw new TypeError(
+          `Usage: stealthcdp dialog <accept|dismiss> [prompt]${verb ? ` (got: ${verb})` : ''}`,
+        );
       }
+      if (verb === 'dismiss' && positionals.length > 1) {
+        throw new TypeError('stealthcdp dialog dismiss does not accept prompt text');
+      }
+      assertMaxPositionals(2, 'stealthcdp dialog <accept|dismiss> [prompt]');
       toolName = 'browser_dialog';
       toolArgs.accept = verb === 'accept';
       if (positionals[1] !== undefined) toolArgs.promptText = positionals[1];
       break;
     }
     case 'batch': {
-      const fromStdin = flags.get('--stdin') === true;
-      if (fromStdin && positionals[0] !== undefined)
+      const fromStdin = takeFlag('--stdin') === true;
+      if (fromStdin && positionals.length > 0)
         throw new TypeError('Pass either a JSON steps argument or --stdin, not both');
-      if (!fromStdin && !positionals[0])
+      if (!fromStdin && positionals.length !== 1)
         throw new TypeError('Usage: stealthcdp batch <jsonStepsArray> | --stdin');
       toolName = 'browser_act';
       toolArgs.steps = fromStdin
@@ -1008,39 +1158,57 @@ export async function runCliSubcommand(
       break;
     }
     case 'eval': {
-      const scriptFile = flags.get('--script-file');
+      assertMaxPositionals(1, 'stealthcdp eval <script> | --script-file <file>');
+      const scriptFile = takeFlag('--script-file');
+      if (positionals[0] && typeof scriptFile === 'string')
+        throw new TypeError('Pass either inline script or --script-file, not both');
       if (!positionals[0] && typeof scriptFile !== 'string')
         throw new TypeError('Usage: stealthcdp eval <script> | --script-file <file>');
       toolName = 'browser_evaluate';
       if (positionals[0]) toolArgs.script = positionals[0];
       if (typeof scriptFile === 'string') toolArgs.scriptFile = scriptFile;
       pickFlags(flags, toolArgs, { '--ref': 'ref', '--arg': ['arg', 'json'] });
-      if (flags.get('--main')) toolArgs.world = 'main';
-      if (typeof flags.get('--save-as') === 'string') {
-        const encoding = flags.get('--encoding');
+      if (takeFlag('--main')) toolArgs.world = 'main';
+      const saveAsName = takeFlag('--save-as');
+      const overwrite = takeFlag('--overwrite');
+      const encoding = takeFlag('--encoding');
+      if ((overwrite || encoding !== undefined) && typeof saveAsName !== 'string') {
+        throw new TypeError('--overwrite and --encoding require --save-as <name>');
+      }
+      if (typeof saveAsName === 'string') {
         toolArgs.saveAs = {
-          name: flags.get('--save-as'),
-          ...(flags.get('--overwrite') ? { overwrite: true } : {}),
+          name: saveAsName,
+          ...(overwrite ? { overwrite: true } : {}),
           ...(typeof encoding === 'string' ? { encoding } : {}),
         };
       }
       break;
     }
     case 'downloads': {
+      assertMaxPositionals(1, 'stealthcdp downloads [list|wait|get]');
       const sub = positionals[0] ?? 'list';
       if (sub !== 'list' && sub !== 'wait' && sub !== 'get') {
         throw new TypeError(`Usage: stealthcdp downloads [list|wait|get] (got: ${sub})`);
       }
       toolName = 'browser_downloads';
       toolArgs.action = sub;
-      pickFlags(flags, toolArgs, {
-        '--after': ['after', 'number'],
-        '--filter': 'filter',
-        '--id': 'id',
-      });
+      if (sub === 'list') {
+        pickFlags(flags, toolArgs, { '--filter': 'filter' });
+      } else if (sub === 'wait') {
+        pickFlags(flags, toolArgs, {
+          '--after': ['after', 'number'],
+          '--filter': 'filter',
+        });
+      } else {
+        pickFlags(flags, toolArgs, { '--id': 'id' });
+        if (!toolArgs.id) {
+          throw new TypeError('Usage: stealthcdp downloads get --id <guid|sequence>');
+        }
+      }
       break;
     }
     case 'net': {
+      assertMaxPositionals(1, 'stealthcdp net [start|stop|read|clear|body]');
       const sub = positionals[0] ?? 'read';
       if (sub === 'start' || sub === 'stop' || sub === 'clear') {
         toolName = 'browser_capture';
@@ -1049,12 +1217,18 @@ export async function runCliSubcommand(
       } else if (sub === 'body') {
         toolName = 'browser_response_body';
         pickFlags(flags, toolArgs, { '--request-id': 'requestId' });
+        if (!toolArgs.requestId) {
+          throw new TypeError('Usage: stealthcdp net body --request-id <id>');
+        }
       } else if (sub === 'read') {
+        if (timeout !== undefined)
+          throw new TypeError('Option --timeout is not supported by stealthcdp net read');
         toolName = 'browser_network';
         delete toolArgs.timeout;
         pickFlags(flags, toolArgs, {
           '--filter': 'filter',
           '--errors': ['onlyErrors', 'bool'],
+          '--limit': ['limit', 'number'],
         });
       } else {
         throw new TypeError(`Usage: stealthcdp net [start|stop|read|clear|body] (got: ${sub})`);
@@ -1062,6 +1236,7 @@ export async function runCliSubcommand(
       break;
     }
     case 'console': {
+      assertMaxPositionals(1, 'stealthcdp console [start|stop|read|clear]');
       const sub = positionals[0] ?? 'read';
       if (sub === 'start' || sub === 'stop' || sub === 'clear') {
         toolName = 'browser_capture';
@@ -1069,11 +1244,14 @@ export async function runCliSubcommand(
         toolArgs.action = sub;
         pickFlags(flags, toolArgs, { '--runtime': ['includeRuntime', 'bool'] });
       } else if (sub === 'read') {
+        if (timeout !== undefined)
+          throw new TypeError('Option --timeout is not supported by stealthcdp console read');
         toolName = 'browser_console';
         delete toolArgs.timeout;
         pickFlags(flags, toolArgs, {
           '--filter': 'filter',
           '--errors': ['onlyErrors', 'bool'],
+          '--limit': ['limit', 'number'],
         });
       } else {
         throw new TypeError(`Usage: stealthcdp console [start|stop|read|clear] (got: ${sub})`);
@@ -1083,11 +1261,27 @@ export async function runCliSubcommand(
     default:
       throw new TypeError(`Unknown CLI subcommand: ${cmd}`);
   }
-  if (flags.get('--diff') && cmd !== 'snap') {
+  if (cmd !== 'snap' && takeFlag('--diff')) {
     toolArgs.snapshot = true;
     toolArgs.snapshotMode = 'diff';
   } else if (snapAfter && SNAP_COMMANDS.has(cmd)) {
     toolArgs.snapshot = true;
+  }
+  if (flags.size > 0) {
+    throw new TypeError(`Option ${[...flags.keys()][0]} is not supported by stealthcdp ${cmd}`);
+  }
+
+  let resolvedConn: CliConnectionOverride;
+  if (connection) {
+    resolvedConn = { ...connection, leaseId };
+  } else if (socketPath) {
+    const token = process.env[tokenEnv];
+    if (!token || token.length < 32)
+      throw new TypeError(`Set ${tokenEnv} (>=32 chars) when using --socket-path`);
+    resolvedConn = { path: socketPath, token, leaseId };
+  } else {
+    const daemon = await ensureDaemon();
+    resolvedConn = { path: daemon.path, token: daemon.token, leaseId };
   }
 
   const transport = new BrowserMcpSocketClientTransport({

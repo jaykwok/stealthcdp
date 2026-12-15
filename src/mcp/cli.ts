@@ -167,9 +167,17 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
           .map((name) => name.trim())
           .filter(Boolean),
       );
-    else if (option === '--toolset' && (BROWSER_MCP_TOOLSETS as readonly string[]).includes(value))
+    else if (option === '--toolset') {
+      if (value === 'classic') {
+        throw new TypeError(
+          'toolset: "classic" was removed in v0.3.1; migrate to --toolset agent (default) or --toolset inspect (read-only), or pin stealthcdp@0.2.5',
+        );
+      }
+      if (!(BROWSER_MCP_TOOLSETS as readonly string[]).includes(value)) {
+        throw new TypeError(`Invalid --toolset value: ${value}; expected "agent" or "inspect"`);
+      }
       options.toolset = value as BrowserMcpToolset;
-    else if (option === '--extensions') {
+    } else if (option === '--extensions') {
       extensionsConfigured = true;
       if (value.trim() === 'none') {
         extensions.length = 0;
@@ -263,7 +271,7 @@ Server mode (when invoked without a subcommand):
   --proxy URL                         upstream proxy
   --user-agent UA | --lang LOCALE | --window-size WxH | --preset agent|default
   --input-policy instant|human        default per-tab input policy
-  --toolset agent|inspect|classic     MCP toolset (default agent; read-only defaults to inspect)
+  --toolset agent|inspect             MCP toolset (default agent; read-only defaults to inspect)
   --extensions NAME[,NAME]|none       agent extensions (default: downloads,evaluate,handoff; opt-in: run_script,network,console,admin; use "none" for core 10 only)
   --read-only                         strictly read-only (defaults to inspect toolset)
   --disable-tool NAME[,NAME]          omit specific tools
@@ -278,7 +286,7 @@ Server mode (when invoked without a subcommand):
 CLI thin-client subcommands (talks to local socket daemon, zero tool-schema tokens):
   stealthcdp open [url] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
   stealthcdp goto <url> [--reload] [--snap|--diff]  navigate active or --tab <t1> tab
-  stealthcdp back | forward | reload | tabs [--filter <pat>] | close [tabId|browser|--all]
+  stealthcdp back | forward | reload | tabs [--filter <pat>] | close <tabId>|--tab <id>|browser|--all
   stealthcdp snap [--full|--viewport|--diff] [--since sN] [--exclude-disabled] [--root e12] [--frame f2] [--limit N] [--offset N]
   stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--frame f2|--all-frames] [--limit N]
   stealthcdp read <ref...>               batch-read live values/states of 1-20 refs
@@ -288,17 +296,23 @@ CLI thin-client subcommands (talks to local socket daemon, zero tool-schema toke
   stealthcdp press <key> | select <ref> <val...> | check <ref> [--uncheck]
   stealthcdp hover <ref|x,y> | drag <from> <to> | scroll [up|down|top|bottom]
   stealthcdp dialog <accept|dismiss> [prompt] | batch '<jsonSteps>'|--stdin [--snap|--diff]
-  stealthcdp eval ['<js>'] [--script-file <f>] [--save-as <name>] [--overwrite] [--arg <json>] [--main]
+  stealthcdp eval ['<js>'] [--script-file <f> (requires --script-dir)] [--save-as <name>] [--overwrite] [--arg <json>] [--main]
   stealthcdp downloads [list|wait|get] [--after N] [--filter <pat>] [--id <id>]
-  stealthcdp net [start|stop|read|clear|body] | console [start|stop|read|clear]
+  stealthcdp net [start|stop|read|clear|body] [--filter <pat>] [--errors] [--limit N] [--request-id <id>]
+  stealthcdp console [start|stop|read|clear] [--filter <pat>] [--errors] [--limit N] [--runtime]
   stealthcdp daemon start|stop|status`;
 
 export async function main(args: string[]): Promise<void> {
   const first = args[0];
   const isSubcommand = first !== undefined && CLI_SUBCOMMANDS.has(first);
+  const nestedHelpCommands = new Set(['daemon', 'downloads', 'net', 'console']);
   if (
     (!isSubcommand && (args.includes('--help') || args.includes('-h'))) ||
-    (isSubcommand && args.length === 2 && (args[1] === '--help' || args[1] === '-h'))
+    (isSubcommand && args.length === 2 && (args[1] === '--help' || args[1] === '-h')) ||
+    (isSubcommand &&
+      nestedHelpCommands.has(first) &&
+      args.length === 3 &&
+      (args[2] === '--help' || args[2] === '-h'))
   ) {
     console.error(HELP);
     return;

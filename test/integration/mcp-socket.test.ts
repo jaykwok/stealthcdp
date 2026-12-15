@@ -50,7 +50,6 @@ for (const version of ['2026-07-28']) {
     const server = await startBrowserMcpSocketServer({
       tokens: { [token]: 'alice', [bob]: 'bob' },
       browser: {
-        toolset: 'classic',
         launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
       },
     });
@@ -60,17 +59,16 @@ for (const version of ['2026-07-28']) {
       current = first.client;
       expect(current.getNegotiatedProtocolVersion()).toBe(version);
       expect((await current.listTools()).tools).toHaveLength(
-        process.env.STEALTHCDP_HEADFUL === '1' ? 6 : 5,
+        process.env.STEALTHCDP_HEADFUL === '1' ? 12 : 11,
       );
       expect(server.manager.stats().browsers).toBe(0);
       const { tabId } = await call(current, 'browser_navigate', {
         action: 'open',
         url: fixture.base + '/mcp',
       });
-      const found = await call(current, 'browser_observe', {
-        action: 'find',
+      const found = await call(current, 'browser_find', {
         tabId,
-        css: '#name',
+        target: { css: '#name' },
       });
       const ref = (found.elements as { ref: string }[])[0]!.ref;
       await call(current, 'browser_act', {
@@ -85,13 +83,13 @@ for (const version of ['2026-07-28']) {
           arg: '脚本😀',
         }),
       ).toEqual({ type: 'json', value: { text: 'socket 中文😀', arg: '脚本😀' } });
-      expect(
-        JSON.stringify(await call(current, 'browser_observe', { action: 'snapshot', tabId })),
-      ).toContain('socket 中文😀');
+      expect(JSON.stringify(await call(current, 'browser_snapshot', { tabId }))).toContain(
+        'socket 中文😀',
+      );
       const png = (
         await current.callTool({
-          name: 'browser_observe',
-          arguments: { action: 'screenshot', tabId },
+          name: 'browser_screenshot',
+          arguments: { tabId },
         })
       ).content[0]!;
       expect(png.type).toBe('image');
@@ -141,7 +139,7 @@ for (const version of ['2026-07-28'])
     const fixture = await fixtureServer();
     t.after(() => fixture.server.stop());
     const server = await startBrowserMcpSocketServer({
-      browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+      browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
       tokens: { [token]: 'alice' },
     });
     t.after(() => server.close());
@@ -158,8 +156,8 @@ for (const version of ['2026-07-28'])
     const wait = client
       .callTool(
         {
-          name: 'browser_observe',
-          arguments: { action: 'wait', tabId, css: '#never', timeout: 10000 },
+          name: 'browser_wait',
+          arguments: { tabId, condition: { target: { css: '#never' } }, timeout: 10000 },
         },
         { signal: abort.signal },
       )
@@ -172,16 +170,14 @@ for (const version of ['2026-07-28'])
     await poll(async () => (session.status().queuedOperations === 0 ? true : undefined), {
       timeout: 5000,
     });
-    const found = await call(client, 'browser_observe', {
-      action: 'find',
+    const found = await call(client, 'browser_find', {
       tabId,
-      css: '#name',
+      target: { css: '#name' },
     });
     const ref = (found.elements as { ref: string }[])[0]!.ref;
-    const pending = call(client, 'browser_observe', {
-      action: 'wait',
+    const pending = call(client, 'browser_wait', {
       tabId,
-      css: '#never',
+      condition: { target: { css: '#never' } },
       timeout: 10000,
     }).catch((e) => e);
     await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {
@@ -202,16 +198,16 @@ for (const version of ['2026-07-28'])
     });
     const next = await clientFor(server, version, first.transport.leaseId);
     client = next.client;
-    expect(
-      JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
-    ).not.toContain('must not run');
+    expect(JSON.stringify(await call(client, 'browser_snapshot', { tabId }))).not.toContain(
+      'must not run',
+    );
     await call(client, 'browser_act', {
       tabId,
       steps: [{ action: 'fill', ref, text: 'after cancel' }],
     });
-    expect(
-      JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
-    ).toContain('after cancel');
+    expect(JSON.stringify(await call(client, 'browser_snapshot', { tabId }))).toContain(
+      'after cancel',
+    );
   });
 
 for (const version of ['2026-07-28'])
@@ -271,7 +267,7 @@ test('socket pending-request and output limits close the exchange without unboun
   const fixture = await fixtureServer();
   t.after(() => fixture.server.stop());
   const server = await startBrowserMcpSocketServer({
-    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens: { [token]: 'alice' },
     maxRequestsPerConnection: 1,
   });
@@ -284,10 +280,9 @@ test('socket pending-request and output limits close the exchange without unboun
       url: fixture.base + '/mcp',
     });
     const session = server.manager.session('alice', conn.transport.leaseId!);
-    const waiting = call(client, 'browser_observe', {
-      action: 'wait',
+    const waiting = call(client, 'browser_wait', {
       tabId,
-      css: '#never',
+      condition: { target: { css: '#never' } },
       timeout: 10000,
     }).catch((e) => e);
     await poll(async () => (session.status().queuedOperations > 0 ? true : undefined), {

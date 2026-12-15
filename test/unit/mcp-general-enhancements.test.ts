@@ -41,7 +41,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Runtime.releaseObject', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
+  const manager = new BrowserSessionManager(options);
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id }, 'modern');
   const client = new Client(
@@ -259,12 +259,11 @@ test('non-ARIA cursor:pointer and isClickable promotion deduplicates inherited c
     ],
   }));
 
-  // 1. interactiveOnly snapshot includes option-a, option-b, icon-close, and contenteditable editor — NOT #root or disabledOverlay!
+  // 1. interactive snapshot includes option-a, option-b, icon-close, and contenteditable editor — NOT #root or disabledOverlay!
   const interactive = reported(
-    await f.tool('browser_observe', {
-      action: 'snapshot',
+    await f.tool('browser_snapshot', {
       tabId,
-      interactiveOnly: true,
+      mode: 'interactive',
       includeBoxes: false,
     }),
   );
@@ -287,9 +286,7 @@ test('non-ARIA cursor:pointer and isClickable promotion deduplicates inherited c
   expect(interactiveText).toContain('- generic "B. Merge Sort" [e2] clickable');
 
   // 2. Full snapshot suppresses duplicated child StaticText under promoted options and gives StaticText ref:null!
-  const full = reported(
-    await f.tool('browser_observe', { action: 'snapshot', tabId, interactiveOnly: false }),
-  );
+  const full = reported(await f.tool('browser_snapshot', { tabId, mode: 'full' }));
   const overlayStatic = full.nodes.find(
     (n: any) => n.role === 'StaticText' && n.name === 'Overlay Text',
   );
@@ -304,8 +301,7 @@ test('non-ARIA cursor:pointer and isClickable promotion deduplicates inherited c
   const png = encodePng({ width: 1000, height: 800, data: new Uint8Array(1000 * 800 * 4) });
   f.chrome.handle('Page.captureScreenshot', () => ({ data: png.toString('base64') }));
   const marked = reported(
-    await f.tool('browser_observe', {
-      action: 'screenshot',
+    await f.tool('browser_screenshot', {
       tabId,
       marks: 'interactive',
       maxWidth: 1000,
@@ -498,7 +494,10 @@ test('Element.fill and Element.type support editor containers, shortcut clearing
 });
 
 test('InputPolicy.activateTab:never suppresses automatic Page.bringToFront while preserving explicit bringToFront', async (t) => {
-  const f = await scriptedMcp(t, { inputPolicy: { mode: 'instant', activateTab: 'never' } });
+  const f = await scriptedMcp(t, {
+    inputPolicy: { mode: 'instant', activateTab: 'never' },
+    extensions: ['downloads', 'evaluate', 'handoff', 'admin'],
+  });
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
   const bringCount = () => f.chrome.commands.filter((c) => c.method === 'Page.bringToFront').length;
@@ -529,13 +528,14 @@ test('InputPolicy.activateTab:never suppresses automatic Page.bringToFront while
   await tab.bringToFront();
   expect(bringCount()).toBe(1);
 
-  // browser_devtools(input_policy) validates & updates activateTab
+  // browser_admin(input_policy_set) validates & updates activateTab
   const updated = reported(
-    await f.tool('browser_devtools', {
-      action: 'input_policy',
-      subAction: 'set',
-      tabId,
-      policy: { activateTab: 'auto' },
+    await f.tool('browser_admin', {
+      command: {
+        action: 'input_policy_set',
+        tabId,
+        policy: { activateTab: 'auto' },
+      },
     }),
   );
   expect(updated.policy.activateTab).toBe('auto');
@@ -547,7 +547,7 @@ test('InputPolicy.activateTab:never suppresses automatic Page.bringToFront while
   ).toThrow('Invalid activateTab mode');
 });
 
-test('browser_navigate(tabs) probes visible/focused without blocking on pending dialogs and tracks activeTabId when minimized', async (t) => {
+test('browser_tabs probes visible/focused without blocking on pending dialogs and tracks activeTabId when minimized', async (t) => {
   const f = await scriptedMcp(t);
   const { tabId: t1 } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const { tabId: t2 } = reported(await f.tool('browser_navigate', { action: 'open' }));
@@ -566,7 +566,7 @@ test('browser_navigate(tabs) probes visible/focused without blocking on pending 
   });
 
   // 1. t2 is focused and visible -> activeTabId='t2'
-  const first = reported(await f.tool('browser_navigate', { action: 'tabs' }));
+  const first = reported(await f.tool('browser_tabs'));
   expect(first.activeTabId).toBe('t2');
   expect(first.tabs.find((x: any) => x.tabId === 't1')).toMatchObject({
     active: false,
@@ -584,7 +584,7 @@ test('browser_navigate(tabs) probes visible/focused without blocking on pending 
     [raw1.session.id!]: { visible: false, focused: false },
     [raw2.session.id!]: { visible: false, focused: false },
   };
-  const minimized = reported(await f.tool('browser_navigate', { action: 'tabs' }));
+  const minimized = reported(await f.tool('browser_tabs'));
   expect(minimized.activeTabId).toBe('t2');
 
   // 3. User switches to t1 -> activeTabId follows to 't1'
@@ -592,10 +592,10 @@ test('browser_navigate(tabs) probes visible/focused without blocking on pending 
     [raw1.session.id!]: { visible: true, focused: true },
     [raw2.session.id!]: { visible: false, focused: false },
   };
-  const switched = reported(await f.tool('browser_navigate', { action: 'tabs' }));
+  const switched = reported(await f.tool('browser_tabs'));
   expect(switched.activeTabId).toBe('t1');
 
-  // 4. Open JS dialog on t1 -> browser_navigate(tabs) skips evaluating t1 so it never hangs!
+  // 4. Open JS dialog on t1 -> browser_tabs skips evaluating t1 so it never hangs!
   evaluatedSessions.length = 0;
   f.chrome.emit(
     'Page.javascriptDialogOpening',
@@ -609,7 +609,7 @@ test('browser_navigate(tabs) probes visible/focused without blocking on pending 
     raw1.session.id,
   );
   await f.browser.cdp.send('Browser.getVersion');
-  const withDialog = reported(await f.tool('browser_navigate', { action: 'tabs' }));
+  const withDialog = reported(await f.tool('browser_tabs'));
   expect(evaluatedSessions).not.toContain(raw1.session.id);
   expect(withDialog.tabs.find((x: any) => x.tabId === 't1').dialog).toMatchObject({
     type: 'alert',
@@ -764,22 +764,21 @@ test('beforeAction blocks mutating, navigation, dialog, and batch substeps befor
     tab.session.id,
   );
   await f.browser.cdp.send('Browser.getVersion');
-  const blockedDialog = await f.tool('browser_act', {
+  const blockedDialog = await f.tool('browser_dialog', {
     tabId,
-    steps: [{ action: 'dialog', accept: true }],
+    accept: true,
   });
   expect(blockedDialog.isError).toBe(true);
   expect(reported(blockedDialog)).toMatchObject({
     error: 'ActionBlockedError',
     retryable: false,
     reason: 'danger-dialog',
-    failedStepIndex: 0,
-    failedStepAction: 'dialog',
+    action: 'dialog',
   });
   expect(dialogHandled).toBe(0);
-  const dismissedDialog = await f.tool('browser_act', {
+  const dismissedDialog = await f.tool('browser_dialog', {
     tabId,
-    steps: [{ action: 'dialog', accept: false }],
+    accept: false,
   });
   expect(dismissedDialog.isError).toBeFalsy();
   expect(dialogHandled).toBe(1);
@@ -854,16 +853,16 @@ test('defaultIncludeBoxes:false omits boxes by default and snapshotDiff isolates
     ],
   }));
 
-  // 1. Default browser_observe(snapshot) omits @x,y WxH boxes while keeping offscreen markers!
-  const fullSnap = await f.tool('browser_observe', { action: 'snapshot', tabId });
+  // 1. Full browser_snapshot omits @x,y WxH boxes by default when defaultIncludeBoxes:false while keeping offscreen markers!
+  const fullSnap = await f.tool('browser_snapshot', { tabId, mode: 'full' });
   expect(reported(fullSnap).includeBoxes).toBe(false);
   expect(replyText(fullSnap)).not.toContain('@');
   expect(replyText(fullSnap)).toContain('offscreen');
 
   // Explicit includeBoxes:true still returns boxes
-  const withBoxes = await f.tool('browser_observe', {
-    action: 'snapshot',
+  const withBoxes = await f.tool('browser_snapshot', {
     tabId,
+    mode: 'full',
     includeBoxes: true,
   });
   expect(replyText(withBoxes)).toContain('@10,80 100x30');
@@ -1225,9 +1224,7 @@ test('non-ARIA selected class and data-state heuristics drive snapshotDiff witho
     ],
   }));
 
-  const snap1 = reported(
-    await f.tool('browser_observe', { action: 'snapshot', tabId, interactiveOnly: true }),
-  );
+  const snap1 = reported(await f.tool('browser_snapshot', { tabId, mode: 'interactive' }));
   const byName = (snap: any, name: string) => snap.nodes.find((n: any) => n.name === name);
   expect(byName(snap1, 'Option A').states).toEqual({ clickable: true });
   expect(byName(snap1, 'Option B').states).toEqual({ clickable: true });
@@ -1238,11 +1235,9 @@ test('non-ARIA selected class and data-state heuristics drive snapshotDiff witho
   // Clicking Option A adds el-radio--checked and Option B toggles inner dot is-checked -> diff catches both!
   optionASelected = true;
   optionBInnerChecked = true;
-  const diffRes = await f.tool('browser_observe', {
-    action: 'snapshot',
+  const diffRes = await f.tool('browser_snapshot', {
     tabId,
-    interactiveOnly: true,
-    diff: true,
+    mode: 'diff',
   });
   const diff = reported(diffRes).diff;
   expect(reported(diffRes).nodes).toBeUndefined();
@@ -1254,7 +1249,7 @@ test('non-ARIA selected class and data-state heuristics drive snapshotDiff witho
   expect(replyText(diffRes)).toContain('state:selected');
 });
 
-test('tabId supports "active" alias and optional omission on non-destructive tools while browser_navigate(close_tab) stays explicit', async (t) => {
+test('tabId supports "active" alias and optional omission on non-destructive tools while browser_close_tab stays explicit', async (t) => {
   const seenTabIds: Array<string | undefined> = [];
   const f = await scriptedMcp(t, {
     beforeAction: (ctx) => {
@@ -1303,7 +1298,7 @@ test('tabId supports "active" alias and optional omission on non-destructive too
   expect(evalActive.isError).toBeFalsy();
   expect(seenTabIds).toEqual([t1]);
 
-  // browser_act(dialog) with omitted tabId routes directly to the tab holding the open JS dialog
+  // browser_dialog with omitted tabId routes directly to the tab holding the open JS dialog
   f.chrome.handle('Page.handleJavaScriptDialog', () => {});
   f.chrome.emit(
     'Page.javascriptDialogOpening',
@@ -1317,26 +1312,24 @@ test('tabId supports "active" alias and optional omission on non-destructive too
     raw2.session.id,
   );
   await f.browser.cdp.send('Browser.getVersion');
-  const dialogRes = reported(
-    await f.tool('browser_act', { steps: [{ action: 'dialog', accept: false }] }),
-  );
+  const dialogRes = reported(await f.tool('browser_dialog', { accept: false }));
   expect(dialogRes).toMatchObject({
-    completedSteps: 1,
-    totalSteps: 1,
+    action: 'dialog',
+    handled: true,
     tabId: t2,
-    stepResults: [expect.objectContaining({ index: 0, action: 'dialog', handled: true })],
   });
 
-  // Destructive browser_navigate(close_tab) rejects omitted tabId, but accepts explicit 'active'
-  const omitClose = await f.tool('browser_navigate', { action: 'close_tab' });
+  // Destructive browser_close_tab rejects omitted tabId and "active", requiring an explicit concrete tabId
+  const omitClose = await f.tool('browser_close_tab', {});
   expect(omitClose.isError).toBe(true);
-  const activeClose = reported(
-    await f.tool('browser_navigate', { action: 'close_tab', tabId: 'active' }),
-  );
-  expect(activeClose).toEqual({ closed: t1 });
+  const activeClose = await f.tool('browser_close_tab', { tabId: 'active' });
+  expect(activeClose.isError).toBe(true);
+  expect(reported(activeClose).error).toBe('TypeError');
+  const explicitClose = reported(await f.tool('browser_close_tab', { tabId: t1 }));
+  expect(explicitClose).toEqual({ closed: t1 });
 });
 
-test('MCP schemas omit prefixItems/items:false, flatten browser_observe(find), and drop x-mcp-header under compatibleSchemas/auto', async (t) => {
+test('MCP schemas omit prefixItems/items:false, validate browser_find target locators, and drop x-mcp-header under compatibleSchemas/auto', async (t) => {
   // 1. Modern server: zero prefixItems, x-mcp-header retained for HTTP 2026-07-28
   const modern = await scriptedMcp(t);
   const modernTools = await modern.client.listTools();
@@ -1344,7 +1337,7 @@ test('MCP schemas omit prefixItems/items:false, flatten browser_observe(find), a
   expect(modernJson).not.toContain('prefixItems');
   expect(modernJson).toContain('"x-mcp-header":"Tab-Id"');
 
-  // 2. browser_observe(find) accepts flat css/xpath/text/role/name/exact alongside legacy selector
+  // 2. browser_find accepts structured target { role, name, exact }
   const { tabId } = reported(await modern.tool('browser_navigate', { action: 'open' }));
   modern.chrome.handle('Accessibility.getFullAXTree', () => ({
     nodes: [
@@ -1371,30 +1364,26 @@ test('MCP schemas omit prefixItems/items:false, flatten browser_observe(find), a
       ],
     },
   }));
-  const flatRole = reported(
-    await modern.tool('browser_observe', {
-      action: 'find',
-      role: 'button',
-      name: 'Next Question',
-      exact: true,
+  const roleMatch = reported(
+    await modern.tool('browser_find', {
+      target: { role: 'button', name: 'Next Question', exact: true },
     }),
   );
-  expect(flatRole.tabId).toBe(tabId);
-  expect(flatRole.elements).toHaveLength(1);
-  expect(flatRole.elements[0]).toMatchObject({ role: 'button', name: 'Next Question' });
+  expect(roleMatch.tabId).toBe(tabId);
+  expect(roleMatch.elements).toHaveLength(1);
+  expect(roleMatch.elements[0]).toMatchObject({ role: 'button', name: 'Next Question' });
 
-  // Conflicting or missing locators fail cleanly with TypeError
-  expect((await modern.tool('browser_observe', { action: 'find', tabId })).isError).toBe(true);
+  // Conflicting or missing locators fail cleanly
+  expect((await modern.tool('browser_find', { tabId })).isError).toBe(true);
   expect(
-    (await modern.tool('browser_observe', { action: 'find', tabId, css: '#a', text: 'b' })).isError,
+    (await modern.tool('browser_find', { tabId, target: { css: '#a', text: 'b' } })).isError,
   ).toBe(true);
   expect(
-    (await modern.tool('browser_observe', { action: 'find', tabId, css: '#a', name: 'foo' }))
-      .isError,
+    (await modern.tool('browser_find', { tabId, target: { css: '#a', name: 'foo' } })).isError,
   ).toBe(true);
 
-  // 3. Zero-config InMemoryTransport client connects to createCompatibleBrowserMcpServer without versionNegotiation config
-  const compatServer = createBrowserMcpServer({ toolset: 'classic' });
+  // 3. Zero-config InMemoryTransport client connects to createBrowserMcpServer without versionNegotiation config
+  const compatServer = createBrowserMcpServer();
   const [a, b] = InMemoryTransport.createLinkedPair();
   await compatServer.connect(b);
   const zeroConfigClient = new Client({ name: 'zero-config', version: '1.0.0' });
@@ -1409,14 +1398,14 @@ test('MCP schemas omit prefixItems/items:false, flatten browser_observe(find), a
   expect(compatJson).not.toContain('x-mcp-header');
   const compatTabs = reported(
     (await zeroConfigClient.callTool({
-      name: 'browser_navigate',
-      arguments: { action: 'tabs' },
+      name: 'browser_tabs',
+      arguments: {},
     })) as CallToolResult,
   );
   expect(compatTabs).toMatchObject({ connected: false, tabs: [], activeTabId: null });
 
-  // Pinned modern (2026-07-28) client also works against createCompatibleBrowserMcpServer
-  const modernOverAuto = createBrowserMcpServer({ toolset: 'classic' });
+  // Pinned modern (2026-07-28) client also works against createBrowserMcpServer (auto)
+  const modernOverAuto = createBrowserMcpServer();
   const [c, d] = InMemoryTransport.createLinkedPair();
   await modernOverAuto.connect(d);
   const pinnedModern = new Client(
@@ -1813,9 +1802,7 @@ test('selectNodes folds atomic MathML subtrees into single ref-less lines while 
     ],
   }));
 
-  const full = reported(
-    await f.tool('browser_observe', { action: 'snapshot', tabId, interactiveOnly: false }),
-  );
+  const full = reported(await f.tool('browser_snapshot', { tabId, mode: 'full' }));
   const mathNodes = full.nodes.filter((n: any) => n.role === 'MathMLMath');
   expect(mathNodes[0]).toMatchObject({ role: 'MathMLMath', name: '1 ≤ n ≤ 10^5', ref: null });
   expect(mathNodes[1]).toMatchObject({ role: 'MathMLMath', name: '(a + b)/sqrt(n)', ref: null });
@@ -2011,7 +1998,7 @@ test('chunked fill bounds chunk count, adapts to slow IPC within tight deadlines
   // 3. Explicit defaultTimeout on BrowserMcpOptions applies across tools (clamped to operationTimeout)
   const custom = await scriptedMcp(t, { operationTimeout: 60_000, defaultTimeout: 45_000 });
   const listed = await custom.client.listTools();
-  const waitTool = listed.tools.find((item) => item.name === 'browser_observe');
+  const waitTool = listed.tools.find((item) => item.name === 'browser_wait');
   expect((waitTool?.inputSchema.properties as Record<string, any>)?.timeout?.default).toBe(45_000);
   expect(() => new BrowserSessionManager({ defaultTimeout: 0 })).toThrow(RangeError);
 });
@@ -2113,7 +2100,10 @@ test('chunked fill uses indent-safe chunk boundaries preventing auto-indent stac
 });
 
 test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into browser_act steps', async (t) => {
-  const f = await scriptedMcp(t, { operationTimeout: 60_000 });
+  const f = await scriptedMcp(t, {
+    operationTimeout: 60_000,
+    extensions: ['downloads', 'evaluate', 'handoff', 'admin'],
+  });
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
   const chunks: string[] = [];
@@ -2144,13 +2134,14 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
     '}',
   ].join('\n');
 
-  // 1. Configure fillCadence: 'auto' via browser_devtools(input_policy) in human mode
+  // 1. Configure fillCadence: 'auto' via browser_admin(input_policy_set) in human mode
   const polAuto = reported(
-    await f.tool('browser_devtools', {
-      action: 'input_policy',
-      subAction: 'set',
-      tabId,
-      policy: { mode: 'human', seed: 7, fillCadence: 'auto' },
+    await f.tool('browser_admin', {
+      command: {
+        action: 'input_policy_set',
+        tabId,
+        policy: { mode: 'human', seed: 7, fillCadence: 'auto' },
+      },
     }),
   );
   expect(polAuto.policy.fillCadence).toBe('auto');
@@ -2185,11 +2176,12 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
   expect(chunks).toEqual([multiLine]);
 
   // In instant mode, fillCadence: 'auto' keeps multi-line fills instant
-  await f.tool('browser_devtools', {
-    action: 'input_policy',
-    subAction: 'set',
-    tabId,
-    policy: { mode: 'instant', fillCadence: 'auto' },
+  await f.tool('browser_admin', {
+    command: {
+      action: 'input_policy_set',
+      tabId,
+      policy: { mode: 'instant', fillCadence: 'auto' },
+    },
   });
   chunks.length = 0;
   expect(
@@ -2200,11 +2192,12 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
 
   // 2. Policy fillCadence: 'chunked' expands omitted MCP timeout and passes undefined cadence to Element.fill
   const polChunked = reported(
-    await f.tool('browser_devtools', {
-      action: 'input_policy',
-      subAction: 'set',
-      tabId,
-      policy: { mode: 'human', fillCadence: 'chunked' },
+    await f.tool('browser_admin', {
+      command: {
+        action: 'input_policy_set',
+        tabId,
+        policy: { mode: 'human', fillCadence: 'chunked' },
+      },
     }),
   );
   expect(polChunked.policy.fillCadence).toBe('chunked');
@@ -2230,22 +2223,24 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
   // Legacy object fillCadence is rejected by MCP schema validation
   expect(
     (
-      await f.tool('browser_devtools', {
-        action: 'input_policy',
-        subAction: 'set',
-        tabId,
-        policy: { mode: 'human', fillCadence: { mode: 'chunked', maxDurationMs: 20_000 } },
+      await f.tool('browser_admin', {
+        command: {
+          action: 'input_policy_set',
+          tabId,
+          policy: { mode: 'human', fillCadence: { mode: 'chunked', maxDurationMs: 20_000 } },
+        },
       })
     ).isError,
   ).toBe(true);
 
-  // Policy fillDelay round-trips through MCP input_policy and rejects reversed / out-of-range pairs
+  // Policy fillDelay round-trips through MCP input_policy_set and rejects reversed / out-of-range pairs
   const polDelay = reported(
-    await f.tool('browser_devtools', {
-      action: 'input_policy',
-      subAction: 'set',
-      tabId,
-      policy: { mode: 'human', fillCadence: 'auto', fillDelay: [250, 500] },
+    await f.tool('browser_admin', {
+      command: {
+        action: 'input_policy_set',
+        tabId,
+        policy: { mode: 'human', fillCadence: 'auto', fillDelay: [250, 500] },
+      },
     }),
   );
   expect(polDelay.policy.fillDelay).toEqual([250, 500]);
@@ -2255,11 +2250,12 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
   ]) {
     expect(
       (
-        await f.tool('browser_devtools', {
-          action: 'input_policy',
-          subAction: 'set',
-          tabId,
-          policy: { fillDelay: bad },
+        await f.tool('browser_admin', {
+          command: {
+            action: 'input_policy_set',
+            tabId,
+            policy: { fillDelay: bad },
+          },
         })
       ).isError,
     ).toBe(true);

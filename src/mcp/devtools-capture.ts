@@ -359,11 +359,18 @@ export class DevtoolsCaptureManager {
     return this.captures.get(rawTabId) === capture && !capture.stopped;
   }
 
-  readNetwork(tab: Tab, filterOrOptions: string | NetworkReadOptions | undefined, limit = 50) {
+  readNetwork(
+    tab: Tab,
+    filterOrOptions: string | NetworkReadOptions | undefined,
+    limit = 50,
+    canStartCapture = !this.options.readOnly,
+  ) {
     const capture = this.captures.get(tab.id);
     if (!capture)
       throw new Error(
-        'Network capture is off; call browser_devtools({ action: "network", subAction: "start" })',
+        canStartCapture
+          ? 'Network capture is off; call browser_capture({ channel: "network", action: "start" })'
+          : 'Network capture is off for this session',
       );
     const options: NetworkReadOptions =
       typeof filterOrOptions === 'object' && filterOrOptions !== null
@@ -384,6 +391,7 @@ export class DevtoolsCaptureManager {
     requestId: string,
     maxBytes?: number,
     wait: WaitOptions = {},
+    canStartCapture = !this.options.readOnly,
   ): Promise<NetworkBodyResult> {
     if (this.options.readOnly)
       throw new Error('Reading network response bodies is disabled in read-only mode');
@@ -395,7 +403,9 @@ export class DevtoolsCaptureManager {
     const capture = this.captures.get(tab.id);
     if (!capture)
       throw new Error(
-        'Network capture is off; call browser_devtools({ action: "network", subAction: "start" })',
+        canStartCapture
+          ? 'Network capture is off; call browser_capture({ channel: "network", action: "start" })'
+          : 'Network capture is off for this session',
       );
     const record = capture.byRequestId.get(requestId);
     if (!record) return { requestId, available: false, reason: 'evicted' };
@@ -647,11 +657,13 @@ export class DevtoolsCaptureManager {
     }
   }
 
-  consoleRead(tab: Tab, options: ConsoleReadOptions) {
+  consoleRead(tab: Tab, options: ConsoleReadOptions, canStartCapture = !this.options.readOnly) {
     const state = this.consoles.get(tab.id);
     if (!state)
       throw new Error(
-        'Console capture is off; call browser_devtools({ action: "console", subAction: "start" })',
+        canStartCapture
+          ? 'Console capture is off; call browser_capture({ channel: "console", action: "start" })'
+          : 'Console capture is off for this session',
       );
     const levelSet = options.levels?.length ? new Set(options.levels) : undefined;
     const needle = options.filter?.toLowerCase();

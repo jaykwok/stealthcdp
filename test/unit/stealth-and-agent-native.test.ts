@@ -67,7 +67,12 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Runtime.releaseObject', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
+  const manager = new BrowserSessionManager({
+    ...(options.readOnly || options.toolset === 'inspect'
+      ? {}
+      : { extensions: ['downloads', 'evaluate', 'handoff', 'network', 'console', 'admin'] }),
+    ...options,
+  });
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -896,13 +901,20 @@ test('MCP security: stealth globalThis el binding, sanitized readState SyntaxErr
   assert.match(help.stderr, /CLI thin-client subcommands/);
 });
 
-test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-tool surface, templates, batch, settle, openerTabId, downloads and console lifecycle', async (t) => {
-  // 1. Default headless server registers 5 tools (omitting browser_handoff when handoff is off); readOnly registers 3.
+test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, tool surface, templates, batch, settle, openerTabId, downloads and console lifecycle', async (t) => {
+  // 1. readOnly defaults to inspect (6 read-only tools); full agent server with extensions exposes act/handoff/devtools tools.
   const readOnly = await scriptedMcp(t, { readOnly: true, launch: { headless: true } });
   const roTools = (await readOnly.client.listTools()).tools.map((x) => x.name);
-  assert.deepEqual(roTools, ['browser_navigate', 'browser_observe', 'browser_devtools']);
+  assert.deepEqual(roTools, [
+    'browser_tabs',
+    'browser_snapshot',
+    'browser_find',
+    'browser_read',
+    'browser_wait',
+    'browser_screenshot',
+  ]);
 
-  // Full server with allowConsoleRuntime + downloadDir + humanInteraction registers all 6 tools.
+  // Full server with allowConsoleRuntime + downloadDir + humanInteraction registers core + extensions.
   const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-dl-'));
   t.after(() => rm(dlDir, { recursive: true, force: true }));
   const f = await scriptedMcp(t, {
@@ -911,9 +923,10 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     humanInteraction: true,
   });
   const fullTools = (await f.client.listTools()).tools.map((x) => x.name);
-  assert.equal(fullTools.length, 6);
   assert.ok(fullTools.includes('browser_act'));
   assert.ok(fullTools.includes('browser_handoff'));
+  assert.ok(fullTools.includes('browser_downloads'));
+  assert.ok(fullTools.includes('browser_capture'));
 
   // Parameterized ResourceTemplates do NOT alter static resources/list (strictly 2).
   assert.deepEqual(
@@ -1011,24 +1024,24 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     ],
   }));
 
-  // First diff: true call with no baseline falls back to full snapshot and caches baseline.
-  const firstDiff = await f.tool('browser_observe', { action: 'snapshot', tabId, diff: true });
+  // First mode: 'diff' call with no baseline falls back to snapshot and caches baseline.
+  const firstDiff = await f.tool('browser_snapshot', { tabId, mode: 'diff' });
   assert.equal(reported(firstDiff).diff, undefined);
-  assert.equal(reported(firstDiff).nodes.length, 3);
+  assert.equal(reported(firstDiff).nodes.length, 1);
 
-  // Mutate page on same document generation -> diff: true reports compact structural delta.
+  // Mutate page on same document generation -> mode: 'diff' reports compact structural delta.
   buttonLabel = 'Saved!';
   extraVisible = true;
-  const diffSnap = await f.tool('browser_observe', { action: 'snapshot', tabId, diff: true });
+  const diffSnap = await f.tool('browser_snapshot', { tabId, mode: 'diff' });
   const diffData = reported(diffSnap).diff;
   assert.equal(reported(diffSnap).nodes, undefined);
   assert.ok(diffData, 'expected diff object on matching generation');
   assert.equal(diffData.added.length, 1);
   assert.equal(diffData.changed.length, 1);
-  assert.equal(diffData.unchangedCount, 2);
-  assert.match(replyText(diffSnap), /\+1 added, ~1 changed, -0 removed, =2 unchanged/);
+  assert.equal(diffData.unchangedCount, 0);
+  assert.match(replyText(diffSnap), /\+1 added, ~1 changed, -0 removed, =0 unchanged/);
 
-  // Cross-document navigation increments generation -> diff: true automatically falls back to full snapshot.
+  // Cross-document navigation increments generation -> mode: 'diff' automatically falls back to full snapshot.
   const navDone = tab.session.waitFor('Page.frameNavigated');
   f.chrome.emit(
     'Page.frameNavigated',
@@ -1039,11 +1052,11 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     tab.session.id,
   );
   await navDone;
-  const postNavDiff = await f.tool('browser_observe', { action: 'snapshot', tabId, diff: true });
+  const postNavDiff = await f.tool('browser_snapshot', { tabId, mode: 'diff' });
   assert.equal(reported(postNavDiff).diff, undefined);
 
   // Truncated snapshot includes landmarks from full tree!
-  const truncatedSnap = await f.tool('browser_observe', { action: 'snapshot', tabId, limit: 1 });
+  const truncatedSnap = await f.tool('browser_snapshot', { tabId, mode: 'full', limit: 1 });
   assert.equal(reported(truncatedSnap).truncated, true);
   assert.equal(reported(truncatedSnap).landmarks.length, 2);
   assert.match(
@@ -1055,7 +1068,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   const tplSnap = await f.client.readResource({ uri: `browser://tabs/${tabId}/snapshot` });
   assert.match((tplSnap.contents[0] as { text: string }).text, /Tab t1 frame f1/);
 
-  // Role normalization: { role: 'option' } matches MenuListOption, and browser_observe find renders compact text.
+  // Role normalization: { role: 'option' } matches MenuListOption, and browser_find renders compact text.
   f.chrome.handle('Accessibility.queryAXTree', () => ({
     nodes: [
       {
@@ -1106,10 +1119,9 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     }
     return { result: { type: 'boolean', value: true } };
   });
-  const foundOpt = await f.tool('browser_observe', {
-    action: 'find',
+  const foundOpt = await f.tool('browser_find', {
     tabId,
-    role: 'option',
+    target: { role: 'option' },
   });
   assert.equal(reported(foundOpt).elements.length, 1);
   assert.equal(reported(foundOpt).elements[0].role, 'MenuListOption');
@@ -1125,7 +1137,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     capturedScale = p?.clip?.scale ?? 1;
     return { data: png.toString('base64') };
   });
-  const unmarked = await f.tool('browser_observe', { action: 'screenshot', tabId, maxWidth: 640 });
+  const unmarked = await f.tool('browser_screenshot', { tabId, maxWidth: 640 });
   assert.equal(unmarked.isError, undefined);
   assert.ok(Math.abs(capturedScale - 0.25) < 1e-4);
 
@@ -1316,8 +1328,8 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   const errWithId = new HandoffActiveError('locked', { handoffId: 'h-123' });
   assert.equal(errWithId.handoffId, 'h-123');
 
-  // Compact text renderer for browser_devtools({ action: 'network', subAction: 'read' }).
-  await f.tool('browser_devtools', { action: 'network', subAction: 'start', tabId });
+  // Compact text renderer for browser_network.
+  await f.tool('browser_capture', { channel: 'network', action: 'start', tabId });
   const respReceived = tab.session.waitFor('Network.responseReceived');
   f.chrome.emit(
     'Network.requestWillBeSent',
@@ -1353,13 +1365,13 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     tab.session.id,
   );
   await respReceived;
-  const readNet = await f.tool('browser_devtools', { action: 'network', subAction: 'read', tabId });
+  const readNet = await f.tool('browser_network', { tabId });
   assert.equal(reported(readNet).entries.length, 1);
   assert.match(
     replyText(readNet),
     /Network \(1 of 1 matching entries\):\n- \[req-compact-1\] POST 201 1000ms Fetch application\/json https:\/\/api\.test\/v1\/orders/,
   );
-  await f.tool('browser_devtools', { action: 'network', subAction: 'stop', tabId });
+  await f.tool('browser_capture', { channel: 'network', action: 'stop', tabId });
 
   // Popup openerTabId tracking + self-closing popup fallback snapshot to opener tab.
   const { tabId: popupTabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
@@ -1376,7 +1388,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     },
   });
   await f.browser.cdp.send('Browser.getVersion');
-  const tabsReply = reported(await f.tool('browser_navigate', { action: 'tabs' }));
+  const tabsReply = reported(await f.tool('browser_tabs', {}));
   const popupEntry = tabsReply.tabs.find((x: any) => x.tabId === popupTabId);
   assert.equal(popupEntry?.openerTabId, tabId);
   const popRef = f.session.addRef(
@@ -1406,11 +1418,11 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   assert.equal(reported(popClick).snapshot?.tabId, tabId);
   assert.match(replyText(popClick), new RegExp(`Tab ${tabId} frame`));
 
-  // 6. browser_devtools console: releases RemoteObject handles, sends Log.disable on stop, preserves sticky runtimeEnabled, attaches dynamic OOPIFs.
+  // 6. browser_capture/browser_console: releases RemoteObject handles, sends Log.disable on stop, preserves sticky runtimeEnabled, attaches dynamic OOPIFs.
   f.chrome.handle('Runtime.enable', () => {});
-  await f.tool('browser_devtools', {
-    action: 'console',
-    subAction: 'start',
+  await f.tool('browser_capture', {
+    channel: 'console',
+    action: 'start',
     tabId,
     includeRuntime: true,
   });
@@ -1449,7 +1461,7 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   );
   assert.ok(releasedIds.includes('arg-obj-1'));
   assert.ok(releasedIds.includes('ex-obj-2'));
-  const readCon = await f.tool('browser_devtools', { action: 'console', subAction: 'read', tabId });
+  const readCon = await f.tool('browser_console', { tabId });
   assert.match(replyText(readCon), /Console \(2 of 2 matching entries, runtime=on\):/);
   assert.ok(
     reported(readCon).entries.some((e: any) => String(e.text).includes('raw-string-throw')),
@@ -1474,10 +1486,10 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
   );
 
   // Stop sends Log.disable; restarting without includeRuntime still reports sticky runtimeEnabled: true!
-  await f.tool('browser_devtools', { action: 'console', subAction: 'stop', tabId });
+  await f.tool('browser_capture', { channel: 'console', action: 'stop', tabId });
   assert.ok(f.chrome.commands.some((c) => c.method === 'Log.disable'));
   const restarted = reported(
-    await f.tool('browser_devtools', { action: 'console', subAction: 'start', tabId }),
+    await f.tool('browser_capture', { channel: 'console', action: 'start', tabId }),
   );
   assert.equal(restarted.capturing, true);
   assert.equal(restarted.runtimeEnabled, true);
@@ -1541,11 +1553,10 @@ test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, 6-too
     ],
   }));
   const subSnap = reported(
-    await f.tool('browser_observe', {
-      action: 'snapshot',
+    await f.tool('browser_snapshot', {
       tabId,
       frameId: 'sub-clip',
-      viewportOnly: true,
+      mode: 'viewport',
     }),
   );
   assert.deepEqual(

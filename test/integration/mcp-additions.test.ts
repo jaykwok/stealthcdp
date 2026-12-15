@@ -17,7 +17,7 @@ for (const transport of ['pipe', 'websocket'] as const)
     const fixture = await fixtureServer();
     const directory = await mkdtemp(join(tmpdir(), 'stealthcdp-mcp-additions-'));
     const server = createBrowserMcpServer({
-      toolset: 'classic',
+      extensions: ['evaluate', 'network', 'admin'],
       launch: { transport, headless: process.env.STEALTHCDP_HEADFUL !== '1' },
       stateDir: directory,
     });
@@ -47,48 +47,43 @@ for (const transport of ['pipe', 'websocket'] as const)
       await evaluate(
         `document.body.insertAdjacentHTML('beforeend', '<input type="password" value="private-secret"><a id="hash" href="#next">Next</a><button id="once" onclick="globalThis.clicks=(globalThis.clicks||0)+1">Once</button>');`,
       );
-      const { elements } = await call('browser_observe', {
-        action: 'find',
+      const { elements } = await call('browser_find', {
         tabId,
-        css: '#name',
+        target: { css: '#name' },
       });
       expect(elements[0]).toMatchObject({ role: 'textbox', tag: 'input', visible: true });
       await call('browser_act', {
         tabId,
         steps: [{ action: 'fill', ref: elements[0].ref, text: 'Ada' }],
       });
-      const snapshot = await tool('browser_observe', {
-        action: 'snapshot',
+      const snapshot = await tool('browser_snapshot', {
         tabId,
-        interactiveOnly: true,
+        mode: 'interactive',
       });
       expect(JSON.stringify(snapshot)).not.toContain('private-secret');
       expect((snapshot.content[0] as { text: string }).text).toContain('value="Ada"');
-      const subtree = await call('browser_observe', {
-        action: 'snapshot',
+      const subtree = await call('browser_snapshot', {
         tabId,
         root: elements[0].ref,
-        interactiveOnly: true,
+        mode: 'interactive',
       });
       expect(subtree.nodes).toHaveLength(1);
       expect(subtree.nodes[0].ref).toBe(elements[0].ref);
-      const first = await call('browser_observe', {
-        action: 'snapshot',
+      const first = await call('browser_snapshot', {
         tabId,
-        interactiveOnly: true,
+        mode: 'interactive',
         limit: 1,
       });
       expect(first.nextOffset).toBe(1);
-      const second = await call('browser_observe', {
-        action: 'snapshot',
+      const second = await call('browser_snapshot', {
         tabId,
-        interactiveOnly: true,
+        mode: 'interactive',
         offset: 1,
         limit: 1,
       });
       expect(second.nodes[0].ref).not.toBe(first.nodes[0].ref);
       const find = async (css: string) =>
-        (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref;
+        (await call('browser_find', { tabId, target: { css } })).elements[0].ref;
       // The timeout covers the click as well as the wait for a navigation that never starts,
       // which uses all of it.
       const failed = await tool('browser_act', {
@@ -110,13 +105,11 @@ for (const transport of ['pipe', 'websocket'] as const)
       expect(hash.url).toMatch(/#next$/);
       expect(hash.snapshot.nodes.length).toBeGreaterThan(0);
       await evaluate('if (globalThis.clicks !== 1) throw new Error("action replayed");');
-      await call('browser_devtools', { action: 'network', subAction: 'start', tabId });
+      await call('browser_capture', { channel: 'network', action: 'start', tabId });
       await evaluate('await fetch("/signals/ip");');
       const network = await poll(
         async () => {
-          const result = await call('browser_devtools', {
-            action: 'network',
-            subAction: 'read',
+          const result = await call('browser_network', {
             tabId,
             filter: '/signals/ip',
           });
@@ -126,8 +119,7 @@ for (const transport of ['pipe', 'websocket'] as const)
       );
       expect(network.entries).toHaveLength(1);
       expect(network.entries[0].status).toBe(200);
-      const image = await tool('browser_observe', {
-        action: 'screenshot',
+      const image = await tool('browser_screenshot', {
         tabId,
         format: 'jpeg',
         quality: 50,
@@ -135,19 +127,21 @@ for (const transport of ['pipe', 'websocket'] as const)
       });
       expect(image.content[0]).toMatchObject({ type: 'image', mimeType: 'image/jpeg' });
       await evaluate('localStorage.setItem("review", "saved");');
-      const saved = await call('browser_devtools', {
-        action: 'storage_state',
-        subAction: 'save',
-        name: 'login',
+      const saved = await call('browser_admin', {
+        command: {
+          action: 'storage_save',
+          name: 'login',
+        },
       });
       expect(saved.origins).toBe(1);
       // A server without an authenticated principal keeps its names under "private".
       await access(join(directory, 'private', 'login.json'));
       await evaluate('localStorage.clear();');
-      await call('browser_devtools', {
-        action: 'storage_state',
-        subAction: 'restore',
-        name: 'login',
+      await call('browser_admin', {
+        command: {
+          action: 'storage_restore',
+          name: 'login',
+        },
       });
       await evaluate(
         'if (localStorage.getItem("review") !== "saved") throw new Error("state not restored");',
@@ -173,7 +167,6 @@ test('MCP snapshots mask a password field whose other attributes mention "type"'
       ),
   });
   const server = createBrowserMcpServer({
-    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
   });
   const client = new Client(
@@ -190,8 +183,8 @@ test('MCP snapshots mask a password field whose other attributes mention "type"'
     })) as CallToolResult;
     const { tabId } = opened.structuredContent as { tabId: string };
     const snapshot = (await client.callTool({
-      name: 'browser_observe',
-      arguments: { action: 'snapshot', tabId, interactiveOnly: true },
+      name: 'browser_snapshot',
+      arguments: { tabId, mode: 'interactive' },
     })) as CallToolResult;
     const text = JSON.stringify(snapshot);
     expect(text).not.toContain('hunter2');
@@ -213,7 +206,7 @@ test('MCP storage state names belong to the authenticated principal', async () =
   const fixture = await fixtureServer();
   const directory = await mkdtemp(join(tmpdir(), 'stealthcdp-mcp-principals-'));
   const manager = new BrowserSessionManager({
-    toolset: 'classic',
+    extensions: ['evaluate', 'admin'],
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     stateDir: directory,
   });
@@ -245,18 +238,20 @@ test('MCP storage state names belong to the authenticated principal', async () =
     await alice.evaluate('localStorage.setItem("owner", "alice");');
     expect(
       (
-        await alice.tool('browser_devtools', {
-          action: 'storage_state',
-          subAction: 'save',
-          name: 'login',
+        await alice.tool('browser_admin', {
+          command: {
+            action: 'storage_save',
+            name: 'login',
+          },
         })
       ).isError,
     ).toBeFalsy();
     await access(join(directory, 'alice', 'login.json'));
-    const refused = await bob.tool('browser_devtools', {
-      action: 'storage_state',
-      subAction: 'restore',
-      name: 'login',
+    const refused = await bob.tool('browser_admin', {
+      command: {
+        action: 'storage_restore',
+        name: 'login',
+      },
     });
     expect(refused.isError).toBe(true);
     expect(refused.structuredContent).toMatchObject({ message: 'No saved state named login' });
@@ -264,23 +259,26 @@ test('MCP storage state names belong to the authenticated principal', async () =
 
     // Both may use the same name without touching each other's state.
     await bob.evaluate('localStorage.setItem("owner", "bob");');
-    await bob.tool('browser_devtools', {
-      action: 'storage_state',
-      subAction: 'save',
-      name: 'login',
+    await bob.tool('browser_admin', {
+      command: {
+        action: 'storage_save',
+        name: 'login',
+      },
     });
     await alice.evaluate('localStorage.clear();');
-    await alice.tool('browser_devtools', {
-      action: 'storage_state',
-      subAction: 'restore',
-      name: 'login',
+    await alice.tool('browser_admin', {
+      command: {
+        action: 'storage_restore',
+        name: 'login',
+      },
     });
     expect(await alice.evaluate('return localStorage.getItem("owner");')).toBe('alice');
     await bob.evaluate('localStorage.clear();');
-    await bob.tool('browser_devtools', {
-      action: 'storage_state',
-      subAction: 'restore',
-      name: 'login',
+    await bob.tool('browser_admin', {
+      command: {
+        action: 'storage_restore',
+        name: 'login',
+      },
     });
     expect(await bob.evaluate('return localStorage.getItem("owner");')).toBe('bob');
   } finally {
@@ -327,7 +325,6 @@ test('MCP download wait runs beside the triggering click, before or after it', a
   });
   const directory = await mkdtemp(join(tmpdir(), 'stealthcdp-mcp-downloads-'));
   const server = createBrowserMcpServer({
-    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
     downloadDir: directory,
   });
@@ -351,7 +348,7 @@ test('MCP download wait runs beside the triggering click, before or after it', a
       url: `http://127.0.0.1:${files.port}/`,
     });
     const ref = async (css: string) =>
-      (await call('browser_observe', { action: 'find', tabId, css })).elements[0].ref;
+      (await call('browser_find', { tabId, target: { css } })).elements[0].ref;
     const click = (css: string) =>
       ref(css).then((r) =>
         call('browser_act', { tabId, steps: [{ action: 'click', ref: r }], waitFor: 'none' }),
@@ -359,9 +356,8 @@ test('MCP download wait runs beside the triggering click, before or after it', a
 
     // Wait first: the click must not queue behind it.
     const started = performance.now();
-    const waiting = call('browser_devtools', {
-      action: 'downloads',
-      subAction: 'wait',
+    const waiting = call('browser_downloads', {
+      action: 'wait',
       tabId,
       timeout: 10_000,
     });
@@ -375,9 +371,8 @@ test('MCP download wait runs beside the triggering click, before or after it', a
     await sleep(300);
     expect(
       (
-        await call('browser_devtools', {
-          action: 'downloads',
-          subAction: 'wait',
+        await call('browser_downloads', {
+          action: 'wait',
           tabId,
           timeout: 5_000,
         })
@@ -387,9 +382,8 @@ test('MCP download wait runs beside the triggering click, before or after it', a
     // A slow download reports a timeout, and the next wait resumes the same download.
     await click('#slow');
     await slowStarted;
-    const early = await tool('browser_devtools', {
-      action: 'downloads',
-      subAction: 'wait',
+    const early = await tool('browser_downloads', {
+      action: 'wait',
       tabId,
       timeout: 300,
     });
@@ -398,22 +392,20 @@ test('MCP download wait runs beside the triggering click, before or after it', a
     releaseSlow();
     expect(
       (
-        await call('browser_devtools', {
-          action: 'downloads',
-          subAction: 'wait',
+        await call('browser_downloads', {
+          action: 'wait',
           tabId,
           timeout: 10_000,
         })
       ).download,
     ).toMatchObject({ sequence: 3, state: 'completed' });
-    const list = await call('browser_devtools', { action: 'downloads', subAction: 'list' });
+    const list = await call('browser_downloads', { action: 'list' });
     expect(list.latestSequence).toBe(3);
     expect(list.downloads).toHaveLength(3);
     expect(
       (
-        await call('browser_devtools', {
-          action: 'downloads',
-          subAction: 'wait',
+        await call('browser_downloads', {
+          action: 'wait',
           tabId,
           after: 1,
           timeout: 1000,
@@ -424,8 +416,8 @@ test('MCP download wait runs beside the triggering click, before or after it', a
     // Cancellation ends the wait promptly and leaves the tools usable.
     const controller = new AbortController();
     const cancelled = tool(
-      'browser_devtools',
-      { action: 'downloads', subAction: 'wait', tabId, timeout: 10_000 },
+      'browser_downloads',
+      { action: 'wait', tabId, timeout: 10_000 },
       controller.signal,
     ).then(
       () => false,
@@ -436,9 +428,7 @@ test('MCP download wait runs beside the triggering click, before or after it', a
     controller.abort(new Error('caller cancelled'));
     expect(await cancelled).toBe(true);
     expect(performance.now() - abortAt).toBeLessThan(1_000);
-    expect(
-      (await call('browser_devtools', { action: 'downloads', subAction: 'list' })).latestSequence,
-    ).toBe(3);
+    expect((await call('browser_downloads', { action: 'list' })).latestSequence).toBe(3);
   } finally {
     releaseSlow();
     await client.close();
@@ -502,7 +492,7 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     },
   });
   const server = createBrowserMcpServer({
-    toolset: 'classic',
+    extensions: ['evaluate', 'network', 'console'],
     launch: {
       headless: process.env.STEALTHCDP_HEADFUL !== '1',
       transport: 'pipe',
@@ -540,11 +530,10 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     expect(openText).not.toContain('top-secret-password');
     const tabId = openData.tabId as string;
 
-    // 2. browser_observe(find) with {role, name}, pre-limit visible+enabled filtering, and allFrames.
-    const visibleItems = await call('browser_observe', {
-      action: 'find',
+    // 2. browser_find with {role, name}, pre-limit visible+enabled filtering, and allFrames.
+    const visibleItems = await call('browser_find', {
       tabId,
-      css: '.item',
+      target: { css: '.item' },
       visible: true,
       enabled: true,
       limit: 1,
@@ -552,11 +541,9 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     expect(visibleItems.elements).toHaveLength(1);
     expect(visibleItems.elements[0].name).toBe('Visible Item');
 
-    const childBtns = await call('browser_observe', {
-      action: 'find',
+    const childBtns = await call('browser_find', {
       tabId,
-      role: 'button',
-      name: 'Child Action',
+      target: { role: 'button', name: 'Child Action' },
       allFrames: true,
     });
     expect(childBtns.elements).toHaveLength(1);
@@ -589,33 +576,30 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     });
     expect(probe.value).toBe('started');
 
-    // 4. browser_act(fill)(submit:true) + browser_observe(wait)(ref detached + text).
-    const spinnerRef = (await call('browser_observe', { action: 'find', tabId, css: '#spinner' }))
+    // 4. browser_act(fill)(submit:true) + browser_wait(ref detached + text).
+    const spinnerRef = (await call('browser_find', { tabId, target: { css: '#spinner' } }))
       .elements[0].ref;
-    const searchRef = (await call('browser_observe', { action: 'find', tabId, css: '#search' }))
+    const searchRef = (await call('browser_find', { tabId, target: { css: '#search' } }))
       .elements[0].ref;
     await call('browser_act', {
       tabId,
       steps: [{ action: 'type', ref: searchRef, text: 'stealthcdp', replace: true, submit: true }],
       waitFor: 'none',
     });
-    const gone = await call('browser_observe', {
-      action: 'wait',
+    const gone = await call('browser_wait', {
       tabId,
-      ref: spinnerRef,
-      state: 'detached',
+      condition: { ref: spinnerRef, state: 'detached' },
     });
     expect(gone.matched).toBe(true);
-    const appeared = await call('browser_observe', {
-      action: 'wait',
+    const appeared = await call('browser_wait', {
       tabId,
-      text: 'Search ready: stealthcdp',
+      condition: { target: { text: 'Search ready: stealthcdp' } },
     });
     expect(appeared.matched).toBe(true);
 
     // 5. browser_act(scroll) container with direction + boundary receipt.
-    const panelRef = (await call('browser_observe', { action: 'find', tabId, css: '#panel' }))
-      .elements[0].ref;
+    const panelRef = (await call('browser_find', { tabId, target: { css: '#panel' } })).elements[0]
+      .ref;
     const scrolled = (
       await call('browser_act', {
         tabId,
@@ -627,7 +611,7 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     expect(scrolled.atTop).toBe(false);
 
     // 6. browser_act(click) obstruction returns obscuredBy with clickable overlay ref.
-    const blockedRef = (await call('browser_observe', { action: 'find', tabId, css: '#blocked' }))
+    const blockedRef = (await call('browser_find', { tabId, target: { css: '#blocked' } }))
       .elements[0].ref;
     const blocked = await tool('browser_act', {
       tabId,
@@ -672,11 +656,10 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
       const inner = await poll(
         async () =>
           (
-            await call('browser_observe', {
-              action: 'find',
+            await call('browser_find', {
               tabId,
               allFrames: true,
-              css: '#inner-scroll',
+              target: { css: '#inner-scroll' },
             })
           ).elements[0],
         { timeout: 5000 },
@@ -700,18 +683,16 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
       expect(moved.stepResults[0].scrollTop).toBeGreaterThan(0);
     }
 
-    // 7. browser_devtools(network) captures method/requestId/onlyErrors/resourceTypes and refuses body by default.
-    await call('browser_devtools', { action: 'network', subAction: 'start', tabId });
-    await call('browser_devtools', { action: 'console', subAction: 'start', tabId });
+    // 7. browser_capture + browser_network capture method/requestId/onlyErrors/resourceTypes and omit response body by default.
+    await call('browser_capture', { channel: 'network', action: 'start', tabId });
+    await call('browser_capture', { channel: 'console', action: 'start', tabId });
     await call('browser_evaluate', {
       tabId,
       script: 'await fetch("/missing-endpoint").catch(() => {});',
     });
     const errs = await poll(
       async () => {
-        const result = await call('browser_devtools', {
-          action: 'network',
-          subAction: 'read',
+        const result = await call('browser_network', {
           tabId,
           onlyErrors: true,
           resourceTypes: ['Fetch'],
@@ -722,22 +703,24 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     );
     expect(errs.entries.length).toBeGreaterThanOrEqual(1);
     expect(errs.entries[0].requestId).toEqual(expect.any(String));
-    const bodyDenied = await tool('browser_devtools', {
-      action: 'network',
-      subAction: 'body',
-      tabId,
-      requestId: errs.entries[0].requestId,
-    });
-    expect(bodyDenied.isError).toBe(true);
-    // browser_devtools(console) stays log-only unless host opts in to Runtime.enable.
-    const runtimeDenied = await tool('browser_devtools', {
-      action: 'console',
-      subAction: 'start',
+    expect((await client.listTools()).tools.some((t) => t.name === 'browser_response_body')).toBe(
+      false,
+    );
+    await expect(
+      tool('browser_response_body', {
+        tabId,
+        requestId: errs.entries[0].requestId,
+      }),
+    ).rejects.toThrow();
+    // browser_capture(console) stays log-only unless host opts in to Runtime.enable.
+    const runtimeDenied = await tool('browser_capture', {
+      channel: 'console',
+      action: 'start',
       tabId,
       includeRuntime: true,
     });
     expect(runtimeDenied.isError).toBe(true);
-    const logs = await call('browser_devtools', { action: 'console', subAction: 'read', tabId });
+    const logs = await call('browser_console', { tabId });
     expect(logs.runtimeEnabled).toBe(false);
   } finally {
     await client.close();

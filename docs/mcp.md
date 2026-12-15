@@ -4,13 +4,12 @@
 
 `stealthcdp` includes a modular, intent-split Model Context Protocol (MCP) server and a zero-token thin-client CLI (`stealthcdp`).
 
-## Intent-Split MCP Toolsets (`agent`, `inspect`, `classic`)
+## Intent-Split MCP Toolsets (`agent`, `inspect`)
 
-`createBrowserMcpServer` supports three toolsets (`BROWSER_MCP_TOOLSETS`), sharing the same typed execution core:
+`createBrowserMcpServer` supports two toolsets (`BROWSER_MCP_TOOLSETS`) over the shared typed execution core (`BROWSER_MCP_TOOLS` lists all 19 core and extension tool names):
 
-- **`toolset: 'agent'` (default)**: Registers **10 focused core tools** (`AGENT_MCP_TOOLS`) plus host-gated extensions (`AGENT_EXTENSION_TOOLS`). By default only `downloads` (when `downloadDir` is set), `evaluate`, and `handoff` (when available) are active; `run_script`, `network`, `console`, and `admin` are opt-in via `--extensions` / `extensions` (pass `--extensions none` or `extensions: []` for the 10 core tools only). Legacy `classic`-only `disabledTools` names (`browser_observe`, `browser_devtools`) are rejected on `agent`/`inspect` with `TypeError`.
+- **`toolset: 'agent'` (default)**: Registers **10 focused core tools** (`AGENT_MCP_TOOLS`) plus host-gated extensions (`AGENT_EXTENSION_TOOLS`). By default only `downloads` (when `downloadDir` is set), `evaluate`, and `handoff` (when available) are active; `run_script`, `network`, `console`, and `admin` are opt-in via `--extensions` / `extensions` (pass `--extensions none` or `extensions: []` for the 10 core tools only). Removed `classic` toolset values, legacy `disabledTools` names (`browser_observe`, `browser_devtools`), and unknown `disabledTools` names are rejected with `TypeError`. Note that `disabledTools` applies per tool without implicit cascading (for example, disabling `browser_act` or `browser_navigate` does not disable `browser_dialog` or `browser_close_tab`; use `toolset: 'inspect'` / `--read-only` for full read-only isolation).
 - **`toolset: 'inspect'` (default when `readOnly: true` / `--read-only`)**: Registers strictly the **6 read-only observation tools** (`INSPECT_MCP_TOOLS`, omitting `saveAs`, `browser_capture`, and `browser_response_body`), with optional read-only `browser_network` / `browser_console` only when explicitly listed in `extensions`. Combining `readOnly: true` with `toolset: 'agent'` is rejected with `TypeError`.
-- **`toolset: 'classic'` (`--toolset classic`)**: Compatibility adapter exposing the legacy 6-tool surface (`BROWSER_MCP_TOOLS`: `browser_navigate`, `browser_observe`, `browser_act`, `browser_evaluate`, `browser_devtools` with exhaustive `subAction` pre-validation, and `browser_handoff`).
 
 | Tool (`agent` core + extensions)                                                                            | Capabilities                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                             |
 | ----------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
@@ -27,7 +26,7 @@
 
 A click can report `observedChange: "dom"` when a countdown updates in the main frame or the clicked frame. The probe also observes the clicked element’s own shadow root and newly visible ARIA/native dialogs (`observedChange: "dialog"`). Before retrying a submit, check for the expected confirmation or status in the frame where it should appear.
 
-In writable sessions, `storage_clear_site_data` (or `storage_state` `clear_site_data` in `classic`) works without a `stateDir`, and `browser_admin` requires explicit `domains`/`origins` or `allKnown: true`. Only `save` and `restore` require `stateDir`.
+In writable sessions, `storage_clear_site_data` works without a `stateDir`, and `browser_admin` requires explicit `domains`/`origins` or `allKnown: true`. Only `save` and `restore` require `stateDir`.
 
 When `browser_evaluate` combines `world: "main"` with an element `ref`, it binds the element via CDP `Runtime.callFunctionOn` to avoid temporary writes to `globalThis`. Because CDP `callFunctionOn` has no synchronous execution timeout parameter, reaching the host deadline only stops waiting—a synchronous script already running in the page may continue executing, so verify page state before retrying side effects.
 
@@ -49,9 +48,6 @@ npx -y --package=stealthcdp stealthcdp-mcp --read-only --endpoint http://127.0.0
 
 # Curated script library without arbitrary inline JS evaluation
 npx -y --package=stealthcdp stealthcdp-mcp --script-dir ./scripts --extensions downloads,run_script,network
-
-# Legacy 6-tool compatibility mode
-npx -y --package=stealthcdp stealthcdp-mcp --toolset classic
 
 # Headed browser with human input pacing, remote handoff, and Bearer-authenticated POST /admin/shutdown over HTTP
 STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
@@ -100,35 +96,42 @@ await httpService.close();
 Agents with Bash/terminal access can skip MCP tool schemas entirely and drive a persistent local daemon via concise shell subcommands (speaking the default `agent` toolset natively):
 
 ```bash
-# Start background daemon once (writes restricted 0600 state file)
-stealthcdp daemon start --input-mode human
+# Prepare an allowlisted script (function body) and start the local daemon once (0600 state file)
+mkdir -p ./scripts && printf 'return { title: document.title };\n' > ./scripts/extract.js
+stealthcdp daemon start --input-mode human --script-dir ./scripts
 
-# Navigate, inspect interactive/diff snapshots, batch-read refs, wait, act, save artifacts, and inspect downloads
+# Runnable path on a single page: open, enable per-tab capture, snapshot, diff, screenshot, eval + saveAs, read telemetry
 stealthcdp open https://example.com --snap
+stealthcdp net start
+stealthcdp console start
 stealthcdp snap --exclude-disabled --limit 200 --offset 0
 stealthcdp snap --since s1
+stealthcdp shot --marks interactive
+stealthcdp eval --script-file extract.js --save-as export.json
+stealthcdp downloads list --filter "*.csv"
+stealthcdp net read --errors --limit 20
+stealthcdp console read --errors --limit 20
+
+# Illustrative form/frame commands (replace e3/e5/f2 with refs and frameIds from your page snapshot)
 stealthcdp read e3 e5
 stealthcdp wait --text "Saved" --frame f2
 stealthcdp fill e3 "agent@example.com" --submit --diff
 stealthcdp batch --stdin --diff <<'EOF'
 [{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]
 EOF
-stealthcdp shot --marks interactive
-stealthcdp eval --script-file extract.js --save-as export.json
-stealthcdp downloads list --filter "*.csv"
-stealthcdp net read --errors
-stealthcdp console read --errors
 
-# Stop daemon and clean up browser session
+# Close an explicit tab or the browser session, then stop the daemon
+stealthcdp close t1
+stealthcdp close browser
 stealthcdp daemon stop
 ```
 
-Supported CLI subcommands: `daemon` (`start|stop|status`), `open`, `goto` (`--reload`), `back`, `forward`, `reload`, `tabs` (`--filter`), `close`, `snap` (`--since`, `--exclude-disabled`, `--limit`, `--offset`), `find`, `read`, `wait`, `shot`, `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `dialog`, `batch`, `eval` (`--script-file`, `--save-as`, `--overwrite`, `--encoding`), `downloads` (`list|wait|get`), `net`, and `console` (add `--json` for structured JSON output; pass `--snap` or `--diff` on navigation and interaction commands including `hover` and `dialog`; `batch` also accepts `--stdin` with a JSON step array or strict `{ "steps": [...] }` object up to 1 MiB, and `dialog` accepts only `accept` or `dismiss`).
+Supported CLI subcommands: `daemon` (`start|stop|status`), `open`, `goto` (`--reload`), `back`, `forward`, `reload`, `tabs` (`--filter`), `close` (`<tabId>` / `--tab <id>` / `browser` / `--all`), `snap` (`--full|--viewport|--diff`, `--since`, `--exclude-disabled`, `--limit`, `--offset`), `find`, `read`, `wait`, `shot`, `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `dialog`, `batch`, `eval` (`--script-file`, `--save-as`, `--overwrite`, `--encoding`), `downloads` (`list|wait|get`), `net` (`start|stop|read|clear|body`, `--limit`), and `console` (`start|stop|read|clear`, `--limit`). Unsupported flags for a subcommand and bare `close` are rejected before connecting to the daemon. Add `--json` for structured JSON output; pass `--snap` or `--diff` on navigation and interaction commands including `hover` and `dialog`; `batch` also accepts `--stdin` with a JSON step array or strict `{ "steps": [...] }` object up to 1 MiB, and `dialog` accepts only `accept` or `dismiss`.
 
 ## Security Boundaries and `beforeAction` Guard
 
-- **Read-only mode (`--read-only` / `readOnly: true`)**: Automatically selects `toolset: 'inspect'` (strictly the 6 read-only observation tools with `saveAs`, `browser_capture`, and `browser_response_body` omitted; optional read-only `network`/`console` readers only when listed in `extensions`), enforces operation-layer read-only checks, skips `Browser.setDownloadBehavior`, and lazily connects to an explicitly configured `--endpoint` / `connect` browser on the first observation call without creating or navigating tabs (pass `--expose-existing-tabs` / `exposeExistingTabs: true` to observe pre-existing tabs on that external browser). Combining `readOnly: true` with `toolset: 'agent'` throws `TypeError`. In `toolset: 'classic'`, exposes only `browser_navigate`, `browser_observe`, and read-only `browser_devtools` actions.
-- **Sandboxed file paths** — Uploads (`uploadDir`), downloads, screenshots, and `eval` `saveAs` artifacts (`downloadDir`, capped at 12 MiB decoded bytes / 16 MiB base64 or JSON character wire limit), whitelisted `.js`/`.mjs` scripts (`scriptDir`, validated via `realpath` containment, regular-file checks, post-`realpath` extension checks, and strict non-overlap with `downloadDir`/`stateDir`), and encrypted session state (`stateDir` and a 32-byte `stateKey`) enforce directory boundaries. Programmatic clients and `--endpoint` connections opt in to downloads. CLI-launched browsers outside `--read-only` / `--toolset inspect` default to `~/Downloads/stealthcdp`, including with `--user-data-dir`. Use `--download-dir` to change it or `--no-download-dir` to opt out.
+- **Read-only mode (`--read-only` / `readOnly: true`)**: Automatically selects `toolset: 'inspect'` (strictly the 6 read-only observation tools with `saveAs`, `browser_capture`, and `browser_response_body` omitted; optional read-only `network`/`console` readers only when listed in `extensions`), enforces operation-layer read-only checks, skips `Browser.setDownloadBehavior`, and lazily connects to an explicitly configured `--endpoint` / `connect` browser on the first observation call without creating or navigating tabs (pass `--expose-existing-tabs` / `exposeExistingTabs: true` to observe pre-existing tabs on that external browser). Combining `readOnly: true` with `toolset: 'agent'` throws `TypeError`.
+- **Sandboxed file paths** — Uploads (`uploadDir`), downloads, screenshots, and `eval` `saveAs` artifacts all enforce `downloadDir` containment (`eval` `saveAs` artifacts are additionally capped at 12 MiB decoded bytes / 16 MiB base64 or JSON character wire limit; inline screenshots use their own `MAX_SCREENSHOT_BYTES` cap, while browser downloads have no `saveAs` cap). Whitelisted `.js`/`.mjs` scripts (`scriptDir`, validated via `realpath` containment, regular-file checks, post-`realpath` extension checks, and strict non-overlap with `downloadDir`/`stateDir`) and encrypted session state (`stateDir` and a 32-byte `stateKey`) enforce directory boundaries. Programmatic clients and `--endpoint` connections opt in to downloads. CLI-launched browsers outside `--read-only` / `--toolset inspect` default to `~/Downloads/stealthcdp`, including with `--user-data-dir`. Use `--download-dir` to change it or `--no-download-dir` to opt out.
 - **Manual downloads** — Chrome applies the download directory to the whole browser context, including other tabs sharing the default context with `--endpoint`. For new downloads from unattached tabs or short-lived popups, StealthCDP restores the sanitized filename and extension suggested by Chrome without overwriting existing files. If the target has disappeared, this requires a single distinct configured download directory across live contexts. Otherwise the GUID remains. Downloads without an associated tab do not appear in MCP download receipts or advance the wait cursor.
 - **Native download controls** — `Browser.setDownloadBehavior` installs Chromium's DevTools download delegate, which does not forward native open actions. To preserve Chrome's native download bubble in a headful dedicated profile, pass `--no-download-dir` and set `download.default_directory` and `download.prompt_for_download` in profile `Preferences`, for example via `updateProfileSettings()`.
 - **HTTP lifecycle & 2025-era session limits**: When `onShutdown` is configured (wired automatically by CLI `--http`), loopback HTTP servers expose an idempotent Bearer-authenticated `POST /admin/shutdown` (returning `202`); any authenticated token configured on the server may invoke it, so omit `onShutdown` on shared multi-tenant hosts unless all principals are trusted to stop the process. Stateful legacy sessions on `/mcp` default to `16` concurrent sessions per lease (`--max-sessions-per-lease`, `maxSessionsPerLease`) with a `300_000` ms idle timeout (`--session-idle-ms`, `sessionIdleMs`), sweeping expired idle sessions before returning `429`.

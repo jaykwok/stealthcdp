@@ -5,7 +5,7 @@ import { checkElementValueInPage, type ElementValueCheck } from '../dom/browser-
 import { StaleElementError, TimeoutError } from '../errors.ts';
 import { isContextGone, isFrameGone, isNodeGone } from '../protocol/errors.ts';
 import { budget, delay, poll } from '../utils.ts';
-import type { BrowserMcpSession, DownloadEntry, Snapshot, SnapshotLandmark } from './session.ts';
+import type { BrowserMcpSession, DownloadEntry, SnapshotLandmark } from './session.ts';
 import {
   EnrichedStepError,
   executeWaitCondition,
@@ -163,25 +163,6 @@ export interface ExpectationVerification {
   stableMs?: number;
   frameId?: string;
   detail?: Record<string, unknown>;
-}
-
-/** Matches `needle` strictly against `snap.activeDialog`'s accessible name or its own subtree nodes. */
-function matchesActiveDialogSubtree(snap: Snapshot, needle: string): boolean {
-  const dlg = snap.activeDialog;
-  if (!dlg) return false;
-  if (dlg.name.toLowerCase().includes(needle)) return true;
-  const nodes = snap.nodes ?? [];
-  const dialogIdx = nodes.findIndex((node) =>
-    dlg.ref ? node.ref === dlg.ref : node.role === dlg.role && node.name === dlg.name,
-  );
-  if (dialogIdx < 0) return false;
-  const dialogDepth = nodes[dialogIdx]!.depth ?? 0;
-  for (let i = dialogIdx + 1; i < nodes.length; i++) {
-    const child = nodes[i]!;
-    if ((child.depth ?? 0) <= dialogDepth) break;
-    if (child.name.toLowerCase().includes(needle)) return true;
-  }
-  return false;
 }
 
 /** Evaluates a structured `ConditionInput` against `tab` using the existing wait engine. */
@@ -361,26 +342,7 @@ export async function verifyExpectation(
           }
         }
         try {
-          if (typeof session.findActiveModal === 'function') {
-            return await session.findActiveModal(tabAlias, modalFrameId, needle, pollStep);
-          }
-          const snap = await session.snapshot(
-            tabAlias,
-            {
-              frameId: modalFrameId,
-              interactiveOnly: true,
-              includeBoxes: false,
-              limit: 200,
-              offset: 0,
-            },
-            pollStep,
-            false,
-          );
-          if (!snap.activeDialog) return undefined;
-          if (!needle) return { modal: snap.activeDialog, frameId: snap.frameId };
-          return matchesActiveDialogSubtree(snap, needle)
-            ? { modal: snap.activeDialog, frameId: snap.frameId }
-            : undefined;
+          return await session.findActiveModal(tabAlias, modalFrameId, needle, pollStep);
         } catch (error) {
           if (error instanceof StaleElementError || isFrameGone(error) || isContextGone(error))
             return undefined;

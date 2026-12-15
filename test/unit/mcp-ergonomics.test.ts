@@ -71,7 +71,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
   chrome.handle('Runtime.releaseObject', () => {});
   const browser = await chrome.connect();
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
+  const manager = new BrowserSessionManager(options);
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -94,7 +94,7 @@ async function scriptedMcp(t: TestContext, options: BrowserSessionManagerOptions
 }
 
 test('short t1/f1 aliases are emitted consistently, accept raw IDs, track titles, and never reuse closed aliases', async (t) => {
-  const f = await scriptedMcp(t);
+  const f = await scriptedMcp(t, { extensions: ['downloads', 'evaluate', 'handoff', 'network'] });
   const open1 = reported(await f.tool('browser_navigate', { action: 'open' }));
   expect(open1.tabId).toBe('t1');
   expect(open1.frames[0].frameId).toBe('f1');
@@ -118,8 +118,8 @@ test('short t1/f1 aliases are emitted consistently, accept raw IDs, track titles
   });
   await f.browser.cdp.send('Browser.getVersion');
 
-  // browser_navigate(tabs) returns full tabInfo including title & inputPolicy.
-  const tabs = reported(await f.tool('browser_navigate', { action: 'tabs' }));
+  // browser_tabs returns full tabInfo including title & inputPolicy.
+  const tabs = reported(await f.tool('browser_tabs'));
   const t1Info = tabs.tabs.find((x: any) => x.tabId === 't1');
   expect(t1Info).toMatchObject({
     tabId: 't1',
@@ -130,33 +130,27 @@ test('short t1/f1 aliases are emitted consistently, accept raw IDs, track titles
   // Raw CDP targetId and short alias resolve to the same internal state (network capture).
   expect(
     reported(
-      await f.tool('browser_devtools', {
-        action: 'network',
-        subAction: 'start',
+      await f.tool('browser_capture', {
+        channel: 'network',
+        action: 'start',
         tabId: rawTab1.id,
       }),
     ),
-  ).toEqual({ tabId: 't1', capturing: true });
-  expect(
-    reported(
-      await f.tool('browser_devtools', { action: 'network', subAction: 'read', tabId: 't1' }),
-    ),
-  ).toMatchObject({
+  ).toEqual({ tabId: 't1', channel: 'network', capturing: true });
+  expect(reported(await f.tool('browser_network', { tabId: 't1' }))).toMatchObject({
     capturing: true,
     total: 0,
   });
 
   // Closing via raw ID emits canonical short alias "t1".
-  expect(
-    reported(await f.tool('browser_navigate', { action: 'close_tab', tabId: rawTab1.id })),
-  ).toEqual({
+  expect(reported(await f.tool('browser_close_tab', { tabId: rawTab1.id }))).toEqual({
     closed: 't1',
   });
 
   // Next opened tab gets monotonic "t2", never reusing "t1".
   const open2 = reported(await f.tool('browser_navigate', { action: 'open' }));
   expect(open2.tabId).toBe('t2');
-  const staleClose = await f.tool('browser_navigate', { action: 'close_tab', tabId: 't1' });
+  const staleClose = await f.tool('browser_close_tab', { tabId: 't1' });
   expect(staleClose.isError).toBe(true);
   expect(reported(staleClose).error).toBe('DisconnectedError');
 });
@@ -356,7 +350,7 @@ test('snapshot password masking uses DOMSnapshot attributes when present and fai
   }
 });
 
-test('browser_act(dialog) with snapshot:true waits for pending queued action to settle before snapshotting', async (t) => {
+test('browser_dialog with snapshot:true waits for pending queued action to settle before snapshotting', async (t) => {
   const f = await scriptedMcp(t);
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
@@ -415,18 +409,17 @@ test('browser_act(dialog) with snapshot:true waits for pending queued action to 
   const pendingResult = await pending;
   expect(pendingResult.summary.pending).toBe(true);
 
-  const reply = await f.tool('browser_act', {
+  const reply = await f.tool('browser_dialog', {
     tabId,
-    steps: [{ action: 'dialog', accept: true }],
+    accept: true,
     snapshot: true,
   });
   expect(reply.isError).toBeFalsy();
   expect(handled).toBe(true);
   expect(reported(reply)).toMatchObject({
-    completedSteps: 1,
-    totalSteps: 1,
+    action: 'dialog',
+    handled: true,
     tabId: 't1',
-    stepResults: [expect.objectContaining({ index: 0, action: 'dialog', handled: true })],
   });
   expect(reported(reply).snapshot.nodes[0].name).toBe('After Dialog');
   expect(order).toEqual(['dialog-handled', 'action-settled', 'snapshot-taken']);
@@ -499,7 +492,7 @@ test('action snapshot follows child iframe and falls back to main frame when ifr
   expect(reported(afterDetach).snapshot.nodes[0].name).toBe('Main Page');
 });
 
-test('browser_observe(wait) supports already-detached ref, dialog interruption, url glob, and networkidle without Network.enable', async (t) => {
+test('browser_wait supports already-detached ref, dialog interruption, url glob, and networkidle without Network.enable', async (t) => {
   const f = await scriptedMcp(t);
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
@@ -509,11 +502,9 @@ test('browser_observe(wait) supports already-detached ref, dialog interruption, 
     new Element(tab.mainFrame, 77, tab.mainFrame.generation, tab.session),
   );
   tab.mainFrame.invalidate();
-  const detached = await f.tool('browser_observe', {
-    action: 'wait',
+  const detached = await f.tool('browser_wait', {
     tabId,
-    ref: staleRef,
-    state: 'detached',
+    condition: { ref: staleRef, state: 'detached' },
   });
   expect(detached.isError).toBeFalsy();
   expect(reported(detached)).toMatchObject({
@@ -524,21 +515,18 @@ test('browser_observe(wait) supports already-detached ref, dialog interruption, 
   });
 
   // Unknown ref still throws StaleElementError.
-  const unknown = await f.tool('browser_observe', {
-    action: 'wait',
+  const unknown = await f.tool('browser_wait', {
     tabId,
-    ref: 'e999',
-    state: 'detached',
+    condition: { ref: 'e999', state: 'detached' },
   });
   expect(unknown.isError).toBe(true);
   expect(reported(unknown)).toMatchObject({ error: 'StaleElementError', retryable: true });
 
   // 2. URL glob match.
   tab.mainFrame.url = 'https://app.test/orders/42/confirm';
-  const urlWait = await f.tool('browser_observe', {
-    action: 'wait',
+  const urlWait = await f.tool('browser_wait', {
     tabId,
-    url: 'https://app.test/orders/*/confirm',
+    condition: { url: 'https://app.test/orders/*/confirm' },
   });
   expect(urlWait.isError).toBeFalsy();
   expect(reported(urlWait)).toMatchObject({
@@ -559,10 +547,9 @@ test('browser_observe(wait) supports already-detached ref, dialog interruption, 
     tab.session.id,
   );
   await f.browser.cdp.send('Browser.getVersion');
-  const idleWait = await f.tool('browser_observe', {
-    action: 'wait',
+  const idleWait = await f.tool('browser_wait', {
     tabId,
-    loadState: 'networkidle',
+    condition: { loadState: 'networkidle' },
   });
   expect(idleWait.isError).toBeFalsy();
   expect(reported(idleWait)).toMatchObject({ matched: true, loadState: 'networkidle' });
@@ -582,10 +569,9 @@ test('browser_observe(wait) supports already-detached ref, dialog interruption, 
       tab.session.id,
     );
   }, 20);
-  const interrupted = await f.tool('browser_observe', {
-    action: 'wait',
+  const interrupted = await f.tool('browser_wait', {
     tabId,
-    url: 'https://never.test/*',
+    condition: { url: 'https://never.test/*' },
     timeout: 5000,
   });
   expect(interrupted.isError).toBeFalsy();
@@ -636,12 +622,13 @@ test('text waits execute the serialized probe and selector filtering precedes li
     },
   }));
   expect(
-    reported(await f.tool('browser_observe', { action: 'wait', tabId, text: 'Order "ready"' }))
-      .matched,
+    reported(
+      await f.tool('browser_wait', { tabId, condition: { target: { text: 'Order "ready"' } } }),
+    ).matched,
   ).toBe(true);
   body.textContent = text.nodeValue = '';
   expect(
-    reported(await f.tool('browser_observe', { action: 'wait', tabId, textGone: 'Order "ready"' }))
+    reported(await f.tool('browser_wait', { tabId, condition: { textGone: 'Order "ready"' } }))
       .matched,
   ).toBe(true);
 
@@ -671,10 +658,9 @@ test('text waits execute the serialized probe and selector filtering precedes li
   t.mock.method(f.session, 'describe', async (el: Element) => ({ id: el.backendNodeId }));
   expect(
     reported(
-      await f.tool('browser_observe', {
-        action: 'find',
+      await f.tool('browser_find', {
         tabId,
-        css: 'button',
+        target: { css: 'button' },
         visible: true,
         enabled: true,
         limit: 1,
@@ -682,11 +668,9 @@ test('text waits execute the serialized probe and selector filtering precedes li
     ).elements,
   ).toEqual([{ id: 501 }]);
   const waitedBtn = reported(
-    await f.tool('browser_observe', {
-      action: 'wait',
+    await f.tool('browser_wait', {
       tabId,
-      css: 'button',
-      state: 'visible',
+      condition: { target: { css: 'button' }, state: 'visible' },
     }),
   );
   expect(waitedBtn.element.id).toBe(501);
@@ -694,11 +678,9 @@ test('text waits execute the serialized probe and selector filtering precedes li
   // The last visible match prevents the hidden wait from reporting success.
   expect(
     (
-      await f.tool('browser_observe', {
-        action: 'wait',
+      await f.tool('browser_wait', {
         tabId,
-        css: 'button',
-        state: 'hidden',
+        condition: { target: { css: 'button' }, state: 'hidden' },
         timeout: 100,
       })
     ).isError,
@@ -706,7 +688,7 @@ test('text waits execute the serialized probe and selector filtering precedes li
   expect(tab.closed).toBe(false);
 });
 
-test('browser_observe(find) supports {role, name}, pre-limit visible/enabled filtering, batched describeMany, and allFrames', async (t) => {
+test('browser_find supports {role, name}, pre-limit visible/enabled filtering, batched describeMany, and allFrames', async (t) => {
   const f = await scriptedMcp(t);
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
@@ -803,11 +785,9 @@ test('browser_observe(find) supports {role, name}, pre-limit visible/enabled fil
   });
 
   // Pre-limit visible+enabled filter skips 101 (hidden) & 102 (disabled), finds 103 + child 201 across allFrames!
-  const found = await f.tool('browser_observe', {
-    action: 'find',
+  const found = await f.tool('browser_find', {
     tabId,
-    role: 'button',
-    name: 'save',
+    target: { role: 'button', name: 'save' },
     visible: true,
     enabled: true,
     allFrames: true,
@@ -1124,11 +1104,9 @@ test('browser_act(scroll) supports container axis-aware traversal, offscreen ref
     child.session.id,
   );
   await idle;
-  const settled = await f.tool('browser_observe', {
-    action: 'wait',
+  const settled = await f.tool('browser_wait', {
     tabId,
-    frameId: child.id,
-    loadState: 'networkidle',
+    condition: { frameId: child.id, loadState: 'networkidle' },
     timeout: 500,
   });
   expect(reported(settled).matched).toBe(true);
@@ -1417,7 +1395,7 @@ test('MCP reports modifier release failures and unacknowledged input without inv
   }
 });
 
-test('browser_observe(screenshot)(marks) caps HiDPI output, clips iframe marks, and renders compact legend text', async (t) => {
+test('browser_screenshot(marks) caps HiDPI output, clips iframe marks, and renders compact legend text', async (t) => {
   const f = await scriptedMcp(t);
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
@@ -1525,8 +1503,7 @@ test('browser_observe(screenshot)(marks) caps HiDPI output, clips iframe marks, 
   });
 
   // Default maxWidth=1280 caps 2560px HiDPI screenshot to scale=0.5, and includeFrames clips child boxes!
-  const res = await f.tool('browser_observe', {
-    action: 'screenshot',
+  const res = await f.tool('browser_screenshot', {
     tabId,
     marks: 'interactive',
     includeFrames: true,
@@ -1560,8 +1537,7 @@ test('browser_observe(screenshot)(marks) caps HiDPI output, clips iframe marks, 
   expect(text).not.toContain('Clipped Out Of Frame');
 
   // Explicit maxWidth=640 scales 2560px down to scale=0.25.
-  await f.tool('browser_observe', {
-    action: 'screenshot',
+  await f.tool('browser_screenshot', {
     tabId,
     marks: 'interactive',
     maxWidth: 640,
@@ -1569,11 +1545,14 @@ test('browser_observe(screenshot)(marks) caps HiDPI output, clips iframe marks, 
   expect(seenScales[1]).toBeCloseTo(0.25, 4);
 });
 
-test('browser_devtools(network) captures failures, filters by onlyErrors/resourceTypes, and gates opt-in body safely', async (t) => {
-  const f = await scriptedMcp(t, { allowNetworkBody: { maxBytes: 8 } });
+test('network tools capture failures, filter by onlyErrors/resourceTypes, and gate opt-in body safely', async (t) => {
+  const f = await scriptedMcp(t, {
+    allowNetworkBody: { maxBytes: 8 },
+    extensions: ['downloads', 'evaluate', 'handoff', 'network'],
+  });
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
-  await f.tool('browser_devtools', { action: 'network', subAction: 'start', tabId });
+  await f.tool('browser_capture', { channel: 'network', action: 'start', tabId });
 
   // 1. Successful JSON Fetch response
   f.chrome.emit(
@@ -1721,9 +1700,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
 
   // onlyErrors + resourceTypes filtering
   const errOnly = reported(
-    await f.tool('browser_devtools', {
-      action: 'network',
-      subAction: 'read',
+    await f.tool('browser_network', {
       tabId,
       onlyErrors: true,
     }),
@@ -1737,9 +1714,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
 
   expect(errOnly.entries[0].url).toBe('https://api.test/broken');
   const fetchOnly = reported(
-    await f.tool('browser_devtools', {
-      action: 'network',
-      subAction: 'read',
+    await f.tool('browser_network', {
       tabId,
       resourceTypes: ['fetch'],
     }),
@@ -1755,9 +1730,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
     };
   });
   const jsonBody = reported(
-    await f.tool('browser_devtools', {
-      action: 'network',
-      subAction: 'body',
+    await f.tool('browser_response_body', {
       tabId,
       requestId: 'req-json',
     }),
@@ -1773,9 +1746,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
 
   expect(
     reported(
-      await f.tool('browser_devtools', {
-        action: 'network',
-        subAction: 'body',
+      await f.tool('browser_response_body', {
         tabId,
         requestId: 'req-img',
       }),
@@ -1788,9 +1759,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
   });
   expect(
     reported(
-      await f.tool('browser_devtools', {
-        action: 'network',
-        subAction: 'body',
+      await f.tool('browser_response_body', {
         tabId,
         requestId: 'req-fail',
       }),
@@ -1803,9 +1772,7 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
   });
   expect(
     reported(
-      await f.tool('browser_devtools', {
-        action: 'network',
-        subAction: 'body',
+      await f.tool('browser_response_body', {
         tabId,
         requestId: 'req-500',
       }),
@@ -1817,42 +1784,54 @@ test('browser_devtools(network) captures failures, filters by onlyErrors/resourc
     mimeType: 'application/json',
   });
 
-  // readOnly refuses action:'body' even when allowNetworkBody:true!
-  const ro = await scriptedMcp(t, { readOnly: true, allowNetworkBody: true });
-  const { tabId: roTab } = reported(await ro.tool('browser_navigate', { action: 'open' }));
-  await ro.tool('browser_devtools', { action: 'network', subAction: 'start', tabId: roTab });
-  const roBody = await ro.tool('browser_devtools', {
-    action: 'network',
-    subAction: 'body',
-    tabId: roTab,
-    requestId: 'any',
+  // readOnly omits browser_response_body & browser_capture and refuses session.networkBody even when allowNetworkBody:true!
+  const ro = await scriptedMcp(t, {
+    readOnly: true,
+    allowNetworkBody: true,
+    extensions: ['network'],
   });
-  expect(roBody.isError).toBe(true);
-  expect(reported(roBody).message).toContain('read-only');
+  const roToolNames = (await ro.client.listTools()).tools.map((tool) => tool.name);
+  expect(roToolNames).toContain('browser_network');
+  expect(roToolNames).not.toContain('browser_response_body');
+  expect(roToolNames).not.toContain('browser_capture');
+  const roTabObj = await ro.session.run(
+    new AbortController().signal,
+    (signal) => ro.session.newTab(signal),
+    true,
+  );
+  const roTabId = ro.session.tabAlias(roTabObj.id);
+  await expect(ro.session.networkBody(roTabId, 'any')).rejects.toThrow(/read-only/);
 });
 
-test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and gates includeRuntime behind allowConsoleRuntime', async (t) => {
+test('console tools default to Log.enable (zero Runtime.enable) and gate includeRuntime behind allowConsoleRuntime', async (t) => {
   // 1. Default host config: Log.enable works with ZERO Runtime.enable; includeRuntime is rejected.
-  const f = await scriptedMcp(t);
+  const f = await scriptedMcp(t, { extensions: ['downloads', 'evaluate', 'handoff', 'console'] });
   f.chrome.handle('Log.enable', () => {});
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
 
   const started = reported(
-    await f.tool('browser_devtools', { action: 'console', subAction: 'start', tabId }),
+    await f.tool('browser_capture', { channel: 'console', action: 'start', tabId }),
   );
-  expect(started).toEqual({ tabId: 't1', capturing: true, runtimeEnabled: false });
+  expect(started).toEqual({
+    tabId: 't1',
+    channel: 'console',
+    capturing: true,
+    runtimeEnabled: false,
+  });
   expect(f.chrome.commands.some((c) => c.method === 'Log.enable')).toBe(true);
   expect(f.chrome.commands.some((c) => c.method === 'Runtime.enable')).toBe(false);
 
-  const denied = await f.tool('browser_devtools', {
-    action: 'console',
-    subAction: 'start',
+  const denied = await f.tool('browser_capture', {
+    channel: 'console',
+    action: 'start',
     tabId,
     includeRuntime: true,
   });
   expect(denied.isError).toBe(true);
-  expect(reported(denied).message).toContain('allowConsoleRuntime');
+  await expect(f.session.consoleCapture(tabId, 'start', { includeRuntime: true })).rejects.toThrow(
+    /allowConsoleRuntime/,
+  );
   expect(f.chrome.commands.some((c) => c.method === 'Runtime.enable')).toBe(false);
 
   f.chrome.emit(
@@ -1884,9 +1863,7 @@ test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and
   await f.browser.cdp.send('Browser.getVersion');
 
   const onlyErr = reported(
-    await f.tool('browser_devtools', {
-      action: 'console',
-      subAction: 'read',
+    await f.tool('browser_console', {
       tabId,
       onlyErrors: true,
     }),
@@ -1905,21 +1882,24 @@ test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and
   ]);
 
   // 2. Host with allowConsoleRuntime:true permits includeRuntime:true and captures console.* & exceptions.
-  const rt = await scriptedMcp(t, { allowConsoleRuntime: true });
+  const rt = await scriptedMcp(t, {
+    allowConsoleRuntime: true,
+    extensions: ['downloads', 'evaluate', 'handoff', 'console'],
+  });
   rt.chrome.handle('Log.enable', () => {});
   rt.chrome.handle('Runtime.enable', () => {});
   const { tabId: rtTab } = reported(await rt.tool('browser_navigate', { action: 'open' }));
   const rtTabObj = rt.session.tab(rtTab);
   expect(
     reported(
-      await rt.tool('browser_devtools', {
-        action: 'console',
-        subAction: 'start',
+      await rt.tool('browser_capture', {
+        channel: 'console',
+        action: 'start',
         tabId: rtTab,
         includeRuntime: true,
       }),
     ),
-  ).toEqual({ tabId: rtTab, capturing: true, runtimeEnabled: true });
+  ).toEqual({ tabId: rtTab, channel: 'console', capturing: true, runtimeEnabled: true });
   expect(rt.chrome.commands.some((c) => c.method === 'Runtime.enable')).toBe(true);
 
   rt.chrome.emit(
@@ -1953,9 +1933,7 @@ test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and
   await rt.browser.cdp.send('Browser.getVersion');
 
   const allRt = reported(
-    await rt.tool('browser_devtools', {
-      action: 'console',
-      subAction: 'read',
+    await rt.tool('browser_console', {
       tabId: rtTab,
       filter: 'boom',
     }),
@@ -1976,18 +1954,25 @@ test('browser_devtools(console) defaults to Log.enable (zero Runtime.enable) and
   // Stop & read-only guard on includeRuntime
   expect(
     reported(
-      await rt.tool('browser_devtools', { action: 'console', subAction: 'stop', tabId: rtTab }),
+      await rt.tool('browser_capture', { channel: 'console', action: 'stop', tabId: rtTab }),
     ),
-  ).toEqual({ tabId: rtTab, capturing: false, runtimeEnabled: false });
-  const roConsole = await scriptedMcp(t, { readOnly: true, allowConsoleRuntime: true });
-  roConsole.chrome.handle('Log.enable', () => {});
-  const { tabId: roTabId } = reported(await roConsole.tool('browser_navigate', { action: 'open' }));
-  const roDenied = await roConsole.tool('browser_devtools', {
-    action: 'console',
-    subAction: 'start',
-    tabId: roTabId,
-    includeRuntime: true,
+  ).toEqual({ tabId: rtTab, channel: 'console', capturing: false, runtimeEnabled: false });
+  const roConsole = await scriptedMcp(t, {
+    readOnly: true,
+    allowConsoleRuntime: true,
+    extensions: ['console'],
   });
-  expect(roDenied.isError).toBe(true);
-  expect(reported(roDenied).message).toContain('read-only');
+  roConsole.chrome.handle('Log.enable', () => {});
+  const roConsoleTools = (await roConsole.client.listTools()).tools.map((tool) => tool.name);
+  expect(roConsoleTools).toContain('browser_console');
+  expect(roConsoleTools).not.toContain('browser_capture');
+  const roConsoleTab = await roConsole.session.run(
+    new AbortController().signal,
+    (signal) => roConsole.session.newTab(signal),
+    true,
+  );
+  const roTabId = roConsole.session.tabAlias(roConsoleTab.id);
+  await expect(
+    roConsole.session.consoleCapture(roTabId, 'start', { includeRuntime: true }),
+  ).rejects.toThrow(/read-only/);
 });

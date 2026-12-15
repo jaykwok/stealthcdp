@@ -10,7 +10,6 @@ import { poll } from '../../src/utils.ts';
 test('MCP snapshot boxes match the page layout across scrolled, same-process and cross-process frames', async () => {
   const fixture = await fixtureServer();
   const server = createBrowserMcpServer({
-    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
   });
   const client = new Client(
@@ -34,7 +33,7 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
     });
     const frames: Array<{ frameId: string; parentId: string | null; url: string }> = await poll(
       async () => {
-        const { tabs } = await call('browser_navigate', { action: 'tabs' });
+        const { tabs } = await call('browser_tabs');
         const list = tabs.find((t: any) => t.tabId === tabId).frames;
         return list.length >= 4 ? list : undefined;
       },
@@ -71,17 +70,15 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
         `const r = document.querySelector('${selector}').getBoundingClientRect(); return { x: r.left, y: r.top, width: r.width, height: r.height };`,
       );
       const base = await origin(frame.frameId);
-      const { elements } = await call('browser_observe', {
-        action: 'find',
+      const { elements } = await call('browser_find', {
         tabId,
         frameId,
-        css: selector,
+        target: { css: selector },
       });
-      const snapshot = await call('browser_observe', {
-        action: 'snapshot',
+      const snapshot = await call('browser_snapshot', {
         tabId,
         frameId,
-        interactiveOnly: true,
+        mode: 'interactive',
         includeBoxes: true,
       });
       const node = snapshot.nodes.find((n: any) => n.ref === elements[0].ref);
@@ -94,16 +91,13 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
       }))
         expect(Math.abs(node.box[key] - value)).toBeLessThanOrEqual(1);
     }
-    const visible = await call('browser_observe', {
-      action: 'snapshot',
+    const visible = await call('browser_snapshot', {
       tabId,
-      interactiveOnly: true,
-      viewportOnly: true,
+      mode: 'viewport',
     });
     expect(visible.nodes.some((n: any) => n.name === 'bottom')).toBe(false);
 
-    const marked = await tool('browser_observe', {
-      action: 'screenshot',
+    const marked = await tool('browser_screenshot', {
       tabId,
       marks: 'interactive',
     });
@@ -119,8 +113,7 @@ test('MCP snapshot boxes match the page layout across scrolled, same-process and
     expect(legendText).toContain(`Tab ${tabId} marks (`);
     expect(legendText).toContain('button "Click"');
 
-    const withFrames = await tool('browser_observe', {
-      action: 'screenshot',
+    const withFrames = await tool('browser_screenshot', {
       tabId,
       marks: 'interactive',
       includeFrames: true,

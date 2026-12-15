@@ -4,13 +4,12 @@
 
 `stealthcdp` 内置按意图拆分的模块化 Model Context Protocol（MCP）服务端，以及零 Schema Token 消耗的本地守护进程 CLI（`stealthcdp`）。
 
-## 按意图拆分的 MCP 工具集（`agent`、`inspect`、`classic`）
+## 按意图拆分的 MCP 工具集（`agent`、`inspect`）
 
-`createBrowserMcpServer` 提供三套共享同一底层强类型执行内核的工具集（`BROWSER_MCP_TOOLSETS`）：
+`createBrowserMcpServer` 提供两套共享同一底层强类型执行内核的工具集（`BROWSER_MCP_TOOLSETS`；`BROWSER_MCP_TOOLS` 包含全部 19 个核心与扩展工具名称）：
 
-- **`toolset: 'agent'`（默认）**：注册 **10 个聚焦的核心工具**（`AGENT_MCP_TOOLS`）及按宿主能力门控的扩展工具（`AGENT_EXTENSION_TOOLS`）。默认仅在满足宿主前提时启用 `downloads`（配置 `downloadDir`）、`evaluate` 与 `handoff`（远程接管可用）；`run_script`、`network`、`console` 与 `admin` 为显式按需启用（通过 `--extensions` / `extensions` 指定；传入 `--extensions none` 或 `extensions: []` 仅注册 10 个核心工具）。在 `agent`/`inspect` 下传入旧版 `classic` 专用 `disabledTools` 名称（`browser_observe`、`browser_devtools`）会直接抛出 `TypeError`。
+- **`toolset: 'agent'`（默认）**：注册 **10 个聚焦的核心工具**（`AGENT_MCP_TOOLS`）及按宿主能力门控的扩展工具（`AGENT_EXTENSION_TOOLS`）。默认仅在满足宿主前提时启用 `downloads`（配置 `downloadDir`）、`evaluate` 与 `handoff`（远程接管可用）；`run_script`、`network`、`console` 与 `admin` 为显式按需启用（通过 `--extensions` / `extensions` 指定；传入 `--extensions none` 或 `extensions: []` 仅注册 10 个核心工具）。已移除的 `classic` 工具集、旧版 `disabledTools` 名称（`browser_observe`、`browser_devtools`）以及未知工具名均会直接抛出 `TypeError`。注意 `disabledTools` 按单个工具独立生效且不做隐式级联（例如禁用 `browser_act` 或 `browser_navigate` 不会连带禁用 `browser_dialog` 或 `browser_close_tab`；如需完全只读请使用 `toolset: 'inspect'` / `--read-only`）。
 - **`toolset: 'inspect'`（`readOnly: true` / `--read-only` 下的默认值）**：严格只注册 **6 个只读观察工具**（`INSPECT_MCP_TOOLS`，不暴露 `saveAs`、`browser_capture` 与 `browser_response_body`）；仅在 `extensions` 显式列出时追加只读 `browser_network` / `browser_console`。将 `readOnly: true` 与 `toolset: 'agent'` 混用会直接抛出 `TypeError`。
-- **`toolset: 'classic'`（`--toolset classic`）**：兼容适配器，保留旧版 6 工具面（`BROWSER_MCP_TOOLS`：`browser_navigate`、`browser_observe`、`browser_act`、`browser_evaluate`、补齐穷尽式 `subAction` 预校验的 `browser_devtools` 与 `browser_handoff`）。
 
 | 工具（`agent` 核心与扩展）                                                                        | 支持的动作与核心能力                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -27,7 +26,7 @@
 
 主 frame 或点击所在 frame 的倒计时更新，也可能让点击回执返回 `observedChange: "dom"`。探针还会观察被点击元素所在的 ShadowRoot 以及新显示的 ARIA/原生弹层（`observedChange: "dialog"`）。重试提交前，应在预期显示结果的 frame 中核对确认消息或状态。
 
-在可写会话中，`storage_clear_site_data`（以及 `classic` 模式下的 `storage_state` `clear_site_data`）无需配置 `stateDir`，其中 `browser_admin` 要求显式指定 `domains`/`origins` 或 `allKnown: true`。只有 `save` 和 `restore` 依赖 `stateDir`。
+在可写会话中，`storage_clear_site_data` 无需配置 `stateDir`，其中 `browser_admin` 要求显式指定 `domains`/`origins` 或 `allKnown: true`。只有 `save` 和 `restore` 依赖 `stateDir`。
 
 当 `browser_evaluate` 同时传入 `world: "main"` 与元素 `ref` 时，会通过 CDP `Runtime.callFunctionOn` 直接绑定元素，以避免向 `globalThis` 写入临时属性。由于 CDP `callFunctionOn` 不支持同步执行超时参数，宿主超时仅表示调用方停止等待，页面里已经开始的同步脚本仍可能继续执行；涉及副作用的操作超时后请先核对页面状态再重试。
 
@@ -49,9 +48,6 @@ npx -y --package=stealthcdp stealthcdp-mcp --read-only --endpoint http://127.0.0
 
 # 仅开放白名单脚本库，不暴露任意内联 JS 执行
 npx -y --package=stealthcdp stealthcdp-mcp --script-dir ./scripts --extensions downloads,run_script,network
-
-# 旧版 6 工具兼容模式
-npx -y --package=stealthcdp stealthcdp-mcp --toolset classic
 
 # 启动有头模式、拟人输入节奏、远程人工接管与带鉴权 POST /admin/shutdown 的 HTTP MCP 服务
 STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)" \
@@ -100,35 +96,42 @@ await httpService.close();
 具备终端执行能力的编码智能体可完全跳过 MCP 工具 Schema 注入开销，直接通过简洁子命令操控常驻本地守护进程（默认原生对接 `agent` 工具集）：
 
 ```bash
-# 启动后台守护进程（状态文件权限受限为本机当前用户 0600）
-stealthcdp daemon start --input-mode human
+# 准备白名单脚本（函数体）并启动本地守护进程（状态文件权限受限为当前用户 0600）
+mkdir -p ./scripts && printf 'return { title: document.title };\n' > ./scripts/extract.js
+stealthcdp daemon start --input-mode human --script-dir ./scripts
 
-# 导航、交互/增量快照、批量读值、等待条件、动作落盘与下载查询
+# 同页可直接执行的完整路径：打开页面、开启采集、快照/基线对比、截图、白名单脚本落盘与读取采集
 stealthcdp open https://example.com --snap
+stealthcdp net start
+stealthcdp console start
 stealthcdp snap --exclude-disabled --limit 200 --offset 0
 stealthcdp snap --since s1
+stealthcdp shot --marks interactive
+stealthcdp eval --script-file extract.js --save-as export.json
+stealthcdp downloads list --filter "*.csv"
+stealthcdp net read --errors --limit 20
+stealthcdp console read --errors --limit 20
+
+# 表单与子帧示意命令（请将 e3/e5/f2 替换为当前页面快照返回的实际引用与帧 ID）
 stealthcdp read e3 e5
 stealthcdp wait --text "Saved" --frame f2
 stealthcdp fill e3 "agent@example.com" --submit --diff
 stealthcdp batch --stdin --diff <<'EOF'
 [{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]
 EOF
-stealthcdp shot --marks interactive
-stealthcdp eval --script-file extract.js --save-as export.json
-stealthcdp downloads list --filter "*.csv"
-stealthcdp net read --errors
-stealthcdp console read --errors
 
-# 停止守护进程并回收浏览器会话
+# 关闭指定标签页或整条浏览器会话，再停止守护进程
+stealthcdp close t1
+stealthcdp close browser
 stealthcdp daemon stop
 ```
 
-支持的 CLI 子命令包括：`daemon`（`start|stop|status`）、`open`、`goto`（`--reload`）、`back`、`forward`、`reload`、`tabs`（`--filter`）、`close`、`snap`（`--since`、`--exclude-disabled`、`--limit`、`--offset`）、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`dialog`、`batch`、`eval`（`--script-file`、`--save-as`、`--overwrite`、`--encoding`）、`downloads`（`list|wait|get`）、`net` 与 `console`（追加 `--json` 输出结构化 JSON；导航与交互命令含 `hover`、`dialog` 均支持 `--snap` 或 `--diff`；`batch` 支持 `--stdin` 读取不超过 1 MiB 的 JSON 步骤数组或严格 `{ "steps": [...] }` 对象，`dialog` 仅接受 `accept` 或 `dismiss`）。
+支持的 CLI 子命令包括：`daemon`（`start|stop|status`）、`open`、`goto`（`--reload`）、`back`、`forward`、`reload`、`tabs`（`--filter`）、`close`（`<tabId>` / `--tab <id>` / `browser` / `--all`）、`snap`（`--full|--viewport|--diff`、`--since`、`--exclude-disabled`、`--limit`、`--offset`）、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`dialog`、`batch`、`eval`（`--script-file`、`--save-as`、`--overwrite`、`--encoding`）、`downloads`（`list|wait|get`）、`net`（`start|stop|read|clear|body`、`--limit`）与 `console`（`start|stop|read|clear`、`--limit`）。子命令不支持的选项与裸 `close` 会在连接守护进程前直接拒绝。追加 `--json` 输出结构化 JSON；导航与交互命令含 `hover`、`dialog` 均支持 `--snap` 或 `--diff`；`batch` 支持 `--stdin` 读取不超过 1 MiB 的 JSON 步骤数组或严格 `{ "steps": [...] }` 对象，`dialog` 仅接受 `accept` 或 `dismiss`。
 
 ## 安全边界与 `beforeAction` 策略钩子
 
-- **只读模式（`--read-only` / `readOnly: true`）**：默认自动切换为 `toolset: 'inspect'`（严格仅暴露 6 个只读观察工具，移除 `saveAs`、`browser_capture` 与 `browser_response_body`；仅在 `extensions` 显式列出时追加只读 `network`/`console`），执行工具注册、Schema 裁剪与操作层只读校验，跳过 `Browser.setDownloadBehavior`；配置外部 `--endpoint` / `connect` 时会在首次观察调用惰性连接已有浏览器而不新建或导航标签页（观察该外部浏览器既有标签页需一并传 `--expose-existing-tabs` / `exposeExistingTabs: true`）。同时传 `readOnly: true` 与 `toolset: 'agent'` 会抛出 `TypeError`。在 `toolset: 'classic'` 下保持仅暴露 `browser_navigate`、`browser_observe` 及 `browser_devtools` 只读子动作。
-- **目录沙箱隔离**。文件上传（`uploadDir`）、下载、截图及 `eval` 的 `saveAs` 落盘产物（`downloadDir`，单产物上限 12 MiB 解码字节 / 16 MiB Base64 或 JSON 字符传输上限）、白名单 `.js`/`.mjs` 脚本库（`scriptDir`，强制 `realpath` 包含、常规文件与解析后后缀校验，且禁止与 `downloadDir`/`stateDir` 重叠）、以及加密会话状态（`stateDir` 和 32 字节 `stateKey`）均强制校验目录边界。编程 API 与 `--endpoint` 连接需显式开启下载。CLI 自行启动的非只读/非 `inspect` 浏览器（含 `--user-data-dir`）默认使用 `~/Downloads/stealthcdp`，可用 `--download-dir` 指定其他目录或用 `--no-download-dir` 关闭。
+- **只读模式（`--read-only` / `readOnly: true`）**：默认自动切换为 `toolset: 'inspect'`（严格仅暴露 6 个只读观察工具，移除 `saveAs`、`browser_capture` 与 `browser_response_body`；仅在 `extensions` 显式列出时追加只读 `network`/`console`），执行工具注册、Schema 裁剪与操作层只读校验，跳过 `Browser.setDownloadBehavior`；配置外部 `--endpoint` / `connect` 时会在首次观察调用惰性连接已有浏览器而不新建或导航标签页（观察该外部浏览器既有标签页需一并传 `--expose-existing-tabs` / `exposeExistingTabs: true`）。同时传 `readOnly: true` 与 `toolset: 'agent'` 会抛出 `TypeError`。
+- **目录沙箱隔离**。文件上传（`uploadDir`）、下载、截图及 `eval` 的 `saveAs` 落盘产物均强制校验目录边界（其中 `eval` 的 `saveAs` 落盘额外受单产物 12 MiB 解码字节 / 16 MiB Base64 或 JSON 字符传输上限约束；内联截图走独立的 `MAX_SCREENSHOT_BYTES` 上限，浏览器常规下载不受 `saveAs` 上限约束）。白名单 `.js`/`.mjs` 脚本库（`scriptDir`，强制 `realpath` 包含、常规文件与解析后后缀校验，且禁止与 `downloadDir`/`stateDir` 重叠）以及加密会话状态（`stateDir` 和 32 字节 `stateKey`）同样强制校验目录边界。编程 API 与 `--endpoint` 连接需显式开启下载。CLI 自行启动的非只读/非 `inspect` 浏览器（含 `--user-data-dir`）默认使用 `~/Downloads/stealthcdp`，可用 `--download-dir` 指定其他目录或用 `--no-download-dir` 关闭。
 - **手动下载**。Chrome 的下载目录对整个浏览器上下文生效，包括与 `--endpoint` 连接共享默认上下文的其他标签页。对未附着标签页或瞬态弹窗触发的新下载，StealthCDP 会在下载完成后按 Chrome 建议的文件名和扩展名保存，清洗不安全字符并避免覆盖同名文件。若目标已消失，只有在所有活跃上下文已配置的下载目录去重后仅有一个时才恢复文件名，否则保留 GUID。无法关联到标签页的下载不会出现在 MCP 下载回执中，也不会推进等待游标。
 - **原生下载控件**。调用 `Browser.setDownloadBehavior` 后，Chromium 会挂载 DevTools 下载代理，不再转发原生打开操作。如需在有头独立配置中保留 Chrome 原生下载气泡与点击打开功能，请传 `--no-download-dir`，并通过配置目录的 `Preferences`（如使用 `updateProfileSettings()`）设置 `download.default_directory` 和 `download.prompt_for_download`。
 - **HTTP 生命周期与 2025 时代会话配额**：配置 `onShutdown`（CLI `--http` 模式自动接入）后，本地环回 HTTP 服务提供幂等的 Bearer 鉴权 `POST /admin/shutdown`（返回 `202`）优雅关闭入口；服务端配置的任意已认证令牌均可调用该入口，因此在共享多租户宿主中除非信任所有令牌停机，否则不要配置 `onShutdown`。`/mcp` 上有状态兼容会话默认每个 lease 最多 `16` 个并发会话（`--max-sessions-per-lease` / `maxSessionsPerLease`），空闲超时 `300_000` ms（`--session-idle-ms` / `sessionIdleMs`）；满额返回 `429` 前会先同步回收已超时的空闲会话。

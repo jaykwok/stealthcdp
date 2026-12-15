@@ -50,8 +50,7 @@ async function call(client: Client, name: string, args: Record<string, unknown> 
   return data(await client.callTool({ name, arguments: args }));
 }
 async function find(client: Client, tabId: string, css: string) {
-  return (await call(client, 'browser_observe', { action: 'find', tabId, css })).elements[0]
-    .ref as string;
+  return (await call(client, 'browser_find', { tabId, target: { css } })).elements[0].ref as string;
 }
 for (const version of MCP_COMPATIBLE_VERSIONS)
   for (const kind of ['stdio', 'http'] as const)
@@ -64,7 +63,6 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
               tokens,
               port: 0,
               browser: {
-                toolset: 'classic',
                 launch: { headless: true, transport: 'pipe' },
                 humanInteraction: true,
               },
@@ -91,8 +89,6 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
               '--browser-transport',
               'pipe',
               '--allow-handoff',
-              '--toolset',
-              'classic',
             ],
             stderr: 'pipe',
           });
@@ -151,7 +147,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
           );
         await poll(async () => (notifications > 0 ? true : undefined), { timeout: 2000 });
         await client.unsubscribeResource({ uri: 'browser://state' });
-        const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId });
+        const snapshot = await call(client, 'browser_snapshot', { tabId });
         const button = snapshot.nodes.find(
           (node: { name: string }) => node.name === 'Closed shadow',
         );
@@ -167,13 +163,13 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
           ],
         });
         assert.match(
-          JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId })),
+          JSON.stringify(await call(client, 'browser_snapshot', { tabId })),
           /通用 agent 😀/,
         );
         const image = (
           await client.callTool({
-            name: 'browser_observe',
-            arguments: { action: 'screenshot', tabId },
+            name: 'browser_screenshot',
+            arguments: { tabId },
           })
         ).content[0];
         assert.equal(image?.type, 'image');
@@ -181,8 +177,8 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
         const clickRef = await find(client, tabId, '#button');
         const waiting = client.callTool(
           {
-            name: 'browser_observe',
-            arguments: { action: 'wait', tabId, css: '#never', timeout: 10000 },
+            name: 'browser_wait',
+            arguments: { tabId, condition: { target: { css: '#never' } }, timeout: 10000 },
           },
           { signal: controller.signal },
         );
@@ -240,10 +236,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
               (await limited.callTool({ name: 'browser_handoff', arguments: { tabId } })).isError,
               true,
             );
-            assert.equal(
-              (await call(limited, 'browser_navigate', { action: 'tabs' })).tabs.length,
-              1,
-            );
+            assert.equal((await call(limited, 'browser_tabs')).tabs.length, 1);
           } finally {
             await limitedTransport.terminateSession();
             await limited.close();
@@ -261,12 +254,12 @@ test('compatible stdio still serves modern request envelopes', async () => {
     await client.connect(
       new StdioClientTransport({
         command: process.execPath,
-        args: [cli, '--toolset', 'classic'],
+        args: [cli],
         stderr: 'pipe',
       }),
     );
-    assert.equal((await client.listTools()).tools.length, 5);
-    assert.equal((await call(client, 'browser_navigate', { action: 'tabs' })).connected, false);
+    assert.equal((await client.listTools()).tools.length, 12);
+    assert.equal((await call(client, 'browser_tabs')).connected, false);
   } finally {
     await client.close();
   }
@@ -278,7 +271,6 @@ test('HTTP compatibility sessions: principal/lease isolation, capacity, DELETE a
     port: 0,
     maxSessionsPerLease: 1,
     sessionIdleMs: 500,
-    browser: { toolset: 'classic' },
   });
   const client = clientFor('2025-11-25'),
     transport = httpTransport(service);
@@ -337,7 +329,7 @@ test('HTTP compatibility sessions: principal/lease isolation, capacity, DELETE a
         );
       }
     }
-    assert.equal((await client.listTools()).tools.length, 5);
+    assert.equal((await client.listTools()).tools.length, 11);
     assert.equal(
       (
         await fetch(service.url + '/mcp', {
@@ -402,7 +394,7 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
     tokens,
     port: 0,
     sessionIdleMs: 500,
-    browser: { toolset: 'classic', launch: { headless: true, transport: 'pipe' } },
+    browser: { launch: { headless: true, transport: 'pipe' } },
   });
   t.after(() => service.close());
   const first = clientFor('2025-11-25'),
@@ -439,13 +431,13 @@ test('HTTP MCP session expiry preserves the browser lease; lease release closes 
       steps: [{ action: 'fill', ref, text: 'same browser lease' }],
     });
     assert.match(
-      JSON.stringify(await call(second, 'browser_observe', { action: 'snapshot', tabId })),
+      JSON.stringify(await call(second, 'browser_snapshot', { tabId })),
       /same browser lease/,
     );
     const pending = second.callTool(
       {
-        name: 'browser_observe',
-        arguments: { action: 'wait', tabId, css: '#never', timeout: 10000 },
+        name: 'browser_wait',
+        arguments: { tabId, condition: { target: { css: '#never' } }, timeout: 10000 },
       },
       { timeout: 10000 },
     );

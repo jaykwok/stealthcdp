@@ -3,6 +3,7 @@ import type { Frame } from '../page/frames.ts';
 import { sessionRoot } from '../dom/element.ts';
 import { hitTestPoint, inspectScrollContext, type ScrollContextInfo } from '../dom/hit-test.ts';
 import { parseDOMSnapshot } from '../dom/snapshot.ts';
+import { TimeoutError } from '../errors.ts';
 import { budget, normalizeText, type WaitOptions } from '../utils.ts';
 
 export interface SnapshotOptions {
@@ -959,7 +960,7 @@ function hasDomSelectedSignal(
   return Boolean(cls && matchesSelectedClass(cls, pattern));
 }
 
-function extractDocumentLayout(
+export function extractDocumentLayout(
   parsed: ReturnType<typeof parseDOMSnapshot> | undefined,
   document: ReturnType<ReturnType<typeof parseDOMSnapshot>['documentByFrameId']>,
   origin: { x: number; y: number },
@@ -1123,18 +1124,6 @@ function extractDocumentLayout(
   };
 }
 
-/** Computes viewport-relative layout boxes for a single frame from a raw DOMSnapshot capture. */
-export function layoutBoxes(
-  snapshot: Protocol.DOMSnapshot.CaptureSnapshotResponse,
-  frameId: string,
-  origin: { x: number; y: number },
-  scroll?: { x: number; y: number },
-): Map<number, Box> {
-  const parsed = parseDOMSnapshot(snapshot);
-  return extractDocumentLayout(parsed, parsed.documentByFrameId(frameId), origin, scroll, false)
-    .boxes;
-}
-
 /** Intersection of two boxes in the same coordinate space, or `null` when disjoint. */
 export function intersectBox(a: Box, b: Box): Box | null {
   const x0 = Math.max(a.x, b.x);
@@ -1180,11 +1169,15 @@ export async function frameViewportClip(
       sessionOrigin.set(child.session, { x: contentBox.x, y: contentBox.y });
     clip = clip ? intersectBox(clip, contentBox) : null;
     if (!clip) return null;
+    const scrollWait = step();
     const parentScroll = await inspectScrollContext(
       parent.session,
       { backendNodeId, frameId: parent.id },
-      { includeClosedShadow: true, ...step() },
-    ).catch(() => undefined);
+      { includeClosedShadow: true, ...scrollWait },
+    ).catch((error: unknown) => {
+      if (scrollWait.signal?.aborted || error instanceof TimeoutError) throw error;
+      return undefined;
+    });
     if (parentScroll) {
       const { tabOffset } = await scrollClipOrigins(parent, parentScroll, step);
       const parentBox: Box = {
@@ -1300,11 +1293,12 @@ export async function frameGeometry(
 ): Promise<FrameGeometry> {
   const step = budget(wait, 'Frame geometry');
   const main = frame.tab.mainFrame;
+  const callWait = step();
   const [capture, metrics, origin] = await Promise.all([
-    frame.session.sendWith('DOMSnapshot.captureSnapshot', step(), {
+    frame.session.sendWith('DOMSnapshot.captureSnapshot', callWait, {
       computedStyles: [...SNAPSHOT_COMPUTED_STYLES],
     }),
-    main.session.sendWith('Page.getLayoutMetrics', step()),
+    main.session.sendWith('Page.getLayoutMetrics', callWait),
     frameOrigin(frame, step),
   ]);
   const visual = metrics.cssVisualViewport ?? metrics.cssLayoutViewport;

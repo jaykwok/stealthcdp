@@ -40,10 +40,9 @@ async function call<T>(
 }
 async function find(client: Client, tabId: string, css: string) {
   return (
-    await call<{ elements: Array<{ ref: string }> }>(client, 'browser_observe', {
-      action: 'find',
+    await call<{ elements: Array<{ ref: string }> }>(client, 'browser_find', {
       tabId,
-      css,
+      target: { css },
     })
   ).elements[0]!.ref;
 }
@@ -61,8 +60,8 @@ for (const mode of ['websocket', 'pipe'] as const) {
         'stdio',
         '--browser-transport',
         mode,
-        '--toolset',
-        'classic',
+        '--extensions',
+        'downloads,evaluate,handoff,admin',
       ],
       env: Object.fromEntries(
         Object.entries(process.env).filter(
@@ -82,10 +81,10 @@ for (const mode of ['websocket', 'pipe'] as const) {
     try {
       await client.connect(transport);
       const { tools } = await client.listTools();
-      expect(tools.length).toBe(process.env.STEALTHCDP_HEADFUL === '1' ? 6 : 5);
-      expect(tools.some((t) => t.name === 'browser_observe')).toBe(true);
+      expect(tools.length).toBe(process.env.STEALTHCDP_HEADFUL === '1' ? 14 : 13);
+      expect(tools.some((t) => t.name === 'browser_snapshot')).toBe(true);
       expect(tools.find((t) => t.name === 'browser_act')!.annotations?.readOnlyHint).toBe(false);
-      expect(await call(client, 'browser_navigate', { action: 'tabs' })).toMatchObject({
+      expect(await call(client, 'browser_tabs')).toMatchObject({
         connected: false,
         tabs: [],
       });
@@ -96,23 +95,21 @@ for (const mode of ['websocket', 'pipe'] as const) {
       const { tabId } = opened;
       const frames = await poll(
         async () => {
-          const tabs = await call<{ tabs: Array<{ id: string; frames?: TabInfo['frames'] }> }>(
+          const tabs = await call<{ tabs: Array<{ tabId: string; frames?: TabInfo['frames'] }> }>(
             client,
-            'browser_navigate',
-            { action: 'tabs' },
+            'browser_tabs',
           );
           const list =
             opened.frames.length === 4
               ? opened.frames
-              : (tabs.tabs.find((t) => t.id === tabId)?.frames ?? []);
+              : (tabs.tabs.find((t) => t.tabId === tabId)?.frames ?? []);
           return list.length === 4 ? list : undefined;
         },
         { timeout: 5000 },
       );
       expect(frames.length).toBe(4);
       for (const frame of frames) {
-        const snapshot = await call<Snapshot>(client, 'browser_observe', {
-          action: 'snapshot',
+        const snapshot = await call<Snapshot>(client, 'browser_snapshot', {
           tabId,
           frameId: frame.frameId,
         });
@@ -123,21 +120,19 @@ for (const mode of ['websocket', 'pipe'] as const) {
           steps: [{ action: 'click', ref: button!.ref }],
         });
       }
-      const snapshot = await call<Snapshot>(client, 'browser_observe', {
-        action: 'snapshot',
+      const snapshot = await call<Snapshot>(client, 'browser_snapshot', {
         tabId,
       });
       const closed = snapshot.nodes.find((n) => n.role === 'button' && n.name === 'Closed shadow')!;
       expect(closed.ref).toEqual(expect.any(String));
       await call(client, 'browser_act', { tabId, steps: [{ action: 'click', ref: closed.ref }] });
       expect(
-        (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
+        (await call<Snapshot>(client, 'browser_snapshot', { tabId })).nodes.some(
           (n) => n.name === 'shadow-clicked',
         ),
       ).toBe(true);
       expect(
-        (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId, limit: 1 }))
-          .truncated,
+        (await call<Snapshot>(client, 'browser_snapshot', { tabId, limit: 1 })).truncated,
       ).toBe(true);
       const other = await call<TabInfo>(client, 'browser_navigate', { action: 'open' });
       expect(
@@ -148,7 +143,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
           })
         ).isError,
       ).toBe(true);
-      await call(client, 'browser_navigate', { action: 'close_tab', tabId: other.tabId });
+      await call(client, 'browser_close_tab', { tabId: other.tabId });
       await call(client, 'browser_navigate', { action: 'goto', tabId, url: fixture.base + '/mcp' });
       expect(
         (
@@ -164,7 +159,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
         steps: [{ action: 'fill', ref: name, text: '中文😀' }],
       });
       expect(
-        (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
+        (await call<Snapshot>(client, 'browser_snapshot', { tabId, mode: 'full' })).nodes.some(
           (n) => n.name === '中文😀',
         ),
       ).toBe(true);
@@ -175,7 +170,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
         steps: [{ action: 'check', ref: check, checked: true }],
       });
       expect(
-        (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.find(
+        (await call<Snapshot>(client, 'browser_snapshot', { tabId })).nodes.find(
           (n) => n.role === 'checkbox',
         )?.states.checked,
       ).toBe('true');
@@ -184,7 +179,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
         steps: [{ action: 'select', ref: await find(client, tabId, '#choice'), values: ['b'] }],
       });
       expect(
-        (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
+        (await call<Snapshot>(client, 'browser_snapshot', { tabId, mode: 'full' })).nodes.some(
           (n) => n.name === 'b',
         ),
       ).toBe(true);
@@ -194,16 +189,15 @@ for (const mode of ['websocket', 'pipe'] as const) {
       });
       expect(
         (
-          await call<{ element: { ref: string } }>(client, 'browser_observe', {
-            action: 'wait',
+          await call<{ element: { ref: string } }>(client, 'browser_wait', {
             tabId,
-            css: '#later',
+            condition: { target: { css: '#later' } },
           })
         ).element.ref,
       ).toEqual(expect.any(String));
       const shot = await client.callTool({
-        name: 'browser_observe',
-        arguments: { action: 'screenshot', tabId },
+        name: 'browser_screenshot',
+        arguments: { tabId },
       });
       const image = shot.content[0]!;
       expect(image.type).toBe('image');
@@ -220,8 +214,8 @@ for (const mode of ['websocket', 'pipe'] as const) {
       const controller = new AbortController();
       const pending = client.callTool(
         {
-          name: 'browser_observe',
-          arguments: { action: 'wait', tabId, css: '#never', timeout: 5000 },
+          name: 'browser_wait',
+          arguments: { tabId, condition: { target: { css: '#never' } }, timeout: 5000 },
         },
         { signal: controller.signal },
       );
@@ -229,7 +223,7 @@ for (const mode of ['websocket', 'pipe'] as const) {
       await sleep(60);
       controller.abort();
       expect(await caught).toBeInstanceOf(Error);
-      expect(await call(client, 'browser_navigate', { action: 'tabs' })).toMatchObject({
+      expect(await call(client, 'browser_tabs')).toMatchObject({
         connected: true,
       });
       // A JS dialog can block a previous action, so handle it concurrently.
@@ -245,21 +239,20 @@ for (const mode of ['websocket', 'pipe'] as const) {
             (
               await call<{ tabs: Array<{ tabId: string; dialog: { type: string } | null }> }>(
                 client,
-                'browser_navigate',
-                { action: 'tabs' },
+                'browser_tabs',
               )
             ).tabs.find((t) => t.tabId === tabId)?.dialog?.type,
         ),
       ).toBe('alert');
-      await call(client, 'browser_act', { tabId, steps: [{ action: 'dialog', accept: true }] });
+      await call(client, 'browser_dialog', { tabId, accept: true });
       expect((await click).isError).not.toBe(true);
       expect(
-        (await call<Snapshot>(client, 'browser_observe', { action: 'snapshot', tabId })).nodes.some(
+        (await call<Snapshot>(client, 'browser_snapshot', { tabId })).nodes.some(
           (n) => n.name === 'done',
         ),
       ).toBe(true);
-      await call(client, 'browser_navigate', { action: 'close_browser' });
-      expect(await call(client, 'browser_navigate', { action: 'tabs' })).toMatchObject({
+      await call(client, 'browser_admin', { command: { action: 'close_browser' } });
+      expect(await call(client, 'browser_tabs')).toMatchObject({
         connected: false,
         tabs: [],
       });
@@ -290,7 +283,6 @@ test('MCP embedding: no Runtime.enable on wire; disconnect cleans owned profile'
     return result;
   });
   const server = createBrowserMcpServer({
-    toolset: 'classic',
     launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1', transport: 'pipe' },
     leaseIdleMs: 10,
     sweepIntervalMs: 5,
@@ -310,7 +302,7 @@ test('MCP embedding: no Runtime.enable on wire; disconnect cleans owned profile'
       action: 'open',
       url: fixture.base + '/page',
     });
-    await call(client, 'browser_observe', { action: 'snapshot', tabId });
+    await call(client, 'browser_snapshot', { tabId });
     await call(client, 'browser_act', {
       tabId,
       steps: [{ action: 'fill', ref: await find(client, tabId, '#input'), text: '测试' }],

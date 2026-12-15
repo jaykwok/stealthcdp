@@ -38,7 +38,6 @@ import {
   renderNetworkEntries,
   renderReadItems,
 } from './format.ts';
-import type { BrowserSessionManager } from './manager.ts';
 import { markedScreenshot, renderMarksLegend } from './marks.ts';
 import {
   resolveScriptFile,
@@ -52,7 +51,6 @@ import {
   inputBlockedCause,
   matchesPattern,
   type BrowserActionContext,
-  type BrowserMcpToolset,
   type SnapshotOptions,
 } from './session.ts';
 import { scaleForMaxWidth } from './snapshot.ts';
@@ -68,9 +66,7 @@ import {
   resolveSelector,
   stepsPairSchema,
   validateInteractionStep,
-  validateWaitCondition,
   type ExecutableStep,
-  type WaitConditionArgs,
 } from './step-executor.ts';
 import {
   armExpectation,
@@ -308,7 +304,6 @@ function classifyActionabilityHint(
 export function toolError(
   rawError: unknown,
   extraOverride?: Record<string, unknown>,
-  toolset: BrowserMcpToolset = 'agent',
 ): CallToolResult {
   const error = rawError instanceof EnrichedStepError ? rawError.inner : rawError;
   const extra =
@@ -326,12 +321,6 @@ export function toolError(
     error instanceof InputActionError && error.cause instanceof Error
       ? error.cause.name
       : blockedCause?.name;
-  const snapHintTool =
-    toolset === 'classic'
-      ? 'browser_observe({ action: "snapshot" }) or browser_observe({ action: "find" })'
-      : 'browser_snapshot or browser_find';
-  const observeHintTool =
-    toolset === 'classic' ? 'browser_observe({ action: "snapshot" })' : 'browser_snapshot';
   let retryable = false;
   let hint: string | undefined;
   if (error instanceof InputActionError) {
@@ -350,15 +339,15 @@ export function toolError(
   } else if (error instanceof StaleElementError) {
     retryable = true;
     hint = extra?.staleCandidates
-      ? `Ref expired; see staleCandidates for live matching refs on the current page, or run ${observeHintTool}.`
-      : `Take a fresh ${snapHintTool} to get current refs.`;
+      ? 'Ref expired; see staleCandidates for live matching refs on the current page, or refresh page observation.'
+      : 'Refresh page observation to get current refs.';
   } else if (error instanceof ActionabilityError) {
     ({ retryable, hint } = classifyActionabilityHint(message, extra?.obscuredBy));
   } else if (error instanceof TimeoutError) {
     const alreadyActed = message.startsWith('Action completed, but');
     retryable = !alreadyActed;
     hint = alreadyActed
-      ? `The action already ran; check ${observeHintTool} before acting again.`
+      ? 'The action already ran; inspect page state before acting again.'
       : 'Wait for the page condition or increase timeout and retry.';
   } else if (error instanceof InputBlockedError) {
     retryable = false;
@@ -436,9 +425,6 @@ export function snapshotOptionsForMode(
   targetFrameId: string | undefined,
   rootRef: string | undefined,
   defaultIncludeBoxes: boolean,
-  extra?: Partial<
-    Pick<SnapshotOptions, 'excludeDisabled' | 'since' | 'includeViewportChurn' | 'limit' | 'offset'>
-  >,
 ): SnapshotOptions {
   const isInteractive = mode === 'interactive' || mode === 'diff';
   return {
@@ -447,23 +433,16 @@ export function snapshotOptionsForMode(
     interactiveOnly: isInteractive,
     viewportOnly: mode === 'viewport',
     includeBoxes: isInteractive ? false : defaultIncludeBoxes,
-    limit: extra?.limit ?? 200,
-    offset: extra?.offset ?? 0,
-    ...(extra?.excludeDisabled !== undefined ? { excludeDisabled: extra.excludeDisabled } : {}),
-    ...(extra?.since !== undefined ? { since: extra.since } : {}),
-    ...(extra?.includeViewportChurn !== undefined
-      ? { includeViewportChurn: extra.includeViewportChurn }
-      : {}),
+    limit: 200,
+    offset: 0,
   };
 }
 
 export interface McpOpsContext {
   session: BrowserMcpSession;
-  manager: BrowserSessionManager;
   principal: string;
-  leaseId: string;
-  toolset: BrowserMcpToolset;
   effectiveReadOnly: boolean;
+  canCapture: boolean;
   defaultToolTimeout: number;
   chunkedToolTimeout: number;
   limit: number;
@@ -480,8 +459,6 @@ export async function attachSnapshot(
     snapshotMode: SnapshotMode;
     snapshotRoot?: string;
     preferredFrame?: Frame;
-    includeViewportChurn?: boolean;
-    excludeDisabled?: boolean;
     waitStep: () => WaitOptions;
   },
 ): Promise<CallToolResult> {
@@ -492,22 +469,16 @@ export async function attachSnapshot(
       ? opts.preferredFrame.id
       : undefined;
   const useDiff = opts.snapshotMode === 'diff' && !opts.snapshotRoot;
-  const extra = {
-    ...(opts.includeViewportChurn !== undefined
-      ? { includeViewportChurn: opts.includeViewportChurn }
-      : {}),
-    ...(opts.excludeDisabled !== undefined ? { excludeDisabled: opts.excludeDisabled } : {}),
-  };
   const capture = (targetFrameId?: string, rootRef?: string) =>
     session.snapshot(
       tab.id,
-      snapshotOptionsForMode(opts.snapshotMode, targetFrameId, rootRef, defaultIncludeBoxes, extra),
+      snapshotOptionsForMode(opts.snapshotMode, targetFrameId, rootRef, defaultIncludeBoxes),
       opts.waitStep(),
     );
   const captureDiff = (targetFrameId?: string) =>
     session.snapshotDiff(
       tab.id,
-      snapshotOptionsForMode('diff', targetFrameId, undefined, defaultIncludeBoxes, extra),
+      snapshotOptionsForMode('diff', targetFrameId, undefined, defaultIncludeBoxes),
       opts.waitStep(),
     );
   const withFallback = async <T>(
@@ -602,16 +573,14 @@ export async function opNavigate(
     url?: string;
     waitUntil: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
     reloadIfSameDocument?: boolean;
-    forceReload?: boolean;
     expect?: ConditionInput;
     snapshot: boolean;
     snapshotMode: SnapshotMode;
     timeout: number;
-    rejectActiveClose?: boolean;
   },
   signal: AbortSignal,
 ): Promise<CallToolResult> {
-  const { session, guardAction, limit, toolset } = ops;
+  const { session, guardAction, limit } = ops;
   const navAction = args.action;
   const navTimeout =
     (navAction === 'close_tab' || navAction === 'close_browser') && args.timeout >= limit
@@ -634,18 +603,14 @@ export async function opNavigate(
           verification: detail,
         };
       } catch (error) {
-        return toolError(
-          error,
-          {
-            dispatch: 'sent',
-            actionCompleted: true,
-            failedPhase: 'expect',
-            expectation: error instanceof TimeoutError ? 'timeout' : 'failed',
-            retryable: false,
-            ...baseData,
-          },
-          toolset,
-        );
+        return toolError(error, {
+          dispatch: 'sent',
+          actionCompleted: true,
+          failedPhase: 'expect',
+          expectation: error instanceof TimeoutError ? 'timeout' : 'failed',
+          retryable: false,
+          ...baseData,
+        });
       }
     }
     return attachSnapshot(ops, tab, payload, {
@@ -676,8 +641,7 @@ export async function opNavigate(
         signal,
       });
       const genBefore = tab.mainFrame.generation;
-      const shouldForceReload = Boolean(args.reloadIfSameDocument || args.forceReload);
-      if (shouldForceReload && isSameDocumentUrl(tab.url, args.url)) {
+      if (args.reloadIfSameDocument && isSameDocumentUrl(tab.url, args.url)) {
         if (tab.url !== args.url) {
           await tab.goto(args.url, { waitUntil: args.waitUntil, ...waitStep() });
         }
@@ -722,7 +686,7 @@ export async function opNavigate(
       if (!args.tabId) {
         throw new TypeError('close_tab requires an explicit tabId (e.g. "t1")');
       }
-      if (args.rejectActiveClose && args.tabId === 'active') {
+      if (args.tabId === 'active') {
         throw new TypeError(
           'browser_close_tab requires an explicit tabId such as "t1", not "active"',
         );
@@ -730,11 +694,23 @@ export async function opNavigate(
       const tab = await session.resolveTab(args.tabId, signal);
       const closed = session.tabAlias(tab.id);
       await guardAction({ action: 'close_tab', tabId: closed, tab, args, signal });
-      await bounded(tab.close(), waitStep(), 'Closing tab');
+      const closeWait = waitStep();
+      try {
+        await bounded(tab.close(), closeWait, 'Closing tab');
+      } catch (closeError) {
+        if (closeError instanceof TimeoutError) {
+          return toolError(closeError, {
+            retryable: false,
+            hint: 'Close tab was already dispatched; check open tabs before acting again.',
+          });
+        }
+        throw closeError;
+      }
       return result({ closed });
     }
     case 'close_browser': {
       await guardAction({ action: 'close_browser', args, signal });
+      waitStep();
       await session.release();
       return result({ connected: false });
     }
@@ -745,14 +721,11 @@ export async function opSnapshot(
   ops: McpOpsContext,
   args: {
     tabId?: string;
-    mode?: SnapshotMode;
+    mode: SnapshotMode;
     frameId?: string;
     root?: string;
-    interactiveOnly?: boolean;
-    viewportOnly?: boolean;
     includeBoxes?: boolean;
     excludeDisabled?: boolean;
-    diff?: boolean;
     since?: string;
     includeViewportChurn?: boolean;
     limit?: number;
@@ -764,13 +737,10 @@ export async function opSnapshot(
   const { session, defaultIncludeBoxes } = ops;
   const tab = await session.resolveTab(args.tabId, signal);
   const tabAlias = session.tabAlias(tab.id);
-  const useDiff =
-    args.diff === true || args.mode === 'diff' || (args.since !== undefined && args.diff !== false);
-  const interactiveDefault =
-    args.mode === 'interactive' || args.mode === 'diff' || (args.since !== undefined && !args.mode);
-  const effectiveInteractive = args.interactiveOnly ?? interactiveDefault;
-  const effectiveViewport = args.viewportOnly ?? args.mode === 'viewport';
-  const effectiveBoxes = args.includeBoxes ?? (interactiveDefault ? false : defaultIncludeBoxes);
+  const useDiff = args.mode === 'diff' || args.since !== undefined;
+  const effectiveInteractive = args.mode === 'interactive' || args.mode === 'diff';
+  const effectiveViewport = args.mode === 'viewport';
+  const effectiveBoxes = args.includeBoxes ?? (effectiveInteractive ? false : defaultIncludeBoxes);
   const snapOpts: SnapshotOptions = {
     frameId: args.frameId,
     root: args.root,
@@ -808,13 +778,7 @@ export async function opFind(
   ops: McpOpsContext,
   args: {
     tabId?: string;
-    target?: LocatorInput;
-    css?: string;
-    xpath?: string;
-    text?: string;
-    role?: string;
-    name?: string;
-    exact?: boolean;
+    target: LocatorInput;
     frameId?: string;
     allFrames: boolean;
     visible?: boolean;
@@ -830,22 +794,7 @@ export async function opFind(
   if (args.allFrames && args.frameId)
     throw new TypeError('Give either "frameId" or "allFrames", not both');
 
-  const locatorArgs = args.target ? args.target : args;
-  if (!args.target) {
-    const primaryCount = [
-      args.css !== undefined,
-      args.xpath !== undefined,
-      args.text !== undefined,
-      args.role !== undefined,
-    ].filter(Boolean).length;
-    if (primaryCount === 0) throw new TypeError('Provide one locator: css, xpath, text, or role');
-    if (primaryCount > 1) throw new TypeError('Provide only one of css, xpath, text, or role');
-    if (args.name !== undefined && args.role === undefined)
-      throw new TypeError('"name" applies only with "role"');
-    if (args.exact !== undefined && args.text === undefined && args.role === undefined)
-      throw new TypeError('"exact" applies only with "text" or "role"');
-  }
-  const resolvedSelector = resolveSelector(locatorArgs, true)!;
+  const resolvedSelector = resolveSelector(args.target, true)!;
   const waitStep = budget({ timeout: args.timeout, signal }, 'Finding elements');
   const findLimit = Math.min(args.limit ?? 20, 50);
   const frames = args.allFrames ? tab.frames : [session.frame(tabAlias, args.frameId)];
@@ -901,19 +850,6 @@ export async function opRead(
   const tabAlias = session.tabAlias(tab.id);
   const items = await session.readRefs(tabAlias, args.refs, { timeout: args.timeout, signal });
   return result({ tabId: tabAlias, items }, renderReadItems(tabAlias, items));
-}
-
-export async function opWaitFlat(
-  ops: McpOpsContext,
-  args: WaitConditionArgs & { tabId?: string; timeout: number },
-  label: string,
-  signal: AbortSignal,
-): Promise<CallToolResult> {
-  validateWaitCondition(args, label);
-  const tab = await ops.session.resolveTab(args.tabId, signal);
-  return result(
-    await executeWaitCondition(ops.session, tab, args, { timeout: args.timeout, signal }),
-  );
 }
 
 export async function opWaitStructured(
@@ -1101,6 +1037,18 @@ function stepTargetRef(step: ExecutableStep): string | undefined {
   return undefined;
 }
 
+function stepRefs(step: ExecutableStep): string[] {
+  const refs: string[] = [];
+  if ('ref' in step && typeof step.ref === 'string') refs.push(step.ref);
+  if (step.action === 'drag') {
+    if (typeof step.from === 'string') refs.push(step.from);
+    else if ('ref' in step.from) refs.push(step.from.ref);
+    if (typeof step.to === 'string') refs.push(step.to);
+    else if ('ref' in step.to) refs.push(step.to.ref);
+  }
+  return refs;
+}
+
 export async function opActSteps(
   ops: McpOpsContext,
   args: {
@@ -1115,7 +1063,7 @@ export async function opActSteps(
   },
   signal: AbortSignal,
 ): Promise<CallToolResult> {
-  const { session, guardAction, defaultToolTimeout, chunkedToolTimeout, limit, toolset } = ops;
+  const { session, guardAction, defaultToolTimeout, chunkedToolTimeout, limit } = ops;
   if (ops.effectiveReadOnly) {
     throw new Error('browser_act is disabled in read-only / inspect mode');
   }
@@ -1132,6 +1080,63 @@ export async function opActSteps(
     stepsToRun.length > 1 || usesChunkedFill ? chunkedToolTimeout : defaultToolTimeout;
   const effectiveTimeout = args.timeout ?? computedDefaultTimeout;
   const waitStep = budget({ timeout: effectiveTimeout, signal }, 'Browser action');
+
+  // Local zero-side-effect preflight before dispatching step 0: verify referenced refs belong to
+  // `tab` (read-only lookup, preserving wait/expect hidden/detached semantics) and pre-validate
+  // upload file paths for multi-step batches within the shared budget.
+  for (let i = 0; i < stepsToRun.length; i++) {
+    const stepItem = stepsToRun[i]!;
+    for (const ref of stepRefs(stepItem)) {
+      if (!session.hasRef(tab, ref)) {
+        return toolError(
+          new StaleElementError('Unknown or expired ref; take a fresh snapshot or find'),
+          {
+            failedStepIndex: i,
+            failedStepAction: stepItem.action,
+            completedSteps: 0,
+            stepResults: [],
+          },
+        );
+      }
+    }
+  }
+  if (args.expect && 'ref' in args.expect && typeof args.expect.ref === 'string') {
+    if (!session.hasRef(tab, args.expect.ref)) {
+      return toolError(
+        new StaleElementError('Unknown or expired ref; take a fresh snapshot or find'),
+        {
+          failedPhase: 'expect',
+          completedSteps: 0,
+          stepResults: [],
+        },
+      );
+    }
+  }
+  if (stepsToRun.length > 1) {
+    for (let i = 0; i < stepsToRun.length; i++) {
+      const stepItem = stepsToRun[i]!;
+      if (stepItem.action !== 'upload') continue;
+      try {
+        const uploadWait = waitStep();
+        await bounded(session.uploadPaths(stepItem.files), uploadWait, 'Validating upload files');
+      } catch (uploadError) {
+        const isTimeout = uploadError instanceof TimeoutError;
+        return toolError(uploadError, {
+          failedStepIndex: i,
+          failedStepAction: 'upload',
+          completedSteps: 0,
+          stepResults: [],
+          ...(isTimeout
+            ? {
+                retryable: true,
+                hint: 'No steps were dispatched; upload file validation timed out before step 0. Increase timeout or verify the file path and retry.',
+              }
+            : { retryable: false }),
+        });
+      }
+    }
+  }
+
   const openerBefore = args.snapshot ? session.openerTab(tab) : undefined;
   const armed = args.expect ? armExpectation(session) : undefined;
   let lastPreferredFrame: Frame | undefined;
@@ -1265,28 +1270,24 @@ export async function opActSteps(
         }
       }
       const dispatchedInput = stepsToRun.slice(0, i + 1).some((item) => item.action !== 'wait');
-      return toolError(
-        stepError,
-        {
-          ...(postPartialFields ?? {}),
-          ...(postWait
-            ? {
-                ...(dispatchedInput ? { dispatch: 'sent' } : {}),
-                actionCompleted: !postPartial,
-                failedPhase: 'wait',
-                ...(postPartial ? { stoppedEarly: true, stopReason: postPartial } : {}),
-              }
-            : {}),
-          failedStepIndex: i,
-          failedStepAction: stepItem.action,
-          completedSteps: stepResults.filter((r) => !r.pending).length,
-          stepResults,
-          ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
-          ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
-          ...(i > 0 || (postWait && dispatchedInput) ? { retryable: false } : {}),
-        },
-        toolset,
-      );
+      return toolError(stepError, {
+        ...(postPartialFields ?? {}),
+        ...(postWait
+          ? {
+              ...(dispatchedInput ? { dispatch: 'sent' } : {}),
+              actionCompleted: !postPartial,
+              failedPhase: 'wait',
+              ...(postPartial ? { stoppedEarly: true, stopReason: postPartial } : {}),
+            }
+          : {}),
+        failedStepIndex: i,
+        failedStepAction: stepItem.action,
+        completedSteps: stepResults.filter((r) => !r.pending).length,
+        stepResults,
+        ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
+        ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
+        ...(i > 0 || (postWait && dispatchedInput) ? { retryable: false } : {}),
+      });
     }
   }
 
@@ -1333,18 +1334,14 @@ export async function opActSteps(
       if (verification.modal) payload.activeDialog = verification.modal;
       if (verification.newTab) payload.newTab = verification.newTab;
     } catch (expectError) {
-      return toolError(
-        expectError,
-        {
-          ...(hasInputStep ? { dispatch: 'sent' } : {}),
-          actionCompleted: pendingSteps === 0 && !partialStopped,
-          failedPhase: 'expect',
-          expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
-          retryable: false,
-          ...payload,
-        },
-        toolset,
-      );
+      return toolError(expectError, {
+        ...(hasInputStep ? { dispatch: 'sent' } : {}),
+        actionCompleted: pendingSteps === 0 && !partialStopped,
+        failedPhase: 'expect',
+        expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
+        retryable: false,
+        ...payload,
+      });
     }
   }
 
@@ -1370,24 +1367,23 @@ export async function opActSteps(
 
 export function prevalidateSteps(
   steps: readonly ExecutableStep[],
-  toolset: BrowserMcpToolset,
+  options?: { allowUpload?: boolean },
 ): CallToolResult | undefined {
   for (let i = 0; i < steps.length; i++) {
     const stepItem = steps[i]!;
     try {
+      if (stepItem.action === 'upload' && options?.allowUpload === false) {
+        throw new Error('Uploads are disabled; the host must configure an upload directory');
+      }
       validateInteractionStep(stepItem);
     } catch (validationError) {
-      return toolError(
-        validationError,
-        {
-          failedStepIndex: i,
-          failedStepAction: stepItem.action,
-          completedSteps: 0,
-          stepResults: [],
-          retryable: false,
-        },
-        toolset,
-      );
+      return toolError(validationError, {
+        failedStepIndex: i,
+        failedStepAction: stepItem.action,
+        completedSteps: 0,
+        stepResults: [],
+        retryable: false,
+      });
     }
   }
   return undefined;
@@ -1421,7 +1417,7 @@ export async function opEvaluate(
   } else if (args.scriptFile === undefined) {
     throw new TypeError('"scriptFile" is required');
   }
-  // P1-9: Validate static saveAs options BEFORE executing any page script.
+  // Validate static saveAs destination options before executing any page script.
   if (args.saveAs) {
     validateSaveArtifactOptions(config.downloadDir, ops.effectiveReadOnly, args.saveAs);
   }
@@ -1469,15 +1465,11 @@ export async function opEvaluate(
       );
       return result({ saved: true, tabId: tabAlias, ...saved });
     } catch (saveError) {
-      return toolError(
-        saveError,
-        {
-          failedPhase: 'save',
-          scriptCompleted: true,
-          retryable: false,
-        },
-        ops.toolset,
-      );
+      return toolError(saveError, {
+        failedPhase: 'save',
+        scriptCompleted: true,
+        retryable: false,
+      });
     }
   }
   return result(evaluated as Record<string, unknown>);
@@ -1537,12 +1529,17 @@ export async function opNetworkRead(
 ): Promise<CallToolResult> {
   const tab = await ops.session.resolveTab(args.tabId, signal);
   const tabAlias = ops.session.tabAlias(tab.id);
-  const data = ops.session.captured(tabAlias, {
-    filter: args.filter,
-    onlyErrors: args.onlyErrors,
-    resourceTypes: args.resourceTypes,
-    limit: args.limit,
-  });
+  const data = ops.session.captured(
+    tabAlias,
+    {
+      filter: args.filter,
+      onlyErrors: args.onlyErrors,
+      resourceTypes: args.resourceTypes,
+      limit: args.limit,
+    },
+    50,
+    ops.canCapture,
+  );
   return result({ tabId: tabAlias, ...data }, renderNetworkEntries(data));
 }
 
@@ -1554,10 +1551,16 @@ export async function opNetworkBody(
   const tab = await ops.session.resolveTab(args.tabId, signal);
   const tabAlias = ops.session.tabAlias(tab.id);
   return result(
-    await ops.session.networkBody(tabAlias, args.requestId, args.maxBytes, {
-      timeout: args.timeout,
-      signal,
-    }),
+    await ops.session.networkBody(
+      tabAlias,
+      args.requestId,
+      args.maxBytes,
+      {
+        timeout: args.timeout,
+        signal,
+      },
+      ops.canCapture,
+    ),
   );
 }
 
@@ -1574,12 +1577,16 @@ export async function opConsoleRead(
 ): Promise<CallToolResult> {
   const tab = await ops.session.resolveTab(args.tabId, signal);
   const tabAlias = ops.session.tabAlias(tab.id);
-  const data = ops.session.consoleRead(tabAlias, {
-    levels: args.levels,
-    onlyErrors: args.onlyErrors,
-    filter: args.filter,
-    limit: args.limit,
-  });
+  const data = ops.session.consoleRead(
+    tabAlias,
+    {
+      levels: args.levels,
+      onlyErrors: args.onlyErrors,
+      filter: args.filter,
+      limit: args.limit,
+    },
+    ops.canCapture,
+  );
   return result({ tabId: tabAlias, ...data }, renderConsoleEntries(data));
 }
 
@@ -1729,7 +1736,6 @@ export async function opStorageState(
       | 'cacheStorage'
       | 'serviceWorkers'
     >;
-    requireExplicitScope?: boolean;
     timeout: number;
   },
   signal: AbortSignal,
@@ -1737,7 +1743,7 @@ export async function opStorageState(
   const { session, guardAction, principal } = ops;
   const config = session.options;
   if (ops.effectiveReadOnly) throw new Error('storage_state is disabled in read-only mode');
-  if (args.subAction === 'clear_site_data' && args.requireExplicitScope) {
+  if (args.subAction === 'clear_site_data') {
     const hasScope = Boolean(args.domains?.length || args.origins?.length);
     if (!hasScope && args.allKnown !== true) {
       throw new TypeError(
@@ -1754,13 +1760,12 @@ export async function opStorageState(
     signal,
   });
   if (args.subAction === 'clear_site_data') {
-    const hasScope = Boolean(args.domains?.length || args.origins?.length);
     const cleared = await browserContext.clearSiteData({
       domains: args.domains,
       origins: args.origins,
       excludeDomains: args.excludeDomains,
       excludeOrigins: args.excludeOrigins,
-      allKnown: args.allKnown ?? !hasScope,
+      allKnown: args.allKnown === true,
       openTabs: args.openTabs,
       types: args.types,
       timeout: args.timeout,

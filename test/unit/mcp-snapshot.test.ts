@@ -7,10 +7,11 @@ import { OperationQueue } from '../../src/mcp/queue.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { decodePng, encodePng, MAX_PIXELS } from '../../src/mcp/png.ts';
 import { drawMarks, markedScreenshot } from '../../src/mcp/marks.ts';
+import { parseDOMSnapshot } from '../../src/dom/snapshot.ts';
 import {
   diffSnapshots,
+  extractDocumentLayout,
   frameGeometry,
-  layoutBoxes,
   renderSnapshot,
 } from '../../src/mcp/snapshot.ts';
 
@@ -135,20 +136,27 @@ test('layout boxes move by the frame origin and the document scroll', () => {
       },
     ],
   } as unknown as Protocol.DOMSnapshot.CaptureSnapshotResponse;
-  expect(layoutBoxes(capture, 'main', { x: 0, y: 0 }).get(2)).toEqual({
+  const parsed = parseDOMSnapshot(capture);
+  const boxesFor = (
+    frameId: string,
+    origin: { x: number; y: number },
+    scroll?: { x: number; y: number },
+  ) =>
+    extractDocumentLayout(parsed, parsed.documentByFrameId(frameId), origin, scroll, false).boxes;
+  expect(boxesFor('main', { x: 0, y: 0 }).get(2)).toEqual({
     x: 100,
     y: 100,
     width: 50,
     height: 20,
   });
-  expect(layoutBoxes(capture, 'main', { x: 0, y: 0 }, { x: 0, y: 850 }).get(2)!.y).toBe(50);
-  expect(layoutBoxes(capture, 'child', { x: 200, y: 300 }).get(5)).toEqual({
+  expect(boxesFor('main', { x: 0, y: 0 }, { x: 0, y: 850 }).get(2)!.y).toBe(50);
+  expect(boxesFor('child', { x: 200, y: 300 }).get(5)).toEqual({
     x: 210,
     y: 310,
     width: 5,
     height: 5,
   });
-  expect(layoutBoxes(capture, 'other', { x: 0, y: 0 }).size).toBe(0);
+  expect(boxesFor('other', { x: 0, y: 0 }).size).toBe(0);
 });
 
 const frameTemplate = {

@@ -43,8 +43,8 @@ function stdio() {
       '--mcp-transport',
       'stdio',
       '--no-download-dir',
-      '--toolset',
-      'classic',
+      '--extensions',
+      'evaluate,handoff,admin',
     ],
     env: Object.fromEntries(
       Object.entries(process.env).filter((p): p is [string, string] => p[1] !== undefined),
@@ -60,20 +60,20 @@ async function call(client: Client, name: string, args: Record<string, unknown> 
 let schemas: string | undefined;
 async function browserContract(client: Client, base: string) {
   const tools = (await client.listTools()).tools;
-  expect(tools).toHaveLength(process.env.STEALTHCDP_HEADFUL === '1' ? 6 : 5);
+  expect(tools).toHaveLength(process.env.STEALTHCDP_HEADFUL === '1' ? 13 : 12);
   expect(tools.find((t) => t.name === 'browser_evaluate')?.annotations?.readOnlyHint).toBe(false);
   const actual = JSON.stringify(tools);
   if (schemas) expect(actual).toBe(schemas);
   else schemas = actual;
   expect(client.getNegotiatedProtocolVersion()).toBe(MCP_PROTOCOL_VERSION);
-  expect((await call(client, 'browser_navigate', { action: 'tabs' })).tabs).toEqual([]);
+  expect((await call(client, 'browser_tabs')).tabs).toEqual([]);
   const { tabId } = await call(client, 'browser_navigate', {
     action: 'open',
     url: base + '/audit',
   });
   const frames = await poll(
     async () => {
-      const tabs = (await call(client, 'browser_navigate', { action: 'tabs' })).tabs as {
+      const tabs = (await call(client, 'browser_tabs')).tabs as {
         tabId: string;
         frames: { frameId: string; url: string }[];
       }[];
@@ -84,19 +84,20 @@ async function browserContract(client: Client, base: string) {
     'audit tab 4 OOPIF frames',
   );
   expect(frames).toHaveLength(4);
-  await call(client, 'browser_devtools', {
-    action: 'input_policy',
-    subAction: 'set',
-    tabId,
-    policy: {
-      mode: 'human',
-      seed: 29,
-      moveDuration: [15, 15],
-      moveSteps: [3, 3],
-      pause: [0, 0],
-      pressDelay: [5, 5],
-      keyDelay: [2, 2],
-      scrollSteps: [2, 2],
+  await call(client, 'browser_admin', {
+    command: {
+      action: 'input_policy_set',
+      tabId,
+      policy: {
+        mode: 'human',
+        seed: 29,
+        moveDuration: [15, 15],
+        moveSteps: [3, 3],
+        pause: [0, 0],
+        pressDelay: [5, 5],
+        keyDelay: [2, 2],
+        scrollSteps: [2, 2],
+      },
     },
   });
   let oldRef: string | undefined;
@@ -122,11 +123,10 @@ async function browserContract(client: Client, base: string) {
           'return { dom: document.documentElement.dataset.mcp, pageGlobal: typeof __mcpValue };',
       }),
     ).toEqual({ type: 'json', value: { dom: '脚本😀', pageGlobal: 'undefined' } });
-    const { elements } = await call(client, 'browser_observe', {
-      action: 'find',
+    const { elements } = await call(client, 'browser_find', {
       tabId,
       frameId,
-      css: '#closed-input',
+      target: { css: '#closed-input' },
     });
     const ref = elements[0].ref;
     oldRef = ref;
@@ -139,17 +139,16 @@ async function browserContract(client: Client, base: string) {
       steps: [{ action: 'type', ref, text: '续😀' }],
     });
     expect(typed.stepResults[0].input.completedSegments).toBe(2);
-    const snapshot = await call(client, 'browser_observe', { action: 'snapshot', tabId, frameId });
+    const snapshot = await call(client, 'browser_snapshot', { tabId, frameId });
     expect(JSON.stringify(snapshot)).toContain('统一契约 中文😀');
     const button = snapshot.nodes.find((n: any) => n.role === 'button');
     await call(client, 'browser_act', { tabId, steps: [{ action: 'click', ref: button.ref }] });
-    expect(
-      JSON.stringify(await call(client, 'browser_observe', { action: 'snapshot', tabId, frameId })),
-    ).toContain('统一契约 中文😀');
+    expect(JSON.stringify(await call(client, 'browser_snapshot', { tabId, frameId }))).toContain(
+      '统一契约 中文😀',
+    );
   }
-  const screenshot = (
-    await client.callTool({ name: 'browser_observe', arguments: { action: 'screenshot', tabId } })
-  ).content[0]!;
+  const screenshot = (await client.callTool({ name: 'browser_screenshot', arguments: { tabId } }))
+    .content[0]!;
   expect(screenshot.type).toBe('image');
   if (screenshot.type === 'image')
     expect(Buffer.from(screenshot.data, 'base64').subarray(1, 4).toString()).toBe('PNG');
@@ -161,13 +160,14 @@ async function browserContract(client: Client, base: string) {
       world: 'main',
     }),
   ).toEqual({ type: 'json', value: 'undefined' });
-  const diagnostic = await call(client, 'browser_devtools', {
-    action: 'environment',
-    subAction: 'diagnose',
-    tabId,
-    worker: false,
-    webgl: true,
-    network: false,
+  const diagnostic = await call(client, 'browser_admin', {
+    command: {
+      action: 'environment_diagnose',
+      tabId,
+      worker: false,
+      webgl: true,
+      network: false,
+    },
   });
   expect(diagnostic.diagnostic.frames).toHaveLength(1);
   expect(diagnostic.diagnostic.http.status).toBe('not-requested');
@@ -184,8 +184,8 @@ async function browserContract(client: Client, base: string) {
   expect(
     (
       await client.callTool({
-        name: 'browser_observe',
-        arguments: { action: 'snapshot', tabId: 'unauthorized' },
+        name: 'browser_snapshot',
+        arguments: { tabId: 'unauthorized' },
       })
     ).isError,
   ).toBe(true);
@@ -202,7 +202,7 @@ for (const mode of ['http', 'stdio'] as const) {
       mode === 'http'
         ? await startBrowserMcpHttpServer({
             browser: {
-              toolset: 'classic',
+              extensions: ['evaluate', 'handoff', 'admin'],
               launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
             },
             tokens: { [token]: 'contract' },
@@ -286,8 +286,8 @@ async function byteBoundary(transport: Transport, modernOnly: boolean) {
     expectedSupported,
   );
   const listedTools = (await request('tools/list', { _meta: meta })).result.tools;
-  expect(listedTools.length).toBeGreaterThanOrEqual(5);
-  expect(listedTools.length).toBeLessThanOrEqual(6);
+  expect(listedTools.length).toBeGreaterThanOrEqual(11);
+  expect(listedTools.length).toBeLessThanOrEqual(13);
   expect(
     (
       await request('tools/call', {
@@ -307,8 +307,8 @@ async function byteBoundary(transport: Transport, modernOnly: boolean) {
   expect(
     (
       await request('tools/call', {
-        name: 'browser_navigate',
-        arguments: { action: 'tabs' },
+        name: 'browser_tabs',
+        arguments: {},
         _meta: meta,
       })
     ).result.structuredContent,
@@ -317,14 +317,11 @@ async function byteBoundary(transport: Transport, modernOnly: boolean) {
 for (const mode of ['stdio', 'embedded', 'socket'] as const) {
   test(`protocol boundary: ${mode} rejects unsupported versions and malformed claims before browser allocation`, async () => {
     const server =
-      mode === 'embedded'
-        ? createBrowserMcpServer({ toolset: 'classic' }, undefined, 'modern')
-        : undefined;
+      mode === 'embedded' ? createBrowserMcpServer({}, undefined, 'modern') : undefined;
     const socket =
       mode === 'socket'
         ? await startBrowserMcpSocketServer({
             browser: {
-              toolset: 'classic',
               launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' },
             },
             tokens: { [token]: 'contract' },
@@ -351,7 +348,7 @@ for (const mode of ['stdio', 'embedded', 'socket'] as const) {
 
 test('modern-only HTTP boundary rejects old versions, sessions and invalid metadata before allocation', async () => {
   const service = await startBrowserMcpHttpServer({
-    browser: { toolset: 'classic', launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
+    browser: { launch: { headless: process.env.STEALTHCDP_HEADFUL !== '1' } },
     tokens: { [token]: 'contract' },
     port: 0,
     responseMode: 'json',
@@ -477,7 +474,7 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
     tokens: { [token]: 'contract' },
     port: 0,
     browser: {
-      toolset: 'classic',
+      extensions: ['admin'],
       launch: { headless: true },
       environmentDiagnostics: { httpProbe: fixture.base + '/signals/ip', stunServers: [] },
       geoIPResolver: async (address) => {
@@ -509,29 +506,30 @@ test('HTTP host-provisioned diagnostics/resolver and partial input reports use t
       action: 'open',
       url: fixture.base + '/mcp',
     });
-    const alignment = await call(client, 'browser_devtools', {
-      action: 'environment',
-      subAction: 'align',
-      tabId,
-      network: true,
-      geoip: { address: 'local-only', fields: ['timezone'] },
+    const alignment = await call(client, 'browser_admin', {
+      command: {
+        action: 'environment_align',
+        tabId,
+        network: true,
+        geoip: { address: 'local-only', fields: ['timezone'] },
+      },
     });
     expect(lookups).toBe(1);
     expect(alignment.alignment.after.http.status).toBe('observed');
     expect(alignment.alignment.after.webrtc.value.complete).toBe(true);
     expect(alignment.alignment.after.frames[0].document.timezone).toBe('Europe/Paris');
     expect(alignment.aligned).toBeUndefined();
-    await call(client, 'browser_devtools', {
-      action: 'input_policy',
-      subAction: 'set',
-      tabId,
-      // The deadline falls inside the pause after the first character, with room for a slow host.
-      policy: { mode: 'human', seed: 3, keyDelay: [3000, 3000] },
+    await call(client, 'browser_admin', {
+      command: {
+        action: 'input_policy_set',
+        tabId,
+        // The deadline falls inside the pause after the first character, with room for a slow host.
+        policy: { mode: 'human', seed: 3, keyDelay: [3000, 3000] },
+      },
     });
-    const { elements } = await call(client, 'browser_observe', {
-      action: 'find',
+    const { elements } = await call(client, 'browser_find', {
       tabId,
-      css: '#name',
+      target: { css: '#name' },
     });
     const reply = await client.callTool({
       name: 'browser_act',

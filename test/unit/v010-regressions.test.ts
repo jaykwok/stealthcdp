@@ -85,7 +85,7 @@ test('browser-root worker auto-attach ignores waitingForDebugger:false so manual
   expect(detachedSessions).toEqual(['auto-worker-2']);
 });
 
-test('browser_observe wait pierces closed Shadow DOM via IsolatedWorldPool without Runtime.enable', async (t) => {
+test('browser_wait pierces closed Shadow DOM via IsolatedWorldPool without Runtime.enable', async (t) => {
   const chrome = await ScriptedChrome.start();
   t.after(() => chrome.close());
   chrome.handle('Page.bringToFront', () => {});
@@ -97,7 +97,7 @@ test('browser_observe wait pierces closed Shadow DOM via IsolatedWorldPool witho
   t.after(() => browser.close().catch(() => {}));
   t.mock.method(Browser, 'launch', async () => browser);
 
-  const manager = new BrowserSessionManager({ toolset: 'classic' });
+  const manager = new BrowserSessionManager();
   t.after(() => manager.close());
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
@@ -124,8 +124,8 @@ test('browser_observe wait pierces closed Shadow DOM via IsolatedWorldPool witho
   });
 
   const found = (await client.callTool({
-    name: 'browser_observe',
-    arguments: { action: 'wait', tabId, text: 'Closed Turnstile Ready', timeout: 1000 },
+    name: 'browser_wait',
+    arguments: { tabId, condition: { target: { text: 'Closed Turnstile Ready' } }, timeout: 1000 },
   })) as CallToolResult;
   expect(found.isError).toBeFalsy();
   expect(found.structuredContent).toMatchObject({
@@ -136,8 +136,8 @@ test('browser_observe wait pierces closed Shadow DOM via IsolatedWorldPool witho
 
   closedTextVisible = false;
   const gone = (await client.callTool({
-    name: 'browser_observe',
-    arguments: { action: 'wait', tabId, textGone: 'Closed Turnstile Ready', timeout: 1000 },
+    name: 'browser_wait',
+    arguments: { tabId, condition: { textGone: 'Closed Turnstile Ready' }, timeout: 1000 },
   })) as CallToolResult;
   expect(gone.isError).toBeFalsy();
   expect(gone.structuredContent).toMatchObject({

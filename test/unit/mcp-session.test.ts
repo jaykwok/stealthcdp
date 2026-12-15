@@ -564,7 +564,7 @@ async function connected(t: TestContext, options: BrowserSessionManagerOptions =
   fake.tab.context = context;
   browser.newContext = async () => context;
   t.mock.method(Browser, 'launch', async () => browser);
-  const manager = new BrowserSessionManager({ toolset: 'classic', ...options });
+  const manager = new BrowserSessionManager(options);
   const { id } = manager.create('alice');
   const server = createBrowserMcpServer({}, { manager, principal: 'alice', leaseId: id });
   const client = new Client(
@@ -589,40 +589,43 @@ async function connected(t: TestContext, options: BrowserSessionManagerOptions =
 const reported = (reply: CallToolResult) => reply.structuredContent as Record<string, any>;
 
 test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
-  const { tool } = await connected(t);
+  const { tool } = await connected(t, {
+    allowNetworkBody: true,
+    extensions: ['downloads', 'evaluate', 'handoff', 'network', 'admin'],
+  });
   await tool('browser_navigate', { action: 'open' });
   const tabId = 'tab';
   for (const [name, args] of [
     ['browser_navigate', { action: 'goto', tabId }],
-    ['browser_navigate', { action: 'close_tab' }],
-    ['browser_observe', { action: 'find', tabId }],
-    ['browser_observe', { action: 'find', tabId, css: 'a', xpath: '//a' }],
-    ['browser_observe', { action: 'find', tabId, css: 'a', frameId: 'f1', allFrames: true }],
-    ['browser_observe', { action: 'wait', tabId }],
-    ['browser_observe', { action: 'screenshot', tabId, ref: 'e1', fullPage: true }],
-    ['browser_observe', { action: 'screenshot', tabId, includeFrames: true }],
-    ['browser_observe', { action: 'screenshot', tabId, fullPage: true, maxWidth: 800 }],
-    ['browser_observe', { action: 'screenshot', tabId, ref: 'e1', maxWidth: 800 }],
-    [
-      'browser_observe',
-      { action: 'screenshot', tabId, marks: 'interactive', scale: 1, maxWidth: 800 },
-    ],
-    ['browser_devtools', { action: 'network', subAction: 'body', tabId }],
-    ['browser_devtools', { action: 'input_policy', subAction: 'set', tabId }],
-    ['browser_devtools', { action: 'environment', subAction: 'set', tabId }],
+    ['browser_close_tab', { tabId: 'active' }],
+    ['browser_find', { tabId, target: { css: 'a' }, frameId: 'f1', allFrames: true }],
+    ['browser_wait', { tabId }],
+    ['browser_screenshot', { tabId, ref: 'e1', fullPage: true }],
+    ['browser_screenshot', { tabId, includeFrames: true }],
+    ['browser_screenshot', { tabId, fullPage: true, maxWidth: 800 }],
+    ['browser_screenshot', { tabId, ref: 'e1', maxWidth: 800 }],
+    ['browser_screenshot', { tabId, marks: 'interactive', scale: 1, maxWidth: 800 }],
+    ['browser_admin', { command: { action: 'storage_clear_site_data', tabId } }],
   ] as const) {
     const reply = await tool(name, args);
     expect(reply.isError).toBe(true);
     expect(reported(reply).error).toBe('TypeError');
   }
-  // Legacy flat browser_act fields, empty/missing steps, and nested selector fail schema validation.
+  // Invalid shapes, missing required fields, and conflicting locators fail schema validation.
   for (const [name, args] of [
+    ['browser_admin', { command: { action: 'environment_align', tabId } }],
     ['browser_act', { tabId }],
     ['browser_act', { tabId, steps: [] }],
     ['browser_act', { tabId, action: 'click', ref: 'e1' }],
     ['browser_act', { tabId, action: 'click', steps: [{ action: 'press_key', key: 'Enter' }] }],
-    ['browser_observe', { action: 'find', tabId, selector: 'a' }],
-    ['browser_observe', { action: 'wait', tabId, selector: 'a' }],
+    ['browser_close_tab', {}],
+    ['browser_find', { tabId }],
+    ['browser_find', { tabId, target: { css: 'a', xpath: '//a' } }],
+    ['browser_find', { tabId, selector: 'a' }],
+    ['browser_wait', { tabId, selector: 'a' }],
+    ['browser_response_body', { tabId }],
+    ['browser_admin', { command: { action: 'input_policy_set', tabId } }],
+    ['browser_admin', { command: { action: 'environment_set', tabId } }],
   ] as const) {
     const reply = await tool(name, args);
     expect(reply.isError).toBe(true);
@@ -630,12 +633,13 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
   // Valid forms with an unknown tabId fail with DisconnectedError.
   for (const [name, args] of [
     [
-      'browser_devtools',
+      'browser_admin',
       {
-        action: 'environment',
-        subAction: 'align',
-        tabId: 'missing',
-        environment: { timezone: 'UTC' },
+        command: {
+          action: 'environment_align',
+          tabId: 'missing',
+          environment: { timezone: 'UTC' },
+        },
       },
     ],
     [
@@ -647,9 +651,9 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
       { tabId: 'missing', steps: [{ action: 'drag', from: { ref: 'e1' }, to: { x: 1, y: 2 } }] },
     ],
     ['browser_act', { tabId: 'missing', steps: [{ action: 'scroll', ref: 'e1', deltaY: 10 }] }],
-    ['browser_observe', { action: 'screenshot', tabId: 'missing', fullPage: true }],
-    ['browser_observe', { action: 'screenshot', tabId: 'missing', ref: 'e1' }],
-    ['browser_observe', { action: 'screenshot', tabId: 'missing', maxWidth: 800 }],
+    ['browser_screenshot', { tabId: 'missing', fullPage: true }],
+    ['browser_screenshot', { tabId: 'missing', ref: 'e1' }],
+    ['browser_screenshot', { tabId: 'missing', maxWidth: 800 }],
   ] as const) {
     const reply = await tool(name, args);
     expect(reply.isError).toBe(true);
@@ -696,6 +700,7 @@ test('tool steps without a timeout of their own stop at the operation deadline',
     operationTimeout: 60,
     uploadDir: uploads,
     stateDir: states,
+    extensions: ['downloads', 'evaluate', 'handoff', 'admin'],
   });
   await tool('browser_navigate', { action: 'open' });
   const stuck = () => new Promise(() => {});
@@ -706,14 +711,11 @@ test('tool steps without a timeout of their own stop at the operation deadline',
   tab.context.storageState = stuck;
   tab.context.restoreStorage = stuck;
   for (const [name, args] of [
-    ['browser_observe', { action: 'screenshot', tabId: 'tab' }],
-    ['browser_observe', { action: 'screenshot', tabId: 'tab', ref }],
+    ['browser_screenshot', { tabId: 'tab' }],
+    ['browser_screenshot', { tabId: 'tab', ref }],
     ['browser_act', { tabId: 'tab', steps: [{ action: 'upload', ref, files: ['a.txt'] }] }],
-    [
-      'browser_devtools',
-      { action: 'storage_state', subAction: 'save', name: 'login', tabId: 'tab' },
-    ],
-    ['browser_navigate', { action: 'close_tab', tabId: 'tab' }],
+    ['browser_admin', { command: { action: 'storage_save', name: 'login', tabId: 'tab' } }],
+    ['browser_close_tab', { tabId: 'tab' }],
   ] as const) {
     const reply = await tool(name, args);
     expect(reported(reply)).toMatchObject({
@@ -725,21 +727,23 @@ test('tool steps without a timeout of their own stop at the operation deadline',
   tab.context.storageState = async () => ({ version: 2, cookies: [], origins: [] });
   expect(
     (
-      await tool('browser_devtools', {
-        action: 'storage_state',
-        subAction: 'save',
-        name: 'login',
-        tabId: 'tab',
+      await tool('browser_admin', {
+        command: {
+          action: 'storage_save',
+          name: 'login',
+          tabId: 'tab',
+        },
       })
     ).isError,
   ).toBeFalsy();
   expect(
     reported(
-      await tool('browser_devtools', {
-        action: 'storage_state',
-        subAction: 'restore',
-        name: 'login',
-        tabId: 'tab',
+      await tool('browser_admin', {
+        command: {
+          action: 'storage_restore',
+          name: 'login',
+          tabId: 'tab',
+        },
       }),
     ),
   ).toMatchObject({ error: 'TimeoutError' });
@@ -761,12 +765,11 @@ test('browser_act select stops at its own timeout', async (t) => {
   });
 });
 
-test('browser_devtools network reports the real recording state after clear', async (t) => {
-  const { tool } = await connected(t);
+test('browser_capture network reports the real recording state after clear', async (t) => {
+  const { tool } = await connected(t, { extensions: ['network'] });
   await tool('browser_navigate', { action: 'open' });
-  const network = async (subAction: string) =>
-    reported(await tool('browser_devtools', { action: 'network', subAction, tabId: 'tab' }))
-      .capturing;
+  const network = async (action: string) =>
+    reported(await tool('browser_capture', { channel: 'network', action, tabId: 'tab' })).capturing;
   expect(await network('clear')).toBe(false);
   expect(await network('start')).toBe(true);
   expect(await network('clear')).toBe(true);
@@ -1201,7 +1204,7 @@ test('BrowserMcpSession does not eagerly configure defaultContext when no existi
   expect(downloadCalls).toBe(0);
 });
 
-test('browser_devtools exposes storage_state without stateDir for clear_site_data and screenshot saveAs rejects unsafe names', async (t) => {
+test('browser_admin exposes storage_clear_site_data without stateDir and screenshot saveAs rejects unsafe names', async (t) => {
   const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-saveas-'));
   t.after(() => rm(dlDir, { recursive: true, force: true }));
   await using chrome = await ScriptedChrome.start();
@@ -1227,10 +1230,10 @@ test('browser_devtools exposes storage_state without stateDir for clear_site_dat
       }) as any,
   );
   const server = createBrowserMcpServer({
-    toolset: 'classic',
     downloadDir: dlDir,
     exposeExistingTabs: true,
     connect: { endpoint: chrome.endpoint },
+    extensions: ['downloads', 'admin'],
   });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
   const client = new Client({ name: 'wave0', version: '1' });
@@ -1242,19 +1245,21 @@ test('browser_devtools exposes storage_state without stateDir for clear_site_dat
   });
 
   const tools = (await client.listTools()).tools;
-  const devtools = tools.find((item) => item.name === 'browser_devtools');
-  const actions = (devtools?.inputSchema.properties as any)?.action?.enum as string[];
-  expect(actions).toContain('storage_state');
+  const admin = tools.find((item) => item.name === 'browser_admin');
+  const adminSchemaJson = JSON.stringify(admin?.inputSchema ?? {});
+  expect(adminSchemaJson).toContain('storage_clear_site_data');
+  expect(adminSchemaJson).not.toContain('storage_save');
 
   await client.callTool({ name: 'browser_navigate', arguments: { action: 'open' } });
   chrome.handle('Storage.clearDataForOrigin', () => undefined);
   const clearReply = (await client.callTool({
-    name: 'browser_devtools',
+    name: 'browser_admin',
     arguments: {
-      action: 'storage_state',
-      subAction: 'clear_site_data',
-      origins: ['https://unused.test'],
-      types: ['localStorage'],
+      command: {
+        action: 'storage_clear_site_data',
+        origins: ['https://unused.test'],
+        types: ['localStorage'],
+      },
     },
   })) as CallToolResult;
   if (clearReply.isError) throw new Error(JSON.stringify(clearReply.content));
@@ -1263,15 +1268,14 @@ test('browser_devtools exposes storage_state without stateDir for clear_site_dat
   });
 
   const saveReply = (await client.callTool({
-    name: 'browser_devtools',
-    arguments: { action: 'storage_state', subAction: 'save', name: 'x' },
+    name: 'browser_admin',
+    arguments: { command: { action: 'storage_save', name: 'x' } },
   })) as CallToolResult;
   expect(saveReply.isError).toBe(true);
-  expect(JSON.stringify(saveReply.content)).toContain('stateDir');
   for (const badName of ['.', 'CON.png', 'C:foo.png', 'a/b.png']) {
     const reply = (await client.callTool({
-      name: 'browser_observe',
-      arguments: { action: 'screenshot', saveAs: badName },
+      name: 'browser_screenshot',
+      arguments: { saveAs: badName },
     })) as CallToolResult;
     expect(reply.isError).toBe(true);
   }

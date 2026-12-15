@@ -1079,7 +1079,7 @@ test('8. isFrameGone(), StaleElementError.reason, parseDOMSnapshot (non-isotropi
   );
 });
 
-test('9. Crypto isEncryptedState/empty passphrase, Xvfb UnsupportedError, MCP HTTP JSON 401, Handoff PNG/Content-Type, browser_observe wait, and socket lease retention', async (t) => {
+test('9. Crypto isEncryptedState/empty passphrase, Xvfb UnsupportedError, MCP HTTP JSON 401, Handoff PNG/Content-Type, and socket lease retention', async (t) => {
   // Crypto: isEncryptedState + empty passphrase fast RangeError.
   const sealed = await encryptState({ version: 2, cookies: [], origins: [] }, 'passphrase-ok');
   assert.equal(isEncryptedState(sealed), true);
@@ -1118,6 +1118,7 @@ test('9. Crypto isEncryptedState/empty passphrase, Xvfb UnsupportedError, MCP HT
   const service = createBrowserMcpHttpService({
     tokens: { [token]: 'alice' },
     browser: {
+      humanInteraction: true,
       remoteHandoff: { linkInResult: true, screencast: { format: 'png' } },
     },
   });
@@ -1625,7 +1626,7 @@ test('11. Partial clearSiteData retains origins for follow-up allKnown, MCP desc
 
     const browser = await chrome.connect();
     t.mock.method(Browser, 'launch', async () => browser);
-    const server = createBrowserMcpServer({ toolset: 'classic' });
+    const server = createBrowserMcpServer();
     const client = new Client(
       { name: 'test', version: '1' },
       { versionNegotiation: { mode: { pin: '2026-07-28' } } },
@@ -1641,8 +1642,8 @@ test('11. Partial clearSiteData retains origins for follow-up allKnown, MCP desc
       const tabId = (opened.structuredContent as { tabId: string }).tabId;
       const startedAt = performance.now();
       const res = (await client.callTool({
-        name: 'browser_observe',
-        arguments: { action: 'wait', tabId, css: '.target', timeout: 80 },
+        name: 'browser_wait',
+        arguments: { tabId, condition: { target: { css: '.target' } }, timeout: 80 },
       })) as CallToolResult;
       const elapsed = performance.now() - startedAt;
       assert.equal(res.isError, true);

@@ -9,7 +9,7 @@ If you like StealthCDP, please give it a ⭐ on [GitHub](https://github.com/jayk
 - **Quiet CDP.** Never sends `Runtime.enable`, `Runtime.addBinding`, `Console.enable`, `Debugger.enable`, or `DOM.getDocument` on default paths. Resolves main and isolated execution worlds via `DOM.describeNode` + `DOM.resolveNode`, scopes `Target.setAutoAttach` without leaking page-observable inspector agents, and leaves Chrome's sandbox and site isolation on.
 - **Frames and Shadow DOM.** Same-process and out-of-process iframes (OOPIFs) route through dedicated CDP sessions. CSS (including the `>>>` shadow-piercing combinator), XPath, text, and native ARIA `{ role, name }` queries pierce open and closed Shadow DOM.
 - **Trusted, realistic input.** Actions verify visibility, stability, and hit-testing without replaying already-dispatched input. Optional seeded `human` mode drives Mulberry32 reproducible Fitts/minimum-jerk trajectories, micro-tremor, HTML5 & pointer drags, and grapheme-segmented keyboard typing.
-- **Agent-native MCP toolsets & zero-token CLI.** `stealthcdp` defaults to the intent-split **`agent` toolset** (10 core tools + host-gated extensions such as `browser_downloads`, `browser_evaluate`, `browser_run_script`, and `browser_admin`), auto-switches `--read-only` to the strict 6-tool **`inspect` toolset**, keeps `--toolset classic` for 6-tool compatibility, automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 27 shell subcommands (`stealthcdp open|snap|read|fill|batch|downloads|...`) plus `daemon` lifecycle controls for zero-schema-token CLI workflows.
+- **Agent-native MCP toolsets & zero-token CLI.** `stealthcdp` defaults to the intent-split **`agent` toolset** (10 core tools + host-gated extensions such as `browser_downloads`, `browser_evaluate`, `browser_run_script`, and `browser_admin`), auto-switches `--read-only` to the strict 6-tool **`inspect` toolset**, automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 27 shell subcommands (`stealthcdp open|snap|read|fill|batch|downloads|...`) plus `daemon` lifecycle controls for zero-schema-token CLI workflows.
 
 ## Architecture
 
@@ -79,6 +79,7 @@ stealthcdp --http --port 3100 --input-mode human --remote-handoff
 # Zero-token local CLI workflow backed by an authenticated local socket daemon
 stealthcdp daemon start --input-mode human
 stealthcdp open https://example.com --snap
+# Replace e3/e5 with refs returned by the current page snapshot when interacting with a form
 stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click","ref":"e5"}]' --diff
 stealthcdp daemon stop
 ```
@@ -89,7 +90,7 @@ The default **`agent` toolset** (`AGENT_MCP_TOOLS`, 10 core tools) plus host-gat
 2. **Navigation & interaction**: `browser_navigate` (`open`, `goto` with `reloadIfSameDocument`, `back`, `forward`, `reload`, optional `expect` and `snapshot: true`), `browser_act` (1–20 fail-fast `steps`, automatic child-iframe reload watching, and declarative `expect` for `modal`, `download`, `newTab`, `ref`+`value`+`stableMs`, or wait conditions), `browser_dialog` (interrupt-queue JS dialog handling), and `browser_close_tab` (explicit `tabId`, rejects `"active"`).
 3. **Host-gated extensions (`--extensions`, or `--extensions none` for core-only)**: `downloads` (`browser_downloads`), `evaluate` (`browser_evaluate`, supporting inline JS or sandboxed `--script-dir` `scriptFile` + `saveAs` up to 12 MiB decoded), and `handoff` (`browser_handoff`) are enabled by default when their host prerequisites exist; `run_script` (`browser_run_script`), `network` (`browser_network` / `browser_capture` / `browser_response_body`), `console` (`browser_console`), and discriminated-union `admin` (`browser_admin`) are opt-in.
 
-Pass `--toolset classic` (or `toolset: 'classic'`) if an existing client still targets the legacy 6-tool surface (`BROWSER_MCP_TOOLS`). See [MCP & CLI Guide](docs/mcp.md).
+See [MCP & CLI Guide](docs/mcp.md) for the complete tool reference (`BROWSER_MCP_TOOLS`), `expect` verification, and security sandboxes.
 
 ## Protocol Hygiene & Environment Consistency
 
@@ -101,7 +102,7 @@ Pass `--toolset classic` (or `toolset: 'classic'`) if an existing client still t
 
 ```sh
 npm ci
-npm run check            # tsc (src + test), browser-runtime AST check, and bilingual docs check
+npm run check            # tsc (src + test), browser-runtime VM isolation check, and bilingual docs check
 npm test                 # offline unit tests powered by ScriptedChrome
 npm run test:integration # real Chrome integration suite (run in CI or non-locked workstations)
 npm run test:dist        # package build + smoke & HTTP/raw-session verification
@@ -118,7 +119,7 @@ All guides are maintained in English and [Simplified Chinese](README.zh-CN.md) w
 | [Trusted Input](docs/input.md) ([中文](docs/zh-CN/input.md))                     | `InputPolicy`, Mulberry32 `human` trajectories, `Mouse`, `Keyboard`, IME `Composition`, `PresentationLease`                      |
 | [Environment & Workers](docs/environment.md) ([中文](docs/zh-CN/environment.md)) | Protocol hygiene, HiDPI viewport, Dedicated/Shared/Service Worker alignment, `ProxyForwarder`, `XvfbSession`, diagnostics        |
 | [Raw CDP Sessions](docs/raw-sessions.md) ([中文](docs/zh-CN/raw-sessions.md))    | `stealthcdp/raw`, `attach: 'none'`, `TargetSession`, `IsolatedWorldPool`, closed Shadow DOM, `DOMSnapshot`, `hitTestPoint`       |
-| [MCP & CLI](docs/mcp.md) ([中文](docs/zh-CN/mcp.md))                             | Intent-split `agent`/`inspect`/`classic` MCP toolsets, `expect`, `--script-dir`/`saveAs`, zero-token CLI, security guards        |
+| [MCP & CLI](docs/mcp.md) ([中文](docs/zh-CN/mcp.md))                             | Intent-split `agent`/`inspect` MCP toolsets, `expect`, `--script-dir`/`saveAs`, zero-token CLI, security guards                  |
 | [Benchmarks & Audits](docs/benchmarks.md) ([中文](docs/zh-CN/benchmarks.md))     | `bench:mcp`, `bench:audit`, `bench:worker-environment`, `bench:ax-subtree`, `test:soak`                                          |
 
 Release history is recorded in [CHANGELOG.md](CHANGELOG.md).

@@ -6,7 +6,6 @@ import { McpServer } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { createBrowserMcpHttpService, startBrowserMcpHttpServer } from '../../src/mcp/http.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
-import { requestPort } from '../../src/mcp/serve.ts';
 
 const token = 's'.repeat(40);
 const tokens = { [token]: 'alice' };
@@ -36,10 +35,41 @@ const initialize = (id: number, meta?: Record<string, unknown>) =>
     },
   });
 
-test('a request without a port addresses the default HTTP port', () => {
-  expect(requestPort(new Request('http://127.0.0.1/mcp'))).toBe('80');
-  expect(requestPort(new Request('http://127.0.0.1:80/mcp'))).toBe('80');
-  expect(requestPort(new Request('http://127.0.0.1:3100/mcp'))).toBe('3100');
+test('HTTP service enforces loopback Host header matching for default and explicit ports', async (t) => {
+  const service = createBrowserMcpHttpService({ tokens, browser: {} });
+  t.after(() => service.close());
+
+  const defaultPort = await service.fetch(
+    new Request('http://127.0.0.1/leases', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, host: '127.0.0.1' },
+    }),
+  );
+  expect(defaultPort.status).toBe(200);
+
+  const explicitPort = await service.fetch(
+    new Request('http://127.0.0.1:3100/leases', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, host: '127.0.0.1:3100' },
+    }),
+  );
+  expect(explicitPort.status).toBe(200);
+
+  const mismatchedPort = await service.fetch(
+    new Request('http://127.0.0.1:3100/leases', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, host: '127.0.0.1:9999' },
+    }),
+  );
+  expect(mismatchedPort.status).toBe(403);
+
+  const nonLoopback = await service.fetch(
+    new Request('http://evil.example:3100/leases', {
+      method: 'GET',
+      headers: { authorization: `Bearer ${token}`, host: 'evil.example:3100' },
+    }),
+  );
+  expect(nonLoopback.status).toBe(403);
 });
 
 test('a failed start closes only a manager the service created', async (t) => {

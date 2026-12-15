@@ -437,7 +437,6 @@ test('v0.2.1 audit fixes: CLI validation, submit unknown, click wait timeout, pr
   //    InputBlockedError -> retryable: false; probe-arm failure + waitFor:'load' timeout keep observedChange:'tab' and newTabs.
   const chrome = await ScriptedChrome.start();
   const manager = new BrowserSessionManager({
-    toolset: 'classic',
     connect: { endpoint: chrome.endpoint },
   });
   const lease = manager.create('v021');
@@ -647,8 +646,8 @@ test('v0.2.1 audit fixes: CLI validation, submit unknown, click wait timeout, pr
       }) as unknown as Protocol.DOMSnapshot.CaptureSnapshotResponse,
   );
   const inViewSnap = (await client.callTool({
-    name: 'browser_observe',
-    arguments: { tabId, action: 'snapshot', includeBoxes: true },
+    name: 'browser_snapshot',
+    arguments: { tabId, mode: 'full', includeBoxes: true },
   })) as CallToolResult;
   assert.equal(
     (inViewSnap.structuredContent as { activeDialog?: { name: string } }).activeDialog?.name,
@@ -688,8 +687,8 @@ test('v0.2.1 audit fixes: CLI validation, submit unknown, click wait timeout, pr
     ],
   }));
   const zeroSnap = (await client.callTool({
-    name: 'browser_observe',
-    arguments: { tabId, action: 'snapshot', includeBoxes: true },
+    name: 'browser_snapshot',
+    arguments: { tabId, mode: 'full', includeBoxes: true },
   })) as CallToolResult;
   assert.equal((zeroSnap.structuredContent as { activeDialog?: unknown }).activeDialog, undefined);
 
@@ -753,8 +752,8 @@ test('v0.2.1 audit fixes: CLI validation, submit unknown, click wait timeout, pr
     ],
   }));
   const portalSnap = (await client.callTool({
-    name: 'browser_observe',
-    arguments: { tabId, action: 'snapshot', includeBoxes: true },
+    name: 'browser_snapshot',
+    arguments: { tabId, mode: 'full', includeBoxes: true },
   })) as CallToolResult;
   const portalDialog = (
     portalSnap.structuredContent as { activeDialog?: { name: string; offscreen?: boolean } }
@@ -923,10 +922,9 @@ test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) wi
   }
 });
 
-test('browser_observe interactive -> mode="diff" reuses cached baseline and prefers focused modal activeDialog', async () => {
+test('browser_snapshot interactive -> mode="diff" reuses cached baseline and prefers focused modal activeDialog', async () => {
   const chrome = await ScriptedChrome.start();
   const manager = new BrowserSessionManager({
-    toolset: 'classic',
     connect: { endpoint: chrome.endpoint },
   });
   const lease = manager.create('audit');
@@ -992,15 +990,15 @@ test('browser_observe interactive -> mode="diff" reuses cached baseline and pref
     })) as CallToolResult;
     const tabId = (opened.structuredContent as { tabId: string }).tabId;
     const first = (await client.callTool({
-      name: 'browser_observe',
-      arguments: { action: 'snapshot', tabId, mode: 'interactive' },
+      name: 'browser_snapshot',
+      arguments: { tabId, mode: 'interactive' },
     })) as CallToolResult;
     const firstData = first.structuredContent as { activeDialog?: SnapshotLandmark };
     assert.equal(firstData.activeDialog?.name, 'Approve payment');
 
     const second = (await client.callTool({
-      name: 'browser_observe',
-      arguments: { action: 'snapshot', tabId, mode: 'diff' },
+      name: 'browser_snapshot',
+      arguments: { tabId, mode: 'diff' },
     })) as CallToolResult;
     const secondData = second.structuredContent as { diff?: { activeDialog?: SnapshotLandmark } };
     assert.ok(

@@ -361,7 +361,7 @@ test('connecting with attach:"created" and MCP leaves existing external tabs and
 
     const sent: Array<{ method: string; sessionId?: string; params?: unknown }> = [];
     const manager = new BrowserSessionManager({
-      toolset: 'classic',
+      extensions: ['network', 'console'],
       connect: {
         endpoint,
         attach: 'created',
@@ -394,22 +394,16 @@ test('connecting with attach:"created" and MCP leaves existing external tabs and
       const tabId = opened.tabId as string;
 
       // Connected MCP session must see only its created tab, never existing user tabs.
-      const tabs = okStructured(await tool('browser_navigate', { action: 'tabs' }));
+      const tabs = okStructured(await tool('browser_tabs'));
       assert.equal(tabs.tabs.length, 1);
 
-      okStructured(await tool('browser_observe', { tabId, action: 'snapshot', mode: 'diff' }));
-      okStructured(
-        await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' }),
-      );
-      okStructured(await tool('browser_devtools', { tabId, action: 'network', subAction: 'stop' }));
-      okStructured(
-        await tool('browser_devtools', { tabId, action: 'console', subAction: 'start' }),
-      );
-      okStructured(await tool('browser_devtools', { tabId, action: 'console', subAction: 'stop' }));
+      okStructured(await tool('browser_snapshot', { tabId, mode: 'diff' }));
+      okStructured(await tool('browser_capture', { tabId, channel: 'network', action: 'start' }));
+      okStructured(await tool('browser_capture', { tabId, channel: 'network', action: 'stop' }));
+      okStructured(await tool('browser_capture', { tabId, channel: 'console', action: 'start' }));
+      okStructured(await tool('browser_capture', { tabId, channel: 'console', action: 'stop' }));
       // Restart network capture to verify manager.close() also sends Network.disable on disconnect.
-      okStructured(
-        await tool('browser_devtools', { tabId, action: 'network', subAction: 'start' }),
-      );
+      okStructured(await tool('browser_capture', { tabId, channel: 'network', action: 'start' }));
     } finally {
       await client.close();
       await manager.close();

@@ -119,11 +119,86 @@ test('CLI close honors --tab without closing the whole browser and supports --al
     [tab2],
   );
 
-  // Conflicting arguments fail explicitly.
+  // Bare `close`, unused options, and conflicting targets fail explicitly without closing the session.
+  await expect(runCliSubcommand(['close'], conn)).rejects.toThrow(/Usage: stealthcdp close/);
+  await expect(runCliSubcommand(['close', '--filter', 'reports'], conn)).rejects.toThrow(
+    /Option --filter is not supported by stealthcdp close/,
+  );
+  await expect(runCliSubcommand(['close', '--ref', tab2], conn)).rejects.toThrow(
+    /Option --ref is not supported by stealthcdp close/,
+  );
+  await expect(runCliSubcommand(['close', tab2, '--all'], conn)).rejects.toThrow(TypeError);
   await expect(runCliSubcommand(['close', '--all', '--tab', tab2], conn)).rejects.toThrow(
     TypeError,
   );
   await expect(runCliSubcommand(['close', '--bogus'], conn)).rejects.toThrow(/Unknown option/);
+  // Invalid CLI combinations fail BEFORE touching the socket/daemon connection.
+  const deadConn = { path: join(tmpdir(), `stealthcdp-nonexistent-${randomUUID()}.sock`), token };
+  await expect(runCliSubcommand(['close', '--filter', 'reports'], deadConn)).rejects.toThrow(
+    /Option --filter is not supported by stealthcdp close/,
+  );
+  // Duplicate flags, extra positionals, bare dialog, and invalid locator/wait combos fail BEFORE connecting.
+  await expect(runCliSubcommand(['daemon', 'stop', '--help'], deadConn)).rejects.toThrow(
+    /does not accept extra arguments/,
+  );
+  await expect(
+    runCliSubcommand(['daemon', 'stop', '--socket-path', 'ignored'], deadConn),
+  ).rejects.toThrow(/does not accept extra arguments/);
+  await expect(runCliSubcommand(['daemon', 'status', '--bogus'], deadConn)).rejects.toThrow(
+    /does not accept extra arguments/,
+  );
+  await expect(
+    runCliSubcommand(['close', '--tab', tab2, '--tab', 't99'], deadConn),
+  ).rejects.toThrow(/Duplicate option: --tab/);
+  await expect(runCliSubcommand(['dialog'], deadConn)).rejects.toThrow(
+    /Usage: stealthcdp dialog <accept\|dismiss>/,
+  );
+  await expect(runCliSubcommand(['click', 'e1', 'e2'], deadConn)).rejects.toThrow(
+    /Usage: stealthcdp click/,
+  );
+  await expect(
+    runCliSubcommand(['find', '--role', 'button', '--css', '#next'], deadConn),
+  ).rejects.toThrow(/Specify only one locator/);
+  await expect(runCliSubcommand(['find', '--css', '.go', '--exact'], deadConn)).rejects.toThrow(
+    /Option --exact requires --role or --text/,
+  );
+  await expect(
+    runCliSubcommand(['wait', '--url', 'https://example.test', '--state', 'hidden'], deadConn),
+  ).rejects.toThrow(/Option --state applies only/);
+  await expect(runCliSubcommand(['tabs', '--tab', tab2], deadConn)).rejects.toThrow(
+    /Option --tab is not supported by stealthcdp tabs/,
+  );
+  await expect(runCliSubcommand(['net', 'body'], deadConn)).rejects.toThrow(
+    /Usage: stealthcdp net body --request-id/,
+  );
+  await expect(runCliSubcommand(['downloads', 'get'], deadConn)).rejects.toThrow(
+    /Usage: stealthcdp downloads get --id/,
+  );
+  await expect(runCliSubcommand(['snap', '--limit', 'xyz'], deadConn)).rejects.toThrow(
+    /Invalid numeric value for --limit/,
+  );
+  await expect(runCliSubcommand(['close', 'active'], deadConn)).rejects.toThrow(/not "active"/);
+  await expect(runCliSubcommand(['close', 't1', '--tab', 't1'], deadConn)).rejects.toThrow(
+    /Pass either a positional tabId or --tab <id>, not both/,
+  );
+  await expect(runCliSubcommand(['tabs', '--timeout', '1000'], deadConn)).rejects.toThrow(
+    /Option --timeout is not supported by stealthcdp tabs/,
+  );
+  await expect(runCliSubcommand(['net', 'read', '--timeout', '1'], deadConn)).rejects.toThrow(
+    /Option --timeout is not supported by stealthcdp net read/,
+  );
+  await expect(runCliSubcommand(['console', 'read', '--timeout', '1'], deadConn)).rejects.toThrow(
+    /Option --timeout is not supported by stealthcdp console read/,
+  );
+  const tabsStillOpen = JSON.parse((await runCliSubcommand(['tabs', '--json'], conn)).stdout) as {
+    connected: boolean;
+    tabs: Array<{ tabId: string }>;
+  };
+  assert.equal(tabsStillOpen.connected, true);
+  assert.deepEqual(
+    tabsStillOpen.tabs.map((x) => x.tabId),
+    [tab2],
+  );
 
   // `close --all` works both standalone and with `--json`.
   const closeAllOut = await runCliSubcommand(['close', '--all'], conn);
@@ -508,4 +583,212 @@ test('Download sanitizes suggestedFilename and deduplicates completed files with
   d3.progress('completed');
   assert.equal(await p3Promise, join(dir, 'guid-missing'));
   assert.equal(d3.filename, 'guid-missing');
+});
+
+test('CLI snap --since preserves --full/--viewport mode and net/console read forward --limit while downloads rejects --limit', async (t) => {
+  const chrome = await ScriptedChrome.start();
+  t.after(() => chrome.close());
+  chrome.handle('Page.bringToFront', () => {});
+  chrome.handle('Browser.setDownloadBehavior', () => {});
+  chrome.handle('Network.enable', () => {});
+  chrome.handle('Network.disable', () => {});
+  chrome.handle('Log.enable', () => {});
+  chrome.handle('Log.disable', () => {});
+  chrome.handle('Page.getLayoutMetrics', () => ({
+    cssLayoutViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 },
+    cssVisualViewport: {
+      clientWidth: 1280,
+      clientHeight: 720,
+      pageX: 0,
+      pageY: 0,
+      offsetX: 0,
+      offsetY: 0,
+      scale: 1,
+    },
+    cssContentSize: { width: 1280, height: 720, x: 0, y: 0 },
+    layoutViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 },
+    visualViewport: {} as never,
+    contentSize: {} as never,
+  }));
+  let buttonName = 'Alpha';
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['2', '3'],
+      },
+      {
+        nodeId: '2',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 10,
+        role: { type: 'role', value: 'heading' },
+        name: { type: 'computedString', value: 'Overview' },
+      },
+      {
+        nodeId: '3',
+        ignored: false,
+        parentId: '1',
+        backendDOMNodeId: 11,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: buttonName },
+      },
+    ],
+  }));
+  let mainFrameId = '';
+  chrome.handle(
+    'DOMSnapshot.captureSnapshot',
+    () =>
+      ({
+        strings: [mainFrameId],
+        documents: [
+          {
+            frameId: 0,
+            nodes: { backendNodeId: [10, 11] },
+            layout: {
+              nodeIndex: [0, 1],
+              bounds: [
+                [10, 10, 200, 30],
+                [10, 50, 100, 30],
+              ],
+            },
+          },
+        ],
+      }) as never,
+  );
+  const browser = await chrome.connect();
+  t.mock.method(Browser, 'launch', async () => browser);
+  t.after(() => browser.close().catch(() => {}));
+
+  const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-cli-since-'));
+  t.after(() => removeTree(dlDir));
+  const token = 't'.repeat(40);
+  const socketServer = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'cli-user' },
+    browser: {
+      downloadDir: dlDir,
+      extensions: ['downloads', 'evaluate', 'network', 'console', 'admin'],
+    },
+  });
+  t.after(() => socketServer.close());
+  const conn = { path: socketServer.path, token, leaseId: 'cli-since-test' };
+
+  const opened = await runCliSubcommand(['open', '--json'], conn);
+  assert.equal(opened.exitCode, 0, opened.stderr);
+  const { tabId } = JSON.parse(opened.stdout) as { tabId: string };
+  const lease = socketServer.manager.resolve('cli-user', 'cli-since-test', false);
+  const session = socketServer.manager.session('cli-user', lease.id);
+  const tab = session.tab(tabId);
+  mainFrameId = tab.mainFrame.id;
+
+  // Full and viewport snapshots keep their own mode when `--since` is passed (never forced into mode="diff").
+  const fullBase = JSON.parse(
+    (await runCliSubcommand(['snap', '--full', '--tab', tabId, '--json'], conn)).stdout,
+  ) as { snapshotId: string };
+  const vpBase = JSON.parse(
+    (await runCliSubcommand(['snap', '--viewport', '--tab', tabId, '--json'], conn)).stdout,
+  ) as { snapshotId: string };
+
+  buttonName = 'Beta';
+  const fullDiff = JSON.parse(
+    (
+      await runCliSubcommand(
+        ['snap', '--full', '--since', fullBase.snapshotId, '--tab', tabId, '--json'],
+        conn,
+      )
+    ).stdout,
+  ) as {
+    diff?: { baselineSnapshotId: string; changed: Array<{ node: { name: string } }> };
+    sinceExpired?: boolean;
+  };
+  assert.equal(fullDiff.sinceExpired, undefined);
+  assert.equal(fullDiff.diff?.baselineSnapshotId, fullBase.snapshotId);
+  assert.equal(fullDiff.diff?.changed[0]?.node.name, 'Beta');
+
+  const vpDiff = JSON.parse(
+    (
+      await runCliSubcommand(
+        ['snap', '--viewport', '--since', vpBase.snapshotId, '--tab', tabId, '--json'],
+        conn,
+      )
+    ).stdout,
+  ) as {
+    diff?: { baselineSnapshotId: string; changed: Array<{ node: { name: string } }> };
+    sinceExpired?: boolean;
+  };
+  assert.equal(vpDiff.sinceExpired, undefined);
+  assert.equal(vpDiff.diff?.baselineSnapshotId, vpBase.snapshotId);
+  assert.equal(vpDiff.diff?.changed[0]?.node.name, 'Beta');
+
+  // Conflicting snapshot mode flags fail fast.
+  await expect(runCliSubcommand(['snap', '--diff', '--full'], conn)).rejects.toThrow(
+    /Specify at most one of --diff, --full, or --viewport/,
+  );
+
+  // `net read --limit` and `console read --limit` forward `limit`; `downloads list --limit` is rejected.
+  await runCliSubcommand(['net', 'start', '--tab', tabId, '--json'], conn);
+  for (let i = 1; i <= 4; i++) {
+    chrome.emit(
+      'Network.requestWillBeSent',
+      {
+        requestId: `req-${i}`,
+        loaderId: 'l1',
+        documentURL: 'about:blank',
+        request: { url: `https://api.test/item/${i}`, method: 'GET', headers: {} },
+        timestamp: i,
+        wallTime: 1000 + i,
+        initiator: { type: 'script' },
+        redirectHasExtraInfo: false,
+        type: 'Fetch',
+      } as never,
+      tab.session.id,
+    );
+    chrome.emit(
+      'Network.responseReceived',
+      {
+        requestId: `req-${i}`,
+        loaderId: 'l1',
+        timestamp: i + 0.1,
+        type: 'Fetch',
+        hasExtraInfo: false,
+        response: {
+          url: `https://api.test/item/${i}`,
+          status: 200,
+          statusText: 'OK',
+          headers: {},
+          mimeType: 'application/json',
+        },
+      } as never,
+      tab.session.id,
+    );
+  }
+  await browser.cdp.send('Browser.getVersion');
+  const netRead = JSON.parse(
+    (await runCliSubcommand(['net', 'read', '--tab', tabId, '--limit', '2', '--json'], conn))
+      .stdout,
+  ) as { total: number; entries: unknown[] };
+  assert.equal(netRead.total, 4);
+  assert.equal(netRead.entries.length, 2);
+
+  await runCliSubcommand(['console', 'start', '--tab', tabId, '--json'], conn);
+  for (let i = 1; i <= 4; i++) {
+    chrome.emit(
+      'Log.entryAdded',
+      { entry: { source: 'javascript', level: 'warning', timestamp: i, text: `msg-${i}` } },
+      tab.session.id,
+    );
+  }
+  await browser.cdp.send('Browser.getVersion');
+  const conRead = JSON.parse(
+    (await runCliSubcommand(['console', 'read', '--tab', tabId, '--limit', '2', '--json'], conn))
+      .stdout,
+  ) as { total: number; entries: unknown[] };
+  assert.equal(conRead.total, 4);
+  assert.equal(conRead.entries.length, 2);
+
+  await expect(runCliSubcommand(['downloads', 'list', '--limit', '3'], conn)).rejects.toThrow(
+    /Option --limit is not supported by stealthcdp downloads/,
+  );
 });
