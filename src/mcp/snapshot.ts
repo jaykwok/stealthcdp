@@ -23,6 +23,8 @@ export interface SnapshotOptions {
   includeBoxes?: boolean;
   /** Ref of an element whose subtree is returned instead of the whole frame. */
   root?: string;
+  /** @internal Require `root` to match the active dialog selected in the same AX tree capture. */
+  requireActiveDialogRoot?: boolean;
 }
 /** CSS pixels in the coordinates of the tab viewport; x and y are the top-left corner. */
 export interface Box {
@@ -1427,6 +1429,55 @@ function continuationLine(
   return `[${nextOffset} of ${total}${capped ? '+' : ''} nodes${pinned}; continue with offset=${nextOffset}]`;
 }
 
+function compressFrameIds(ids: readonly string[]): string {
+  const out: string[] = [];
+  let i = 0;
+  while (i < ids.length) {
+    const id = ids[i]!;
+    const match = /^f(\d+)$/.exec(id);
+    if (!match) {
+      out.push(id);
+      i++;
+      continue;
+    }
+    const start = Number(match[1]);
+    let end = start;
+    let j = i + 1;
+    while (j < ids.length) {
+      const next = /^f(\d+)$/.exec(ids[j]!);
+      if (!next || Number(next[1]) !== end + 1) break;
+      end++;
+      j++;
+    }
+    const span = end - start + 1;
+    if (span >= 3) {
+      out.push(`f${start}-f${end}`);
+    } else {
+      for (let k = i; k < j; k++) out.push(ids[k]!);
+    }
+    i = j;
+  }
+  return out.join(',');
+}
+
+function formatOtherFrames(others: readonly { frameId: string; url: string }[]): string {
+  const nonBlank: string[] = [];
+  const blankIds: string[] = [];
+  for (const frame of others) {
+    if (!frame.url || frame.url === 'about:blank') {
+      blankIds.push(frame.frameId);
+    } else {
+      nonBlank.push(`${frame.frameId} ${frame.url}`);
+    }
+  }
+  if (blankIds.length === 1) {
+    nonBlank.push(`${blankIds[0]} about:blank`);
+  } else if (blankIds.length >= 2) {
+    nonBlank.push(`about:blank × ${blankIds.length} [${compressFrameIds(blankIds)}]`);
+  }
+  return `Other frames (snapshot with frameId): ${nonBlank.join('; ')}`;
+}
+
 /** Indented, model-friendly rendering of a snapshot, one node per line. */
 export function renderSnapshot(snapshot: Snapshot): string {
   const title = snapshot.title ? ` (${quote(snapshot.title)})` : '';
@@ -1476,10 +1527,7 @@ export function renderSnapshot(snapshot: Snapshot): string {
     });
     lines.push(`Landmarks: ${parts.join('; ')}`);
   }
-  if (others.length && !snapshot.offset)
-    lines.push(
-      `Other frames (snapshot with frameId): ${others.map((f) => `${f.frameId} ${f.url}`).join('; ')}`,
-    );
+  if (others.length && !snapshot.offset) lines.push(formatOtherFrames(others));
   if (snapshot.nextOffset !== null)
     lines.push(
       continuationLine(

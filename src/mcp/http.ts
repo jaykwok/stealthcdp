@@ -143,7 +143,10 @@ function createLegacySessionPool(
       const message = body as { method?: string } | undefined;
       let record = id ? sessions.get(id) : undefined;
       if (id && !record)
-        return jsonError(404, 'Unknown MCP session for this authenticated browser lease');
+        return jsonError(
+          404,
+          'Unknown or expired MCP session for this authenticated browser lease (server may have restarted or session timed out); re-initialize /mcp without restarting the browser',
+        );
       const isInit = !record;
       if (!record) {
         if (request.method !== 'POST' || message?.method !== 'initialize')
@@ -422,7 +425,7 @@ function httpService(options: BrowserMcpHttpOptions): {
       const token = authorization?.startsWith('Bearer ') ? authorization.slice(7) : undefined;
       const principal = matchCredential(credentials, token);
       if (!principal)
-        return jsonError(401, 'Bearer authentication required', {
+        return jsonError(401, 'Bearer authentication required (missing or invalid token)', {
           'www-authenticate': 'Bearer realm="stealthcdp-local"',
         });
       if (original.headers.has('last-event-id'))
@@ -511,12 +514,18 @@ function httpService(options: BrowserMcpHttpOptions): {
         release = manager.retain(principal, leaseId);
       } catch (cause) {
         if (!requested && original.method !== 'POST')
-          return error(404, 'Unknown MCP session for this authenticated browser lease');
+          return error(
+            404,
+            'Unknown or expired MCP session for this authenticated browser lease (server may have restarted or session timed out); re-initialize /mcp without restarting the browser',
+          );
         if (cause instanceof LeaseError && cause.code === 'invalid')
           return error(400, 'Invalid Browser-Lease-Id or lease name');
         if (cause instanceof LeaseError && cause.code === 'capacity')
           return error(429, 'Lease capacity reached');
-        return error(404, 'Unknown, unauthorized or expired browser lease');
+        return error(
+          404,
+          'Unknown, unauthorized or expired browser lease; request a new lease or reconnect',
+        );
       }
 
       if (!legacy && original.method !== 'POST') {

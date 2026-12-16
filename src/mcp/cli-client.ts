@@ -672,6 +672,8 @@ export async function runCliSubcommand(
     '--runtime',
     '--reload',
     '--overwrite',
+    '--background',
+    '--verbose',
   ]);
 
   const valueFlags = new Set([
@@ -779,10 +781,11 @@ export async function runCliSubcommand(
 
   switch (cmd) {
     case 'open':
-      assertMaxPositionals(1, 'stealthcdp open [url]');
+      assertMaxPositionals(1, 'stealthcdp open [url] [--background]');
       toolName = 'browser_navigate';
       toolArgs.action = 'open';
       if (positionals[0]) toolArgs.url = positionals[0];
+      if (takeFlag('--background')) toolArgs.background = true;
       break;
     case 'goto':
       if (!positionals[0] || positionals.length > 1)
@@ -800,7 +803,7 @@ export async function runCliSubcommand(
       toolArgs.action = cmd;
       break;
     case 'tabs':
-      assertMaxPositionals(0, 'stealthcdp tabs [--filter <pat>]');
+      assertMaxPositionals(0, 'stealthcdp tabs [--filter <pat>] [--verbose]');
       if (tabId !== undefined)
         throw new TypeError('Option --tab is not supported by stealthcdp tabs');
       if (timeout !== undefined)
@@ -809,6 +812,7 @@ export async function runCliSubcommand(
       delete toolArgs.tabId;
       delete toolArgs.timeout;
       pickFlags(flags, toolArgs, { '--filter': 'filter' });
+      if (takeFlag('--verbose')) toolArgs.verbose = true;
       break;
     case 'close': {
       const closeAll = takeFlag('--all') === true;

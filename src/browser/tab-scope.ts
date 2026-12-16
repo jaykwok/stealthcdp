@@ -1,8 +1,8 @@
+import type { NewTabOptions } from './browser.ts';
 import type { BrowserContext } from './context.ts';
 import type { Tab, TabNavigationEvent } from '../page/tab.ts';
 import { StealthCdpError, TimeoutError } from '../errors.ts';
 import { isTargetGone } from '../protocol/errors.ts';
-import type { NavigationOptions } from '../page/navigation.ts';
 import { abortReason, bounded, EventHub, timeoutValue, type WaitOptions } from '../utils.ts';
 export interface TabScopeCloseResult {
   /**
@@ -84,7 +84,7 @@ export class TabScope {
    * when Chrome creates it after this call stopped waiting, and close() waits for that. If close()
    * starts while the tab is opening, close() closes it and this call rejects.
    */
-  async newTab(url = 'about:blank', options: NavigationOptions = {}): Promise<Tab> {
+  async newTab(url = 'about:blank', options: NewTabOptions = {}): Promise<Tab> {
     if (this.closing) throw new StealthCdpError('Tab scope is closed');
     return this.context.browser.createAndOpenTab(this.context, url, options, {
       onCreated: (targetId) => {

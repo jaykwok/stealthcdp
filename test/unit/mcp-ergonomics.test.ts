@@ -118,10 +118,19 @@ test('short t1/f1 aliases are emitted consistently, accept raw IDs, track titles
   });
   await f.browser.cdp.send('Browser.getVersion');
 
-  // browser_tabs returns full tabInfo including title & inputPolicy.
+  // browser_tabs is compact by default (omits inputPolicy/lastInput) and returns full details with verbose:true.
   const tabs = reported(await f.tool('browser_tabs'));
   const t1Info = tabs.tabs.find((x: any) => x.tabId === 't1');
   expect(t1Info).toMatchObject({
+    tabId: 't1',
+    title: 'Dashboard Home',
+  });
+  expect(t1Info.inputPolicy).toBeUndefined();
+  expect(t1Info.lastInput).toBeUndefined();
+
+  const verboseTabs = reported(await f.tool('browser_tabs', { verbose: true }));
+  const t1Verbose = verboseTabs.tabs.find((x: any) => x.tabId === 't1');
+  expect(t1Verbose).toMatchObject({
     tabId: 't1',
     title: 'Dashboard Home',
     inputPolicy: expect.objectContaining({ mode: 'instant' }),

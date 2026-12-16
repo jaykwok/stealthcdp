@@ -2,11 +2,10 @@ import type { Protocol } from 'devtools-protocol';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { writeFileAtomic } from '../fs-utils.ts';
-import type { Browser } from './browser.ts';
+import type { Browser, NewTabOptions } from './browser.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
 import type { Frame } from '../page/frames.ts';
-import type { NavigationOptions } from '../page/navigation.ts';
 import { ProxyForwarder } from '../optional/proxy.ts';
 import {
   ClearSiteDataError,
@@ -174,7 +173,7 @@ export class BrowserContext {
     return new TabScope(this);
   }
   /** Opens a tab in this context; see Browser.newTab(). */
-  async newTab(url = 'about:blank', options: NavigationOptions = {}): Promise<Tab> {
+  async newTab(url = 'about:blank', options: NewTabOptions = {}): Promise<Tab> {
     this.assertOpen();
     return this.browser.newTab(url, this, options);
   }

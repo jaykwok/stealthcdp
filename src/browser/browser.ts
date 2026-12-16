@@ -43,6 +43,11 @@ import {
 import { InputScope, type InputScopeOptions } from '../input/scope.ts';
 import { PresentationLease, type PresentationLeaseOptions } from '../page/presentation.ts';
 import type { NavigationOptions } from '../page/navigation.ts';
+
+export interface NewTabOptions extends NavigationOptions {
+  /** Open the tab in the background without activating or stealing foreground focus. */
+  background?: boolean;
+}
 /**
  * Which page targets a Browser attaches to. "all" adopts every page; "created" adopts only tabs
  * opened through this client and popups they open. "none" discovers targets only and forbids Tabs.
@@ -96,6 +101,9 @@ export class Browser {
   /** Environment applied to every page session before the tab's own overrides. */
   baseEnvironment: Environment = {};
   private defaultContextId?: string;
+  private pendingBackgroundCreates = 0;
+  private pendingBackgroundObserved = new Set<string>();
+  private backgroundTargets = new Set<string>();
   private workerAutoAttachInstalled = false;
   private workerAutoAttachPromise?: Promise<void>;
   private inputDefault?: InputPolicy;
@@ -497,7 +505,19 @@ export class Browser {
     let initializing = true;
     this.cdp.on('Target.targetCreated', (e) => {
       this.targetInfo.set(e.targetInfo.targetId, e.targetInfo);
-      if (e.targetInfo.type === 'page') this.frontTab = undefined;
+      if (e.targetInfo.type === 'page') {
+        if (this.backgroundTargets.delete(e.targetInfo.targetId)) {
+          // Confirmed background target created by this client (reply arrived before event).
+        } else if (
+          this.pendingBackgroundCreates > 0 &&
+          e.targetInfo.url === 'about:blank' &&
+          !e.targetInfo.openerId
+        ) {
+          this.pendingBackgroundObserved.add(e.targetInfo.targetId);
+        } else {
+          this.frontTab = undefined;
+        }
+      }
       if (e.targetInfo.type === 'page' && this.shouldAttach(e.targetInfo))
         void this.attach(e.targetInfo, initializing ? step : undefined).catch((error) => {
           if (!this.closed && !isTargetGone(error)) this.reportError(error);
@@ -510,6 +530,7 @@ export class Browser {
       const tab = this.tabMap.get(e.targetId);
       this.tabMap.delete(e.targetId);
       this.targetInfo.delete(e.targetId);
+      this.backgroundTargets.delete(e.targetId);
       tab?.dispose();
     });
     this.cdp.on('Browser.downloadWillBegin', (e) => {
@@ -716,7 +737,7 @@ export class Browser {
   newTab(
     url = 'about:blank',
     context = this.defaultContext,
-    options: NavigationOptions = {},
+    options: NewTabOptions = {},
   ): Promise<Tab> {
     return this.createAndOpenTab(context, url, options);
   }
@@ -724,7 +745,7 @@ export class Browser {
   async createAndOpenTab(
     context: BrowserContext,
     url: string,
-    options: NavigationOptions,
+    options: NewTabOptions,
     hooks: {
       onCreated?: (targetId: string) => void;
       track?: (task: Promise<unknown>) => void;
@@ -736,7 +757,7 @@ export class Browser {
     this.requireHighLevel();
     const step = budget(options, 'Opening a tab');
     const wait = { timeout: this.connection.timeout, ...step() };
-    const created = this.createPage(context).then((targetId) => {
+    const created = this.createPage(context, options.background === true).then((targetId) => {
       hooks.onCreated?.(targetId);
       return targetId;
     });
@@ -800,15 +821,36 @@ export class Browser {
    * deadline of its own, so that a page Chrome creates after its caller stopped waiting is still
    * reported and can be closed.
    */
-  async createPage(context: BrowserContext): Promise<string> {
+  async createPage(context: BrowserContext, background = false): Promise<string> {
     this.requireHighLevel();
     context.assertOpen();
-    const { targetId } = await this.cdp.sendWith(
-      'Target.createTarget',
-      { timeout: MAX_TIMEOUT },
-      { url: 'about:blank', browserContextId: context.id },
-    );
-    return targetId;
+    if (background) this.pendingBackgroundCreates++;
+    try {
+      const { targetId } = await this.cdp.sendWith(
+        'Target.createTarget',
+        { timeout: MAX_TIMEOUT },
+        {
+          url: 'about:blank',
+          browserContextId: context.id,
+          ...(background ? { background: true } : {}),
+        },
+      );
+      if (background) {
+        const seen = this.pendingBackgroundObserved.delete(targetId);
+        if (!seen && !this.targetInfo.has(targetId)) {
+          this.backgroundTargets.add(targetId);
+        }
+      }
+      return targetId;
+    } finally {
+      if (background) {
+        this.pendingBackgroundCreates--;
+        if (this.pendingBackgroundCreates === 0 && this.pendingBackgroundObserved.size > 0) {
+          this.frontTab = undefined;
+          this.pendingBackgroundObserved.clear();
+        }
+      }
+    }
   }
   /** @internal Attaches a page from createPage() and loads `url`, within `step`'s budget. */
   async openPage(

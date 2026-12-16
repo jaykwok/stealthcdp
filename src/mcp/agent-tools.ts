@@ -256,7 +256,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       'browser_tabs',
       {
         description:
-          'List open tabs, frames, dialogs, activeTabId, and connection/inputBlocked status without launching Chrome. Optional glob/substring filter matches tab URL or title.',
+          'List open tabs, frames, dialogs, activeTabId, and connection/inputBlocked status without launching Chrome. Compact by default (omits inputPolicy/lastInput); pass verbose:true for full input diagnostics. Optional glob/substring filter matches tab URL or title.',
         inputSchema: z.strictObject({
           filter: z
             .string()
@@ -264,15 +264,19 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             .max(500)
             .optional()
             .describe('Optional substring or * glob filter matching tab URL or title'),
+          verbose: z
+            .boolean()
+            .optional()
+            .describe('Include per-tab inputPolicy and lastInput details (default false)'),
         }),
         annotations: readAnnotations,
       },
       async (args, context) => {
         if (autoConnectOnObserve && !session.started) {
-          return runTool(context, (signal) => opTabs(ops, args.filter, signal), { open: true });
+          return runTool(context, (signal) => opTabs(ops, args, signal), { open: true });
         }
         try {
-          return await runInterrupt(context, async (signal) => opTabs(ops, args.filter, signal));
+          return await runInterrupt(context, async (signal) => opTabs(ops, args, signal));
         } catch (error) {
           return toolError(error);
         }
@@ -368,7 +372,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       'browser_wait',
       {
         description:
-          'Wait for a structured condition (target locator state, ref state, url glob, textGone, or loadState) or fixed ms delay. Pierces closed Shadow DOM and interrupts immediately if a JS dialog opens.',
+          'Wait for a structured condition (target locator state, ref state, url glob, textGone, or loadState — each accepts optional condition.frameId for child iframes, e.g. { condition: { frameId: "f2", target: { role: "button", name: "OK" }, state: "enabled" } }) or fixed ms delay. Pierces closed Shadow DOM and interrupts immediately if a JS dialog opens.',
         inputSchema: z.strictObject({
           tabId: optionalTabId,
           condition: conditionSchema.optional().describe('Condition to wait for'),
@@ -450,6 +454,12 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
           action: z.enum(['open', 'goto', 'back', 'forward', 'reload']).default('goto'),
           tabId: optionalTabId,
           url: httpOrBlankUrl.optional(),
+          background: z
+            .boolean()
+            .optional()
+            .describe(
+              'With action="open", open the tab in the background without stealing foreground focus',
+            ),
           waitUntil: waitUntilSchema,
           reloadIfSameDocument: z
             .boolean()
@@ -496,7 +506,12 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             .describe('Optional post-action verification condition'),
           snapshot: withSnapshotSchema,
           snapshotMode: snapshotModeSchema,
-          snapshotRoot: refSchema.optional(),
+          snapshotRoot: z
+            .union([z.literal('activeDialog'), refSchema])
+            .optional()
+            .describe(
+              'Subtree root ref (e.g. e12) or "activeDialog" to snapshot only the active modal dialog',
+            ),
           timeout: optionalTimeout,
         }),
         annotations: writeAnnotations,

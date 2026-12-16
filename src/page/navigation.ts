@@ -95,12 +95,7 @@ export class NavigationWatcher {
     this.cleanups.push(tab.session.crashed.on(onCrash));
     this.cleanups.push(tab.session.disconnected.on((e) => this.cancel(e)));
     const timer = setTimeout(
-      () =>
-        this.cancel(
-          new TimeoutError(
-            `Navigation timed out after ${timeout}ms (${options.waitUntil ?? 'load'})`,
-          ),
-        ),
+      () => this.cancel(new TimeoutError(this.timeoutMessage(timeout))),
       timeout,
     );
     this.cleanups.push(() => clearTimeout(timer));
@@ -140,6 +135,27 @@ export class NavigationWatcher {
           this.lifecycle.get(commit.loader)?.has(lifecycleName[until]),
       );
     if (done) this.finish(done.url);
+  }
+  private timeoutMessage(timeout: number): string {
+    const until = this.options.waitUntil ?? 'load';
+    const start = this.expected ? this.commits.findIndex((c) => c.loader === this.expected) : 0;
+    const latestCommit = start >= 0 ? this.commits.at(-1) : undefined;
+    const reached: string[] = [];
+    if (latestCommit) {
+      reached.push('commit');
+      const events = this.lifecycle.get(latestCommit.loader);
+      if (events) {
+        for (const name of ['DOMContentLoaded', 'load', 'networkAlmostIdle']) {
+          if (events.has(name)) reached.push(name);
+        }
+      }
+    }
+    const detail = reached.length ? `; reached: ${reached.join(', ')}` : '';
+    const hint =
+      until === 'networkidle' && (reached.includes('load') || reached.includes('DOMContentLoaded'))
+        ? '; page may have active polling or long-lived connections — consider waitUntil="load" + expect'
+        : '';
+    return `Navigation timed out after ${timeout}ms (${until}${detail}${hint})`;
   }
   private finish(url: string): void {
     this.settled = true;

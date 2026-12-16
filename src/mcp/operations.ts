@@ -40,7 +40,10 @@ import {
 } from './format.ts';
 import { markedScreenshot, renderMarksLegend } from './marks.ts';
 import {
+  ArtifactSaveError,
+  MAX_STREAM_ARTIFACT_BYTES,
   resolveScriptFile,
+  saveArtifactStream,
   saveEvaluateArtifact,
   validateSaveArtifactOptions,
   type SaveArtifactOptions,
@@ -459,6 +462,7 @@ export async function attachSnapshot(
     snapshotMode: SnapshotMode;
     snapshotRoot?: string;
     preferredFrame?: Frame;
+    expectModal?: { modal: import('./session.ts').SnapshotLandmark; frameId: string };
     waitStep: () => WaitOptions;
   },
 ): Promise<CallToolResult> {
@@ -468,19 +472,82 @@ export async function attachSnapshot(
     opts.preferredFrame && !opts.preferredFrame.detached && tab.frames.includes(opts.preferredFrame)
       ? opts.preferredFrame.id
       : undefined;
-  const useDiff = opts.snapshotMode === 'diff' && !opts.snapshotRoot;
-  const capture = (targetFrameId?: string, rootRef?: string) =>
+  const capture = (targetFrameId?: string, rootRef?: string, mode = opts.snapshotMode) =>
     session.snapshot(
       tab.id,
-      snapshotOptionsForMode(opts.snapshotMode, targetFrameId, rootRef, defaultIncludeBoxes),
+      snapshotOptionsForMode(mode, targetFrameId, rootRef, defaultIncludeBoxes),
       opts.waitStep(),
     );
-  const captureDiff = (targetFrameId?: string) =>
-    session.snapshotDiff(
-      tab.id,
-      snapshotOptionsForMode('diff', targetFrameId, undefined, defaultIncludeBoxes),
-      opts.waitStep(),
-    );
+
+  // Explicit `snapshotRoot: "activeDialog"` MUST stay scoped to the active modal subtree and never
+  // silently fall back to a full-page snapshot (which would defeat token bounding).
+  if (opts.snapshotRoot === 'activeDialog') {
+    try {
+      let modalRef = opts.expectModal?.modal.ref ?? undefined;
+      let modalFrameId = opts.expectModal?.frameId;
+      let matchedWithoutRef = Boolean(opts.expectModal && !modalRef);
+      if (!opts.expectModal) {
+        let found = await session.findActiveModal(tab.id, preferred, undefined, opts.waitStep());
+        if (!found && preferred && preferred !== tab.mainFrame.id) {
+          found = await session.findActiveModal(
+            tab.id,
+            tab.mainFrame.id,
+            undefined,
+            opts.waitStep(),
+          );
+        }
+        matchedWithoutRef = Boolean(found && !found.modal.ref);
+        modalRef = found?.modal.ref ?? undefined;
+        modalFrameId = found?.frameId;
+      }
+      if (!modalRef) {
+        return result({
+          ...data,
+          snapshotError: matchedWithoutRef
+            ? 'Active modal dialog matched without a DOM ref for snapshotRoot="activeDialog"; run browser_snapshot to observe the page'
+            : 'No active modal dialog found for snapshotRoot="activeDialog"; run browser_snapshot to observe the page',
+        });
+      }
+      const modeForRoot: SnapshotMode =
+        opts.snapshotMode === 'diff' ? 'interactive' : opts.snapshotMode;
+      const snapshot = await session.snapshot(
+        tab.id,
+        {
+          ...snapshotOptionsForMode(modeForRoot, modalFrameId, modalRef, defaultIncludeBoxes),
+          requireActiveDialogRoot: true,
+        },
+        opts.waitStep(),
+      );
+      const enriched = snapshot.activeDialog
+        ? { ...data, activeDialog: snapshot.activeDialog }
+        : data;
+      return result(
+        { ...enriched, snapshot },
+        `${JSON.stringify(enriched)}\n\n${BrowserMcpSession.snapshotText(snapshot)}`,
+      );
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      return result({
+        ...data,
+        snapshotError: `${detail}; run browser_snapshot to observe the page`,
+      });
+    }
+  }
+
+  const useDiff = opts.snapshotMode === 'diff' && !opts.snapshotRoot;
+  const captureDiff = (targetFrameId?: string) => {
+    const base = snapshotOptionsForMode('diff', targetFrameId, undefined, defaultIncludeBoxes);
+    const inherited = session.latestInteractiveDiffScope(tab.id, targetFrameId);
+    const diffOpts: SnapshotOptions = inherited
+      ? {
+          ...base,
+          excludeDisabled: inherited.excludeDisabled,
+          limit: inherited.limit,
+          includeBoxes: inherited.includeBoxes,
+        }
+      : base;
+    return session.snapshotDiff(tab.id, diffOpts, opts.waitStep());
+  };
   const withFallback = async <T>(
     canRetry: boolean,
     primary: () => Promise<T>,
@@ -550,10 +617,14 @@ function isSameDocumentUrl(current: string, target: string): boolean {
 
 export async function opTabs(
   ops: McpOpsContext,
-  filter: string | undefined,
+  filterOrOptions: string | { filter?: string; verbose?: boolean } | undefined,
   signal: AbortSignal,
 ): Promise<CallToolResult> {
-  const status = await ops.session.statusWithActivity(signal);
+  const { filter, verbose } =
+    typeof filterOrOptions === 'string'
+      ? { filter: filterOrOptions, verbose: false }
+      : { filter: filterOrOptions?.filter, verbose: filterOrOptions?.verbose === true };
+  const status = await ops.session.statusWithActivity(signal, verbose ? 'full' : 'compact');
   if (!filter) return result(status);
   const filtered = status.tabs.filter(
     (t) => matchesPattern(t.url, filter) || matchesPattern(t.title ?? '', filter),
@@ -571,6 +642,7 @@ export async function opNavigate(
     action: 'open' | 'goto' | 'back' | 'forward' | 'reload' | 'close_tab' | 'close_browser';
     tabId?: string;
     url?: string;
+    background?: boolean;
     waitUntil: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
     reloadIfSameDocument?: boolean;
     expect?: ConditionInput;
@@ -582,6 +654,9 @@ export async function opNavigate(
 ): Promise<CallToolResult> {
   const { session, guardAction, limit } = ops;
   const navAction = args.action;
+  if (args.background !== undefined && navAction !== 'open') {
+    throw new TypeError('background is only supported with action="open"');
+  }
   const navTimeout =
     (navAction === 'close_tab' || navAction === 'close_browser') && args.timeout >= limit
       ? undefined
@@ -626,6 +701,7 @@ export async function opNavigate(
       await guardAction({ action: 'open', args, signal });
       const tab = await session.newTab(signal, targetUrl, {
         waitUntil: args.waitUntil,
+        ...(args.background ? { background: true } : {}),
         ...waitStep(),
       });
       return finishWithExpect(tab, session.tabInfo(tab, 'compact'));
@@ -740,19 +816,30 @@ export async function opSnapshot(
   const useDiff = args.mode === 'diff' || args.since !== undefined;
   const effectiveInteractive = args.mode === 'interactive' || args.mode === 'diff';
   const effectiveViewport = args.mode === 'viewport';
-  const effectiveBoxes = args.includeBoxes ?? (effectiveInteractive ? false : defaultIncludeBoxes);
+  const inheritedScope =
+    args.mode === 'diff' && args.since === undefined && !args.root && args.offset === 0
+      ? session.latestInteractiveDiffScope(tabAlias, args.frameId)
+      : undefined;
+  const effectiveBoxes =
+    args.includeBoxes ??
+    inheritedScope?.includeBoxes ??
+    (effectiveInteractive ? false : defaultIncludeBoxes);
+  const effectiveExcludeDisabled = args.excludeDisabled ?? inheritedScope?.excludeDisabled;
+  const effectiveLimit = args.limit ?? inheritedScope?.limit ?? 200;
   const snapOpts: SnapshotOptions = {
     frameId: args.frameId,
     root: args.root,
     interactiveOnly: effectiveInteractive,
     viewportOnly: effectiveViewport,
     includeBoxes: effectiveBoxes,
-    ...(args.excludeDisabled !== undefined ? { excludeDisabled: args.excludeDisabled } : {}),
+    ...(effectiveExcludeDisabled !== undefined
+      ? { excludeDisabled: effectiveExcludeDisabled }
+      : {}),
     ...(args.since !== undefined ? { since: args.since } : {}),
     ...(args.includeViewportChurn !== undefined
       ? { includeViewportChurn: args.includeViewportChurn }
       : {}),
-    limit: args.limit ?? 200,
+    limit: effectiveLimit,
     offset: args.offset,
   };
   if (useDiff) {
@@ -1203,7 +1290,7 @@ export async function opActSteps(
             },
             batch: { stepIndex: i, totalSteps: stepsToRun.length },
           });
-          lastPreferredFrame = out.preferredFrame;
+          if (out.preferredFrame) lastPreferredFrame = out.preferredFrame;
           return out.receipt;
         },
       );
@@ -1320,6 +1407,7 @@ export async function opActSteps(
     .slice(0, stepResults.length)
     .some((item) => item.action !== 'wait');
 
+  let expectModal: { modal: import('./session.ts').SnapshotLandmark; frameId: string } | undefined;
   if (args.expect && armed && remainingSteps === 0 && pendingSteps === 0 && !partialStopped) {
     try {
       const expectWait = waitStep();
@@ -1331,7 +1419,15 @@ export async function opActSteps(
       payload.expectation = verification.matched ? 'met' : 'interrupted';
       payload.verification = verification;
       if (verification.download) payload.download = verification.download;
-      if (verification.modal) payload.activeDialog = verification.modal;
+      if (verification.modal) {
+        payload.activeDialog = verification.modal;
+        if (verification.frameId) {
+          expectModal = { modal: verification.modal, frameId: verification.frameId };
+          try {
+            lastPreferredFrame = session.frame(tab.id, verification.frameId);
+          } catch {}
+        }
+      }
       if (verification.newTab) payload.newTab = verification.newTab;
     } catch (expectError) {
       return toolError(expectError, {
@@ -1353,14 +1449,21 @@ export async function opActSteps(
     return attachSnapshot(ops, opener, payload, {
       snapshot: true,
       snapshotMode: args.snapshotMode,
+      ...(args.snapshotRoot === 'activeDialog' ? { snapshotRoot: 'activeDialog' } : {}),
       waitStep,
     });
   }
   return attachSnapshot(ops, tab, payload, {
     snapshot: args.snapshot,
     snapshotMode: args.snapshotMode,
-    snapshotRoot: finalSummary.navigated ? undefined : args.snapshotRoot,
+    snapshotRoot:
+      args.snapshotRoot === 'activeDialog'
+        ? 'activeDialog'
+        : finalSummary.navigated
+          ? undefined
+          : args.snapshotRoot,
     preferredFrame: finalSummary.navigated ? undefined : lastPreferredFrame,
+    expectModal,
     waitStep,
   });
 }
@@ -1447,15 +1550,48 @@ export async function opEvaluate(
     signal,
   });
 
-  const evaluated = await evaluateScript(frame, source, args.arg, {
-    world: args.world,
-    timeout: args.timeout,
-    signal,
-    element,
-    ...(args.saveAs ? { maxResultLength: MAX_SAVE_RESULT_LENGTH, acceptBinary: true } : {}),
-  });
+  let evaluated;
+  try {
+    evaluated = await evaluateScript(frame, source, args.arg, {
+      world: args.world,
+      timeout: args.timeout,
+      signal,
+      element,
+      ...(args.saveAs
+        ? {
+            maxResultLength: MAX_SAVE_RESULT_LENGTH,
+            acceptBinary: true,
+            streamBinary: {
+              maxBytes: MAX_STREAM_ARTIFACT_BYTES,
+              saveStream: (meta, pump, assertCurrent) =>
+                saveArtifactStream(
+                  config.downloadDir,
+                  ops.effectiveReadOnly,
+                  args.saveAs!,
+                  meta,
+                  pump,
+                  MAX_STREAM_ARTIFACT_BYTES,
+                  assertCurrent,
+                ),
+            },
+          }
+        : {}),
+    });
+  } catch (evalError) {
+    if (evalError instanceof ArtifactSaveError) {
+      return toolError(evalError.cause ?? evalError, {
+        failedPhase: 'save',
+        scriptCompleted: true,
+        retryable: false,
+      });
+    }
+    throw evalError;
+  }
 
   if (args.saveAs) {
+    if (evaluated.type === 'streamed') {
+      return result({ saved: true, tabId: tabAlias, ...evaluated.artifact });
+    }
     try {
       const saved = await saveEvaluateArtifact(
         config.downloadDir,

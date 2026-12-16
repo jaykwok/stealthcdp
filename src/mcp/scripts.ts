@@ -1,13 +1,34 @@
-import { createHash } from 'node:crypto';
-import { realpathSync } from 'node:fs';
-import { mkdir, open, realpath } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants, realpathSync } from 'node:fs';
+import {
+  copyFile,
+  link,
+  mkdir,
+  open,
+  realpath,
+  rename,
+  rm,
+  type FileHandle,
+} from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
 import { writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
 
 export const MAX_SCRIPT_FILE_BYTES = 64 * 1024;
-/** Raw decoded byte limit for `saveAs` artifacts (matches the 16 MiB base64/JSON wire cap). */
+/** Raw decoded byte limit for inline `saveAs` artifacts (matches the 16 MiB base64/JSON wire cap). */
 export const MAX_ARTIFACT_BYTES = 12 * 1024 * 1024;
+/** Max raw byte limit for chunked binary (`Blob` / `ArrayBuffer`) streaming `saveAs` artifacts. */
+export const MAX_STREAM_ARTIFACT_BYTES = 100 * 1024 * 1024;
+/** Exact multiple of 3 bytes (3 MiB -> 4 MiB base64) used per CDP chunk when streaming binary `saveAs`. */
+export const STREAM_BINARY_CHUNK_BYTES = 3 * 1024 * 1024;
+
+/** Wraps a save-phase failure that occurred after the page script already finished executing. */
+export class ArtifactSaveError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options);
+    this.name = 'ArtifactSaveError';
+  }
+}
 
 export interface SavedArtifact {
   file: string;
@@ -282,7 +303,9 @@ export async function saveEvaluateArtifact(
   }
 
   if (bytes.byteLength > MAX_ARTIFACT_BYTES) {
-    throw new RangeError(`Artifact exceeds ${MAX_ARTIFACT_BYTES} bytes`);
+    throw new RangeError(
+      `Artifact exceeds ${MAX_ARTIFACT_BYTES} bytes inline limit; return a Blob/ArrayBuffer (up to ${MAX_STREAM_ARTIFACT_BYTES} bytes) or use browser_downloads for larger files`,
+    );
   }
 
   const resolvedDir = resolve(downloadDir!);
@@ -339,4 +362,155 @@ export async function saveEvaluateArtifact(
     sha256,
     mediaType,
   };
+}
+
+/**
+ * Streams a binary artifact chunk-by-chunk into an exclusive sibling temp file inside `downloadDir`,
+ * computes incremental SHA-256, and commits into the target path (atomic `rename` when
+ * `overwrite: true`, atomic exclusive `link` when `overwrite: false`, with exclusive `COPYFILE_EXCL`
+ * fallback only if hard links are unsupported), removing any temp file it created on error.
+ */
+export async function saveArtifactStream(
+  downloadDir: string | undefined,
+  effectiveReadOnly: boolean | undefined,
+  options: SaveArtifactOptions,
+  meta: { size: number; mediaType?: string },
+  pump: (writeChunk: (chunk: Buffer) => Promise<void>) => Promise<void>,
+  maxBytes = MAX_STREAM_ARTIFACT_BYTES,
+  assertCurrent?: () => void,
+): Promise<SavedArtifact> {
+  validateSaveArtifactOptions(downloadDir, effectiveReadOnly, options);
+  if (!Number.isInteger(meta.size) || meta.size < 0 || meta.size > maxBytes) {
+    throw new RangeError(
+      `Binary artifact size (${meta.size}) exceeds ${maxBytes} bytes saveAs streaming limit; use browser_downloads for larger files`,
+    );
+  }
+
+  const resolvedDir = resolve(downloadDir!);
+  await mkdir(resolvedDir, { recursive: true });
+  const realDir = await realpath(resolvedDir);
+
+  const checkDest = (fileName: string): string => {
+    const dest = resolve(realDir, fileName);
+    const rel = relative(normalizeForCompare(realDir), normalizeForCompare(dest));
+    if (
+      !rel ||
+      rel === '.' ||
+      rel === '..' ||
+      rel.includes('/') ||
+      rel.includes('\\') ||
+      rel.includes(sep) ||
+      isAbsolute(rel)
+    ) {
+      throw new TypeError('saveAs.name must stay directly inside downloadDir');
+    }
+    return dest;
+  };
+
+  // Validate destination path before creating staging file.
+  checkDest(options.name);
+
+  let tempPath: string | undefined;
+  let handle: FileHandle | undefined;
+  let createdTemp = false;
+  let committed = false;
+  const hash = createHash('sha256');
+  let sizeBytes = 0;
+
+  try {
+    assertCurrent?.();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const candidateTemp = resolve(realDir, `.stealthcdp-${process.pid}-${randomUUID()}.tmp`);
+      try {
+        handle = await open(candidateTemp, 'wx', 0o600);
+        tempPath = candidateTemp;
+        createdTemp = true;
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 2) continue;
+        throw error;
+      }
+    }
+    if (!handle || !tempPath) {
+      throw new Error('Could not allocate exclusive temporary staging file');
+    }
+    await pump(async (chunk) => {
+      if (sizeBytes + chunk.byteLength > maxBytes) {
+        throw new RangeError(
+          `Binary artifact exceeds ${maxBytes} bytes saveAs streaming limit; use browser_downloads for larger files`,
+        );
+      }
+      let offset = 0;
+      while (offset < chunk.byteLength) {
+        const { bytesWritten } = await handle!.write(chunk, offset, chunk.byteLength - offset);
+        if (bytesWritten <= 0) throw new Error('Short write while saving streamed artifact');
+        offset += bytesWritten;
+      }
+      hash.update(chunk);
+      sizeBytes += chunk.byteLength;
+    });
+    assertCurrent?.();
+    if (sizeBytes !== meta.size) {
+      throw new Error(
+        `Streamed binary size mismatch: expected ${meta.size} bytes, received ${sizeBytes} bytes`,
+      );
+    }
+    await handle.close();
+    handle = undefined;
+    assertCurrent?.();
+
+    let finalName = options.name;
+    let finalPath = checkDest(finalName);
+
+    if (options.overwrite) {
+      assertCurrent?.();
+      await rename(tempPath, finalPath);
+      committed = true;
+    } else {
+      const { stem, ext } = splitStemExt(options.name);
+      let written = false;
+      for (let attempt = 0; attempt <= 1000; attempt++) {
+        assertCurrent?.();
+        finalName = attempt === 0 ? options.name : `${stem} (${attempt})${ext}`;
+        finalPath = checkDest(finalName);
+        try {
+          await link(tempPath, finalPath);
+          written = true;
+          break;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'EEXIST') continue;
+          if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'EACCES') {
+            assertCurrent?.();
+            try {
+              await copyFile(tempPath, finalPath, fsConstants.COPYFILE_EXCL);
+              written = true;
+              break;
+            } catch (copyErr) {
+              if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') continue;
+              throw copyErr;
+            }
+          }
+          throw error;
+        }
+      }
+      if (!written) {
+        throw new Error(`Could not allocate unique file name for ${options.name}`);
+      }
+      committed = true;
+      await rm(tempPath, { force: true }).catch(() => {});
+    }
+
+    const mediaType = meta.mediaType || inferMediaType(options.name, 'application/octet-stream');
+    return {
+      file: finalName,
+      path: finalPath,
+      sizeBytes,
+      sha256: hash.digest('hex'),
+      mediaType,
+    };
+  } finally {
+    if (handle) await handle.close().catch(() => {});
+    if (createdTemp && !committed && tempPath) await rm(tempPath, { force: true }).catch(() => {});
+  }
 }

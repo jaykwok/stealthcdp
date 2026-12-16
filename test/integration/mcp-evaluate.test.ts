@@ -1,3 +1,7 @@
+import { createHash } from 'node:crypto';
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
@@ -150,3 +154,127 @@ for (const transport of ['pipe', 'websocket'] as const) {
     }
   });
 }
+
+test('MCP evaluate saveAs streams >12 MiB Blob and Uint8Array in chunks with single execution, exact SHA-256, and background tab open', async (t) => {
+  const fixture = await fixtureServer();
+  t.after(() => fixture.server.stop());
+  const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-eval-stream-'));
+  t.after(() => rm(dlDir, { recursive: true, force: true }).catch(() => {}));
+  const wire = recordWire('pipe');
+  t.after(() => wire.restore());
+
+  const manager = new BrowserSessionManager({
+    launch: { transport: 'pipe', headless: process.env.STEALTHCDP_HEADFUL !== '1' },
+    downloadDir: dlDir,
+  });
+  const lease = manager.create('stream');
+  const server = createBrowserMcpServer({}, { manager, principal: 'stream', leaseId: lease.id });
+  const client = new Client(
+    { name: 'stream-save-test', version: '1' },
+    { versionNegotiation: { mode: { pin: MCP_PROTOCOL_VERSION } } },
+  );
+  const [a, b] = InMemoryTransport.createLinkedPair();
+  try {
+    await Promise.all([server.connect(b), client.connect(a)]);
+    const { tabId } = data(
+      (await client.callTool({
+        name: 'browser_navigate',
+        arguments: { action: 'open', url: fixture.base },
+      })) as CallToolResult,
+    );
+
+    // 1. Background tab open keeps the foreground tab active and succeeds cleanly.
+    const bgOpen = data(
+      (await client.callTool({
+        name: 'browser_navigate',
+        arguments: { action: 'open', url: `${fixture.base}/?bg=1`, background: true },
+      })) as CallToolResult,
+    );
+    expect(bgOpen.tabId).not.toBe(tabId);
+    const tabsAfterBg = data(
+      (await client.callTool({
+        name: 'browser_tabs',
+        arguments: {},
+      })) as CallToolResult,
+    );
+    expect(tabsAfterBg.activeTabId).toBe(tabId);
+
+    // 2. >12 MiB Blob (13 MiB) executes once, streams in chunks, writes exact bytes + SHA-256.
+    const size = 13 * 1024 * 1024;
+    const expected = Buffer.allocUnsafe(size);
+    for (let i = 0; i < size; i++) expected[i] = (i * 31 + 7) & 0xff;
+    const expectedSha = createHash('sha256').update(expected).digest('hex');
+
+    const blobSaved = data(
+      (await client.callTool({
+        name: 'browser_evaluate',
+        arguments: {
+          tabId,
+          world: 'main',
+          script: `
+            globalThis.__streamExecCount = (globalThis.__streamExecCount || 0) + 1;
+            const n = arg.size;
+            const u8 = new Uint8Array(n);
+            for (let i = 0; i < n; i++) u8[i] = (i * 31 + 7) & 0xff;
+            return new Blob([u8], { type: 'application/pdf' });
+          `,
+          arg: { size },
+          saveAs: { name: 'contract.pdf' },
+          timeout: 30_000,
+        },
+      })) as CallToolResult,
+    );
+    expect(blobSaved).toMatchObject({
+      saved: true,
+      file: 'contract.pdf',
+      sizeBytes: size,
+      sha256: expectedSha,
+      mediaType: 'application/pdf',
+    });
+    expect(
+      data(
+        (await client.callTool({
+          name: 'browser_evaluate',
+          arguments: { tabId, world: 'main', script: 'return globalThis.__streamExecCount;' },
+        })) as CallToolResult,
+      ).value,
+    ).toBe(1);
+    const onDisk = await readFile(join(dlDir, 'contract.pdf'));
+    expect(onDisk.byteLength).toBe(size);
+    expect(createHash('sha256').update(onDisk).digest('hex')).toBe(expectedSha);
+
+    // 3. >12 MiB Uint8Array without overwrite deduplicates cleanly to "contract (1).pdf".
+    const arrSaved = data(
+      (await client.callTool({
+        name: 'browser_evaluate',
+        arguments: {
+          tabId,
+          script: `
+            const n = arg.size;
+            const u8 = new Uint8Array(n);
+            for (let i = 0; i < n; i++) u8[i] = (i * 31 + 7) & 0xff;
+            return u8;
+          `,
+          arg: { size },
+          saveAs: { name: 'contract.pdf' },
+          timeout: 30_000,
+        },
+      })) as CallToolResult,
+    );
+    expect(arrSaved).toMatchObject({
+      saved: true,
+      file: 'contract (1).pdf',
+      sizeBytes: size,
+      sha256: expectedSha,
+    });
+
+    // Zero leftover temp files and zero Runtime.enable traffic.
+    const entries = (await readdir(dlDir)).sort();
+    expect(entries).toEqual(['contract (1).pdf', 'contract.pdf']);
+    expect(wire.messages.filter((m) => forbiddenAutomaticCommands.includes(m.method))).toEqual([]);
+  } finally {
+    await client.close();
+    await server.close();
+    await manager.close();
+  }
+});

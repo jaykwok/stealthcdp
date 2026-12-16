@@ -19,6 +19,13 @@ export interface StoredRef {
   meta?: RefMeta;
 }
 
+export interface InteractiveDiffScope {
+  readonly generation: number;
+  readonly excludeDisabled: boolean;
+  readonly limit: number;
+  readonly includeBoxes: boolean;
+}
+
 class AliasMap {
   private readonly forward = new Map<string, string>();
   private readonly reverse = new Map<string, string>();
@@ -84,6 +91,7 @@ export class McpRegistry {
   readonly titles = new Map<string, string>();
   readonly openers = new Map<string, string>();
   readonly lastSnapshots = new Map<string, Snapshot>();
+  private readonly lastInteractiveScopes = new Map<string, InteractiveDiffScope>();
   private snapshotCounter = 0;
   private snapshotHistory = new Map<string, { cacheKey: string; snapshot: Snapshot }>();
 
@@ -203,10 +211,20 @@ export class McpRegistry {
     return `${tabId}|${frameId}|${options.interactiveOnly ? 1 : 0}|${options.excludeDisabled ? 1 : 0}|${options.viewportOnly ? 1 : 0}|${boxes}|${options.limit}`;
   }
 
-  recordSnapshot(cacheKey: string, snapshot: Snapshot): string {
+  recordSnapshot(
+    cacheKey: string,
+    snapshot: Snapshot,
+    interactiveScope?: { tabId: string; frameId: string; scope: InteractiveDiffScope },
+  ): string {
     const id = `s${++this.snapshotCounter}`;
     snapshot.snapshotId = id;
     this.lastSnapshots.set(cacheKey, snapshot);
+    if (interactiveScope) {
+      this.lastInteractiveScopes.set(
+        `${interactiveScope.tabId}|${interactiveScope.frameId}`,
+        interactiveScope.scope,
+      );
+    }
     this.snapshotHistory.set(id, { cacheKey, snapshot });
     while (this.snapshotHistory.size > MAX_SNAPSHOT_HISTORY) {
       const oldest = this.snapshotHistory.keys().next().value;
@@ -214,6 +232,15 @@ export class McpRegistry {
       this.snapshotHistory.delete(oldest);
     }
     return id;
+  }
+
+  latestInteractiveScope(
+    tabId: string,
+    frameId: string,
+    generation: number,
+  ): InteractiveDiffScope | undefined {
+    const entry = this.lastInteractiveScopes.get(`${tabId}|${frameId}`);
+    return entry && entry.generation === generation ? entry : undefined;
   }
 
   lookupSnapshot(snapshotId: string, cacheKey: string): Snapshot | undefined {
@@ -224,6 +251,7 @@ export class McpRegistry {
 
   clearFrameSnapshots(tabId: string, frameId: string): void {
     const prefix = `${tabId}|${frameId}|`;
+    this.lastInteractiveScopes.delete(`${tabId}|${frameId}`);
     for (const key of this.lastSnapshots.keys()) {
       if (key.startsWith(prefix)) this.lastSnapshots.delete(key);
     }
@@ -240,6 +268,9 @@ export class McpRegistry {
         this.refs.delete(ref);
         this.refKeys.delete(key);
       }
+    }
+    for (const key of this.lastInteractiveScopes.keys()) {
+      if (key.startsWith(`${tabId}|`)) this.lastInteractiveScopes.delete(key);
     }
     for (const key of this.lastSnapshots.keys()) {
       if (key.startsWith(`${tabId}|`)) this.lastSnapshots.delete(key);
@@ -271,6 +302,7 @@ export class McpRegistry {
     this.titles.clear();
     this.openers.clear();
     this.lastSnapshots.clear();
+    this.lastInteractiveScopes.clear();
     this.snapshotHistory.clear();
   }
 }

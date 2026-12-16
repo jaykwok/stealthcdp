@@ -159,7 +159,12 @@ export function parseServerArgs(args: string[]): ParsedServerCliOptions {
       (option === '--input-policy' || option === '--input-mode') &&
       ['instant', 'human'].includes(value)
     )
-      options.inputPolicy = { mode: value as 'instant' | 'human' };
+      options.inputPolicy = { ...options.inputPolicy, mode: value as 'instant' | 'human' };
+    else if (option === '--input-activate-tab' && ['auto', 'never'].includes(value))
+      options.inputPolicy = {
+        ...options.inputPolicy,
+        activateTab: value as 'auto' | 'never',
+      };
     else if (option === '--disable-tool')
       disabled.push(
         ...value
@@ -271,6 +276,7 @@ Server mode (when invoked without a subcommand):
   --proxy URL                         upstream proxy
   --user-agent UA | --lang LOCALE | --window-size WxH | --preset agent|default
   --input-policy instant|human        default per-tab input policy
+  --input-activate-tab auto|never     bring tab to front before managed input (default auto; use never for silent background interaction)
   --toolset agent|inspect             MCP toolset (default agent; read-only defaults to inspect)
   --extensions NAME[,NAME]|none       agent extensions (default: downloads,evaluate,handoff; opt-in: run_script,network,console,admin; use "none" for core 10 only)
   --read-only                         strictly read-only (defaults to inspect toolset)
@@ -284,9 +290,9 @@ Server mode (when invoked without a subcommand):
   --queue-limit N --operation-timeout MS
 
 CLI thin-client subcommands (talks to local socket daemon, zero tool-schema tokens):
-  stealthcdp open [url] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
+  stealthcdp open [url] [--background] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
   stealthcdp goto <url> [--reload] [--snap|--diff]  navigate active or --tab <t1> tab
-  stealthcdp back | forward | reload | tabs [--filter <pat>] | close <tabId>|--tab <id>|browser|--all
+  stealthcdp back | forward | reload | tabs [--filter <pat>] [--verbose] | close <tabId>|--tab <id>|browser|--all
   stealthcdp snap [--full|--viewport|--diff] [--since sN] [--exclude-disabled] [--root e12] [--frame f2] [--limit N] [--offset N]
   stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--frame f2|--all-frames] [--limit N]
   stealthcdp read <ref...>               batch-read live values/states of 1-20 refs

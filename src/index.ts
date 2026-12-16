@@ -1,5 +1,5 @@
 export { Browser } from './browser/browser.ts';
-export type { ConnectOptions, AttachPolicy } from './browser/browser.ts';
+export type { ConnectOptions, AttachPolicy, NewTabOptions } from './browser/browser.ts';
 export { BrowserContext } from './browser/context.ts';
 export { TabScope, type TabScopeCloseResult } from './browser/tab-scope.ts';
 export type {

@@ -1087,7 +1087,10 @@ export async function executeInteractionStep(options: {
           ...wait,
         }),
       );
-      return { receipt: { action: 'click_at', point: { x: step.x, y: step.y } } };
+      return {
+        receipt: { action: 'click_at', point: { x: step.x, y: step.y } },
+        preferredFrame: tab.mainFrame,
+      };
     }
 
     case 'hover': {
@@ -1106,7 +1109,10 @@ export async function executeInteractionStep(options: {
       await guard();
       await tab.activate();
       await tab.mouse.move(step.x!, step.y!, wait);
-      return { receipt: { action: 'hover', point: { x: step.x!, y: step.y! } } };
+      return {
+        receipt: { action: 'hover', point: { x: step.x!, y: step.y! } },
+        preferredFrame: tab.mainFrame,
+      };
     }
 
     case 'drag': {
@@ -1145,7 +1151,7 @@ export async function executeInteractionStep(options: {
         await tab.mouse.drag(fromPt, toPt, step.steps, wait);
         return {
           receipt: { action: 'drag', from: fromPt, to: toPt, html5: false },
-          preferredFrame: toResolved?.element.frame,
+          preferredFrame: toResolved?.element.frame ?? tab.mainFrame,
         };
       });
     }
@@ -1339,7 +1345,7 @@ export async function executeInteractionStep(options: {
       const baseReceipt: Record<string, unknown> = resolved
         ? { action: 'scroll', ref: step.ref }
         : { action: 'scroll' };
-      const preferredFrame = resolved?.element.frame;
+      const preferredFrame = resolved?.element.frame ?? tab.mainFrame;
 
       if (resolved) {
         const element = resolved.element;
@@ -1562,7 +1568,38 @@ export async function executeInteractionStep(options: {
         timeout: timeout ?? 10_000,
         signal,
       });
-      return { receipt: { action: 'wait', ...waited } };
+      const isPureDelay =
+        step.ms !== undefined &&
+        !step.frameId &&
+        !step.ref &&
+        !step.css &&
+        !step.xpath &&
+        !step.role &&
+        !step.text &&
+        !step.textGone &&
+        !step.url &&
+        !step.loadState;
+      if (isPureDelay) {
+        return { receipt: { action: 'wait', ...waited } };
+      }
+      let preferredFrame: Frame = tab.mainFrame;
+      const matchedFrameId =
+        (waited.element as { frameId?: string } | undefined)?.frameId ?? step.frameId;
+      if (matchedFrameId) {
+        try {
+          const f = session.frame(tab.id, matchedFrameId);
+          if (!f.detached) preferredFrame = f;
+        } catch {}
+      } else if (step.ref) {
+        try {
+          const f = session.lookupRef(tab.id, step.ref).element.frame;
+          if (!f.detached) preferredFrame = f;
+        } catch {}
+      }
+      return {
+        receipt: { action: 'wait', ...waited },
+        preferredFrame,
+      };
     }
   }
 }

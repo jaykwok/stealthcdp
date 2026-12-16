@@ -3,12 +3,11 @@ import { createReadStream } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Protocol } from 'devtools-protocol';
-import { Browser, type ConnectOptions } from '../browser/browser.ts';
+import { Browser, type ConnectOptions, type NewTabOptions } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
 import type { LaunchOptions } from '../browser/launcher.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Frame } from '../page/frames.ts';
-import type { NavigationOptions } from '../page/navigation.ts';
 import { batchEvaluateIsolated, Element } from '../dom/element.ts';
 import { query, queryByRole } from '../dom/query.ts';
 import {
@@ -72,7 +71,7 @@ export type {
 } from './snapshot.ts';
 import type { RemoteHandoff, RemoteHandoffOptions } from './handoff.ts';
 import type { Session } from '../protocol/connection.ts';
-import { McpRegistry, type RefMeta } from './registry.ts';
+import { type InteractiveDiffScope, McpRegistry, type RefMeta } from './registry.ts';
 export type { RefMeta } from './registry.ts';
 import {
   DevtoolsCaptureManager,
@@ -786,7 +785,7 @@ export class BrowserMcpSession {
     return opening;
   }
 
-  status(): SessionStatus {
+  status(detail: TabInfoDetail = 'full'): SessionStatus {
     const connected = !!this.browser && !this.browser.closed;
     return {
       connected,
@@ -796,7 +795,7 @@ export class BrowserMcpSession {
       queuedOperations: this.queue.size,
       retainedRefs: this.registry.retainedRefs,
       retainedTabAliases: this.registry.retainedTabAliases,
-      tabs: this.tabs().map((t) => this.tabInfo(t, 'full')),
+      tabs: this.tabs().map((t) => this.tabInfo(t, detail)),
     };
   }
 
@@ -904,8 +903,11 @@ export class BrowserMcpSession {
     return this.resolveTab(tabId, signal);
   }
 
-  async statusWithActivity(signal?: AbortSignal): Promise<SessionActivityStatus> {
-    const base = this.status();
+  async statusWithActivity(
+    signal?: AbortSignal,
+    detail: TabInfoDetail = 'full',
+  ): Promise<SessionActivityStatus> {
+    const base = this.status(detail);
     const liveTabs = this.tabs();
     if (!liveTabs.length) {
       return { ...base, activeTabId: null, tabs: [] };
@@ -975,7 +977,7 @@ export class BrowserMcpSession {
   async newTab(
     signal: AbortSignal,
     url = 'about:blank',
-    options: NavigationOptions = {},
+    options: NewTabOptions = {},
   ): Promise<Tab> {
     const browser = await this.getBrowser(signal);
     signal.throwIfAborted();
@@ -983,7 +985,12 @@ export class BrowserMcpSession {
     await this.prepareContext(context);
     const tab = await context.newTab(url, { signal, ...options });
     if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
-    this.lastActiveTabId = tab.id;
+    const hasLiveActive =
+      this.lastActiveTabId !== undefined &&
+      this.tabs().some((t) => t.id === this.lastActiveTabId && !t.closed);
+    if (!options.background || !hasLiveActive) {
+      this.lastActiveTabId = tab.id;
+    }
     return tab;
   }
 
@@ -1482,6 +1489,23 @@ export class BrowserMcpSession {
       }
       return inViewport(b, viewport);
     };
+    const hasBoxes = geometry.boxes.size > 0;
+    const pickedDialog = selectActiveDialogNode(
+      nodes,
+      hasBoxes,
+      box,
+      geometry.viewport,
+      isBoxInViewport,
+    );
+    if (
+      options.requireActiveDialogRoot &&
+      rootElement &&
+      pickedDialog?.node.backendDOMNodeId !== rootElement.backendNodeId
+    ) {
+      throw new StaleElementError('Active modal dialog changed or closed during snapshot', {
+        reason: 'node-detached',
+      });
+    }
     let out = selected;
     if (options.viewportOnly) {
       const viewport = geometry.viewport;
@@ -1601,14 +1625,6 @@ export class BrowserMcpSession {
         reason: frame.detached ? 'frame-detached' : 'context-gone',
       });
     const truncated = nextOffset !== null || capped;
-    const hasBoxes = geometry.boxes.size > 0;
-    const pickedDialog = selectActiveDialogNode(
-      nodes,
-      hasBoxes,
-      box,
-      geometry.viewport,
-      isBoxInViewport,
-    );
     const activeDialogNode = pickedDialog?.node;
     const activeDialogOffscreen = pickedDialog?.offscreen ?? false;
     let activeDialog: SnapshotLandmark | undefined;
@@ -1685,9 +1701,26 @@ export class BrowserMcpSession {
       this.registry.recordSnapshot(
         this.registry.snapshotCacheKey(frame.tab.id, frame.id, options),
         built,
+        options.interactiveOnly && !options.viewportOnly
+          ? {
+              tabId: frame.tab.id,
+              frameId: frame.id,
+              scope: {
+                generation,
+                excludeDisabled: Boolean(options.excludeDisabled),
+                limit: options.limit,
+                includeBoxes: options.includeBoxes !== false,
+              },
+            }
+          : undefined,
       );
     }
     return built;
+  }
+
+  latestInteractiveDiffScope(tabId: string, frameId?: string): InteractiveDiffScope | undefined {
+    const frame = this.frame(tabId, frameId);
+    return this.registry.latestInteractiveScope(frame.tab.id, frame.id, frame.generation);
   }
 
   async snapshotDiff(

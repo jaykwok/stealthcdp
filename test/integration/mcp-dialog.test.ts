@@ -102,7 +102,9 @@ test('a click that opens a dialog returns at once, holds the queues and input re
   const { events } = session.eventLog();
   expect(events.map((event) => event.type)).toContain('action-completed');
   expect(events.some((event) => event.type === 'action-failed')).toBe(false);
-  const info = (await call('browser_tabs')).tabs.find((entry: any) => entry.tabId === tabId);
+  const info = (await call('browser_tabs', { verbose: true })).tabs.find(
+    (entry: any) => entry.tabId === tabId,
+  );
   expect(info.lastInput).toEqual({
     action: 'click',
     status: 'completed',
