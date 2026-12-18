@@ -967,13 +967,17 @@ test('writeFileAtomic retries on EEXIST and preserves foreign staging files; sav
   }));
   const origRename = fsPromises.rename;
   let delayedCommit: Promise<void> | undefined;
+  let releaseDelayedCommit!: () => void;
+  const delayedCommitGate = new Promise<void>((resolve) => {
+    releaseDelayedCommit = resolve;
+  });
   try {
     fsPromises.rename = ((
       from: Parameters<typeof origRename>[0],
       to: Parameters<typeof origRename>[1],
     ) => {
       if (to === shotPath) {
-        delayedCommit = tick(260).then(() => origRename(from, to));
+        delayedCommit = delayedCommitGate.then(() => origRename(from, to));
         return delayedCommit;
       }
       return origRename(from, to);
@@ -982,15 +986,17 @@ test('writeFileAtomic retries on EEXIST and preserves foreign staging files; sav
     const postCommitRes = await f.tool('browser_screenshot', {
       tabId,
       saveAs: 'shot.png',
-      timeout: 100,
+      timeout: 300,
     });
     assert.equal(postCommitRes.isError, true);
     assert.equal(reported(postCommitRes).error, 'TimeoutError');
     assert.equal(reported(postCommitRes).retryable, false);
     assert.ok(delayedCommit !== undefined);
+    releaseDelayedCommit();
     await delayedCommit;
     assert.equal(await readFile(shotPath, 'utf8'), 'COMMITTED-PNG');
   } finally {
+    releaseDelayedCommit();
     fsPromises.rename = origRename;
     syncBuiltinESMExports();
     await delayedCommit;
@@ -1019,13 +1025,17 @@ test('writeFileAtomic retries on EEXIST and preserves foreign staging files; sav
   });
   const streamPath = join(dir, 'stream.bin');
   let streamRename: Promise<void> | undefined;
+  let releaseStreamRename!: () => void;
+  const streamRenameGate = new Promise<void>((resolve) => {
+    releaseStreamRename = resolve;
+  });
   try {
     fsPromises.rename = ((
       from: Parameters<typeof origRename>[0],
       to: Parameters<typeof origRename>[1],
     ) => {
       if (to === streamPath) {
-        streamRename = tick(400).then(() => origRename(from, to));
+        streamRename = streamRenameGate.then(() => origRename(from, to));
         return streamRename;
       }
       return origRename(from, to);
@@ -1035,7 +1045,7 @@ test('writeFileAtomic retries on EEXIST and preserves foreign staging files; sav
       await ef.tool('browser_evaluate', {
         tabId: evalTabId,
         script: 'return new Blob([new Uint8Array(12582913)])',
-        timeout: 220,
+        timeout: 1500,
         saveAs: { name: 'stream.bin', overwrite: true },
       }),
     );
@@ -1044,10 +1054,12 @@ test('writeFileAtomic retries on EEXIST and preserves foreign staging files; sav
     assert.equal(streamRes.failedPhase, 'save');
     assert.equal(streamRes.scriptCompleted, true);
     assert.equal(streamRes.retryable, false);
+    releaseStreamRename();
     await streamRename;
     await tick(20);
     assert.equal(releasedStreamObjects, 1);
   } finally {
+    releaseStreamRename();
     fsPromises.rename = origRename;
     syncBuiltinESMExports();
     await streamRename;
