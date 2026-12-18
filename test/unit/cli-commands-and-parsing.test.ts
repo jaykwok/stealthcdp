@@ -260,17 +260,22 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
     /not both/,
   );
 
-  // 4. Per-command help via main() prints targeted help (never global wall) and never connects.
+  // 4. Per-command help via main() prints targeted help to stdout (never global wall or stderr) and never connects.
+  const stdoutLines: string[] = [];
   const stderrLines: string[] = [];
+  t.mock.method(console, 'log', (msg?: unknown) => {
+    stdoutLines.push(String(msg ?? ''));
+  });
   t.mock.method(console, 'error', (msg?: unknown) => {
     stderrLines.push(String(msg ?? ''));
   });
   await main(['act', '--help']);
-  assert.equal(stderrLines.length, 1);
-  assert.match(stderrLines[0]!, /^stealthcdp act —/);
-  assert.match(stderrLines[0]!, /modalGone/);
-  assert.match(stderrLines[0]!, /\.mask/);
-  assert.doesNotMatch(stderrLines[0]!, /Server mode \(when invoked without a subcommand\)/);
+  assert.equal(stderrLines.length, 0);
+  assert.equal(stdoutLines.length, 1);
+  assert.match(stdoutLines[0]!, /^stealthcdp act —/);
+  assert.match(stdoutLines[0]!, /modalGone/);
+  assert.match(stdoutLines[0]!, /\.mask/);
+  assert.doesNotMatch(stdoutLines[0]!, /Server mode \(when invoked without a subcommand\)/);
 
   // `--help` on `wait` also includes CSS overlay note; `formatCommandHelp` works for every subcommand.
   assert.match(formatCommandHelp('wait'), /\.mask/);
@@ -774,5 +779,228 @@ test('CLI JSON inputs enforce strict single-BOM and RFC 8259 whitespace across i
     midAbort = undefined;
     openSpy.mock.restore();
     syncBuiltinESMExports();
+  }
+});
+
+test('run and eval support --arg, --arg-file, and --arg-stdin with mutual exclusion, falsy values, BOM/whitespace, and 32768-char pre-connection limit', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-script-args-'));
+  t.after(() => removeTree(dir));
+  const deadConn = { path: join(dir, 'nonexistent.sock'), token: 'x'.repeat(40) };
+
+  const chunkedBytes = (text: string): AsyncIterable<Uint8Array> => ({
+    async *[Symbol.asyncIterator]() {
+      const raw = Buffer.from(text, 'utf8');
+      for (let i = 0; i < raw.length; i += 3) {
+        yield raw.subarray(i, i + 3);
+      }
+    },
+  });
+
+  // 1. All JSON value types (including falsy values false, 0, "", null) survive across all sources on both run & eval.
+  const values: Array<{ name: string; raw: string; expected: unknown }> = [
+    {
+      name: 'object with Unicode',
+      raw: '\uFEFF{"pid":"123","title":"测试"}',
+      expected: { pid: '123', title: '测试' },
+    },
+    { name: 'array', raw: ' [1, "😀", true]\r\n', expected: [1, '😀', true] },
+    { name: 'false', raw: 'false', expected: false },
+    { name: 'zero', raw: '0', expected: 0 },
+    { name: 'empty string', raw: '""', expected: '' },
+    { name: 'null', raw: 'null', expected: null },
+  ];
+
+  for (const cmd of ['run', 'eval'] as const) {
+    const baseArgs = cmd === 'run' ? ['run', 'extract.js'] : ['eval', 'return arg'];
+    const expectedTool = cmd === 'run' ? 'browser_run_script' : 'browser_evaluate';
+    for (let idx = 0; idx < values.length; idx++) {
+      const v = values[idx]!;
+      const filePath = join(dir, `${cmd}-${idx}.json`);
+      await writeFile(filePath, Buffer.from(v.raw, 'utf8'));
+
+      const sources: Array<{
+        label: string;
+        argv: string[];
+        stdin: string | AsyncIterable<Uint8Array>;
+      }> = [
+        { label: '--arg', argv: [...baseArgs, '--arg', v.raw], stdin: '' },
+        { label: '--arg-file', argv: [...baseArgs, '--arg-file', filePath], stdin: '' },
+        { label: '--arg-stdin(string)', argv: [...baseArgs, '--arg-stdin'], stdin: v.raw },
+        {
+          label: '--arg-stdin(bytes)',
+          argv: [...baseArgs, '--arg-stdin'],
+          stdin: chunkedBytes(v.raw),
+        },
+      ];
+      for (const s of sources) {
+        const built = await buildCliPlan(s.argv, s.stdin);
+        assert.equal(built.plan.kind, 'tool', `${cmd} ${s.label} ${v.name}`);
+        if (built.plan.kind === 'tool') {
+          assert.equal(built.plan.toolName, expectedTool);
+          assert.equal(
+            Object.hasOwn(built.plan.toolArgs, 'arg'),
+            true,
+            `${cmd} ${s.label} ${v.name} must preserve arg key`,
+          );
+          assert.deepEqual(built.plan.toolArgs.arg, v.expected, `${cmd} ${s.label} ${v.name}`);
+        }
+      }
+    }
+
+    // Omitting all arg flags leaves `arg` unset.
+    const omitted = await buildCliPlan(baseArgs, '');
+    assert.equal(omitted.plan.kind, 'tool');
+    if (omitted.plan.kind === 'tool') {
+      assert.equal(Object.hasOwn(omitted.plan.toolArgs, 'arg'), false);
+    }
+
+    // 2. All mutual-exclusion pairs reject with accurate flag names BEFORE reading stdin/files or connecting.
+    const sampleFile = join(dir, `${cmd}-sample.json`);
+    await writeFile(sampleFile, '{"ok":true}', 'utf8');
+    let stdinReadAttempted = false;
+    const poisonedStdin: AsyncIterable<string> = {
+      async *[Symbol.asyncIterator]() {
+        stdinReadAttempted = true;
+        yield '{}';
+      },
+    };
+    for (const conflictArgv of [
+      [...baseArgs, '--arg', '{}', '--arg-file', sampleFile],
+      [...baseArgs, '--arg', '{}', '--arg-stdin'],
+      [...baseArgs, '--arg-file', sampleFile, '--arg-stdin'],
+      [...baseArgs, '--arg', '{}', '--arg-file', sampleFile, '--arg-stdin'],
+    ]) {
+      await assert.rejects(
+        () => runCliSubcommand(conflictArgv, deadConn, poisonedStdin),
+        /--arg, --arg-stdin, or --arg-file/,
+      );
+    }
+    assert.equal(stdinReadAttempted, false, `${cmd} conflict must fail before reading stdin`);
+
+    // Missing, empty, or overlong script/scriptFile and unknown flags all fail BEFORE reading stdin.
+    const missingScriptArgv = cmd === 'run' ? ['run', '--arg-stdin'] : ['eval', '--arg-stdin'];
+    await assert.rejects(() => buildCliPlan(missingScriptArgv, poisonedStdin), /Usage:/);
+    await assert.rejects(
+      () => buildCliPlan([...baseArgs, '--arg-stdin', '--boxes'], poisonedStdin),
+      /not supported/,
+    );
+    if (cmd === 'run') {
+      await assert.rejects(
+        () => buildCliPlan(['run', '', '--arg-stdin'], poisonedStdin),
+        /relative \.js or \.mjs path/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['run', '   ', '--arg-stdin'], poisonedStdin),
+        /end with \.js or \.mjs/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['run', 'file.txt', '--arg-stdin'], poisonedStdin),
+        /end with \.js or \.mjs/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['run', './extract.js', '--arg-stdin'], poisonedStdin),
+        /must not contain empty, "\.", or "\.\."/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['run', '../extract.js', '--arg-stdin'], poisonedStdin),
+        /must not contain empty, "\.", or "\.\."/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['run', `${'a'.repeat(498)}.js`, '--arg-stdin'], poisonedStdin),
+        /relative \.js or \.mjs path/,
+      );
+    } else {
+      await assert.rejects(
+        () => buildCliPlan(['eval', '', '--arg-stdin'], poisonedStdin),
+        /non-empty/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['eval', '   ', '--arg-stdin'], poisonedStdin),
+        /non-empty/,
+      );
+      await assert.rejects(
+        () =>
+          buildCliPlan(['eval', '', '--script-file', 'extract.js', '--arg-stdin'], poisonedStdin),
+        /not both/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['eval', '--script-file=', '--arg-stdin'], poisonedStdin),
+        /relative \.js or \.mjs path/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['eval', '--script-file', 'foo.txt', '--arg-stdin'], poisonedStdin),
+        /end with \.js or \.mjs/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['eval', '--script-file', './extract.js', '--arg-stdin'], poisonedStdin),
+        /must not contain empty, "\.", or "\.\."/,
+      );
+      await assert.rejects(
+        () =>
+          buildCliPlan(
+            ['eval', `--script-file=${'a'.repeat(498)}.js`, '--arg-stdin'],
+            poisonedStdin,
+          ),
+        /relative \.js or \.mjs path/,
+      );
+      await assert.rejects(
+        () => buildCliPlan(['eval', 'a'.repeat(32_769), '--arg-stdin'], poisonedStdin),
+        RangeError,
+      );
+    }
+    assert.equal(stdinReadAttempted, false, `${cmd} invalid script must fail before reading stdin`);
+
+    // Empty --arg-file= and zero-echo invalid JSON fail cleanly.
+    await assert.rejects(
+      () => buildCliPlan([...baseArgs, '--arg-file='], ''),
+      /--arg-file requires a non-empty path/,
+    );
+    const secret = 'SECRET-SCRIPT-ARG-NEVER-ECHO';
+    await assert.rejects(
+      () => buildCliPlan([...baseArgs, '--arg', `{"token":${secret}}`], ''),
+      (err: unknown) => {
+        assert.ok(err instanceof TypeError);
+        assert.match(err.message, new RegExp(`Invalid JSON input for stealthcdp ${cmd}`));
+        assert.doesNotMatch(err.message, new RegExp(secret));
+        return true;
+      },
+    );
+
+    // 3. Exact 32,768 UTF-16 JSON-char limit passes; 32,769 fails BEFORE connecting (zero tool calls).
+    const exactArg = JSON.stringify('a'.repeat(32_766)); // 2 quotes + 32766 = 32768 chars
+    assert.equal(exactArg.length, 32_768);
+    const exactBuilt = await buildCliPlan([...baseArgs, '--arg', exactArg], '');
+    assert.equal(exactBuilt.plan.kind, 'tool');
+    if (exactBuilt.plan.kind === 'tool') {
+      assert.equal((exactBuilt.plan.toolArgs.arg as string).length, 32_766);
+    }
+
+    // Whitespace-padded file > 32,768 raw bytes whose compact JSON is <= 32,768 chars succeeds.
+    const paddedFile = join(dir, `${cmd}-padded.json`);
+    await writeFile(paddedFile, `${' '.repeat(40_000)}{"ok":true}`, 'utf8');
+    const paddedBuilt = await buildCliPlan([...baseArgs, '--arg-file', paddedFile], '');
+    assert.equal(paddedBuilt.plan.kind, 'tool');
+    if (paddedBuilt.plan.kind === 'tool') {
+      assert.deepEqual(paddedBuilt.plan.toolArgs.arg, { ok: true });
+    }
+
+    const tooLongArg = JSON.stringify('a'.repeat(32_767)); // 32769 chars
+    assert.equal(tooLongArg.length, 32_769);
+    const tooLongFile = join(dir, `${cmd}-too-long.json`);
+    await writeFile(tooLongFile, tooLongArg, 'utf8');
+    for (const overArgv of [
+      [...baseArgs, '--arg', tooLongArg],
+      [...baseArgs, '--arg-file', tooLongFile],
+      [...baseArgs, '--arg-stdin'],
+    ]) {
+      await assert.rejects(
+        () => runCliSubcommand(overArgv, deadConn, tooLongArg),
+        (err: unknown) => {
+          assert.ok(err instanceof RangeError, `${cmd} over-limit should throw RangeError`);
+          assert.match(err.message, /32768 JSON characters/);
+          return true;
+        },
+      );
+    }
   }
 });

@@ -95,7 +95,7 @@ await httpService.close();
 
 Agents with Bash/terminal access can skip MCP tool schemas entirely and drive a persistent local daemon over the exact same MCP execution kernel via three layers of shell subcommands:
 
-1. **Concise shortcut commands** (`open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close`, `snap`, `find`, `read`, `wait`, `shot`, `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `upload`, `dialog`, `eval`, `run`, `downloads`, `net`, `console`) covering high-frequency options (`--frame-name`/`--frame-url`, dynamic locators on `click`/`fill`/`select`/`check`, `--text-file`, `--wait-until`/`--wait-for`/`--expect`/`--snapshot`, `--save-as`/`--min-bytes`/`--expected-bytes`, `--resource-types`, `--levels`, `--max-bytes`, etc.). (`batch` was removed in `v0.5.0`; use `act` instead.)
+1. **Concise shortcut commands** (`open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close`, `snap`, `find`, `read`, `wait`, `shot`, `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `upload`, `dialog`, `eval`, `run`, `downloads`, `net`, `console`) covering high-frequency options (`--frame-name`/`--frame-url`, dynamic locators on `click`/`fill`/`select`/`check`, `--text-file`, `--wait-until`/`--wait-for`/`--expect`/`--snapshot`, `--arg`/`--arg-file`/`--arg-stdin` on `eval`/`run`, `--save-as`/`--min-bytes`/`--expected-bytes`, `--resource-types`, `--levels`, `--max-bytes`, etc.). (`batch` was removed in `v0.5.0`; use `act` instead.)
 2. **Full `browser_act` objects (`act`)** accepting a complete `browser_act` JSON request via inline argument, `--stdin`, or `--file <path>`, plus optional shorthands `--tab`, `--timeout`, `--snap`, `--diff` (strictly rejecting any overlap with top-level JSON keys before connecting).
 3. **Universal MCP discovery and direct invocation (`tools`, `describe <tool>`, `call <tool>`, `resource list|read <uri>`)** so every tool exposed by the connected daemon—including all `browser_admin` actions, low-frequency options, and future MCP fields—is immediately usable without duplicating CLI schemas. `call` accepts only connection/input/output options (`--stdin`, `--file`, `--lease`, `--socket-path`, `--token-env`, `--json`) and forwards the JSON object verbatim (`{}` when omitted). `browser_handoff` can be inspected via `tools`/`describe`, while invoking it from the local CLI fails fast with guidance to use an interactive elicitation or HTTP client.
 
@@ -140,7 +140,31 @@ stealthcdp close browser
 stealthcdp daemon stop
 ```
 
-Run `stealthcdp <cmd> --help` for per-command options and examples (never starts or connects to a daemon). Subcommand parsing supports `--` end-of-options (e.g. `stealthcdp fill e1 -- --literal`) and `--key=value` (including `--flag=true|false` on boolean flags, e.g. `stealthcdp find --text=--json`), rejects duplicate, conflicting, or unsupported subcommand options (such as `open --tab`, `downloads get --tab`, `console stop|clear --runtime`, `scroll top|bottom|intoView --amount`, and bare `close`) before connecting, forwards `SIGINT` cancellation to in-flight MCP requests, and saves local `shot <file>` outputs atomically (returning `{ path, bytes, mimeType }`, mutually exclusive with server-side `--save-as`; `marks` screenshots strictly require `format: "png"`). Server-mode CLI flags (`stealthcdp-mcp` / `stealthcdp daemon start ...`) also support `--key=value` on value options (boolean server flags take no value), reject duplicate scalar options and conflicting aliases (`--http` vs `--mcp-transport`, `--transport` vs `--browser-transport`, `--input-mode` vs `--input-policy`), and allow repeating list flags (`--extensions`, `--disable-tool`). Raw JSON inputs via inline/`--stdin`/`--file` are bounded at 1 MiB, while outbound socket JSON-RPC frames are checked pre-send against the 256 KiB default UTF-8 frame limit without tearing down a healthy connection (pass large texts via uploadDir `--text-file` / `textFile`). Note that when `--input-activate-tab never` or `background: true` is used, Chromium may throttle background-tab timers and animation frames (StealthCDP's presentation recovery still handles stalled input acknowledgments).
+Run `stealthcdp <cmd> --help` or `stealthcdp --help` for options and examples (writes to `stdout` with exit code `0`, never starts or connects to a daemon; usage and runtime errors go to `stderr`). Subcommand parsing supports `--` end-of-options (e.g. `stealthcdp fill e1 -- --literal`) and `--key=value` (including `--flag=true|false` on boolean flags, e.g. `stealthcdp find --text=--json`), rejects duplicate, conflicting, or unsupported subcommand options (such as `open --tab`, `downloads get --tab`, `console stop|clear --runtime`, `scroll top|bottom|intoView --amount`, and bare `close`) before connecting, forwards `SIGINT` cancellation to in-flight MCP requests, and saves local `shot <file>` outputs atomically (returning `{ path, bytes, mimeType }`, mutually exclusive with server-side `--save-as`; `marks` screenshots strictly require `format: "png"`). Server-mode CLI flags (`stealthcdp-mcp` / `stealthcdp daemon start ...`) also support `--key=value` on value options (boolean server flags take no value), reject duplicate scalar options and conflicting aliases (`--http` vs `--mcp-transport`, `--transport` vs `--browser-transport`, `--input-mode` vs `--input-policy`), and allow repeating list flags (`--extensions`, `--disable-tool`). Raw JSON inputs via inline/`--stdin`/`--file` (and `--arg`/`--arg-stdin`/`--arg-file` on `eval`/`run`) are bounded at 1 MiB with single-BOM stripping and strict RFC 8259 whitespace, `eval`/`run` additionally pre-validate serialized `arg` values against the 32,768 UTF-16 character limit before connecting (`--arg-file` reads a local UTF-8 file on the CLI host while `--script-file` resolves from the server `--script-dir`), and outbound socket JSON-RPC frames are checked pre-send against the 256 KiB default UTF-8 frame limit without tearing down a healthy connection (pass large texts via uploadDir `--text-file` / `textFile`). Note that when `--input-activate-tab never` or `background: true` is used, Chromium may throttle background-tab timers and animation frames (StealthCDP's presentation recovery still handles stalled input acknowledgments).
+
+For agent harnesses and multi-project isolation—especially on Windows PowerShell 5.1, where passing inline `--arg '{"pid":"123"}'` strips double quotes before reaching Node.js—set `STEALTHCDP_DAEMON_MODE=existing` (valid values: `auto` default when unset/empty, or `existing`; invalid values fail fast with `TypeError`) together with an isolated `STEALTHCDP_CLI_STATE` path, start the daemon explicitly, and pass script arguments via UTF-8 `--arg-file` or `--arg-stdin`. `STEALTHCDP_DAEMON_MODE=existing` blocks implicit daemon auto-start on business subcommands (failing fast without creating lock or state files) while leaving explicit `stealthcdp daemon start|stop|status`, `--socket-path`, `--help`, and `--version` unaffected:
+
+```powershell
+# Isolated agent daemon + fail-fast mode + safe JSON arg passing on PowerShell
+# (assumes .\scripts\extract.js exists, e.g. `return { title: document.title, arg };`)
+$env:STEALTHCDP_DAEMON_MODE = 'existing'
+$env:STEALTHCDP_CLI_STATE = Join-Path $env:LOCALAPPDATA 'stealthcdp\my-agent\daemon.json'
+
+stealthcdp daemon start `
+  --user-data-dir (Join-Path $env:LOCALAPPDATA 'stealthcdp\my-agent\profile') `
+  --script-dir '.\scripts' `
+  --extensions run_script
+
+# Open a tab before running scripts against the page
+stealthcdp open https://example.com
+
+# Recommended across PowerShell 5.1 and 7+ (especially with non-ASCII text): UTF-8 --arg-file
+[System.IO.File]::WriteAllText("$PWD\args.json", '{"pid":"123"}', [System.Text.UTF8Encoding]::new($false))
+stealthcdp run extract.js --arg-file .\args.json
+
+# Or pipe compact ASCII JSON via --arg-stdin (check tool exposure with describe if needed)
+@{ pid = '123' } | ConvertTo-Json -Compress | stealthcdp run extract.js --arg-stdin
+```
 
 ## Security Boundaries and `beforeAction` Guard
 

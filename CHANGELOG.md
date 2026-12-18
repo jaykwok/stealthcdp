@@ -2,6 +2,21 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.5.1 — 2026-12-19
+
+### Added
+
+- **Script JSON argument file & stdin inputs (`src/cli/commands.ts`, `src/cli/parse.ts`)**: Added mutually exclusive `--arg-file <path>` (reads a local UTF-8 JSON file on the CLI host) and `--arg-stdin` (reads JSON from stdin with abort/oversize cleanup) alongside `--arg <json>` on both `stealthcdp run` and `stealthcdp eval`, avoiding Windows PowerShell 5.1 inline JSON quote-stripping issues. All three sources share `readJsonInput()` (1 MiB bounded raw read, single-BOM stripping, strict RFC 8259 whitespace, zero-echo parse errors), accept any JSON value (`false`, `0`, `""`, `null`, arrays, objects), and pre-validate against `scriptArgSchema` (32,768 UTF-16 JSON characters) before connecting to a daemon.
+- **Explicit daemon connection mode (`STEALTHCDP_DAEMON_MODE=auto|existing`) (`src/cli/daemon.ts`)**: Added `STEALTHCDP_DAEMON_MODE` (default `auto` when unset or empty; invalid values throw `TypeError`). Setting `STEALTHCDP_DAEMON_MODE=existing` (optionally combined with an isolated `STEALTHCDP_CLI_STATE` path) prevents CLI business subcommands from implicitly auto-starting a default daemon when none is running—failing fast without creating lock files, modifying state files, or spawning a process—while preserving existing `unresponsive`/I/O error handling and leaving explicit `stealthcdp daemon start|stop|status`, `--socket-path`, `--help`, and `--version` unaffected.
+
+### Changed
+
+- **Unified CLI `--help` / `-h` output stream to `stdout` (`src/mcp/cli.ts`)**: Both global `stealthcdp --help` and per-command `stealthcdp <cmd> --help` now write help text to `stdout` with exit code `0` (matching `--version` and standard CLI piping conventions), while usage errors, runtime errors, and server startup logs remain on `stderr`.
+
+### Docs
+
+- **PowerShell JSON argument & isolated agent daemon guide (`docs/mcp.md`, `docs/zh-CN/mcp.md`)**: Documented `--arg-file` / `--arg-stdin` usage on Windows PowerShell 5.1/7+ and the recommended `STEALTHCDP_DAEMON_MODE=existing` + `STEALTHCDP_CLI_STATE` instance-isolation setup.
+
 ## 0.5.0 — 2026-12-18
 
 ### Breaking Changes

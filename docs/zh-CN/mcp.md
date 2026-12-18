@@ -95,7 +95,7 @@ await httpService.close();
 
 具备终端执行能力的编码智能体可完全跳过 MCP 工具 Schema 注入开销，复用同一套 MCP 执行内核，通过三层 CLI 子命令操控常驻本地守护进程：
 
-1. **高频快捷命令**（`open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close`、`snap`、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`eval`、`run`、`downloads`、`net`、`console`），覆盖日常高频参数（`--frame-name`/`--frame-url`、`click`/`fill`/`select`/`check` 动态定位器、`--text-file`、`--wait-until`/`--wait-for`/`--expect`/`--snapshot`、`--save-as`/`--min-bytes`/`--expected-bytes`、`--resource-types`、`--levels`、`--max-bytes` 等）。（`batch` 已在 `v0.5.0` 移除，请改用 `act`。）
+1. **高频快捷命令**（`open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close`、`snap`、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`eval`、`run`、`downloads`、`net`、`console`），覆盖日常高频参数（`--frame-name`/`--frame-url`、`click`/`fill`/`select`/`check` 动态定位器、`--text-file`、`--wait-until`/`--wait-for`/`--expect`/`--snapshot`、`eval`/`run` 的 `--arg`/`--arg-file`/`--arg-stdin`、`--save-as`/`--min-bytes`/`--expected-bytes`、`--resource-types`、`--levels`、`--max-bytes` 等）。（`batch` 已在 `v0.5.0` 移除，请改用 `act`。）
 2. **完整动作对象（`act`）**：通过内联参数、`--stdin` 或 `--file <path>` 提交完整 `browser_act` JSON 请求，并支持 `--tab`、`--timeout`、`--snap`、`--diff` 简写（与 JSON 顶层字段存在任何重叠时在连接前直接报错拒绝）。
 3. **通用 MCP 发现与直接调用（`tools`、`describe <tool>`、`call <tool>`、`resource list|read <uri>`）**：当前守护进程暴露的全部工具（含 `browser_admin` 全部子操作、低频选项及未来新增字段）均可立即调用，无需在 CLI 侧重复维护第二份 Schema。`call` 仅接受连接/输入/输出六项选项（`--stdin`、`--file`、`--lease`、`--socket-path`、`--token-env`、`--json`）并原样透传 JSON 对象（省略输入时传 `{}`）。`browser_handoff` 可通过 `tools`/`describe` 查看描述，但本地 CLI 调用前会明确拒绝并提示改用支持 elicitation 或 HTTP 远程接管的客户端。
 
@@ -140,7 +140,31 @@ stealthcdp close browser
 stealthcdp daemon stop
 ```
 
-执行 `stealthcdp <cmd> --help` 可查看单个子命令的选项与示例（不会启动或连接守护进程）。子命令解析器支持 `--` 终止选项（如 `stealthcdp fill e1 -- --literal`）和 `--key=value`（布尔选项支持 `--flag=true|false`，如 `stealthcdp find --text=--json`），在连接前拒绝重复、冲突或无效子命令选项（如 `open --tab`、`downloads get --tab`、`console stop|clear --runtime`、`scroll top|bottom|intoView --amount` 与裸 `close`），将 `SIGINT` 取消透传给在途 MCP 请求，并原子落盘本地 `shot <file>` 截图（回报 `{ path, bytes, mimeType }`，与服务端 `--save-as` 互斥；`marks` 标注截图严格要求 `format: "png"`）。服务端模式参数（`stealthcdp-mcp` / `stealthcdp daemon start ...`）同样在取值选项上支持 `--key=value`（服务端布尔开关不接受值），拒绝重复标量选项及别名冲突（`--http` 与 `--mcp-transport`、`--transport` 与 `--browser-transport`、`--input-mode` 与 `--input-policy`），并允许重复传入列表项（`--extensions`、`--disable-tool`）。内联/`--stdin`/`--file` 原始 JSON 读入上限为 1 MiB，客户端发送前独立校验实际 UTF-8 JSON-RPC 帧长不超过默认 256 KiB 且不破坏健康连接（大文本请使用 `uploadDir` 的 `--text-file` / `textFile`）。注意启用 `--input-activate-tab never` 或 `background: true` 时，Chromium 可能节流后台标签页定时器与动画帧（卡顿输入仍由 StealthCDP 呈现恢复机制兜底）。
+执行 `stealthcdp <cmd> --help` 或 `stealthcdp --help` 可查看选项与示例（输出到 `stdout`、退出码 `0`，不会启动或连接守护进程；参数错误与运行错误输出到 `stderr`）。子命令解析器支持 `--` 终止选项（如 `stealthcdp fill e1 -- --literal`）和 `--key=value`（布尔选项支持 `--flag=true|false`，如 `stealthcdp find --text=--json`），在连接前拒绝重复、冲突或无效子命令选项（如 `open --tab`、`downloads get --tab`、`console stop|clear --runtime`、`scroll top|bottom|intoView --amount` 与裸 `close`），将 `SIGINT` 取消透传给在途 MCP 请求，并原子落盘本地 `shot <file>` 截图（回报 `{ path, bytes, mimeType }`，与服务端 `--save-as` 互斥；`marks` 标注截图严格要求 `format: "png"`）。服务端模式参数（`stealthcdp-mcp` / `stealthcdp daemon start ...`）同样在取值选项上支持 `--key=value`（服务端布尔开关不接受值），拒绝重复标量选项及别名冲突（`--http` 与 `--mcp-transport`、`--transport` 与 `--browser-transport`、`--input-mode` 与 `--input-policy`），并允许重复传入列表项（`--extensions`、`--disable-tool`）。内联/`--stdin`/`--file`（以及 `eval`/`run` 的 `--arg`/`--arg-stdin`/`--arg-file`）原始 JSON 读入上限为 1 MiB，统一剥离开头至多一个 BOM 并执行严格 RFC 8259 空白校验；`eval`/`run` 在连接前还会按 32,768 个 UTF-16 码元上限预检序列化后的 `arg`（`--arg-file` 在 CLI 本机读取 UTF-8 参数文件，`--script-file` 仍由服务端 `--script-dir` 白名单目录解析）；客户端发送前独立校验实际 UTF-8 JSON-RPC 帧长不超过默认 256 KiB 且不破坏健康连接（大文本请使用 `uploadDir` 的 `--text-file` / `textFile`）。注意启用 `--input-activate-tab never` 或 `background: true` 时，Chromium 可能节流后台标签页定时器与动画帧（卡顿输入仍由 StealthCDP 呈现恢复机制兜底）。
+
+针对 Agent 宿主与多项目隔离场景——尤其是 Windows PowerShell 5.1 中内联传入 `--arg '{"pid":"123"}'` 会被外壳剥离双引号导致 JSON 失效——建议将 `STEALTHCDP_DAEMON_MODE=existing`（合法值为 `auto`（未设置或空字符串时的默认值）或 `existing`；非法值直接抛 `TypeError` 防止拼写错误误拉起）与独立的 `STEALTHCDP_CLI_STATE` 路径组合使用，显式启动守护进程，并通过 UTF-8 `--arg-file` 或 `--arg-stdin` 传入脚本参数。`STEALTHCDP_DAEMON_MODE=existing` 仅禁止业务子命令隐式拉起默认守护进程（未运行时直接快速失败，不创建锁文件或状态文件），不影响显式 `stealthcdp daemon start|stop|status`、`--socket-path`、`--help` 与 `--version`：
+
+```powershell
+# 独立 Agent 守护进程 + 禁止隐式拉起 + PowerShell 安全传参
+# （假设 .\scripts\extract.js 已存在，例如 `return { title: document.title, arg };`）
+$env:STEALTHCDP_DAEMON_MODE = 'existing'
+$env:STEALTHCDP_CLI_STATE = Join-Path $env:LOCALAPPDATA 'stealthcdp\my-agent\daemon.json'
+
+stealthcdp daemon start `
+  --user-data-dir (Join-Path $env:LOCALAPPDATA 'stealthcdp\my-agent\profile') `
+  --script-dir '.\scripts' `
+  --extensions run_script
+
+# 运行页面脚本前需先打开标签页
+stealthcdp open https://example.com
+
+# 跨 PowerShell 5.1 / 7+（尤其是含非 ASCII 参数）优先推荐 UTF-8 --arg-file
+[System.IO.File]::WriteAllText("$PWD\args.json", '{"pid":"123"}', [System.Text.UTF8Encoding]::new($false))
+stealthcdp run extract.js --arg-file .\args.json
+
+# 或通过 --arg-stdin 管道传入（可用 stealthcdp describe browser_run_script 核对能力）
+@{ pid = '123' } | ConvertTo-Json -Compress | stealthcdp run extract.js --arg-stdin
+```
 
 ## 安全边界与 `beforeAction` 策略钩子
 

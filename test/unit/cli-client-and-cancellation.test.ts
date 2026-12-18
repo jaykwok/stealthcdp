@@ -8,6 +8,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/client';
 import { Browser } from '../../src/browser/browser.ts';
 import {
@@ -24,6 +25,7 @@ import { encodePng } from '../../src/mcp/png.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { removeTree } from '../../src/utils.ts';
+import { PACKAGE } from '../../src/version.ts';
 import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
 
 const PNG_RGBA_BASE64 = encodePng({
@@ -497,6 +499,21 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   assert.equal(runOk.exitCode, 0, runOk.stderr);
   assert.ok((await stat(join(downloadDir, 'result.json'))).size >= 2);
 
+  // `run --arg-file` and `run --arg-stdin` execute end-to-end against real MCP server.
+  const argJsonFile = join(dir, 'run-arg.json');
+  await writeFile(argJsonFile, '\uFEFF{"pid":"123"}', 'utf8');
+  const runArgFile = await runCliSubcommand(
+    ['run', 'extract.js', '--tab', tabId, '--arg-file', argJsonFile, '--json'],
+    conn,
+  );
+  assert.equal(runArgFile.exitCode, 0, runArgFile.stderr);
+  const runArgStdin = await runCliSubcommand(
+    ['run', 'extract.js', '--tab', tabId, '--arg-stdin', '--json'],
+    conn,
+    '{"pid":"456"}',
+  );
+  assert.equal(runArgStdin.exitCode, 0, runArgStdin.stderr);
+
   const runTooSmall = await runCliSubcommand(
     [
       'run',
@@ -939,6 +956,8 @@ test('CLI exits on SIGINT and oversized stdin while the producer keeps the pipe 
   for (const args of [
     ['act', '--stdin'],
     ['call', 'browser_tabs', '--stdin'],
+    ['run', 'extract.js', '--arg-stdin'],
+    ['eval', 'return arg', '--arg-stdin'],
   ]) {
     for (const interrupt of [true, false]) {
       const code = `
@@ -1014,6 +1033,83 @@ test('tool names and screenshot I/O errors cannot masquerade as cancellation', a
     } finally {
       rename.mock.restore();
       syncBuiltinESMExports();
+    }
+  }
+});
+
+test('CLI subprocess output stream contract: --help and --version write to stdout (exit 0), errors write to stderr (exit 1)', async () => {
+  const cliPath = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const runChild = async (args: string[]) => {
+    const child = childProcess.spawn(process.execPath, [cliPath, ...args], {
+      windowsHide: true,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const [status] = await once(child, 'close');
+    return { status, stdout, stderr };
+  };
+
+  const globalHelp = await runChild(['--help']);
+  assert.equal(globalHelp.status, 0);
+  assert.match(globalHelp.stdout, /CLI thin-client subcommands/);
+  assert.match(globalHelp.stdout, /STEALTHCDP_DAEMON_MODE=auto\|existing/);
+  assert.equal(globalHelp.stderr, '');
+
+  const runHelp = await runChild(['run', '--help']);
+  assert.equal(runHelp.status, 0);
+  assert.match(runHelp.stdout, /^stealthcdp run —/);
+  assert.match(runHelp.stdout, /--arg-file/);
+  assert.match(runHelp.stdout, /--arg-stdin/);
+  assert.equal(runHelp.stderr, '');
+
+  const ver = await runChild(['--version']);
+  assert.equal(ver.status, 0);
+  assert.equal(ver.stdout.trim(), PACKAGE.version);
+  assert.equal(ver.stderr, '');
+
+  const badArg = await runChild(['run', 'extract.js', '--arg', '{bad}']);
+  assert.equal(badArg.status, 1);
+  assert.equal(badArg.stdout, '');
+  assert.match(badArg.stderr, /Invalid JSON input for stealthcdp run/);
+
+  // Empty, malformed, or overlong script arguments with --arg-stdin exit immediately even while stdin stays open.
+  for (const invalidArgv of [
+    ['run', '', '--arg-stdin'],
+    ['run', 'file.txt', '--arg-stdin'],
+    ['run', './extract.js', '--arg-stdin'],
+    ['run', `${'a'.repeat(498)}.js`, '--arg-stdin'],
+    ['eval', '--script-file=', '--arg-stdin'],
+    ['eval', '--script-file', 'foo.txt', '--arg-stdin'],
+  ]) {
+    const child = childProcess.spawn(process.execPath, [cliPath, ...invalidArgv], {
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.setEncoding('utf8').on('data', (chunk: string) => {
+      stderr += chunk;
+    });
+    const watchdog = setTimeout(() => child.kill(), 5_000);
+    try {
+      const [status] = await once(child, 'close');
+      assert.equal(child.killed, false, `${invalidArgv.join(' ')} blocked waiting for stdin`);
+      assert.equal(status, 1, stderr);
+      assert.equal(stdout, '');
+      assert.ok(stderr.length > 0);
+    } finally {
+      clearTimeout(watchdog);
+      child.stdin.destroy();
     }
   }
 });

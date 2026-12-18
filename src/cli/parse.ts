@@ -147,7 +147,7 @@ function parseCsvListFlag(flag: string, raw: string): string[] {
   return parts;
 }
 
-export type FlagSpec = string | readonly [key: string, kind: 'bool' | 'number' | 'json' | 'csv'];
+export type FlagSpec = string | readonly [key: string, kind: 'bool' | 'number' | 'csv'];
 
 export function pickFlags(
   flags: Map<string, string | boolean>,
@@ -167,7 +167,6 @@ export function pickFlags(
       if (typeof value === 'boolean') target[key] = value;
     } else if (typeof value === 'string') {
       if (kind === 'number') target[key] = parseNumberFlag(flag, value);
-      else if (kind === 'json') target[key] = parseJsonFlag(flag, value);
       else target[key] = parseCsvListFlag(flag, value);
     }
   }
@@ -328,11 +327,12 @@ async function readBoundedStdin(
   source: CliStdin,
   label: string,
   signal?: AbortSignal,
+  stdinFlag = '--stdin',
 ): Promise<string> {
   if (signal?.aborted) throw cancelledInputError(label, signal);
   if (typeof source === 'string') {
     if (Buffer.byteLength(source, 'utf8') > MAX_CLI_JSON_INPUT_BYTES) {
-      throw new RangeError(`${label} --stdin input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`);
+      throw new RangeError(`${label} ${stdinFlag} input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`);
     }
     return source;
   }
@@ -342,7 +342,7 @@ async function readBoundedStdin(
   const pushBytes = (buf: Buffer): void => {
     total += buf.length;
     if (total > MAX_CLI_JSON_INPUT_BYTES) {
-      throw new RangeError(`${label} --stdin input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`);
+      throw new RangeError(`${label} ${stdinFlag} input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`);
     }
     if (buf.length > 0) chunks.push(buf);
   };
@@ -414,16 +414,23 @@ async function readBoundedJsonFile(
   filePath: string,
   label: string,
   signal?: AbortSignal,
+  fileFlag = '--file',
 ): Promise<string> {
   const raw = await readBoundedRegularFile(resolve(filePath), {
     maxBytes: MAX_CLI_JSON_INPUT_BYTES,
     signal,
-    onNotRegular: () => new TypeError(`${label} --file must be a regular file: ${filePath}`),
+    onNotRegular: () => new TypeError(`${label} ${fileFlag} must be a regular file: ${filePath}`),
     onExceed: () =>
-      new RangeError(`${label} --file input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`),
+      new RangeError(`${label} ${fileFlag} input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`),
     onAbort: (abortSignal) => cancelledInputError(label, abortSignal),
   });
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw);
+}
+
+interface JsonInputFlagNames {
+  inline: string;
+  stdin: string;
+  file: string;
 }
 
 export interface JsonInputSource {
@@ -434,13 +441,17 @@ export interface JsonInputSource {
   label: string;
   required: boolean;
   signal?: AbortSignal;
+  flags?: JsonInputFlagNames;
 }
 
 /**
- * Reads a JSON value from mutually exclusive inline / `--stdin` / `--file` input sources.
+ * Reads a JSON value from mutually exclusive inline / stdin / file input sources.
  * Returns `undefined` when `required` is false and no source was provided.
  */
 export async function readJsonInput(source: JsonInputSource): Promise<unknown> {
+  const inlineFlag = source.flags?.inline ?? 'inline JSON';
+  const stdinFlag = source.flags?.stdin ?? '--stdin';
+  const fileFlag = source.flags?.file ?? '--file';
   const count = [
     source.inline !== undefined,
     source.fromStdin,
@@ -448,13 +459,13 @@ export async function readJsonInput(source: JsonInputSource): Promise<unknown> {
   ].filter(Boolean).length;
   if (count > 1) {
     throw new TypeError(
-      `Specify at most one JSON input source (inline JSON, --stdin, or --file) for stealthcdp ${source.label}`,
+      `Specify at most one JSON input source (${inlineFlag}, ${stdinFlag}, or ${fileFlag}) for stealthcdp ${source.label}`,
     );
   }
   if (count === 0) {
     if (source.required) {
       throw new TypeError(
-        `stealthcdp ${source.label} requires a JSON object (inline argument, --stdin, or --file <path>)`,
+        `stealthcdp ${source.label} requires a JSON object (inline argument, ${stdinFlag}, or ${fileFlag} <path>)`,
       );
     }
     return undefined;
@@ -463,14 +474,21 @@ export async function readJsonInput(source: JsonInputSource): Promise<unknown> {
   let text: string;
   let emptyError: TypeError;
   if (source.fromStdin) {
-    text = await readBoundedStdin(source.stdin, source.label, source.signal);
+    text = await readBoundedStdin(source.stdin, source.label, source.signal, stdinFlag);
     emptyError = new TypeError(`No JSON received on stdin for stealthcdp ${source.label}`);
   } else if (source.filePath !== undefined) {
-    text = await readBoundedJsonFile(source.filePath, source.label, source.signal);
+    if (!source.filePath.trim()) {
+      throw new TypeError(
+        `Option ${fileFlag} requires a non-empty path in stealthcdp ${source.label}`,
+      );
+    }
+    text = await readBoundedJsonFile(source.filePath, source.label, source.signal, fileFlag);
     emptyError = new TypeError(`Empty JSON file for stealthcdp ${source.label}`);
   } else {
     if (Buffer.byteLength(source.inline!, 'utf8') > MAX_CLI_JSON_INPUT_BYTES) {
-      throw new RangeError(`${source.label} inline JSON exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`);
+      throw new RangeError(
+        `${source.label} ${inlineFlag} exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`,
+      );
     }
     text = source.inline!;
     emptyError = new TypeError(`Empty JSON argument for stealthcdp ${source.label}`);

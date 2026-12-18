@@ -1406,8 +1406,18 @@ test('browser_evaluate and browser_run_script enforce one shared deadline across
   await writeFile(join(dir, 'probe.js'), 'return "SCRIPT_OK";');
   t.after(() => rm(dir, { recursive: true, force: true }));
 
+  const timeout = 95;
+  const probeMs = 65;
   for (const toolName of ['browser_evaluate', 'browser_run_script'] as const) {
     for (const mode of ['ok', 'approval', 'tabs', 'shared', 'postApprovalExpiry'] as const) {
+      // ToolExecution measures the remaining budget with performance.now(), while
+      // boundedSignal uses timers. Advance both at the actual preflight boundaries.
+      let elapsed = 0;
+      const advance = (ms: number) => {
+        elapsed += ms;
+        t.mock.timers.tick(ms);
+      };
+      let probed = false;
       let approvalSignal: AbortSignal | undefined;
       const f = await agentFixture(t, {
         scriptDir: dir,
@@ -1415,12 +1425,11 @@ test('browser_evaluate and browser_run_script enforce one shared deadline across
         beforeAction: async (ctx) => {
           if (ctx.action !== 'evaluate') return;
           approvalSignal = ctx.signal;
-          if (mode === 'approval') await tick(165);
-          else if (mode === 'shared') await tick(80);
-          else if (mode === 'postApprovalExpiry') {
-            // Leave just enough time for beforeAction to return, then expire right before
-            // the final preflight evalSlice check via synchronous spin on element.assertValid.
-            await tick(60);
+          if (mode === 'approval' || mode === 'shared') {
+            const remaining = mode === 'shared' ? timeout - probeMs : timeout;
+            advance(remaining - 1);
+            assert.equal(approvalSignal?.aborted, false);
+            advance(1);
           }
         },
       });
@@ -1433,8 +1442,8 @@ test('browser_evaluate and browser_run_script enforce one shared deadline across
         const origAssert = el.assertValid.bind(el);
         el.assertValid = () => {
           origAssert();
-          const until = performance.now() + 55;
-          while (performance.now() < until) {}
+          // Synchronous validation crosses the deadline before timers can run.
+          if (approvalSignal) elapsed = timeout;
         };
         ref = f.session.addRef(el);
       }
@@ -1443,8 +1452,12 @@ test('browser_evaluate and browser_run_script enforce one shared deadline across
       f.chrome.handle('Runtime.evaluate', async (p, cmd) => {
         const expr = String((p as { expression?: string }).expression ?? '');
         if (expr.includes('hasFocus')) {
-          if (mode === 'tabs') await tick(135);
-          else if (mode === 'shared') await tick(65);
+          // Both tabs are probed in parallel, so charge this interval only once.
+          if (!probed) {
+            probed = true;
+            if (mode === 'tabs') advance(timeout);
+            else if (mode === 'shared') advance(probeMs);
+          }
           return {
             result: {
               type: 'object',
@@ -1465,16 +1478,24 @@ test('browser_evaluate and browser_run_script enforce one shared deadline across
 
       const args: Record<string, unknown> =
         toolName === 'browser_evaluate'
-          ? { script: 'return "SCRIPT_OK";', world: 'isolated', timeout: 95 }
-          : { scriptFile: 'probe.js', world: 'isolated', timeout: 95 };
+          ? { script: 'return "SCRIPT_OK";', world: 'isolated', timeout }
+          : { scriptFile: 'probe.js', world: 'isolated', timeout };
       if (mode === 'postApprovalExpiry') {
         args.tabId = tab2Id;
         args.ref = ref;
       }
 
-      const res = await f.tool(toolName, args);
+      const clock = t.mock.method(performance, 'now', () => elapsed);
+      t.mock.timers.enable({ apis: ['setTimeout'] });
+      const res = await f.tool(toolName, args).finally(() => {
+        t.mock.timers.reset();
+        clock.mock.restore();
+      });
       const r = reported(res);
       const evidence = `${toolName} ${mode}: ${JSON.stringify({ scriptDispatched, aborted: approvalSignal?.aborted, r })}`;
+      if (mode === 'shared' || mode === 'tabs') assert.equal(probed, true, evidence);
+      if (mode === 'tabs') assert.equal(approvalSignal, undefined, evidence);
+      if (mode === 'postApprovalExpiry') assert.equal(approvalSignal?.aborted, false, evidence);
       if (mode === 'ok') {
         assert.equal(res.isError, undefined, evidence);
         assert.equal(scriptDispatched, 1, evidence);

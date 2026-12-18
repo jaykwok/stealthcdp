@@ -1,5 +1,11 @@
 import { loadStateSchema } from '../mcp/conditions.ts';
-import { waitForEnum, waitUntilSchema } from '../mcp/operations.ts';
+import {
+  scriptArgSchema,
+  scriptSourceSchema,
+  waitForEnum,
+  waitUntilSchema,
+} from '../mcp/operations.ts';
+import { validateScriptFilePath } from '../mcp/scripts.ts';
 import type { CliConnectionFlags, CliConnectionOverride } from './daemon.ts';
 import {
   hasAnyFrameTarget,
@@ -88,13 +94,14 @@ const NAV_VALUE = [
   '--expect',
   ...POST_SNAP_VALUE,
 ] as const;
-const SCRIPT_BOOL = [...CONN_BOOL, '--main', '--overwrite'] as const;
+const SCRIPT_BOOL = [...CONN_BOOL, '--main', '--overwrite', '--arg-stdin'] as const;
 const SCRIPT_VALUE = [
   ...CONN_VALUE,
   ...TAB_TIMEOUT_VALUE,
   ...FRAME_VALUE,
   '--ref',
   '--arg',
+  '--arg-file',
   '--save-as',
   '--encoding',
   '--min-bytes',
@@ -566,12 +573,12 @@ export const COMMAND_SPECS: readonly CommandHelpSpec[] = [
     group: 'scripts',
     summary: 'Run an inline JS script or --script-file via browser_evaluate',
     usage:
-      'stealthcdp eval (<js> | --script-file <file>) [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json>] [--main] [--save-as <name> [--overwrite] [--encoding <e>] [--min-bytes N] [--expected-bytes N]]',
+      'stealthcdp eval (<js> | --script-file <file>) [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--main] [--save-as <name> [--overwrite] [--encoding <e>] [--min-bytes N] [--expected-bytes N]]',
     options: [
       '--script-file <file>          run a scriptFile via browser_evaluate (use "run" for whitelisted browser_run_script)',
       '--frame / --frame-name / --frame-url  evaluate inside a child frame',
       '--ref <e12>                   bind element ref as "el"',
-      '--arg <json>                  pass JSON argument',
+      '--arg <json> | --arg-file <path> | --arg-stdin  pass JSON argument (<=32768 JSON chars; --arg-file reads a local UTF-8 file)',
       '--main                        run in page main world instead of isolated world',
       '--save-as <name>              save output inside server downloadDir',
       '--overwrite / --encoding / --min-bytes / --expected-bytes  require --save-as',
@@ -589,17 +596,18 @@ export const COMMAND_SPECS: readonly CommandHelpSpec[] = [
     summary:
       'Run a host-whitelisted script from --script-dir via browser_run_script (never falls back to eval)',
     usage:
-      'stealthcdp run <scriptFile> [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json>] [--main] [--save-as <name> [--overwrite] [--encoding <e>] [--min-bytes N] [--expected-bytes N]]',
+      'stealthcdp run <scriptFile> [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--main] [--save-as <name> [--overwrite] [--encoding <e>] [--min-bytes N] [--expected-bytes N]]',
     options: [
       '--frame / --frame-name / --frame-url  run inside a child frame',
       '--ref <e12>                   bind element ref as "el"',
-      '--arg <json>                  pass JSON argument',
+      '--arg <json> | --arg-file <path> | --arg-stdin  pass JSON argument (<=32768 JSON chars; --arg-file reads a local UTF-8 file)',
       '--main                        run in page main world instead of isolated world',
       '--save-as <name>              save output inside server downloadDir',
       '--overwrite / --encoding / --min-bytes / --expected-bytes  require --save-as',
     ],
     notes: [
       'Requires the daemon/server to enable --script-dir <dir> --extensions run_script explicitly.',
+      'Prefer --arg-file <path> (UTF-8) or --arg-stdin over inline --arg when quoting JSON in Windows PowerShell 5.1.',
     ],
     examples: [
       [
@@ -745,6 +753,7 @@ export const COMMAND_SPECS: readonly CommandHelpSpec[] = [
     usage: 'stealthcdp daemon start [serverFlags...] | stop | status',
     notes: [
       'Starting with explicit server flags refuses to reuse an already-running daemon; run "stealthcdp daemon stop" first or set STEALTHCDP_CLI_STATE.',
+      'Set STEALTHCDP_DAEMON_MODE=existing (optionally paired with STEALTHCDP_CLI_STATE) to make subcommands fail fast instead of auto-starting a default daemon.',
       'To enable whitelisted script execution: stealthcdp daemon start --script-dir ./scripts --extensions run_script',
     ],
     examples: [
@@ -831,6 +840,7 @@ export function formatCliSummaryHelp(): string {
     const names = COMMAND_SPECS.filter((spec) => spec.group === group).map((spec) => spec.name);
     if (names.length) lines.push(`  ${label} ${names.join(' | ')}`);
   }
+  lines.push('  Env:         STEALTHCDP_DAEMON_MODE=auto|existing, STEALTHCDP_CLI_STATE=<path>');
   return lines.join('\n');
 }
 
@@ -897,6 +907,43 @@ function applyNavTopFlags(
   if (expectRaw !== undefined) toolArgs.expect = parseJsonObjectFlag('--expect', expectRaw);
   const snapshot = takePostSnapshotFlags(flags);
   if (snapshot !== undefined) toolArgs.snapshot = snapshot;
+}
+
+async function applyScriptExecutionFlags(
+  flags: Map<string, string | boolean>,
+  toolArgs: Record<string, unknown>,
+  cmd: 'eval' | 'run',
+  assertNoRemainingFlags: (label?: string) => void,
+  stdin: CliStdin,
+  signal?: AbortSignal,
+): Promise<void> {
+  Object.assign(toolArgs, takeFrameFlags(flags));
+  pickFlags(flags, toolArgs, { '--ref': 'ref' });
+  const inlineArg = takeStringFlag(flags, '--arg');
+  const argFile = takeStringFlag(flags, '--arg-file');
+  const argFromStdin = takeBoolFlag(flags, '--arg-stdin') === true;
+  if (takeBoolFlag(flags, '--main')) toolArgs.world = 'main';
+  applySaveAsFlags(flags, toolArgs);
+  assertNoRemainingFlags(cmd);
+  const parsedArg = await readJsonInput({
+    inline: inlineArg,
+    fromStdin: argFromStdin,
+    filePath: argFile,
+    stdin,
+    label: cmd,
+    required: false,
+    signal,
+    flags: { inline: '--arg', stdin: '--arg-stdin', file: '--arg-file' },
+  });
+  if (parsedArg !== undefined) {
+    const checked = scriptArgSchema.safeParse(parsedArg);
+    if (!checked.success) {
+      throw new RangeError(
+        checked.error.issues[0]?.message ?? `Invalid arg value for stealthcdp ${cmd}`,
+      );
+    }
+    toolArgs.arg = checked.data;
+  }
 }
 
 export async function buildCliPlan(
@@ -1574,31 +1621,58 @@ export async function buildCliPlan(
     case 'eval': {
       assertMaxPositionals(1, 'stealthcdp eval <script> | --script-file <file>');
       const scriptFile = takeStringFlag(flags, '--script-file');
-      if (positionals[0] && scriptFile !== undefined) {
+      const hasInlineScript = positionals.length > 0;
+      if (hasInlineScript && scriptFile !== undefined) {
         throw new TypeError('Pass either inline script or --script-file, not both');
       }
-      if (!positionals[0] && scriptFile === undefined) {
+      if (!hasInlineScript && scriptFile === undefined) {
         throw new TypeError('Usage: stealthcdp eval <script> | --script-file <file>');
       }
       toolName = 'browser_evaluate';
-      if (positionals[0]) toolArgs.script = positionals[0];
-      if (scriptFile !== undefined) toolArgs.scriptFile = scriptFile;
-      Object.assign(toolArgs, takeFrameFlags(flags));
-      pickFlags(flags, toolArgs, { '--ref': 'ref', '--arg': ['arg', 'json'] });
-      if (takeBoolFlag(flags, '--main')) toolArgs.world = 'main';
-      applySaveAsFlags(flags, toolArgs);
+      if (hasInlineScript) {
+        const script = positionals[0]!;
+        if (!script.trim()) {
+          throw new TypeError('stealthcdp eval requires a non-empty script');
+        }
+        const checkedScript = scriptSourceSchema.safeParse(script);
+        if (!checkedScript.success) {
+          throw new RangeError(
+            checkedScript.error.issues[0]?.message ??
+              'Script exceeds maximum length in stealthcdp eval',
+          );
+        }
+        toolArgs.script = checkedScript.data;
+      } else {
+        const file = scriptFile!;
+        validateScriptFilePath(file);
+        toolArgs.scriptFile = file;
+      }
+      await applyScriptExecutionFlags(
+        flags,
+        toolArgs,
+        'eval',
+        assertNoRemainingFlags,
+        stdin,
+        signal,
+      );
       break;
     }
     case 'run': {
       if (positionals.length !== 1) {
         throw new TypeError('Usage: stealthcdp run <scriptFile>');
       }
+      const scriptFile = positionals[0]!;
+      validateScriptFilePath(scriptFile);
       toolName = 'browser_run_script';
-      toolArgs.scriptFile = positionals[0]!;
-      Object.assign(toolArgs, takeFrameFlags(flags));
-      pickFlags(flags, toolArgs, { '--ref': 'ref', '--arg': ['arg', 'json'] });
-      if (takeBoolFlag(flags, '--main')) toolArgs.world = 'main';
-      applySaveAsFlags(flags, toolArgs);
+      toolArgs.scriptFile = scriptFile;
+      await applyScriptExecutionFlags(
+        flags,
+        toolArgs,
+        'run',
+        assertNoRemainingFlags,
+        stdin,
+        signal,
+      );
       break;
     }
     case 'downloads': {

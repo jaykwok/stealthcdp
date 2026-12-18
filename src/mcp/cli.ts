@@ -66,11 +66,11 @@ export async function main(args: string[]): Promise<void> {
     return;
   }
   if (!isSubcommand && hasHelpFlagBeforeDashDash(args)) {
-    console.error(HELP);
+    console.log(HELP);
     return;
   }
   if (isSubcommand && hasHelpFlagBeforeDashDash(args.slice(1))) {
-    console.error(formatCommandHelp(first));
+    console.log(formatCommandHelp(first));
     return;
   }
   if (!isSubcommand && (args.includes('--version') || args.includes('-v'))) {

@@ -898,7 +898,8 @@ test('MCP security: stealth globalThis el binding, sanitized readState SyntaxErr
     (err: any) => /virtual-display.*headless/i.test(String(err.stderr)),
   );
   const help = await execFileAsync(process.execPath, [cliPath, '--help']);
-  assert.match(help.stderr, /CLI thin-client subcommands/);
+  assert.match(help.stdout, /CLI thin-client subcommands/);
+  assert.equal(help.stderr, '');
 });
 
 test('MCP Agent-Native: diff snapshots, landmarks, compact text renderers, tool surface, templates, batch, settle, openerTabId, downloads and console lifecycle', async (t) => {

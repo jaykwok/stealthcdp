@@ -194,20 +194,10 @@ function inferMediaType(filename: string, fallback: string): string {
 }
 
 /**
- * Resolves and reads a `.js` or `.mjs` script file strictly inside the host-configured `scriptDir`.
- * Rejects path traversal, absolute paths, symlink escapes, writable-directory overlaps,
- * non-regular files, non-JS realpath targets, and oversized files.
+ * Validates the static relative path syntax of `scriptFile` without touching the filesystem.
+ * Shared between CLI pre-validation and server-side `resolveScriptFile()`.
  */
-export async function resolveScriptFile(
-  scriptDir: string | undefined,
-  scriptFile: string,
-  forbiddenDirs: ReadonlyArray<string | undefined> = [],
-  options: { signal?: AbortSignal } = {},
-): Promise<string> {
-  options.signal?.throwIfAborted();
-  if (!scriptDir) {
-    throw new Error('Running script files requires the host to configure scriptDir');
-  }
+export function validateScriptFilePath(scriptFile: string): string[] {
   if (
     !scriptFile ||
     scriptFile.length > 500 ||
@@ -228,6 +218,25 @@ export async function resolveScriptFile(
   if (ext !== '.js' && ext !== '.mjs') {
     throw new TypeError('scriptFile must end with .js or .mjs');
   }
+  return segments;
+}
+
+/**
+ * Resolves and reads a `.js` or `.mjs` script file strictly inside the host-configured `scriptDir`.
+ * Rejects path traversal, absolute paths, symlink escapes, writable-directory overlaps,
+ * non-regular files, non-JS realpath targets, and oversized files.
+ */
+export async function resolveScriptFile(
+  scriptDir: string | undefined,
+  scriptFile: string,
+  forbiddenDirs: ReadonlyArray<string | undefined> = [],
+  options: { signal?: AbortSignal } = {},
+): Promise<string> {
+  options.signal?.throwIfAborted();
+  if (!scriptDir) {
+    throw new Error('Running script files requires the host to configure scriptDir');
+  }
+  const segments = validateScriptFilePath(scriptFile);
 
   let realDir: string;
   try {

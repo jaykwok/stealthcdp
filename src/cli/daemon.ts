@@ -485,7 +485,21 @@ function daemonUnresponsiveError(record: DaemonRecord): Error {
   );
 }
 
-async function ensureDaemon(launchFlags: readonly string[] = []): Promise<DaemonRecord> {
+type DaemonMode = 'auto' | 'existing';
+
+function resolveDaemonMode(): DaemonMode {
+  const raw = process.env.STEALTHCDP_DAEMON_MODE;
+  if (raw === undefined || raw === '') return 'auto';
+  if (raw === 'auto' || raw === 'existing') return raw;
+  throw new TypeError(
+    `Invalid STEALTHCDP_DAEMON_MODE=${JSON.stringify(raw)} (expected "auto" or "existing")`,
+  );
+}
+
+async function ensureDaemon(
+  launchFlags: readonly string[] = [],
+  options?: { mode?: DaemonMode },
+): Promise<DaemonRecord> {
   if (launchFlags.length > 0) {
     validateDaemonStartFlags(launchFlags);
   }
@@ -502,6 +516,11 @@ async function ensureDaemon(launchFlags: readonly string[] = []): Promise<Daemon
     if (probe.status === 'unresponsive') {
       throw daemonUnresponsiveError(existing);
     }
+  }
+  if (options?.mode === 'existing') {
+    throw new Error(
+      `No running stealthcdp daemon found at ${daemonStatePath()} (STEALTHCDP_DAEMON_MODE=existing). Run "stealthcdp daemon start" first, or pass --socket-path.`,
+    );
   }
   return withDaemonLock(async () => {
     const lockedExisting = await readDaemonRecord();
@@ -705,6 +724,7 @@ export async function resolveCliConnection(
     }
     return { path: connFlags.socketPath, token, leaseId: connFlags.leaseId };
   }
-  const daemon = await ensureDaemon();
+  const mode = resolveDaemonMode();
+  const daemon = await ensureDaemon([], { mode });
   return { path: daemon.path, token: daemon.token, leaseId: connFlags.leaseId };
 }

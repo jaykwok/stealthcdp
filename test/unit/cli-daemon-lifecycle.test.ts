@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import childProcess from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { once } from 'node:events';
-import fsPromises, { mkdtemp, readFile, writeFile } from 'node:fs/promises';
+import fsPromises, { mkdtemp, readdir, readFile, stat, writeFile } from 'node:fs/promises';
 import net, { createServer as createNetServer } from 'node:net';
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
@@ -10,6 +10,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { runCliSubcommand } from '../../src/cli/index.ts';
+import { main } from '../../src/mcp/cli.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { removeTree } from '../../src/utils.ts';
 
@@ -482,5 +483,228 @@ test('daemon status uses zero-lease ping, falls back for legacy daemons without 
       readdirSpy.mock.restore();
       syncBuiltinESMExports();
     }
+  }
+});
+
+test('STEALTHCDP_DAEMON_MODE=existing blocks implicit auto-start without side effects while preserving daemon/explicit/unresponsive paths', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-daemon-mode-'));
+  const origState = process.env.STEALTHCDP_CLI_STATE;
+  const origMode = process.env.STEALTHCDP_DAEMON_MODE;
+  const origToken = process.env.STEALTHCDP_MCP_TOKEN;
+  t.after(async () => {
+    if (origState === undefined) delete process.env.STEALTHCDP_CLI_STATE;
+    else process.env.STEALTHCDP_CLI_STATE = origState;
+    if (origMode === undefined) delete process.env.STEALTHCDP_DAEMON_MODE;
+    else process.env.STEALTHCDP_DAEMON_MODE = origMode;
+    if (origToken === undefined) delete process.env.STEALTHCDP_MCP_TOKEN;
+    else process.env.STEALTHCDP_MCP_TOKEN = origToken;
+    await removeTree(dir);
+  });
+
+  // 1. Invalid STEALTHCDP_DAEMON_MODE rejects fast with TypeError before spawning or touching state.
+  const missingDir = join(dir, 'never-created');
+  const missingState = join(missingDir, 'daemon.json');
+  process.env.STEALTHCDP_CLI_STATE = missingState;
+  process.env.STEALTHCDP_DAEMON_MODE = 'exisitng';
+  const origSpawn = childProcess.spawn;
+  let spawnCalls = 0;
+  const spawnSpy = t.mock.method(
+    childProcess,
+    'spawn',
+    (...args: Parameters<typeof childProcess.spawn>) => {
+      spawnCalls++;
+      return origSpawn(...args);
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(runCliSubcommand(['tabs']), (err: unknown) => {
+      assert.ok(err instanceof TypeError);
+      assert.match(err.message, /Invalid STEALTHCDP_DAEMON_MODE="exisitng"/);
+      return true;
+    });
+    assert.equal(spawnCalls, 0);
+    await assert.rejects(() => stat(missingDir));
+
+    // 2. STEALTHCDP_DAEMON_MODE=existing with no daemon fails fast without creating state dir, state file, or lock.
+    process.env.STEALTHCDP_DAEMON_MODE = 'existing';
+    await assert.rejects(
+      runCliSubcommand(['tabs']),
+      /No running stealthcdp daemon found.*STEALTHCDP_DAEMON_MODE=existing.*stealthcdp daemon start/,
+    );
+    assert.equal(spawnCalls, 0);
+    await assert.rejects(() => stat(missingDir));
+
+    // 3. Dead PID state file fails fast without spawning, creating locks, or modifying/deleting state.
+    const deadPidDir = join(dir, 'dead-pid');
+    await fsPromises.mkdir(deadPidDir, { recursive: true });
+    const deadPidState = join(deadPidDir, 'daemon.json');
+    const deadPidJson = JSON.stringify({
+      pid: 999_999,
+      path:
+        process.platform === 'win32'
+          ? '\\\\.\\pipe\\stealthcdp-dead-mode'
+          : join(deadPidDir, 'dead.sock'),
+      token: 'a'.repeat(40),
+      startedAt: Date.now(),
+      ping: true,
+    });
+    await writeFile(deadPidState, deadPidJson, { mode: 0o600 });
+    process.env.STEALTHCDP_CLI_STATE = deadPidState;
+    await assert.rejects(runCliSubcommand(['tabs']), /No running stealthcdp daemon found/);
+    assert.equal(spawnCalls, 0);
+    assert.equal(await readFile(deadPidState, 'utf8'), deadPidJson);
+    assert.deepEqual(await readdir(deadPidDir), ['daemon.json']);
+
+    // 4. Alive PID with dead socket fails fast without spawning, creating locks, or modifying state.
+    const deadSockDir = join(dir, 'dead-sock');
+    await fsPromises.mkdir(deadSockDir, { recursive: true });
+    const deadSockState = join(deadSockDir, 'daemon.json');
+    const deadSockJson = JSON.stringify({
+      pid: process.pid,
+      path:
+        process.platform === 'win32'
+          ? `\\\\.\\pipe\\stealthcdp-missing-${randomBytes(6).toString('hex')}`
+          : join(deadSockDir, 'missing.sock'),
+      token: 'b'.repeat(40),
+      startedAt: Date.now(),
+      ping: true,
+    });
+    await writeFile(deadSockState, deadSockJson, { mode: 0o600 });
+    process.env.STEALTHCDP_CLI_STATE = deadSockState;
+    await assert.rejects(runCliSubcommand(['tabs']), /No running stealthcdp daemon found/);
+    assert.equal(spawnCalls, 0);
+    assert.equal(await readFile(deadSockState, 'utf8'), deadSockJson);
+    assert.deepEqual(await readdir(deadSockDir), ['daemon.json']);
+
+    // 5. Unresponsive live daemon keeps existing retryable error and preserves state.
+    const silentPath =
+      process.platform === 'win32'
+        ? `\\\\.\\pipe\\stealthcdp-existing-silent-${randomBytes(6).toString('hex')}`
+        : join(dir, 'existing-silent.sock');
+    const silentSockets = new Set<net.Socket>();
+    const silentServer = createNetServer((sock) => {
+      silentSockets.add(sock);
+      sock.once('close', () => silentSockets.delete(sock));
+    });
+    await new Promise<void>((resolve) => silentServer.listen(silentPath, resolve));
+    t.after(async () => {
+      for (const s of silentSockets) s.destroy();
+      await new Promise<void>((resolve) => silentServer.close(() => resolve()));
+    });
+    const silentState = join(dir, 'existing-silent.json');
+    const silentJson = JSON.stringify({
+      pid: process.pid,
+      path: silentPath,
+      token: 'c'.repeat(40),
+      startedAt: Date.now(),
+      ping: true,
+    });
+    await writeFile(silentState, silentJson, { mode: 0o600 });
+    process.env.STEALTHCDP_CLI_STATE = silentState;
+    await assert.rejects(runCliSubcommand(['tabs']), /still alive but unresponsive/);
+    assert.equal(spawnCalls, 0);
+    assert.equal(await readFile(silentState, 'utf8'), silentJson);
+
+    // 6. State file EBUSY read error still surfaces explicit I/O error.
+    const origReadFile = fsPromises.readFile;
+    const busyReadSpy = t.mock.method(
+      fsPromises,
+      'readFile',
+      async (...args: Parameters<typeof fsPromises.readFile>) => {
+        if (String(args[0]) === silentState) {
+          throw Object.assign(new Error('EBUSY: locked'), { code: 'EBUSY' });
+        }
+        return origReadFile(...args);
+      },
+    );
+    syncBuiltinESMExports();
+    try {
+      await assert.rejects(
+        runCliSubcommand(['tabs']),
+        /Failed to read stealthcdp daemon state.*EBUSY/,
+      );
+      assert.equal(spawnCalls, 0);
+    } finally {
+      busyReadSpy.mock.restore();
+      syncBuiltinESMExports();
+    }
+
+    // 7. Live running daemon connects cleanly under STEALTHCDP_DAEMON_MODE=existing,
+    //    and explicit --socket-path, daemon status/stop, --help, and --version stay unaffected.
+    const liveToken = randomBytes(24).toString('hex');
+    const liveServer = await startBrowserMcpSocketServer({
+      tokens: { [liveToken]: 'cli' },
+      browser: { extensions: [] },
+    });
+    t.after(() => liveServer.close());
+    const liveState = join(dir, 'live.json');
+    await writeFile(
+      liveState,
+      JSON.stringify({
+        pid: process.pid,
+        path: liveServer.path,
+        token: liveToken,
+        startedAt: Date.now(),
+        ping: true,
+      }),
+      { mode: 0o600 },
+    );
+    process.env.STEALTHCDP_CLI_STATE = liveState;
+    const tabsLive = await runCliSubcommand(['tabs', '--json']);
+    assert.equal(tabsLive.exitCode, 0);
+    assert.equal((tabsLive.data as { connected: boolean }).connected, false);
+    assert.equal(spawnCalls, 0);
+
+    // Explicit --socket-path bypasses daemon state file even when state points to missing path.
+    process.env.STEALTHCDP_CLI_STATE = missingState;
+    process.env.STEALTHCDP_MCP_TOKEN = liveToken;
+    const explicitSock = await runCliSubcommand([
+      'tabs',
+      '--socket-path',
+      liveServer.path,
+      '--json',
+    ]);
+    assert.equal(explicitSock.exitCode, 0);
+    assert.equal(spawnCalls, 0);
+
+    // daemon status, --help, and --version work unaffected under STEALTHCDP_DAEMON_MODE=existing.
+    const stMissing = await runCliSubcommand(['daemon', 'status']);
+    assert.equal(stMissing.exitCode, 0);
+    assert.deepEqual(JSON.parse(stMissing.stdout), { running: false });
+    const helpOut: string[] = [];
+    const logMock = t.mock.method(console, 'log', (m?: unknown) => helpOut.push(String(m ?? '')));
+    try {
+      await main(['--help']);
+      await main(['--version']);
+    } finally {
+      logMock.mock.restore();
+    }
+    assert.equal(helpOut.length, 2);
+    assert.equal(spawnCalls, 0);
+  } finally {
+    spawnSpy.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // 8. Explicit `daemon start` and `daemon stop` still work normally when STEALTHCDP_DAEMON_MODE=existing,
+  //    and `STEALTHCDP_DAEMON_MODE=""` or `auto` behaves as default auto mode.
+  const startedState = join(dir, 'explicit-start', 'daemon.json');
+  process.env.STEALTHCDP_CLI_STATE = startedState;
+  process.env.STEALTHCDP_DAEMON_MODE = 'existing';
+  const started = await runCliSubcommand(['daemon', 'start']);
+  assert.equal(started.exitCode, 0);
+  try {
+    const tabsViaStarted = await runCliSubcommand(['tabs', '--json']);
+    assert.equal(tabsViaStarted.exitCode, 0);
+    process.env.STEALTHCDP_DAEMON_MODE = 'auto';
+    const tabsAuto = await runCliSubcommand(['tabs', '--json']);
+    assert.equal(tabsAuto.exitCode, 0);
+    process.env.STEALTHCDP_DAEMON_MODE = '';
+    const tabsEmpty = await runCliSubcommand(['tabs', '--json']);
+    assert.equal(tabsEmpty.exitCode, 0);
+  } finally {
+    const stopped = await runCliSubcommand(['daemon', 'stop']);
+    assert.equal(stopped.exitCode, 0);
   }
 });
