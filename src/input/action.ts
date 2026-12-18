@@ -200,6 +200,17 @@ export class InputAction {
   private readonly commandBudget?: number;
   /** The budget that every cleanup step shares once the action is cleaning up. */
   private cleanupDeadline?: CleanupDeadline;
+  private firstDispatchNotified = false;
+  private moveDispatchDepth = 0;
+  private readonly cachedHandles = new Map<
+    string,
+    {
+      readonly session: Session;
+      readonly objectId: string;
+      readonly group: { readonly name: string; released: boolean };
+      readonly contextId: number;
+    }
+  >();
   /** Trace notes recorded once per action. */
   private noted = new Set<string>();
   private stepQueue: Promise<unknown> = Promise.resolve();
@@ -377,9 +388,11 @@ export class InputAction {
     this.step();
     this.behavior.guard();
     this.documentGuard();
-    await this.waitFor(Promise.resolve().then(() => this.options.guard?.(checkpoint)));
+    // Run nested element probes (`stepOptions.guard`) before the outer caller guard
+    // (`options.guard`) so a synchronous outer DocumentPin check runs last right before dispatch.
     if (this.stepOptions?.guard)
       await this.waitFor(Promise.resolve().then(() => this.stepOptions!.guard!(checkpoint)));
+    await this.waitFor(Promise.resolve().then(() => this.options.guard?.(checkpoint)));
     this.step();
     this.behavior.guard();
     this.documentGuard();
@@ -522,12 +535,72 @@ export class InputAction {
       this.sendTracked(session, method, options, {}, ...params),
     );
   }
+  /** @internal Marks pointer moves sent within `task` as primary action dispatch (e.g. Element.hover). */
+  async withMoveDispatch<T>(task: () => Promise<T>): Promise<T> {
+    this.moveDispatchDepth++;
+    try {
+      return await task();
+    } finally {
+      this.moveDispatchDepth--;
+    }
+  }
+  /** @internal Retrieves a reusable isolated-world element handle scoped to this action. */
+  getCachedHandle(key: string):
+    | {
+        readonly session: Session;
+        readonly objectId: string;
+        readonly group: { readonly name: string; released: boolean };
+        readonly contextId: number;
+      }
+    | undefined {
+    return this.cachedHandles.get(key);
+  }
+  /** @internal Stores an isolated-world handle to be released once this action finishes. */
+  cacheHandle(
+    key: string,
+    handle: {
+      readonly session: Session;
+      readonly objectId: string;
+      readonly group: { readonly name: string; released: boolean };
+      readonly contextId: number;
+    },
+  ): void {
+    const prev = this.cachedHandles.get(key);
+    if (prev && prev.group !== handle.group) {
+      prev.group.released = true;
+      void this.releaseReadObjects(prev.session, { objectGroup: prev.group.name });
+    }
+    this.cachedHandles.set(key, handle);
+  }
+  /** @internal Releases and drops a single cached handle after object/context invalidation. */
+  invalidateCachedHandle(key: string): void {
+    const prev = this.cachedHandles.get(key);
+    if (!prev) return;
+    this.cachedHandles.delete(key);
+    prev.group.released = true;
+    void this.releaseReadObjects(prev.session, { objectGroup: prev.group.name });
+  }
   /** Counts an input command as it is sent; the next planned delay counts from now. */
   private sending(method: string, params: unknown): void {
     const kind = inputKind(method, params);
     if (!kind) return;
     this.report.sent[kind]++;
-    if (kind !== 'moves' && kind !== 'wheels') this.report.dispatched++;
+    if (kind !== 'moves' && kind !== 'wheels') {
+      this.report.dispatched++;
+    }
+    // Keep public report.dispatched excluding moves/wheels, while letting standalone move/scroll
+    // actions and explicit Element.hover movements fire onFirstDispatch on their first real packet
+    // (excluding preparatory wheelIntoView pointer moves).
+    const action = this.report.action;
+    const isActionDispatch =
+      (kind !== 'moves' && kind !== 'wheels') ||
+      (kind === 'moves' && (action === 'move' || this.moveDispatchDepth > 0)) ||
+      (kind === 'wheels' && action === 'scroll');
+    if (isActionDispatch && !this.firstDispatchNotified) {
+      this.firstDispatchNotified = true;
+      this.options.onFirstDispatch?.();
+      this.stepOptions?.onFirstDispatch?.();
+    }
     this.paced = performance.now();
   }
   /**
@@ -538,6 +611,7 @@ export class InputAction {
     session: Session,
     objects: { objectId: string } | { objectGroup: string },
     bestEffort = false,
+    wait?: WaitOptions,
   ): Promise<void> {
     if (bestEffort) {
       if (session.closed) return;
@@ -554,10 +628,10 @@ export class InputAction {
               ),
             )
       ).catch(() => {});
-      // Do not keep an interrupted action's task promise alive waiting on best-effort GC cleanup;
-      // otherwise `finish()` can exceed the shared cleanup deadline and block managed input.
-      if (!this.cleaning)
-        await bounded(sending, { signal: this.controller.signal }).catch(() => {});
+      // Do not keep an interrupted action's task promise alive waiting on best-effort GC cleanup
+      // unless the caller supplies an explicit cleanup budget (such as `finish()`'s shared deadline).
+      const waitBudget = wait ?? (this.cleaning ? undefined : { signal: this.controller.signal });
+      if (waitBudget) await bounded(sending, waitBudget).catch(() => {});
       return;
     }
     try {
@@ -576,8 +650,9 @@ export class InputAction {
   releaseReadObjects(
     session: Session,
     objects: { objectId: string } | { objectGroup: string },
+    wait?: WaitOptions,
   ): Promise<void> {
-    return this.releaseObjects(session, objects, true);
+    return this.releaseObjects(session, objects, true, wait);
   }
   /** Records the request ID so that cleanup can wait for this action's own late replies. */
   private ledger(
@@ -786,9 +861,18 @@ export class InputAction {
         ...options,
         ...withSignal({ signal: previous?.signal }, options.signal),
         guard: async (checkpoint) => {
-          await previous?.guard?.(checkpoint);
+          // Run the nested element guard (such as focus or hit-test probes) before the outer
+          // caller guard so a synchronous outer DocumentPin check runs once right before dispatch.
           await options.guard?.(checkpoint);
+          await previous?.guard?.(checkpoint);
         },
+        onFirstDispatch:
+          previous?.onFirstDispatch || options.onFirstDispatch
+            ? () => {
+                previous?.onFirstDispatch?.();
+                options.onFirstDispatch?.();
+              }
+            : undefined,
       };
       this.stepEnd = Math.min(previousEnd, end);
       this.stepCommandBudget = narrower(
@@ -796,9 +880,9 @@ export class InputAction {
         { timeout: commandBudget },
       ).timeout;
       try {
-        await this.check();
+        await this.check({ type: 'step', phase: 'before' });
         await task(this);
-        await this.check();
+        await this.check({ type: 'step', phase: 'after' });
         this.syncPosition();
         return this.report;
       } catch (error) {
@@ -914,6 +998,20 @@ export class InputAction {
         }
         for (const release of [...this.releases].reverse())
           if (!this.retained.has(release) || !keep()) await release.run(true);
+        if (this.cachedHandles.size) {
+          const handles = [...this.cachedHandles.values()];
+          this.cachedHandles.clear();
+          await Promise.all(
+            handles.map((handle) => {
+              handle.group.released = true;
+              return this.releaseReadObjects(
+                handle.session,
+                { objectGroup: handle.group.name },
+                deadline.options,
+              );
+            }),
+          );
+        }
         for (const connection of this.connections) await this.drain(connection, deadline);
         for (const release of [...this.retained].reverse()) {
           if (keep()) release.forget();
@@ -987,7 +1085,7 @@ export class InputAction {
     return (this.paced ?? now) + ms <= now;
   }
   private async waitUntil(due: number, planned: number): Promise<void> {
-    await this.check();
+    await this.check({ type: 'step', phase: 'pause' });
     if (planned) {
       this.report.plannedMs += planned;
       if (this.report.trace.length < 2000)
@@ -996,6 +1094,6 @@ export class InputAction {
       if (left > 0) await this.waitFor(delay(left, this.step().signal));
     }
     this.paced = due;
-    await this.check();
+    await this.check({ type: 'step', phase: 'pause' });
   }
 }

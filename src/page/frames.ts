@@ -2,6 +2,7 @@ import type { Protocol } from 'devtools-protocol';
 import { randomUUID } from 'node:crypto';
 import {
   ON_LATE_REPLY,
+  withSentHook,
   type Session,
   type CdpEvent,
   type LedgerOptions,
@@ -42,6 +43,12 @@ export interface EvaluateOptions extends WaitOptions {
   /** CDP execution limit in milliseconds, for string expressions only. Does not cancel timers/tasks. */
   executionTimeout?: number;
 }
+type FrameExecuteOptions = EvaluateOptions & {
+  /** @internal Synchronous guard invoked right before dispatching the evaluation CDP command. */
+  beforeDispatch?: () => void;
+  /** @internal Invoked synchronously when the evaluation CDP command actually reaches the transport (after `beforeSend`). */
+  onSent?: () => void;
+};
 export function argument(value: unknown): Protocol.Runtime.CallArgument {
   if (value instanceof JSHandle) {
     value.assertValid();
@@ -152,6 +159,10 @@ function runStorage({
 }
 export class Frame {
   generation = 0;
+  /** Monotonic counter incremented strictly on cross-document commits (never on context-gone, crash, or same-document nav). */
+  documentCommit = 0;
+  /** True while `Page.frameStartedLoading` has been observed without a matching stop/load/detach event. */
+  loading = false;
   detached = false;
   url = '';
   name = '';
@@ -266,7 +277,7 @@ export class Frame {
   private async execute<T, A>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
     arg: A | undefined,
-    options: EvaluateOptions,
+    options: FrameExecuteOptions,
     handle: boolean,
   ): Promise<Protocol.Runtime.RemoteObject> {
     if (options.world !== undefined && options.world !== 'main' && options.world !== 'isolated')
@@ -291,19 +302,23 @@ export class Frame {
         value?.exceptionDetails?.exception?.objectId,
       ]);
     };
-    const sendOptions = (): LedgerOptions => ({ ...step(), [ON_LATE_REPLY]: onLateReply });
+    const callOptions: LedgerOptions = withSentHook(
+      { ...step(), [ON_LATE_REPLY]: onLateReply },
+      options.onSent,
+    );
+    options.beforeDispatch?.();
     let result: Protocol.Runtime.EvaluateResponse;
     try {
       result =
         typeof fn === 'string'
-          ? await session.sendWith('Runtime.evaluate', sendOptions(), {
+          ? await session.sendWith('Runtime.evaluate', callOptions, {
               expression: fn,
               contextId,
               awaitPromise: true,
               returnByValue: !handle,
               timeout: options.executionTimeout,
             })
-          : await session.sendWith('Runtime.callFunctionOn', sendOptions(), {
+          : await session.sendWith('Runtime.callFunctionOn', callOptions, {
               functionDeclaration: `function(arg){return (${fn.toString()})(arg)}`,
               executionContextId: contextId,
               arguments: [argument(arg)],
@@ -333,14 +348,24 @@ export class Frame {
   async evaluate<T = unknown, A = unknown>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
     arg?: A,
-    options: EvaluateOptions = {},
+    options: EvaluateOptions & {
+      /** @internal Synchronous guard invoked right before dispatching the evaluation CDP command. */
+      beforeDispatch?: () => void;
+      /** @internal Invoked synchronously when the evaluation CDP command reaches the transport. */
+      onSent?: () => void;
+    } = {},
   ): Promise<T> {
     return valueOf(await this.execute(fn, arg, options, false)) as T;
   }
   async evaluateHandle<T = unknown, A = unknown>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
     arg?: A,
-    options: EvaluateOptions = {},
+    options: EvaluateOptions & {
+      /** @internal Synchronous guard invoked right before dispatching the evaluation CDP command. */
+      beforeDispatch?: () => void;
+      /** @internal Invoked synchronously when the evaluation CDP command reaches the transport. */
+      onSent?: () => void;
+    } = {},
   ): Promise<JSHandle<T>> {
     return new JSHandle(this, await this.execute(fn, arg, options, true));
   }
@@ -443,18 +468,28 @@ export class Frame {
     origin?: string,
     values?: Record<string, string>,
     clear?: boolean,
+    options?: WaitOptions,
   ): Promise<Record<string, string> | undefined> {
     const expected = origin === undefined ? undefined : (httpOrigin(origin) ?? origin);
     const arg =
       values === undefined ? { kind, origin: expected } : { values, kind, clear, origin: expected };
-    return this.evaluate(runStorage, arg, { world: 'isolated' });
+    if (!options) return this.evaluate(runStorage, arg, { world: 'isolated' });
+    const step = budget(options, 'Storage access');
+    return this.evaluate(runStorage, arg, {
+      world: 'isolated',
+      ...step(),
+      beforeDispatch: () => {
+        step();
+      },
+    });
   }
   /** With `origin`, throws instead of reading when the document belongs to another origin. */
   async storage(
     kind: 'local' | 'session' = 'local',
     origin?: string,
+    options?: WaitOptions,
   ): Promise<Record<string, string>> {
-    return (await this.storageContext(kind, origin))!;
+    return (await this.storageContext(kind, origin, undefined, undefined, options))!;
   }
   /**
    * With `origin`, the check runs in the same synchronous script as the writes, so a navigation
@@ -465,8 +500,9 @@ export class Frame {
     kind: 'local' | 'session' = 'local',
     clear = false,
     origin?: string,
+    options?: WaitOptions,
   ): Promise<void> {
-    await this.storageContext(kind, origin, values, clear);
+    await this.storageContext(kind, origin, values, clear, options);
   }
 }
 export class FrameManager {
@@ -499,7 +535,11 @@ export class FrameManager {
       if (this.disposed || !this.sessions.has(session)) return;
       // An out-of-process frame can crash on its own; the page stays usable.
       if (session === this.session) this.tab.crashed = true;
-      for (const f of this.frames.values()) if (f.session === session) f.invalidate();
+      for (const f of this.frames.values())
+        if (f.session === session) {
+          f.loading = false;
+          f.invalidate();
+        }
     });
     this.subscriptions.set(session, () => {
       offEvents();
@@ -539,9 +579,16 @@ export class FrameManager {
         : session);
     const frame = this.upsert(tree.frame.id, owner, tree.frame.parentId ?? parent);
     if (owner === session || !frame.url) {
+      const prevLoader = frame.loaderId;
       frame.url = tree.frame.url + (tree.frame.urlFragment ?? '');
       frame.name = tree.frame.name ?? '';
       frame.loaderId = tree.frame.loaderId;
+      if (prevLoader && tree.frame.loaderId && tree.frame.loaderId !== prevLoader) {
+        frame.invalidate();
+        frame.documentCommit++;
+        for (const child of frame.children) this.retire(child);
+        this.changes.emit({ frame, sameDocument: false });
+      }
     }
     // Documents already loaded when the tab was attached, such as those of a connected browser.
     this.tab.noteOrigin(frame.url);
@@ -554,6 +601,7 @@ export class FrameManager {
   }
   private retire(frame: Frame): void {
     for (const child of frame.children) this.retire(child);
+    frame.loading = false;
     frame.invalidate();
     frame.detached = true;
     if (this.frames.get(frame.id) === frame) {
@@ -667,11 +715,21 @@ export class FrameManager {
         .finally(() => {
           this.setup.delete(e.sessionId);
         });
+    } else if (event.method === 'Page.frameStartedLoading') {
+      const e = p as Protocol.Page.FrameStartedLoadingEvent;
+      const frame = this.frames.get(e.frameId);
+      if (frame?.session === session) frame.loading = true;
+    } else if (event.method === 'Page.frameStoppedLoading') {
+      const e = p as Protocol.Page.FrameStoppedLoadingEvent;
+      const frame = this.frames.get(e.frameId);
+      if (frame?.session === session) frame.loading = false;
     } else if (event.method === 'Page.lifecycleEvent') {
       const e = p as Protocol.Page.LifecycleEventEvent;
       const frame = this.frames.get(e.frameId);
-      if (frame?.session === session && e.name === 'networkIdle' && e.loaderId === frame.loaderId)
-        frame.networkIdleLoader = e.loaderId;
+      if (frame?.session === session && e.loaderId === frame.loaderId) {
+        if (e.name === 'networkIdle') frame.networkIdleLoader = e.loaderId;
+        else if (e.name === 'load') frame.loading = false;
+      }
     } else if (event.method === 'Page.frameAttached') {
       const e = p as Protocol.Page.FrameAttachedEvent;
       const f = this.frames.get(e.frameId);
@@ -681,6 +739,7 @@ export class FrameManager {
       const e = p as Protocol.Page.FrameNavigatedEvent;
       const f = this.upsert(e.frame.id, session, e.frame.parentId);
       f.invalidate();
+      f.documentCommit++;
       f.url = e.frame.url + (e.frame.urlFragment ?? '');
       f.loaderId = e.frame.loaderId;
       f.name = e.frame.name ?? '';
@@ -715,6 +774,7 @@ export class FrameManager {
       const e = p as Protocol.Page.FrameDetachedEvent;
       const f = this.frames.get(e.frameId);
       if (f && f.session === session) {
+        f.loading = false;
         f.invalidate();
         if (e.reason !== 'swap') {
           this.retire(f);

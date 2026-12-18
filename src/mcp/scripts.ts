@@ -42,6 +42,8 @@ export interface SaveArtifactOptions {
   name: string;
   overwrite?: boolean;
   encoding?: 'auto' | 'utf8' | 'base64';
+  minBytes?: number;
+  expectedBytes?: number;
 }
 
 const MEDIA_TYPES: Record<string, string> = {
@@ -143,6 +145,46 @@ export function validateSaveArtifactOptions(
     options.encoding !== 'base64'
   ) {
     throw new TypeError(`Invalid saveAs.encoding: ${String(options.encoding)}`);
+  }
+  if (
+    options.minBytes !== undefined &&
+    (!Number.isSafeInteger(options.minBytes) ||
+      options.minBytes < 0 ||
+      options.minBytes > MAX_STREAM_ARTIFACT_BYTES)
+  ) {
+    throw new RangeError(
+      `saveAs.minBytes must be an integer between 0 and ${MAX_STREAM_ARTIFACT_BYTES}`,
+    );
+  }
+  if (
+    options.expectedBytes !== undefined &&
+    (!Number.isSafeInteger(options.expectedBytes) ||
+      options.expectedBytes < 0 ||
+      options.expectedBytes > MAX_STREAM_ARTIFACT_BYTES)
+  ) {
+    throw new RangeError(
+      `saveAs.expectedBytes must be an integer between 0 and ${MAX_STREAM_ARTIFACT_BYTES}`,
+    );
+  }
+  if (
+    options.minBytes !== undefined &&
+    options.expectedBytes !== undefined &&
+    options.minBytes > options.expectedBytes
+  ) {
+    throw new TypeError('saveAs.minBytes cannot exceed saveAs.expectedBytes');
+  }
+}
+
+function assertArtifactSizeBounds(actualBytes: number, options: SaveArtifactOptions): void {
+  if (options.expectedBytes !== undefined && actualBytes !== options.expectedBytes) {
+    throw new RangeError(
+      `Artifact size (${actualBytes} bytes) does not match expectedBytes (${options.expectedBytes})`,
+    );
+  }
+  if (options.minBytes !== undefined && actualBytes < options.minBytes) {
+    throw new RangeError(
+      `Artifact size (${actualBytes} bytes) is below minBytes (${options.minBytes})`,
+    );
   }
 }
 
@@ -251,6 +293,84 @@ function splitStemExt(filename: string): { stem: string; ext: string } {
   return { stem: filename.slice(0, dot), ext: filename.slice(dot) };
 }
 
+export interface ArtifactCommitOptions {
+  signal?: AbortSignal;
+  onCommitStart?: (commit: Promise<void>) => void;
+}
+
+function checkArtifactDest(realDir: string, fileName: string): string {
+  const dest = resolve(realDir, fileName);
+  const rel = relative(normalizeForCompare(realDir), normalizeForCompare(dest));
+  if (
+    !rel ||
+    rel === '.' ||
+    rel === '..' ||
+    rel.includes('/') ||
+    rel.includes('\\') ||
+    rel.includes(sep) ||
+    isAbsolute(rel)
+  ) {
+    throw new TypeError('saveAs.name must stay directly inside downloadDir');
+  }
+  return dest;
+}
+
+async function commitStagedArtifact(
+  tempPath: string,
+  realDir: string,
+  options: SaveArtifactOptions,
+  checkBeforeCommit: () => void,
+  onCommitStart?: (commit: Promise<void>) => void,
+): Promise<{ file: string; path: string }> {
+  let finalName = options.name;
+  let finalPath = checkArtifactDest(realDir, finalName);
+
+  if (options.overwrite) {
+    checkBeforeCommit();
+    const committing = rename(tempPath, finalPath);
+    onCommitStart?.(committing);
+    await committing;
+    return { file: finalName, path: finalPath };
+  }
+
+  const { stem, ext } = splitStemExt(options.name);
+  let written = false;
+  for (let attempt = 0; attempt <= 1000; attempt++) {
+    checkBeforeCommit();
+    finalName = attempt === 0 ? options.name : `${stem} (${attempt})${ext}`;
+    finalPath = checkArtifactDest(realDir, finalName);
+    try {
+      const linking = link(tempPath, finalPath);
+      onCommitStart?.(linking);
+      await linking;
+      written = true;
+      break;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === 'EEXIST') continue;
+      if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'EACCES') {
+        checkBeforeCommit();
+        try {
+          const copying = copyFile(tempPath, finalPath, fsConstants.COPYFILE_EXCL);
+          onCommitStart?.(copying);
+          await copying;
+          written = true;
+          break;
+        } catch (copyErr) {
+          if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') continue;
+          throw copyErr;
+        }
+      }
+      throw error;
+    }
+  }
+  if (!written) {
+    throw new Error(`Could not allocate unique file name for ${options.name}`);
+  }
+  await rm(tempPath, { force: true }).catch(() => {});
+  return { file: finalName, path: finalPath };
+}
+
 /**
  * Encodes an evaluated value (JSON, UTF-8 string, base64 string, or binary packet) into bytes
  * and saves it strictly inside `downloadDir` with atomic/exclusive creation and SHA-256 metadata.
@@ -263,6 +383,7 @@ export async function saveEvaluateArtifact(
     | { type: 'json'; value: unknown }
     | { type: 'binary'; base64: string; mediaType?: string },
   options: SaveArtifactOptions,
+  commit?: ArtifactCommitOptions,
 ): Promise<SavedArtifact> {
   validateSaveArtifactOptions(downloadDir, effectiveReadOnly, options);
 
@@ -307,50 +428,51 @@ export async function saveEvaluateArtifact(
       `Artifact exceeds ${MAX_ARTIFACT_BYTES} bytes inline limit; return a Blob/ArrayBuffer (up to ${MAX_STREAM_ARTIFACT_BYTES} bytes) or use browser_downloads for larger files`,
     );
   }
+  assertArtifactSizeBounds(bytes.byteLength, options);
 
+  commit?.signal?.throwIfAborted();
   const resolvedDir = resolve(downloadDir!);
   await mkdir(resolvedDir, { recursive: true });
+  commit?.signal?.throwIfAborted();
   const realDir = await realpath(resolvedDir);
-
-  const checkDest = (fileName: string): string => {
-    const dest = resolve(realDir, fileName);
-    const rel = relative(normalizeForCompare(realDir), normalizeForCompare(dest));
-    if (
-      !rel ||
-      rel === '.' ||
-      rel === '..' ||
-      rel.includes('/') ||
-      rel.includes('\\') ||
-      rel.includes(sep) ||
-      isAbsolute(rel)
-    ) {
-      throw new TypeError('saveAs.name must stay directly inside downloadDir');
-    }
-    return dest;
-  };
+  commit?.signal?.throwIfAborted();
 
   let finalName = options.name;
-  let finalPath = checkDest(finalName);
+  let finalPath = checkArtifactDest(realDir, finalName);
 
   if (options.overwrite) {
-    await writeFileAtomic(finalPath, bytes, 0o600);
+    await writeFileAtomic(finalPath, bytes, 0o600, commit);
   } else {
-    const { stem, ext } = splitStemExt(options.name);
-    let written = false;
-    for (let attempt = 0; attempt <= 1000; attempt++) {
-      finalName = attempt === 0 ? options.name : `${stem} (${attempt})${ext}`;
-      finalPath = checkDest(finalName);
-      try {
-        await writeExclusiveFile(finalPath, bytes, 0o600);
-        written = true;
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST') continue;
-        throw error;
+    let tempPath: string | undefined;
+    let committed = false;
+    try {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        commit?.signal?.throwIfAborted();
+        const candidate = resolve(realDir, `.stealthcdp-${process.pid}-${randomUUID()}.tmp`);
+        try {
+          await writeExclusiveFile(candidate, bytes, 0o600);
+          tempPath = candidate;
+          break;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 2) continue;
+          throw error;
+        }
       }
-    }
-    if (!written) {
-      throw new Error(`Could not allocate unique file name for ${options.name}`);
+      if (!tempPath) {
+        throw new Error('Could not allocate exclusive temporary staging file');
+      }
+      ({ file: finalName, path: finalPath } = await commitStagedArtifact(
+        tempPath,
+        realDir,
+        options,
+        () => {
+          commit?.signal?.throwIfAborted();
+        },
+        commit?.onCommitStart,
+      ));
+      committed = true;
+    } finally {
+      if (tempPath && !committed) await rm(tempPath, { force: true }).catch(() => {});
     }
   }
 
@@ -378,6 +500,7 @@ export async function saveArtifactStream(
   pump: (writeChunk: (chunk: Buffer) => Promise<void>) => Promise<void>,
   maxBytes = MAX_STREAM_ARTIFACT_BYTES,
   assertCurrent?: () => void,
+  onCommitStart?: (commit: Promise<void>) => void,
 ): Promise<SavedArtifact> {
   validateSaveArtifactOptions(downloadDir, effectiveReadOnly, options);
   if (!Number.isInteger(meta.size) || meta.size < 0 || meta.size > maxBytes) {
@@ -385,30 +508,17 @@ export async function saveArtifactStream(
       `Binary artifact size (${meta.size}) exceeds ${maxBytes} bytes saveAs streaming limit; use browser_downloads for larger files`,
     );
   }
+  assertArtifactSizeBounds(meta.size, options);
 
+  assertCurrent?.();
   const resolvedDir = resolve(downloadDir!);
   await mkdir(resolvedDir, { recursive: true });
+  assertCurrent?.();
   const realDir = await realpath(resolvedDir);
-
-  const checkDest = (fileName: string): string => {
-    const dest = resolve(realDir, fileName);
-    const rel = relative(normalizeForCompare(realDir), normalizeForCompare(dest));
-    if (
-      !rel ||
-      rel === '.' ||
-      rel === '..' ||
-      rel.includes('/') ||
-      rel.includes('\\') ||
-      rel.includes(sep) ||
-      isAbsolute(rel)
-    ) {
-      throw new TypeError('saveAs.name must stay directly inside downloadDir');
-    }
-    return dest;
-  };
+  assertCurrent?.();
 
   // Validate destination path before creating staging file.
-  checkDest(options.name);
+  checkArtifactDest(realDir, options.name);
 
   let tempPath: string | undefined;
   let handle: FileHandle | undefined;
@@ -455,51 +565,21 @@ export async function saveArtifactStream(
         `Streamed binary size mismatch: expected ${meta.size} bytes, received ${sizeBytes} bytes`,
       );
     }
+    assertArtifactSizeBounds(sizeBytes, options);
     await handle.close();
     handle = undefined;
     assertCurrent?.();
 
-    let finalName = options.name;
-    let finalPath = checkDest(finalName);
-
-    if (options.overwrite) {
-      assertCurrent?.();
-      await rename(tempPath, finalPath);
-      committed = true;
-    } else {
-      const { stem, ext } = splitStemExt(options.name);
-      let written = false;
-      for (let attempt = 0; attempt <= 1000; attempt++) {
+    const { file: finalName, path: finalPath } = await commitStagedArtifact(
+      tempPath,
+      realDir,
+      options,
+      () => {
         assertCurrent?.();
-        finalName = attempt === 0 ? options.name : `${stem} (${attempt})${ext}`;
-        finalPath = checkDest(finalName);
-        try {
-          await link(tempPath, finalPath);
-          written = true;
-          break;
-        } catch (error) {
-          const code = (error as NodeJS.ErrnoException).code;
-          if (code === 'EEXIST') continue;
-          if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'EACCES') {
-            assertCurrent?.();
-            try {
-              await copyFile(tempPath, finalPath, fsConstants.COPYFILE_EXCL);
-              written = true;
-              break;
-            } catch (copyErr) {
-              if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') continue;
-              throw copyErr;
-            }
-          }
-          throw error;
-        }
-      }
-      if (!written) {
-        throw new Error(`Could not allocate unique file name for ${options.name}`);
-      }
-      committed = true;
-      await rm(tempPath, { force: true }).catch(() => {});
-    }
+      },
+      onCommitStart,
+    );
+    committed = true;
 
     const mediaType = meta.mediaType || inferMediaType(options.name, 'application/octet-stream');
     return {

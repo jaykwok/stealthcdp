@@ -518,8 +518,7 @@ test('MCP 1.2 ergonomics: short aliases, snapshot feedback, role find, wait stat
     const opened = await tool('browser_navigate', {
       action: 'open',
       url: `http://127.0.0.1:${site.port}/`,
-      snapshot: true,
-      snapshotMode: 'interactive',
+      snapshot: { mode: 'interactive' },
     });
     expect(opened.isError).toBeFalsy();
     const openData = opened.structuredContent as any;

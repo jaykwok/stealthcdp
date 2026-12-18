@@ -133,7 +133,7 @@ test('a pending click whose deadline passes fails in the background, and input r
     { timeout: 5000 },
   );
   expect(failed.tabId).toBe(tabId);
-  expect(failed.error).toContain('Input deadline exceeded');
+  expect(failed.error).toMatch(/Input deadline exceeded|Input step timed out/);
   // The queues are free again, so the agent can still close what it cannot answer.
   expect((await call('browser_tabs')).queuedOperations).toBe(0);
   await sleep(PAST_CLEANUP_BUDGET);

@@ -293,7 +293,7 @@ CLI thin-client subcommands (talks to local socket daemon, zero tool-schema toke
   stealthcdp open [url] [--background] [--snap|--diff]  open a tab (auto-starts local daemon if needed)
   stealthcdp goto <url> [--reload] [--snap|--diff]  navigate active or --tab <t1> tab
   stealthcdp back | forward | reload | tabs [--filter <pat>] [--verbose] | close <tabId>|--tab <id>|browser|--all
-  stealthcdp snap [--full|--viewport|--diff] [--since sN] [--exclude-disabled] [--root e12] [--frame f2] [--limit N] [--offset N]
+  stealthcdp snap [--full|--viewport|--diff] [--since sN] [--exclude-disabled] [--exclude-readonly] [--root e12] [--frame f2] [--limit N] [--offset N]
   stealthcdp find <css> | --text <t> | --role <r> [--name <n>] [--frame f2|--all-frames] [--limit N]
   stealthcdp read <ref...>               batch-read live values/states of 1-20 refs
   stealthcdp wait [css] [--ms N] [--frame f2] [--ref e12] [--text <t>] [--text-gone <t>] [--url <pat>] [--load-state <s>] [--state <s>]

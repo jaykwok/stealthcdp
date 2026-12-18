@@ -1,4 +1,5 @@
 import type { Frame } from '../page/frames.ts';
+import { budget, type WaitOptions } from '../utils.ts';
 
 export interface IndexedDBIndex {
   name: string;
@@ -282,19 +283,24 @@ async function writeDatabases(
   }
 }
 
-/** Every database of the frame's origin, charged to `budget`. */
+/** Every database of the frame's origin, charged to `byteBudget`. */
 export async function exportIndexedDB(
   frame: Frame,
   origin: string,
-  budget: ByteBudget,
+  byteBudget: ByteBudget,
+  options?: WaitOptions,
 ): Promise<IndexedDBDatabase[]> {
-  const argument = JSON.stringify({ origin, left: budget.left });
+  const argument = JSON.stringify({ origin, left: byteBudget.left });
+  const step = options ? budget(options, 'Exporting IndexedDB') : undefined;
   try {
     const { databases, left } = await frame.evaluate<{
       databases: IndexedDBDatabase[];
       left: number;
-    }>(`(${readDatabases})(${encodeValue}, ${argument})`, undefined, { world: 'isolated' });
-    budget.left = left;
+    }>(`(${readDatabases})(${encodeValue}, ${argument})`, undefined, {
+      world: 'isolated',
+      ...(step ? { ...step(), beforeDispatch: () => void step() } : {}),
+    });
+    byteBudget.left = left;
     return databases;
   } catch (error) {
     if (error instanceof Error && error.message.includes(BUDGET_EXCEEDED))
@@ -308,10 +314,13 @@ export async function importIndexedDB(
   frame: Frame,
   origin: string,
   databases: IndexedDBDatabase[],
+  options?: WaitOptions,
 ): Promise<void> {
   const argument = JSON.stringify({ origin, databases, blocked: BLOCKED });
+  const step = options ? budget(options, 'Importing IndexedDB') : undefined;
   await frame.evaluate(`(${writeDatabases})(${decodeValue}, ${argument})`, undefined, {
     world: 'isolated',
+    ...(step ? { ...step(), beforeDispatch: () => void step() } : {}),
   });
 }
 /** The database named by a failure of importIndexedDB() that another connection blocked. */

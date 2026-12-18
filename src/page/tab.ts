@@ -398,6 +398,7 @@ export class Tab {
     const history = await this.session.sendWith('Page.getNavigationHistory', step());
     const entry = history.entries[history.currentIndex + delta];
     if (!entry) return undefined;
+    options.beforeNavigate?.();
     const navOptions = { ...options, ...step() };
     // A same-document change elsewhere, such as the old document's replaceState(), does not count.
     return this.runNavigation(

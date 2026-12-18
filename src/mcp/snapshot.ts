@@ -8,11 +8,15 @@ import { budget, normalizeText, type WaitOptions } from '../utils.ts';
 
 export interface SnapshotOptions {
   frameId?: string;
+  /** Logical child frame matcher (`name` and/or `*` glob `url`), mutually exclusive with `frameId`. */
+  frame?: { name?: string; url?: string };
   limit: number;
   offset?: number;
   interactiveOnly?: boolean;
   /** Skip disabled controls in `interactiveOnly` mode to keep actionable fields in budget. */
   excludeDisabled?: boolean;
+  /** Skip readonly controls in `interactiveOnly` mode while keeping dialogs and feedback text. */
+  excludeReadonly?: boolean;
   /** Explicit prior `snapshotId` baseline for `mode: 'diff'`. */
   since?: string;
   /** Include pure `offscreen` <-> `in-viewport` scroll churn in diff output (default `false`). */
@@ -51,6 +55,14 @@ export interface SnapshotNode {
   url?: string;
   /** Child frame alias (`f2`) when this node is an `<iframe>` hosting a tracked frame. */
   childFrameId?: string;
+  /** Compact metadata for a tracked child iframe (`WxH`, stripped URL path, name, loading). */
+  childFrame?: {
+    url?: string;
+    name?: string;
+    width?: number;
+    height?: number;
+    loading?: boolean;
+  };
   /** Layout box; null for nodes without layout (such as hidden elements) or when `includeBoxes: false`. */
   box: Box | null;
   /** Present and `true` whenever a node has a layout box outside the viewport. */
@@ -74,6 +86,7 @@ export type Snapshot = {
   frames: Array<{
     frameId: string;
     parentId?: string | null;
+    name?: string;
     url: string;
     generation?: number;
   }>;
@@ -335,6 +348,7 @@ interface SelectNodesOptions {
   root?: number;
   interactiveOnly?: boolean;
   excludeDisabled?: boolean;
+  excludeReadonly?: boolean;
   domHints?: Pick<
     FrameGeometry,
     'boxes' | 'clickableNodes' | 'pointerCursorNodes' | 'editableNodes' | 'selectedNodes'
@@ -641,6 +655,16 @@ export function selectNodes(
         !DIALOG_ROLES.has(role) &&
         !entersFeedback &&
         axProperty(node, 'disabled') === true
+      ) {
+        include = false;
+      }
+      if (
+        include &&
+        options.excludeReadonly &&
+        !DIALOG_ROLES.has(role) &&
+        !entersFeedback &&
+        role !== 'Iframe' &&
+        axProperty(node, 'readonly') === true
       ) {
         include = false;
       }
@@ -1374,6 +1398,18 @@ function formatNodeLine(
   if (node.name) line += ` ${quote(node.name)}`;
   if (node.ref) line += ` [${node.ref}]`;
   if (node.childFrameId) line += ` [frame=${node.childFrameId}]`;
+  if (node.childFrame) {
+    if (
+      !(options?.showBox && node.box) &&
+      node.childFrame.width !== undefined &&
+      node.childFrame.height !== undefined
+    ) {
+      line += ` ${round(node.childFrame.width)}x${round(node.childFrame.height)}`;
+    }
+    if (node.childFrame.name) line += ` frameName=${quote(node.childFrame.name)}`;
+    if (node.childFrame.url) line += ` ${node.childFrame.url}`;
+    if (node.childFrame.loading) line += ' loading';
+  }
   if (options?.showBox && node.box) {
     const { x, y, width, height } = node.box;
     line += ` @${round(x)},${round(y)} ${round(width)}x${round(height)}`;
@@ -1596,6 +1632,10 @@ export function diffSnapshots(
     if (old.role !== node.role) changes.push(`role:${old.role}->${node.role}`);
     if (old.depth !== node.depth) changes.push(`depth:${old.depth}->${node.depth}`);
     if (old.childFrameId !== node.childFrameId) changes.push('frame');
+    if (old.childFrame?.url !== node.childFrame?.url) changes.push('frame-url');
+    if (old.childFrame?.name !== node.childFrame?.name) changes.push('frame-name');
+    if (Boolean(old.childFrame?.loading) !== Boolean(node.childFrame?.loading))
+      changes.push('frame-loading');
     if (old.name !== node.name) changes.push(`name:${quote(old.name)}->${quote(node.name)}`);
     if (old.value !== node.value)
       changes.push(`value:${quote(old.value ?? '')}->${quote(node.value ?? '')}`);

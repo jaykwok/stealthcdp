@@ -185,6 +185,44 @@ export function bounded<T>(
   });
 }
 /**
+ * Runs `task(signal)` bounded by `options.timeout` and `options.signal` using ONE `AbortController`
+ * and ONE timer. On deadline expiry, aborts with the project's `TimeoutError` so downstream
+ * error classifiers preserve `instanceof TimeoutError` and `retryable` semantics, while external
+ * cancellation propagates the caller's original abort reason.
+ */
+export async function boundedSignal<T>(
+  task: (signal: AbortSignal) => Promise<T>,
+  options: WaitOptions = {},
+  label = 'operation',
+): Promise<T> {
+  const parent = options.signal;
+  if (parent?.aborted) throw abortReason(parent);
+  if (options.timeout === undefined) {
+    if (!parent) return task(new AbortController().signal);
+    return bounded(
+      Promise.resolve().then(() => task(parent)),
+      { signal: parent },
+      label,
+    );
+  }
+  const timeout = timeoutValue(options.timeout);
+  if (timeout <= 0) throw new TimeoutError(`${label} timed out`);
+  const controller = new AbortController();
+  const combined = parent ? AbortSignal.any([parent, controller.signal]) : controller.signal;
+  const timer = setTimeout(() => {
+    controller.abort(new TimeoutError(`${label} timed out`));
+  }, timeout);
+  try {
+    return await bounded(
+      Promise.resolve().then(() => task(combined)),
+      { signal: combined },
+      label,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+}
+/**
  * Waits for `work`, such as closing a temporary tab, for what remains of `step`'s budget, and
  * throws its failure. Once the budget is spent, it returns while the work continues without the
  * caller; a failure after that goes to `late`.

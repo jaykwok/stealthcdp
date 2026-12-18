@@ -1,31 +1,23 @@
 import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
+import { withSentHook } from '../protocol/connection.ts';
 import type { Frame } from '../page/frames.ts';
 import { waitForFrame } from '../page/wait-for-frame.ts';
 import type { Tab } from '../page/tab.ts';
 import { Element } from '../dom/element.ts';
-import { query, type Selector } from '../dom/query.ts';
 import {
-  checkRefState,
+  checkElementValueInPage,
   finishClickEffectProbe,
-  hasVisibleTextInTree,
   startClickEffectProbe,
   type ClickEffectSnapshot,
+  type ElementValueCheck,
 } from '../dom/browser-runtime.ts';
 import { hitTestPoint, inspectScrollContext } from '../dom/hit-test.ts';
 import { ActionabilityError, StealthCdpError, StaleElementError, TimeoutError } from '../errors.ts';
-import { isContextGone, isFrameGone, isNodeGone } from '../protocol/errors.ts';
-import { InputActionError, validateKeyDelay } from '../input/behavior.ts';
+import { InputActionError, validateKeyDelay, type InputOptions } from '../input/behavior.ts';
 import { keyDefinition, parseChord } from '../input/input.ts';
-import {
-  bounded,
-  budget,
-  delay,
-  matchGlob,
-  normalizeText,
-  poll,
-  type WaitOptions,
-} from '../utils.ts';
+import { bounded, type WaitOptions } from '../utils.ts';
+import { DispatchLedger, type ToolExecution } from './execution.ts';
 import { hitsFrameOwners, scrollClipOrigins } from './snapshot.ts';
 import type {
   ActFinalizeContext,
@@ -35,6 +27,32 @@ import type {
   ObstructionDiagnostic,
   RefMeta,
 } from './session.ts';
+import {
+  assertDocumentPin,
+  captureDocumentPin,
+  EnrichedStepError,
+  frameIdSchema,
+  frameLocatorSchema,
+  locatorSchema,
+  normalizeLocator,
+  refSchema,
+  resolveUniqueTarget,
+  validateFrameTarget,
+  type DocumentPin,
+  type FrameLocatorInput,
+  type LocatorInput,
+} from './targets.ts';
+import {
+  executeNormalizedWaitStep,
+  normalizeWaitStep,
+  recordDispatchedBaseline,
+  recordNoOpBaseline,
+  waitStepSchema,
+  type BatchExecutionState,
+  type NormalizedWaitStep,
+} from './conditions.ts';
+
+export { EnrichedStepError } from './targets.ts';
 
 export class ModifierReleaseError extends StealthCdpError {
   override name = 'ModifierReleaseError';
@@ -56,16 +74,6 @@ export function inputWasSent(error: InputActionError): boolean {
     report.sent.text > 0 ||
     report.sent.composition > 0
   );
-}
-
-export class EnrichedStepError extends Error {
-  readonly inner: unknown;
-  readonly extra: Record<string, unknown>;
-  constructor(inner: unknown, extra: Record<string, unknown>) {
-    super(inner instanceof Error ? inner.message : String(inner), { cause: inner });
-    this.inner = inner;
-    this.extra = extra;
-  }
 }
 
 interface ScrollMetrics {
@@ -185,24 +193,9 @@ async function readDocumentScrollMetrics(
   }
 }
 
-/** Linear non-backtracking `*` glob match, or plain substring match when no `*` is given. */
-export function urlPatternMatches(pattern: string, actual: string): boolean {
-  return matchGlob(pattern, actual, false);
-}
-
 const numberPair = (item: z.ZodNumber) =>
   z.array(item).min(2).max(2) as unknown as z.ZodType<[number, number]>;
 
-export const frameIdSchema = z
-  .string()
-  .min(1)
-  .max(200)
-  .optional()
-  .describe('Omit for main frame; use a frameId such as "f2" for iframes');
-export const refSchema = z
-  .string()
-  .regex(/^e\d{1,9}$/)
-  .describe('Element ref such as "e12" from a previous observation');
 export const modifierKeySchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
 export const modifiersSchema = z.array(modifierKeySchema).max(4).optional();
 export const delayPairSchema = numberPair(z.number().min(0).max(3000));
@@ -215,172 +208,196 @@ export const endpointSchema = z.union([
 ]);
 export const cadenceSchema = z.enum(['instant', 'chunked']);
 
-export const locatorFields = {
-  css: z.string().min(1).max(2000).optional(),
-  xpath: z.string().min(1).max(2000).optional(),
-  role: z.string().min(1).max(100).optional(),
-  name: z.string().max(1000).optional(),
-  exact: z.boolean().optional(),
-};
+const textFileFieldSchema = z
+  .string()
+  .min(1)
+  .max(500)
+  .describe('Relative UTF-8 text file path inside uploadDir (mutually exclusive with text)');
 
-export const waitConditionFields = {
-  frameId: frameIdSchema,
-  ms: z.number().int().min(1).max(30_000).optional(),
-  ...locatorFields,
-  ref: refSchema.optional(),
-  state: z.enum(['attached', 'visible', 'enabled', 'hidden', 'detached']).optional(),
-  visible: z.boolean().optional(),
-  text: z.string().min(1).max(1000).optional(),
-  textGone: z.string().min(1).max(1000).optional(),
-  url: z.string().min(1).max(8192).optional(),
-  loadState: z
-    .enum(['interactive', 'complete', 'domcontentloaded', 'load', 'networkidle'])
-    .optional(),
-};
-
-export const waitConditionSchema = z.strictObject(waitConditionFields);
-export type WaitConditionArgs = z.infer<typeof waitConditionSchema>;
-
-export const singleStepSchema = z.discriminatedUnion('action', [
-  z.strictObject({
-    action: z.literal('click'),
-    ref: refSchema,
-    button: z.enum(['left', 'right', 'middle']).optional(),
-    clickCount: z.number().int().min(1).max(3).optional(),
-    modifiers: modifiersSchema,
-  }),
-  z.strictObject({
-    action: z.literal('click_at'),
-    x: z.number().finite(),
-    y: z.number().finite(),
-    button: z.enum(['left', 'right', 'middle']).optional(),
-    clickCount: z.number().int().min(1).max(3).optional(),
-    modifiers: modifiersSchema,
-  }),
-  z.strictObject({
-    action: z.literal('hover'),
-    ref: refSchema.optional(),
-    x: z.number().finite().optional(),
-    y: z.number().finite().optional(),
-  }),
-  z.strictObject({
-    action: z.literal('drag'),
-    from: endpointSchema,
-    to: endpointSchema,
-    mode: z.enum(['auto', 'pointer', 'html5']).optional(),
-    steps: z.number().int().min(1).max(240).optional(),
-  }),
-  z.strictObject({
+export function buildSingleStepSchema(allowUpload: boolean, includeDialog = true) {
+  const fillBase = {
     action: z.literal('fill'),
-    ref: refSchema,
-    text: z.string().max(100_000),
+    ref: refSchema.optional(),
+    target: locatorSchema.optional(),
+    frameId: frameIdSchema,
+    frame: frameLocatorSchema.optional(),
     clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
     cadence: cadenceSchema.optional(),
     submit: z.boolean().optional(),
-  }),
-  z.strictObject({
+  };
+  const fillSchema = allowUpload
+    ? z.strictObject({
+        ...fillBase,
+        text: z.string().max(100_000).optional(),
+        textFile: textFileFieldSchema.optional(),
+      })
+    : z.strictObject({
+        ...fillBase,
+        text: z.string().max(100_000),
+      });
+  const typeBase = {
     action: z.literal('type'),
     ref: refSchema.optional(),
-    text: z.string().max(100_000),
     replace: z.boolean().optional(),
     clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
     keyDelay: delayPairSchema.optional(),
     submit: z.boolean().optional(),
-  }),
-  z.strictObject({
-    action: z.literal('press_key'),
-    key: z.string().min(1).max(100),
-    repeat: z.number().int().min(1).max(20).optional(),
-  }),
-  z.strictObject({
-    action: z.literal('select'),
-    ref: refSchema,
-    values: z.array(z.string().max(1000)).min(1).max(50),
-  }),
-  z.strictObject({
-    action: z.literal('check'),
-    ref: refSchema,
-    checked: z.boolean().optional(),
-  }),
-  z.strictObject({
-    action: z.literal('scroll'),
-    ref: refSchema.optional(),
-    direction: z.enum(['up', 'down', 'left', 'right']).optional(),
-    pages: z.number().min(0.1).max(10).optional(),
-    amount: z.number().min(1).max(50_000).optional(),
-    deltaX: z.number().min(-100_000).max(100_000).optional(),
-    deltaY: z.number().min(-100_000).max(100_000).optional(),
-    x: z.number().finite().optional(),
-    y: z.number().finite().optional(),
-    to: z.enum(['top', 'bottom', 'intoView']).optional(),
-  }),
-  z.strictObject({
-    action: z.literal('upload'),
-    ref: refSchema,
-    files: z.array(z.string().min(1).max(500)).min(1).max(20),
-  }),
-  z.strictObject({
-    action: z.literal('dialog'),
-    accept: z.boolean(),
-    promptText: z.string().max(10_000).optional(),
-  }),
-  z.strictObject({
-    action: z.literal('wait'),
-    ...waitConditionFields,
-  }),
-]);
-
-export type ExecutableStep = z.infer<typeof singleStepSchema>;
-
-/** Validates static wait-condition arguments before executing any poll or delay. */
-export function validateWaitCondition(args: WaitConditionArgs, label = 'wait'): void {
-  if (args.visible !== undefined && args.state !== undefined) {
-    throw new TypeError('Give either "state" or "visible", not both');
-  }
-  const hasCondition =
-    args.ms !== undefined ||
-    args.css !== undefined ||
-    args.xpath !== undefined ||
-    args.role !== undefined ||
-    args.ref !== undefined ||
-    args.text !== undefined ||
-    args.textGone !== undefined ||
-    args.url !== undefined ||
-    args.loadState !== undefined;
-  if (!hasCondition) {
-    throw new TypeError(
-      `${label} requires at least one condition: ms, css, xpath, role, ref, text, textGone, url, or loadState`,
-    );
-  }
-  const locatorCount = [
-    args.css !== undefined,
-    args.xpath !== undefined,
-    args.role !== undefined,
-  ].filter(Boolean).length;
-  if (locatorCount > 1) {
-    throw new TypeError('Provide only one of css, xpath, or role');
-  }
-  if (args.ref !== undefined && locatorCount > 0) {
-    throw new TypeError('Give either "ref" or a selector ("css"/"xpath"/"role"), not both');
-  }
-  if (args.name !== undefined && args.role === undefined) {
-    throw new TypeError('"name" applies only with "role"');
-  }
-  if (args.exact !== undefined && args.role === undefined) {
-    throw new TypeError('"exact" applies only with "role" in wait');
-  }
-  if (
-    (args.state !== undefined || args.visible !== undefined) &&
-    args.ref === undefined &&
-    locatorCount === 0
-  ) {
-    throw new TypeError('"state"/"visible" requires "ref" or a selector ("css"/"xpath"/"role")');
-  }
+  };
+  const typeSchema = allowUpload
+    ? z.strictObject({
+        ...typeBase,
+        text: z.string().max(100_000).optional(),
+        textFile: textFileFieldSchema.optional(),
+      })
+    : z.strictObject({
+        ...typeBase,
+        text: z.string().max(100_000),
+      });
+  const options = [
+    z.strictObject({
+      action: z.literal('click'),
+      ref: refSchema.optional(),
+      target: locatorSchema.optional(),
+      frameId: frameIdSchema,
+      frame: frameLocatorSchema.optional(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      clickCount: z.number().int().min(1).max(3).optional(),
+      modifiers: modifiersSchema,
+    }),
+    z.strictObject({
+      action: z.literal('click_at'),
+      x: z.number().finite(),
+      y: z.number().finite(),
+      button: z.enum(['left', 'right', 'middle']).optional(),
+      clickCount: z.number().int().min(1).max(3).optional(),
+      modifiers: modifiersSchema,
+    }),
+    z.strictObject({
+      action: z.literal('hover'),
+      ref: refSchema.optional(),
+      x: z.number().finite().optional(),
+      y: z.number().finite().optional(),
+    }),
+    z.strictObject({
+      action: z.literal('drag'),
+      from: endpointSchema,
+      to: endpointSchema,
+      mode: z.enum(['auto', 'pointer', 'html5']).optional(),
+      steps: z.number().int().min(1).max(240).optional(),
+    }),
+    fillSchema,
+    typeSchema,
+    z.strictObject({
+      action: z.literal('press_key'),
+      key: z.string().min(1).max(100),
+      repeat: z.number().int().min(1).max(20).optional(),
+    }),
+    z.strictObject({
+      action: z.literal('select'),
+      ref: refSchema.optional(),
+      target: locatorSchema.optional(),
+      frameId: frameIdSchema,
+      frame: frameLocatorSchema.optional(),
+      values: z.array(z.string().max(1000)).min(1).max(50),
+    }),
+    z.strictObject({
+      action: z.literal('check'),
+      ref: refSchema.optional(),
+      target: locatorSchema.optional(),
+      frameId: frameIdSchema,
+      frame: frameLocatorSchema.optional(),
+      checked: z.boolean().optional(),
+    }),
+    z.strictObject({
+      action: z.literal('scroll'),
+      ref: refSchema.optional(),
+      direction: z.enum(['up', 'down', 'left', 'right']).optional(),
+      pages: z.number().min(0.1).max(10).optional(),
+      amount: z.number().min(1).max(50_000).optional(),
+      deltaX: z.number().min(-100_000).max(100_000).optional(),
+      deltaY: z.number().min(-100_000).max(100_000).optional(),
+      x: z.number().finite().optional(),
+      y: z.number().finite().optional(),
+      to: z.enum(['top', 'bottom', 'intoView']).optional(),
+    }),
+    ...(allowUpload
+      ? [
+          z.strictObject({
+            action: z.literal('upload'),
+            ref: refSchema,
+            files: z.array(z.string().min(1).max(500)).min(1).max(20),
+          }),
+        ]
+      : []),
+    ...(includeDialog
+      ? [
+          z.strictObject({
+            action: z.literal('dialog'),
+            accept: z.boolean(),
+            promptText: z.string().max(10_000).optional(),
+          }),
+        ]
+      : []),
+    waitStepSchema,
+  ] as const;
+  return z.discriminatedUnion(
+    'action',
+    options as unknown as [(typeof options)[number], ...(typeof options)[number][]],
+  );
 }
 
-/** Validates static step parameters before any input event is dispatched in a batch. */
-export function validateInteractionStep(step: ExecutableStep): void {
+export type ExecutableStep = z.infer<ReturnType<typeof buildSingleStepSchema>>;
+
+function validateRefOrTargetStep(step: {
+  action: string;
+  ref?: string;
+  target?: LocatorInput;
+  frameId?: string;
+  frame?: FrameLocatorInput;
+}): void {
+  if ((step.ref === undefined) === (step.target === undefined)) {
+    throw new TypeError(`${step.action} requires exactly one of "ref" or "target"`);
+  }
+  if (step.ref !== undefined) {
+    if (step.frameId !== undefined || step.frame !== undefined) {
+      throw new TypeError(`${step.action} with "ref" cannot specify "frameId" or "frame"`);
+    }
+    return;
+  }
+  normalizeLocator(step.target!, `${step.action}.target`);
+  validateFrameTarget(step.frameId, step.frame, `${step.action}.frame`);
+}
+
+/**
+ * Validates static step parameters before any input event is dispatched in a batch.
+ * For `wait` steps, returns the normalized `NormalizedWaitStep` so execution avoids re-validating.
+ */
+export function validateInteractionStep(
+  step: ExecutableStep,
+  options?: {
+    allowUpload?: boolean;
+    batch?: { steps: readonly ExecutableStep[]; stepIndex: number };
+  },
+): NormalizedWaitStep | undefined {
   switch (step.action) {
+    case 'click':
+    case 'select':
+    case 'check': {
+      validateRefOrTargetStep(step);
+      return undefined;
+    }
+    case 'fill': {
+      validateRefOrTargetStep(step);
+      const hasText = step.text !== undefined;
+      const hasTextFile = 'textFile' in step && step.textFile !== undefined;
+      if (hasText === hasTextFile) {
+        throw new TypeError('fill requires exactly one of "text" or "textFile"');
+      }
+      if (hasTextFile && options?.allowUpload === false) {
+        throw new Error('textFile is disabled; the host must configure an upload directory');
+      }
+      return undefined;
+    }
     case 'hover': {
       const hasCoords = step.x !== undefined || step.y !== undefined;
       if (step.ref !== undefined && hasCoords) {
@@ -389,14 +406,25 @@ export function validateInteractionStep(step: ExecutableStep): void {
       if (step.ref === undefined && (step.x === undefined || step.y === undefined)) {
         throw new TypeError('hover requires either ref or both x and y coordinates');
       }
-      return;
+      return undefined;
     }
     case 'type': {
+      const hasText = step.text !== undefined;
+      const hasTextFile = 'textFile' in step && step.textFile !== undefined;
+      if (hasText === hasTextFile) {
+        throw new TypeError('type requires exactly one of "text" or "textFile"');
+      }
+      if (hasTextFile && options?.allowUpload === false) {
+        throw new Error('textFile is disabled; the host must configure an upload directory');
+      }
+      if (hasTextFile && !step.ref) {
+        throw new TypeError('type action with "textFile" requires "ref"');
+      }
       if (step.replace && !step.ref) {
         throw new TypeError('type action with replace: true requires ref');
       }
       if (step.keyDelay !== undefined) validateKeyDelay(step.keyDelay);
-      return;
+      return undefined;
     }
     case 'press_key': {
       const seenCodes = new Set<string>();
@@ -407,7 +435,7 @@ export function validateInteractionStep(step: ExecutableStep): void {
         }
         seenCodes.add(def.code);
       }
-      return;
+      return undefined;
     }
     case 'scroll': {
       const rawDx = step.deltaX ?? 0;
@@ -428,37 +456,14 @@ export function validateInteractionStep(step: ExecutableStep): void {
       if (step.to === 'intoView' && !step.ref) {
         throw new TypeError('scroll to="intoView" requires ref');
       }
-      return;
+      return undefined;
     }
     case 'wait': {
-      validateWaitCondition(step, 'wait step');
-      return;
+      return normalizeWaitStep(step, options?.batch);
     }
     default:
-      return;
+      return undefined;
   }
-}
-
-/** Normalizes flat locator arguments into a `Selector`. Pass `includeText = true` for `find`. */
-export function resolveSelector(
-  args: Pick<WaitConditionArgs, 'css' | 'xpath' | 'role' | 'name' | 'exact'> & {
-    text?: string;
-  },
-  includeText = false,
-): Selector | undefined {
-  if (args.css !== undefined) return { css: args.css };
-  if (args.xpath !== undefined) return { xpath: args.xpath };
-  if (includeText && args.text !== undefined) {
-    return { text: args.text, ...(args.exact !== undefined ? { exact: args.exact } : {}) };
-  }
-  if (args.role !== undefined) {
-    return {
-      role: args.role,
-      ...(args.name !== undefined ? { name: args.name } : {}),
-      ...(args.exact !== undefined ? { exact: args.exact } : {}),
-    };
-  }
-  return undefined;
 }
 
 function computeScrollDelta(
@@ -486,339 +491,11 @@ function computeScrollDelta(
   return { dx: rawDx, dy: rawDy };
 }
 
-/**
- * Shared wait-condition evaluator for both `browser_wait` and `browser_act` `wait` steps.
- * Pierces open AND closed Shadow DOM for `text` / `textGone` using `session.worldPool`,
- * and interrupts immediately when a JavaScript dialog opens.
- */
-export async function executeWaitCondition(
-  session: BrowserMcpSession,
-  tab: Tab,
-  args: WaitConditionArgs,
-  waitOptions: { timeout: number; signal: AbortSignal },
-): Promise<Record<string, unknown>> {
-  validateWaitCondition(args);
-  const displayTabId = session.tabAlias(tab.id);
-  const openDialog = session.dialog(tab.id);
-  if (openDialog) {
-    return {
-      matched: false,
-      interruptedByDialog: true,
-      tabId: displayTabId,
-      url: tab.url,
-      dialog: openDialog,
-    };
-  }
-
-  const dialogAbort = new AbortController();
-  let openedDialog: { type: string; message: string; defaultPrompt: string } | undefined;
-  const offDialog = tab.session.on('Page.javascriptDialogOpening', (event) => {
-    openedDialog = {
-      type: event.type,
-      message: event.message.slice(0, 2000),
-      defaultPrompt: event.defaultPrompt ?? '',
-    };
-    dialogAbort.abort(new Error('Interrupted by JavaScript dialog'));
-  });
-  const waitSignal = AbortSignal.any([waitOptions.signal, dialogAbort.signal]);
-  const step = budget({ timeout: waitOptions.timeout, signal: waitSignal }, 'Wait');
-
-  try {
-    if (args.ms !== undefined) {
-      const waitStep = step();
-      const budgetMs = waitStep.timeout;
-      if (budgetMs !== undefined && args.ms > budgetMs) {
-        await delay(budgetMs, waitStep.signal);
-        throw new TimeoutError(`Timed out waiting ${args.ms}ms after ${budgetMs}ms`);
-      }
-      await delay(args.ms, waitStep.signal);
-    }
-
-    const resolveFrame = async (): Promise<Frame> => {
-      if (!args.frameId) return tab.mainFrame;
-      const raw = session.resolveFrameId(args.frameId);
-      const existing = tab.frames.find((f) => f.id === raw && !f.detached);
-      if (existing) return existing;
-      return poll(
-        async () =>
-          tab.frames.find((f) => !f.detached && (f.id === raw || f.name === args.frameId)),
-        step(),
-        `frame ${args.frameId}`,
-      );
-    };
-
-    const out: Record<string, unknown> = { matched: true, tabId: displayTabId, url: tab.url };
-    let matchedUrlOverride: string | undefined;
-
-    if (args.url !== undefined) {
-      const matchedUrl = await poll(
-        async () => {
-          if (tab.closed) throw new StealthCdpError('Tab closed while waiting for URL');
-          const current = args.frameId ? (await resolveFrame()).url : tab.url;
-          return urlPatternMatches(args.url!, current) ? current : undefined;
-        },
-        step(),
-        `URL matching ${JSON.stringify(args.url)}`,
-      );
-      matchedUrlOverride = matchedUrl;
-      out.url = matchedUrl;
-    }
-
-    if (args.loadState !== undefined) {
-      const frame = await resolveFrame();
-      const wanted = args.loadState;
-      if (wanted !== 'networkidle') {
-        await frame.waitForLoadState(wanted, step());
-      } else {
-        await frame.waitForLoadState('load', step());
-        if (frame.networkIdleLoader !== frame.loaderId) {
-          await new Promise<void>((resolve, reject) => {
-            const stepWait = step();
-            const stop = () => {
-              clearTimeout(timer);
-              off();
-              offClose();
-              offFrames();
-              stepWait.signal?.removeEventListener('abort', onAbort);
-            };
-            const onAbort = () => {
-              stop();
-              reject(stepWait.signal!.reason ?? new Error('Aborted'));
-            };
-            const off = frame.session.on('Page.lifecycleEvent', (event) => {
-              if (
-                event.frameId === frame.id &&
-                event.name === 'networkIdle' &&
-                (!frame.loaderId || event.loaderId === frame.loaderId)
-              ) {
-                stop();
-                resolve();
-              }
-            });
-            const offClose = frame.session.disconnected.on((error) => {
-              stop();
-              reject(error);
-            });
-            const offFrames = tab.framesManager.changes.on(() => {
-              if (frame.detached) {
-                stop();
-                reject(
-                  new StaleElementError(
-                    'Frame detached while waiting for loadState "networkidle"',
-                    {
-                      reason: 'frame-detached',
-                    },
-                  ),
-                );
-              }
-            });
-            if (frame.detached) {
-              stop();
-              reject(
-                new StaleElementError('Frame detached while waiting for loadState "networkidle"', {
-                  reason: 'frame-detached',
-                }),
-              );
-              return;
-            }
-            const timer = setTimeout(() => {
-              stop();
-              reject(new TimeoutError('Timed out waiting for loadState "networkidle"'));
-            }, stepWait.timeout ?? waitOptions.timeout);
-            if (stepWait.signal) {
-              stepWait.signal.addEventListener('abort', onAbort, { once: true });
-              if (stepWait.signal.aborted) onAbort();
-            }
-          });
-        }
-      }
-      out.loadState = wanted;
-    }
-
-    const resolvedSelector = resolveSelector(args);
-
-    if (args.ref !== undefined) {
-      const { element } = session.lookupRef(tab.id, args.ref);
-      const rawFrameId = args.frameId ? session.resolveFrameId(args.frameId) : undefined;
-      if (rawFrameId && element.frame.id !== rawFrameId) {
-        throw new StaleElementError('ref belongs to a different frame');
-      }
-      const desiredState = args.state ?? (args.visible === false ? 'attached' : 'visible');
-      const isElementGone = () =>
-        element.frame.detached ||
-        element.session.closed ||
-        element.frame.generation !== element.generation ||
-        element.frame.session !== element.session;
-
-      if (desiredState === 'detached' || desiredState === 'hidden') {
-        if (!isElementGone()) {
-          await poll(
-            async (pollStep) => {
-              if (isElementGone()) return true;
-              try {
-                const ok = await element.evaluate(checkRefState, desiredState, {
-                  world: 'isolated',
-                  ...pollStep,
-                });
-                return ok ? true : undefined;
-              } catch (error) {
-                if (
-                  error instanceof StaleElementError ||
-                  isNodeGone(error) ||
-                  isContextGone(error)
-                ) {
-                  return true;
-                }
-                throw error;
-              }
-            },
-            step(),
-            `ref ${args.ref} to become ${desiredState}`,
-          );
-        }
-        out.ref = args.ref;
-        out.state = desiredState;
-        out.frameId = session.frameAlias(element.frame.id);
-      } else {
-        element.assertValid();
-        await poll(
-          async (pollStep) => {
-            const ok = await element.evaluate(checkRefState, desiredState, {
-              world: 'isolated',
-              ...pollStep,
-            });
-            return ok ? true : undefined;
-          },
-          step(),
-          `ref ${args.ref} to become ${desiredState}`,
-        );
-        const desc = await session.describe(element, step());
-        out.element = desc;
-        out.ref = args.ref;
-        out.state = desiredState;
-      }
-    } else if (resolvedSelector !== undefined) {
-      const desiredState = args.state ?? (args.visible ? 'visible' : 'attached');
-      const isRole = typeof resolvedSelector === 'object' && 'role' in resolvedSelector;
-      const visibilityFilter =
-        desiredState === 'attached' || desiredState === 'detached'
-          ? undefined
-          : { visible: true, enabled: desiredState === 'enabled' ? true : undefined };
-      let matchedElement: Element | undefined;
-      let matchedAx: { role: string; name: string } | undefined;
-      await poll(
-        async (pollStep) => {
-          try {
-            const frame = await resolveFrame();
-            if (isRole) {
-              const matches = await session.findByRole(frame, resolvedSelector, pollStep, {
-                limit: 1,
-                ...visibilityFilter,
-              });
-              if (desiredState === 'detached' || desiredState === 'hidden') {
-                return matches.length === 0 ? true : undefined;
-              }
-              if (!matches.length) return undefined;
-              const first = matches[0]!;
-              matchedElement = first.element;
-              matchedAx = { role: first.role, name: first.name };
-              return true;
-            }
-            const elements = await query(
-              frame,
-              resolvedSelector as Exclude<Selector, { role: string }>,
-              { limit: 1, ...pollStep },
-              undefined,
-              visibilityFilter,
-            );
-            if (desiredState === 'detached' || desiredState === 'hidden') {
-              return elements.length === 0 ? true : undefined;
-            }
-            if (!elements.length) return undefined;
-            matchedElement = elements[0]!;
-            matchedAx = undefined;
-            return true;
-          } catch (error) {
-            if (error instanceof StaleElementError || isFrameGone(error) || isContextGone(error))
-              return undefined;
-            throw error;
-          }
-        },
-        step(),
-        `selector ${JSON.stringify(resolvedSelector)} (${desiredState})`,
-      );
-      out.state = desiredState;
-      if (matchedElement) {
-        const desc = await session.describe(matchedElement, step(), matchedAx);
-        out.element = desc;
-      }
-    }
-
-    const checkVisibleText = async (needle: string, pollStep: WaitOptions): Promise<boolean> => {
-      const frame = await resolveFrame();
-      if (!normalizeText(needle)) return false;
-      const fast = await frame.evaluate<boolean>(
-        `(${hasVisibleTextInTree.toString()})(null, ${JSON.stringify(needle)})`,
-        undefined,
-        { world: 'isolated', ...pollStep },
-      );
-      if (fast) return true;
-      return session
-        .worldPoolFor(frame.session)
-        .world(frame.id)
-        .withClosedShadowRoots(hasVisibleTextInTree, needle, pollStep)
-        .catch(() => false);
-    };
-
-    const waitForText = (needle: string, expectPresent: boolean) =>
-      poll(
-        async (pollStep) => {
-          try {
-            return (await checkVisibleText(needle, pollStep)) === expectPresent ? true : undefined;
-          } catch (error) {
-            if (error instanceof StaleElementError || isFrameGone(error) || isContextGone(error))
-              return undefined;
-            throw error;
-          }
-        },
-        step(),
-        expectPresent
-          ? `visible text ${JSON.stringify(needle)}`
-          : `text ${JSON.stringify(needle)} to disappear`,
-      );
-
-    if (args.text !== undefined) {
-      await waitForText(args.text, true);
-      out.text = args.text;
-    }
-
-    if (args.textGone !== undefined) {
-      await waitForText(args.textGone, false);
-      out.textGone = args.textGone;
-    }
-
-    out.url = matchedUrlOverride ?? tab.url;
-    return out;
-  } catch (error) {
-    if (!waitOptions.signal.aborted && (openedDialog || dialogAbort.signal.aborted)) {
-      return {
-        matched: false,
-        interruptedByDialog: true,
-        tabId: displayTabId,
-        url: tab.url,
-        dialog: openedDialog ?? session.dialog(tab.id),
-      };
-    }
-    throw error;
-  } finally {
-    offDialog();
-  }
-}
-
 async function withModifiers<T>(
   tab: Tab,
   modifiers: ReadonlyArray<'Alt' | 'Control' | 'Meta' | 'Shift'> | undefined,
-  waitOptions: WaitOptions,
+  activate: () => Promise<void>,
+  modifierOptions: () => InputOptions,
   work: () => Promise<T>,
 ): Promise<T> {
   if (!modifiers?.length) return work();
@@ -826,9 +503,9 @@ async function withModifiers<T>(
   const held: string[] = [];
   let workDone = false;
   try {
-    await tab.activate();
+    await activate();
     for (const mod of unique) {
-      await tab.keyboard.down(mod, waitOptions);
+      await tab.keyboard.down(mod, modifierOptions());
       held.push(mod);
     }
     const res = await work();
@@ -890,32 +567,108 @@ async function enrichErrorWithDiagnostics(
 
 /**
  * Executes a single validated browser interaction step, enforcing `beforeAction` policy hooks,
- * capturing post-write control values, and attaching obstruction / stale-ref candidate diagnostics.
+ * post-guard document identity checks, dispatch-boundary `newDocument` baselines, node-identity
+ * `textFile` redaction, post-write control readback, and obstruction/stale-ref diagnostics.
  */
 export async function executeInteractionStep(options: {
   session: BrowserMcpSession;
   tab: Tab;
   step: ExecutableStep;
-  timeout?: number;
+  preparedWait?: NormalizedWaitStep;
+  exec: ToolExecution;
   signal: AbortSignal;
   guardAction: (ctx: BrowserActionContext) => Promise<void>;
   registerFinalize?: (fn: (ctx: ActFinalizeContext) => Promise<void>) => void;
+  registerWatchFrame?: (frame: Frame) => void;
   batch?: { stepIndex: number; totalSteps: number };
+  batchState?: BatchExecutionState;
 }): Promise<{ receipt: Record<string, unknown>; preferredFrame?: Frame }> {
-  const { session, tab, step, timeout, signal, guardAction, registerFinalize, batch } = options;
+  const {
+    session,
+    tab,
+    step,
+    preparedWait,
+    exec,
+    signal,
+    guardAction,
+    registerFinalize,
+    registerWatchFrame,
+    batch,
+    batchState,
+  } = options;
   const displayTabId = session.tabAlias(tab.id);
-  const wait: WaitOptions = { timeout, signal };
+  const nextWait = (): WaitOptions => exec.remaining(signal);
 
-  const guard = (extra?: Partial<Pick<BrowserActionContext, 'element' | 'toElement' | 'dialog'>>) =>
-    guardAction({
-      action: step.action,
-      tabId: displayTabId,
-      tab,
-      ...extra,
-      args: step,
-      ...(batch ? { batch } : {}),
+  // Unified per-step dispatch tracker driving navigation baselines, pre-input DocumentPin
+  // enforcement across async activation/queuing, and post-dispatch retryability classification.
+  // Reset per-step navigationBaseline for every non-wait step so no zero-dispatch or failed step
+  // can ever inherit an earlier step's baseline, while DispatchLedger tracks step & batch facts.
+  const ledger = batchState?.ledger ?? new DispatchLedger();
+  ledger.beginStep();
+  if (step.action !== 'wait') {
+    recordNoOpBaseline(batchState, `Preceding ${step.action} step did not dispatch input`);
+  }
+  let baselineCaptured = false;
+  const markDispatchedOnly = () => {
+    ledger.markDispatched();
+  };
+  const captureBaselineNow = (rearm = false) => {
+    markDispatchedOnly();
+    if (baselineCaptured && !rearm) return;
+    baselineCaptured = true;
+    recordDispatchedBaseline(batchState, tab);
+  };
+  const makeInputWait = (): InputOptions => ({
+    ...nextWait(),
+    onFirstDispatch: captureBaselineNow,
+  });
+  const assertPins = (pins: readonly DocumentPin[]) => {
+    for (const pin of pins) assertDocumentPin(session, tab, pin, step.action);
+  };
+  const pinnedInputWait = (...pins: DocumentPin[]): InputOptions => ({
+    ...makeInputWait(),
+    guard: (checkpoint) => {
+      // Skip post-press mousePressed and trailing/pause step checkpoints after the primary action
+      // trigger has been dispatched so an action whose own handler updates the route finishes
+      // honestly. Explicit pre-mutation checkpoints (`phase: 'before'`), unspecified `step`
+      // checkpoints, and all concrete pre-dispatch input checkpoints always revalidate the shared
+      // deadline and DocumentPin.
+      if (checkpoint.type === 'mousePressed') return;
+      if (
+        checkpoint.type === 'step' &&
+        (checkpoint.phase === 'after' || checkpoint.phase === 'pause') &&
+        baselineCaptured
+      ) {
+        return;
+      }
+      nextWait();
+      assertPins(pins);
+    },
+  });
+  const activateWithPins = async (...pins: DocumentPin[]) => {
+    assertPins(pins);
+    const slice = nextWait();
+    await bounded(tab.activate(), slice, 'Activating tab');
+    nextWait();
+    assertPins(pins);
+  };
+
+  const guard = async (
+    extra?: Partial<Pick<BrowserActionContext, 'element' | 'toElement' | 'dialog'>>,
+  ) => {
+    await exec.guard(
+      guardAction,
+      {
+        action: step.action,
+        tabId: displayTabId,
+        tab,
+        ...extra,
+        args: step,
+        ...(batch ? { batch } : {}),
+      },
       signal,
-    });
+    );
+  };
 
   const withRefDiag = async <T>(
     resolved: { element?: Element; meta?: RefMeta } | undefined,
@@ -956,53 +709,226 @@ export async function executeInteractionStep(options: {
     element?: Element;
     frameGenBefore?: number;
     submit?: boolean;
+    submitWait?: InputOptions;
     fillRef?: string;
+    writtenText?: string;
+    fromFile?: boolean;
+    verifyFullValue?: boolean;
   }): Promise<{ receipt: Record<string, unknown>; preferredFrame?: Frame }> => {
-    const { baseReceipt, mainGenBefore, element, frameGenBefore, submit, fillRef } = edit;
+    const {
+      baseReceipt,
+      mainGenBefore,
+      element,
+      frameGenBefore,
+      submit,
+      submitWait,
+      fillRef,
+      writtenText,
+      fromFile,
+      verifyFullValue,
+    } = edit;
     let interrupted = interruptionReason(mainGenBefore, element?.frame, frameGenBefore);
+    // Redact value readback whenever either this write came from textFile OR the target node
+    // already holds sensitive textFile content from an earlier step/batch.
+    const sensitive = Boolean(fromFile || (element && session.isSensitiveElement(element)));
     let value: unknown = null;
     let valueReadOk = false;
-    if (element && !interrupted) {
-      value = await element
-        .readPostEditControlValue({ timeout: 1000, signal })
-        .then((v) => {
+    let plainReadIsProxy = false;
+    let sensitiveCheck: ElementValueCheck | null = null;
+    let readbackSlice: WaitOptions | undefined;
+    try {
+      readbackSlice = exec.cap(1000, signal);
+    } catch {
+      readbackSlice = undefined;
+    }
+    if (element && !interrupted && readbackSlice) {
+      if (sensitive) {
+        if (!element.lastEditableWasProxy) {
+          const verifyTarget = element.lastEditedElement ?? element;
+          const childTarget =
+            !element.lastEditedElement && element.lastEditableChildTarget
+              ? element.lastEditableChildTarget
+              : undefined;
+          sensitiveCheck = await verifyTarget
+            .evaluate(
+              checkElementValueInPage,
+              {
+                expected: writtenText ?? '',
+                ...(childTarget ? { childTarget } : {}),
+                includePreview: false,
+              },
+              { world: 'isolated', ...readbackSlice },
+            )
+            .catch(() => null);
+        }
+      } else {
+        const readState = await element.readPostEditControlState(readbackSlice).catch(() => null);
+        if (readState) {
           valueReadOk = true;
-          return v;
-        })
-        .catch(() => null);
+          value = readState.value;
+          plainReadIsProxy = Boolean(readState.isProxy);
+        }
+      }
       interrupted = interruptionReason(mainGenBefore, element.frame, frameGenBefore);
     }
     const stillSameDoc = !interrupted;
-    const valueOmitted =
-      element && stillSameDoc && valueReadOk && value === null && element.lastEditableWasProxy
+    let isProxyControl = Boolean(
+      element?.lastEditableWasProxy || sensitiveCheck?.isProxy || plainReadIsProxy,
+    );
+    const markStepRecordProxy = () => {
+      if (batch === undefined || !batchState) return;
+      const prev = batchState.stepInputs.get(batch.stepIndex);
+      if (prev && !prev.proxyTextarea) {
+        batchState.stepInputs.set(batch.stepIndex, { ...prev, proxyTextarea: true });
+      }
+    };
+    if (isProxyControl) markStepRecordProxy();
+    const getValueOmitted = () =>
+      element && stillSameDoc && isProxyControl && (sensitive || (valueReadOk && value === null))
         ? 'proxy-textarea'
         : undefined;
+    const redactedValueFields = (): Record<string, unknown> => {
+      const expectedLength = writtenText?.length ?? 0;
+      const valueOmitted = getValueOmitted();
+      if (valueOmitted) {
+        return fromFile
+          ? { writtenLength: expectedLength, valueOmitted }
+          : { valueOmitted, valueRedacted: true };
+      }
+      if (
+        element &&
+        stillSameDoc &&
+        sensitiveCheck &&
+        sensitiveCheck.connected &&
+        !sensitiveCheck.isProxy
+      ) {
+        const lengthOrMask = sensitiveCheck.isPassword
+          ? { valueMasked: true }
+          : { valueLength: sensitiveCheck.length };
+        if (fromFile) {
+          return {
+            ...lengthOrMask,
+            verified: sensitiveCheck.matches,
+            ...(sensitiveCheck.matches ? {} : { expectedLength }),
+          };
+        }
+        return { ...lengthOrMask, valueRedacted: true };
+      }
+      return fromFile ? { writtenLength: expectedLength } : { valueRedacted: true };
+    };
+    if (
+      submit &&
+      stillSameDoc &&
+      fromFile &&
+      verifyFullValue &&
+      !isProxyControl &&
+      sensitiveCheck &&
+      sensitiveCheck.connected &&
+      !sensitiveCheck.matches
+    ) {
+      throw new EnrichedStepError(
+        new ActionabilityError(
+          'Aborted submit because written textFile content did not match target control value',
+        ),
+        {
+          retryable: false,
+          textWritten: true,
+          submitted: false,
+          ...redactedValueFields(),
+        },
+      );
+    }
     if (submit && stillSameDoc) {
+      let enterStarted = false;
       try {
-        await tab.keyboard.press('Enter', wait);
+        const enterBudget = nextWait();
+        const baseSubmitWait = submitWait ?? makeInputWait();
+        const enterWait: InputOptions = element
+          ? {
+              ...baseSubmitWait,
+              ...enterBudget,
+              guard: async (checkpoint) => {
+                // Re-check shared batch/step deadline before dispatching Enter.
+                nextWait();
+                // For textFile full-replace submits, combine final focus + full-value verification
+                // inside one Runtime.callFunctionOn on the action-scoped handle at Enter keyDown so
+                // a reset during readback cleanup or DOM.resolveNode cannot slip through.
+                if (
+                  checkpoint.type === 'keyDown' &&
+                  fromFile &&
+                  verifyFullValue &&
+                  !isProxyControl
+                ) {
+                  const probe = await element.checkEditTargetBeforeSubmit({
+                    ...exec.cap(1000, signal),
+                    expectedValue: writtenText ?? '',
+                  });
+                  if (!probe.focused) {
+                    throw new ActionabilityError('Edit target lost focus before submit');
+                  }
+                  if (probe.check) {
+                    sensitiveCheck = probe.check;
+                    if (probe.check.isProxy) {
+                      isProxyControl = true;
+                      markStepRecordProxy();
+                    } else if (!probe.check.connected) {
+                      throw new StaleElementError('Edit target was disconnected before submit', {
+                        reason: 'node-detached',
+                      });
+                    } else if (!probe.check.matches) {
+                      throw new ActionabilityError(
+                        'Aborted submit because written textFile content did not match target control value',
+                      );
+                    }
+                  }
+                } else if (checkpoint.type === 'keyDown' || checkpoint.type === 'char') {
+                  await element.assertEditTargetFocused(
+                    exec.cap(1000, signal),
+                    'Edit target lost focus before submit',
+                  );
+                }
+                await baseSubmitWait.guard?.(checkpoint);
+              },
+            }
+          : { ...baseSubmitWait, ...enterBudget };
+        enterStarted = true;
+        await tab.keyboard.press('Enter', enterWait);
       } catch (error) {
-        const enterNotSent = error instanceof InputActionError && !inputWasSent(error);
+        const enterNotSent =
+          !enterStarted || (error instanceof InputActionError && !inputWasSent(error));
+        const valueOmitted = getValueOmitted();
         throw new EnrichedStepError(error, {
           retryable: false,
           textWritten: true,
           submitted: enterNotSent ? false : 'unknown',
-          ...(element ? (value !== null ? { value } : valueOmitted ? { valueOmitted } : {}) : {}),
+          ...(sensitive
+            ? redactedValueFields()
+            : element
+              ? value !== null
+                ? { value }
+                : valueOmitted
+                  ? { valueOmitted }
+                  : {}
+              : {}),
         });
       }
     }
+    const finalValueOmitted = getValueOmitted();
     return {
       receipt: {
         ...baseReceipt,
         ...(fillRef !== undefined
           ? { filled: submit && !stillSameDoc ? true : fillRef, ref: fillRef }
           : {}),
-        ...(element
-          ? stillSameDoc && value !== null
-            ? { value }
-            : valueOmitted
-              ? { valueOmitted }
-              : {}
-          : {}),
+        ...(sensitive
+          ? redactedValueFields()
+          : element
+            ? stillSameDoc && value !== null
+              ? { value }
+              : finalValueOmitted
+                ? { valueOmitted: finalValueOmitted }
+                : {}
+            : {}),
         ...(submit ? (stillSameDoc ? { submitted: true } : { interruptedBy: interrupted }) : {}),
       },
       ...(element ? { preferredFrame: element.frame } : {}),
@@ -1011,595 +937,1008 @@ export async function executeInteractionStep(options: {
 
   const resolveRefWithCandidates = async (
     ref: string,
-  ): Promise<{ element: Element; meta?: RefMeta }> => {
+  ): Promise<{
+    element: Element;
+    ref: string;
+    frameId: string;
+    pin: DocumentPin;
+    mainPin: DocumentPin;
+    meta?: RefMeta;
+    dynamic: false;
+  }> => {
     const meta = session.refMeta(ref);
-    return withRefDiag({ meta }, async () => ({ element: session.element(tab.id, ref), meta }));
+    return withRefDiag({ meta }, async () => {
+      const element = session.element(tab.id, ref);
+      return {
+        element,
+        ref,
+        frameId: session.frameAlias(element.frame.id),
+        pin: captureDocumentPin(element.frame),
+        mainPin: captureDocumentPin(tab.mainFrame),
+        meta,
+        dynamic: false as const,
+      };
+    });
   };
 
-  switch (step.action) {
-    case 'click': {
-      const resolved = await resolveRefWithCandidates(step.ref);
-      await guard({ element: resolved.element });
-      return withRefDiag(resolved, async () => {
-        const probeFrame = resolved.element.frame;
-        const probeGen = probeFrame.generation;
-        const probeId = registerFinalize ? randomUUID() : undefined;
-        let probeArmed = false;
-        const disarmProbe = () => {
-          if (!probeArmed || !probeId) return Promise.resolve(null);
-          probeArmed = false;
-          if (tab.closed || probeFrame.detached || probeFrame.generation !== probeGen)
-            return Promise.resolve(null);
-          return probeFrame
-            .evaluate(finishClickEffectProbe, probeId, { world: 'isolated', timeout: 500, signal })
-            .catch(() => null);
-        };
-        if (probeId) {
-          probeArmed =
-            (await resolved.element
-              .evaluate(
-                startClickEffectProbe,
-                { id: probeId, ttlMs: (timeout ?? 10_000) + 2_000 },
-                { world: 'isolated', timeout: 500, signal },
-              )
-              .catch(() => false)) === true;
-        }
-        let point;
-        try {
-          point = await withModifiers(tab, step.modifiers, wait, () =>
-            resolved.element.click({
-              button: step.button ?? 'left',
-              clickCount: step.clickCount ?? 1,
-              ...wait,
-            }),
-          );
-        } catch (error) {
-          await disarmProbe();
-          throw error;
-        }
-        const receipt: Record<string, unknown> = { action: 'click', clicked: step.ref, point };
-        if (registerFinalize) {
-          registerFinalize(async (ctx) => {
-            const snap = ctx.pending || session.dialog(tab.id) ? null : await disarmProbe();
-            if (ctx.pending) probeArmed = false;
-            const observed = classifyClickObservedChange(
-              ctx,
-              snap && typeof snap === 'object' && typeof snap.mutated === 'boolean' ? snap : null,
-              probeFrame.detached || probeFrame.generation !== probeGen,
-            );
-            if (observed !== undefined) receipt.observedChange = observed;
-          });
-        }
-        return {
-          receipt,
-          preferredFrame: probeFrame,
-        };
-      });
-    }
+  const resolveStepElement = async (s: {
+    action: string;
+    ref?: string;
+    target?: LocatorInput;
+    frameId?: string;
+    frame?: FrameLocatorInput;
+  }): Promise<{
+    element: Element;
+    ref: string;
+    frameId: string;
+    pin: DocumentPin;
+    mainPin: DocumentPin;
+    meta?: RefMeta;
+    dynamic: boolean;
+  }> => {
+    if (s.ref !== undefined) return resolveRefWithCandidates(s.ref);
+    const normalized = normalizeLocator(s.target!, `${s.action}.target`);
+    const frameTarget = validateFrameTarget(s.frameId, s.frame, `${s.action}.frame`);
+    const resolved = await resolveUniqueTarget(session, tab, frameTarget, normalized, nextWait());
+    return { ...resolved, mainPin: captureDocumentPin(tab.mainFrame), dynamic: true };
+  };
 
-    case 'click_at': {
-      await guard();
-      await tab.activate();
-      await withModifiers(tab, step.modifiers, wait, () =>
-        tab.mouse.click(step.x, step.y, {
-          button: step.button ?? 'left',
-          clickCount: step.clickCount ?? 1,
-          ...wait,
-        }),
-      );
-      return {
-        receipt: { action: 'click_at', point: { x: step.x, y: step.y } },
-        preferredFrame: tab.mainFrame,
-      };
+  const verifyPostGuardTarget = (resolved: {
+    element: Element;
+    pin: DocumentPin;
+    mainPin: DocumentPin;
+  }) => {
+    resolved.element.assertValid();
+    assertDocumentPin(session, tab, resolved.pin, step.action);
+    if (resolved.element.frame !== tab.mainFrame) {
+      assertDocumentPin(session, tab, resolved.mainPin, step.action);
     }
+  };
 
-    case 'hover': {
-      validateInteractionStep(step);
-      if (step.ref !== undefined) {
-        const resolved = await resolveRefWithCandidates(step.ref);
+  const resolveStepText = (s: {
+    text?: string;
+    textFile?: string;
+  }): { text: string; fromFile: boolean } => {
+    if (s.textFile !== undefined) {
+      const preloaded =
+        batch !== undefined ? batchState?.preloadedTextFiles?.get(batch.stepIndex) : undefined;
+      if (preloaded === undefined) {
+        throw new Error(`Missing preloaded textFile for step ${batch?.stepIndex ?? 0}`);
+      }
+      return { text: preloaded, fromFile: true };
+    }
+    return { text: s.text!, fromFile: false };
+  };
+
+  const runStep = async (): Promise<{
+    receipt: Record<string, unknown>;
+    preferredFrame?: Frame;
+  }> => {
+    switch (step.action) {
+      case 'click': {
+        const resolved = await resolveStepElement(step);
         await guard({ element: resolved.element });
+        verifyPostGuardTarget(resolved);
+        registerWatchFrame?.(resolved.element.frame);
         return withRefDiag(resolved, async () => {
-          const point = await resolved.element.hover(wait);
+          const probeFrame = resolved.element.frame;
+          const probeGen = probeFrame.generation;
+          const probeId = registerFinalize ? randomUUID() : undefined;
+          let probeArmed = false;
+          const disarmProbe = () => {
+            if (!probeArmed || !probeId) return Promise.resolve(null);
+            probeArmed = false;
+            if (tab.closed || probeFrame.detached || probeFrame.generation !== probeGen)
+              return Promise.resolve(null);
+            return probeFrame
+              .evaluate(finishClickEffectProbe, probeId, {
+                world: 'isolated',
+                ...exec.cleanup(500),
+              })
+              .catch(() => null);
+          };
+          let point;
+          try {
+            if (probeId) {
+              const probeSlice = exec.cap(500, signal);
+              probeArmed =
+                (await resolved.element
+                  .evaluate(
+                    startClickEffectProbe,
+                    { id: probeId, ttlMs: (exec.remainingMs(signal) ?? 10_000) + 2_000 },
+                    { world: 'isolated', ...probeSlice },
+                  )
+                  .catch(() => false)) === true;
+              nextWait();
+            }
+            const pins =
+              resolved.element.frame !== tab.mainFrame
+                ? [resolved.pin, resolved.mainPin]
+                : [resolved.pin];
+            const modifierWait = (): InputOptions => ({
+              ...pinnedInputWait(...pins),
+              onFirstDispatch: markDispatchedOnly,
+            });
+            point = await withModifiers(
+              tab,
+              step.modifiers,
+              () => activateWithPins(...pins),
+              modifierWait,
+              () =>
+                resolved.element.click({
+                  button: step.button ?? 'left',
+                  clickCount: step.clickCount ?? 1,
+                  ...pinnedInputWait(...pins),
+                }),
+            );
+          } catch (error) {
+            await disarmProbe();
+            throw error;
+          }
+          const receipt: Record<string, unknown> = {
+            action: 'click',
+            clicked: resolved.ref,
+            ...(resolved.dynamic ? { ref: resolved.ref, frameId: resolved.frameId } : {}),
+            point,
+          };
+          if (registerFinalize) {
+            registerFinalize(async (ctx) => {
+              const snap = ctx.pending || session.dialog(tab.id) ? null : await disarmProbe();
+              if (ctx.pending) probeArmed = false;
+              const observed = classifyClickObservedChange(
+                ctx,
+                snap && typeof snap === 'object' && typeof snap.mutated === 'boolean' ? snap : null,
+                probeFrame.detached || probeFrame.generation !== probeGen,
+              );
+              if (observed !== undefined) receipt.observedChange = observed;
+            });
+          }
           return {
-            receipt: { action: 'hover', ref: step.ref, point },
-            preferredFrame: resolved.element.frame,
+            receipt,
+            preferredFrame: probeFrame,
           };
         });
       }
-      await guard();
-      await tab.activate();
-      await tab.mouse.move(step.x!, step.y!, wait);
-      return {
-        receipt: { action: 'hover', point: { x: step.x!, y: step.y! } },
-        preferredFrame: tab.mainFrame,
-      };
-    }
 
-    case 'drag': {
-      const fromRef =
-        typeof step.from === 'string' ? step.from : 'ref' in step.from ? step.from.ref : undefined;
-      const toRef =
-        typeof step.to === 'string' ? step.to : 'ref' in step.to ? step.to.ref : undefined;
-      const fromResolved = fromRef ? await resolveRefWithCandidates(fromRef) : undefined;
-      const toResolved = toRef ? await resolveRefWithCandidates(toRef) : undefined;
-      await guard({
-        ...(fromResolved ? { element: fromResolved.element } : {}),
-        ...(toResolved ? { toElement: toResolved.element } : {}),
-      });
-      return withRefDiag(fromResolved, async () => {
-        if (fromResolved) {
-          const target = toResolved ? toResolved.element : (step.to as { x: number; y: number });
-          const dragged = await fromResolved.element.dragTo(target, {
-            mode: step.mode ?? 'auto',
-            steps: step.steps,
-            ...wait,
-          });
-          return {
-            receipt: {
-              action: 'drag',
-              ...(fromRef ? { dragged: fromRef } : {}),
-              ...dragged,
-            },
-            preferredFrame: toResolved?.element.frame ?? fromResolved.element.frame,
-          };
-        }
-        const fromPt = step.from as { x: number; y: number };
-        const toPt = toResolved
-          ? await toResolved.element.clickablePoint(wait)
-          : (step.to as { x: number; y: number });
-        await tab.activate();
-        await tab.mouse.drag(fromPt, toPt, step.steps, wait);
+      case 'click_at': {
+        const mainPin = captureDocumentPin(tab.mainFrame);
+        await guard();
+        const modifierWait = (): InputOptions => ({
+          ...pinnedInputWait(mainPin),
+          onFirstDispatch: markDispatchedOnly,
+        });
+        if (!step.modifiers?.length) await activateWithPins(mainPin);
+        await withModifiers(
+          tab,
+          step.modifiers,
+          () => activateWithPins(mainPin),
+          modifierWait,
+          () =>
+            tab.mouse.click(step.x, step.y, {
+              button: step.button ?? 'left',
+              clickCount: step.clickCount ?? 1,
+              ...pinnedInputWait(mainPin),
+            }),
+        );
         return {
-          receipt: { action: 'drag', from: fromPt, to: toPt, html5: false },
-          preferredFrame: toResolved?.element.frame ?? tab.mainFrame,
+          receipt: { action: 'click_at', point: { x: step.x, y: step.y } },
+          preferredFrame: tab.mainFrame,
         };
-      });
-    }
+      }
 
-    case 'fill': {
-      const resolved = await resolveRefWithCandidates(step.ref);
-      const frameGenBefore = resolved.element.frame.generation;
-      const mainGenBefore = tab.mainFrame.generation;
-      await guard({ element: resolved.element });
-      return withRefDiag(resolved, async () => {
-        await resolved.element.fill(step.text, {
-          ...(step.clearStrategy ? { clearStrategy: step.clearStrategy } : {}),
-          ...(step.cadence ? { cadence: step.cadence } : {}),
-          ...wait,
-        });
-        return finishTextEdit({
-          baseReceipt: { action: 'fill' },
-          fillRef: step.ref,
-          element: resolved.element,
-          frameGenBefore,
-          mainGenBefore,
-          submit: step.submit,
-        });
-      });
-    }
-
-    case 'type': {
-      validateInteractionStep(step);
-      const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
-      const frameGenBefore = resolved?.element.frame.generation;
-      const mainGenBefore = tab.mainFrame.generation;
-      await guard(resolved ? { element: resolved.element } : undefined);
-      return withRefDiag(resolved, async () => {
-        if (resolved) {
-          const input = await resolved.element.type(step.text, {
-            replace: step.replace,
-            ...(step.clearStrategy ? { clearStrategy: step.clearStrategy } : {}),
-            ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
-            ...wait,
+      case 'hover': {
+        if (step.ref !== undefined) {
+          const resolved = await resolveRefWithCandidates(step.ref);
+          await guard({ element: resolved.element });
+          verifyPostGuardTarget(resolved);
+          return withRefDiag(resolved, async () => {
+            const pins =
+              resolved.element.frame !== tab.mainFrame
+                ? [resolved.pin, resolved.mainPin]
+                : [resolved.pin];
+            const point = await resolved.element.hover(pinnedInputWait(...pins));
+            if (!baselineCaptured) {
+              recordNoOpBaseline(
+                batchState,
+                'Preceding hover step did not dispatch pointer movement',
+              );
+            }
+            return {
+              receipt: { action: 'hover', ref: step.ref, point },
+              preferredFrame: resolved.element.frame,
+            };
           });
-          return finishTextEdit({
-            baseReceipt: { action: 'type', typed: true, ref: step.ref, input },
+        }
+        const mainPin = captureDocumentPin(tab.mainFrame);
+        await guard();
+        await activateWithPins(mainPin);
+        await tab.mouse.move(step.x!, step.y!, pinnedInputWait(mainPin));
+        if (!baselineCaptured) {
+          recordNoOpBaseline(batchState, 'Preceding hover step did not dispatch pointer movement');
+        }
+        return {
+          receipt: { action: 'hover', point: { x: step.x!, y: step.y! } },
+          preferredFrame: tab.mainFrame,
+        };
+      }
+
+      case 'drag': {
+        const fromRef =
+          typeof step.from === 'string'
+            ? step.from
+            : 'ref' in step.from
+              ? step.from.ref
+              : undefined;
+        const toRef =
+          typeof step.to === 'string' ? step.to : 'ref' in step.to ? step.to.ref : undefined;
+        const fromResolved = fromRef ? await resolveRefWithCandidates(fromRef) : undefined;
+        const toResolved = toRef ? await resolveRefWithCandidates(toRef) : undefined;
+        const pins: DocumentPin[] = [];
+        if (fromResolved) pins.push(fromResolved.pin);
+        if (toResolved) pins.push(toResolved.pin);
+        if (!fromResolved && !toResolved) pins.push(captureDocumentPin(tab.mainFrame));
+        await guard({
+          ...(fromResolved ? { element: fromResolved.element } : {}),
+          ...(toResolved ? { toElement: toResolved.element } : {}),
+        });
+        fromResolved?.element.assertValid();
+        toResolved?.element.assertValid();
+        assertPins(pins);
+        const pinnedWait = pinnedInputWait(...pins);
+        return withRefDiag(fromResolved, async () => {
+          if (fromResolved) {
+            const target = toResolved ? toResolved.element : (step.to as { x: number; y: number });
+            const dragged = await fromResolved.element.dragTo(target, {
+              mode: step.mode ?? 'auto',
+              steps: step.steps,
+              ...pinnedWait,
+            });
+            return {
+              receipt: {
+                action: 'drag',
+                ...(fromRef ? { dragged: fromRef } : {}),
+                ...dragged,
+              },
+              preferredFrame: toResolved?.element.frame ?? fromResolved.element.frame,
+            };
+          }
+          const fromPt = step.from as { x: number; y: number };
+          const toPt = toResolved
+            ? await toResolved.element.clickablePoint(nextWait())
+            : (step.to as { x: number; y: number });
+          await activateWithPins(...pins);
+          await tab.mouse.drag(fromPt, toPt, step.steps, pinnedInputWait(...pins));
+          return {
+            receipt: { action: 'drag', from: fromPt, to: toPt, html5: false },
+            preferredFrame: toResolved?.element.frame ?? tab.mainFrame,
+          };
+        });
+      }
+
+      case 'fill': {
+        const resolved = await resolveStepElement(step);
+        const { text, fromFile } = await resolveStepText(step);
+        const frameGenBefore = resolved.element.frame.generation;
+        const mainGenBefore = tab.mainFrame.generation;
+        await guard({ element: resolved.element });
+        verifyPostGuardTarget(resolved);
+        registerWatchFrame?.(resolved.element.frame);
+        return withRefDiag(resolved, async () => {
+          const pins =
+            resolved.element.frame !== tab.mainFrame
+              ? [resolved.pin, resolved.mainPin]
+              : [resolved.pin];
+          const pinnedWait = pinnedInputWait(...pins);
+          // Mark sensitive node identity before input begins and again in finally; require the
+          // resolved child backendNodeId when writing textFile into a wrapper control so the real
+          // input cannot later be queried unredacted via its own ref.
+          if (fromFile) session.markSensitiveElement(resolved.element);
+          try {
+            await resolved.element.fill(text, {
+              ...(step.clearStrategy ? { clearStrategy: step.clearStrategy } : {}),
+              ...(step.cadence ? { cadence: step.cadence } : {}),
+              requireResolvedChildIdentity: true,
+              ...pinnedWait,
+            });
+          } finally {
+            if (fromFile) session.markSensitiveElement(resolved.element);
+          }
+          if (batch !== undefined && batchState) {
+            // Freeze the actual edited element (and child metadata) at this step's completion
+            // so later edits on the same wrapper cannot overwrite earlier matchStepIndex bindings.
+            const editedElement = resolved.element.lastEditedElement ?? resolved.element;
+            batchState.stepInputs.set(batch.stepIndex, {
+              sourceElement: resolved.element,
+              editedElement,
+              ...(editedElement === resolved.element && resolved.element.lastEditableChildTarget
+                ? { childTarget: resolved.element.lastEditableChildTarget }
+                : {}),
+              ...(editedElement === resolved.element && resolved.element.lastEditedChildIdentityLost
+                ? { childIdentityLost: true }
+                : {}),
+              ...(resolved.element.lastEditableWasProxy ? { proxyTextarea: true } : {}),
+              ref: resolved.ref,
+              text,
+              fromFile,
+            });
+          }
+          const finished = await finishTextEdit({
+            baseReceipt: {
+              action: 'fill',
+              ...(resolved.dynamic ? { frameId: resolved.frameId } : {}),
+            },
+            fillRef: resolved.ref,
             element: resolved.element,
             frameGenBefore,
             mainGenBefore,
             submit: step.submit,
+            submitWait: pinnedWait,
+            writtenText: text,
+            fromFile,
+            verifyFullValue: true,
           });
-        }
-        await tab.activate();
-        await tab.keyboard.type(step.text, {
-          ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
-          ...wait,
-        });
-        return finishTextEdit({
-          baseReceipt: { action: 'type', typed: true },
-          mainGenBefore,
-          submit: step.submit,
-        });
-      });
-    }
-
-    case 'press_key': {
-      await guard();
-      await tab.activate();
-      const repeat = step.repeat ?? 1;
-      const mainGenBefore = tab.mainFrame.generation;
-      let completedRepeats = 0;
-      try {
-        for (let i = 0; i < repeat; i++) {
-          const interrupted = i > 0 ? interruptionReason(mainGenBefore) : undefined;
-          if (interrupted) {
-            return {
-              receipt: {
-                action: 'press_key',
-                pressed: step.key,
-                completedRepeats,
-                interruptedBy: interrupted,
-              },
-            };
+          if (!baselineCaptured) {
+            recordNoOpBaseline(batchState, 'Preceding fill step did not dispatch input');
           }
-          await tab.keyboard.press(step.key, wait);
-          completedRepeats++;
-        }
-      } catch (error) {
-        if (completedRepeats > 0) {
-          throw new EnrichedStepError(error, {
-            completedRepeats,
-            requestedRepeats: repeat,
-            retryable: false,
-          });
-        }
-        throw error;
-      }
-      return {
-        receipt: {
-          action: 'press_key',
-          pressed: step.key,
-          ...(repeat > 1 ? { repeat, completedRepeats } : {}),
-        },
-      };
-    }
-
-    case 'select': {
-      const resolved = await resolveRefWithCandidates(step.ref);
-      await guard({ element: resolved.element });
-      return withRefDiag(resolved, async () => {
-        const selected = await resolved.element.select(step.values, wait);
-        return {
-          receipt: { action: 'select', ref: step.ref, values: selected },
-          preferredFrame: resolved.element.frame,
-        };
-      });
-    }
-
-    case 'check': {
-      const resolved = await resolveRefWithCandidates(step.ref);
-      const desired = step.checked ?? true;
-      await guard({ element: resolved.element });
-      return withRefDiag(resolved, async () => {
-        const res = await resolved.element.setChecked(desired, wait);
-        const verified = await resolved.element
-          .readControlValue({ timeout: 1000, signal })
-          .catch(() => null);
-        return {
-          receipt: {
-            action: 'check',
-            ref: step.ref,
-            checked: typeof verified === 'boolean' ? verified : desired,
-            ...res,
-          },
-          preferredFrame: resolved.element.frame,
-        };
-      });
-    }
-
-    case 'scroll': {
-      validateInteractionStep(step);
-      const rawDx = step.deltaX ?? 0;
-      const rawDy = step.deltaY ?? 0;
-      const hasDeltas = rawDx !== 0 || rawDy !== 0;
-
-      const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
-      await guard(resolved ? { element: resolved.element } : undefined);
-
-      const stepBudget = budget(wait, 'Scroll');
-      const onlyIntoView =
-        step.to === 'intoView' ||
-        (Boolean(resolved) &&
-          !step.direction &&
-          !hasDeltas &&
-          step.amount === undefined &&
-          step.to === undefined);
-      if (onlyIntoView) {
-        if (!resolved) throw new TypeError('scroll to="intoView" requires ref');
-        await tab.withInput(async () => {
-          const activateWait = stepBudget();
-          await bounded(tab.activate(), activateWait, 'Activating tab');
-          await resolved.element.scrollIntoView(stepBudget());
+          return finished;
         });
-        return {
-          receipt: {
-            action: 'scroll',
-            scrolledTo: step.ref,
-            scrolledIntoView: true,
-          },
-          preferredFrame: resolved.element.frame,
-        };
       }
 
-      const inspectContainer = (
-        targetSession: Tab['session'],
-        backendNodeId: number,
-        frameId: string,
-      ) =>
-        inspectScrollContext(
-          targetSession,
-          { backendNodeId, frameId },
-          { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
-        )
-          .then((res) => res.scrollContainer)
-          .catch(() => undefined);
-
-      let frame: Frame;
-      let targetSession: Tab['session'];
-      let waitFrameId: string;
-      let scrollerNodeId: number | undefined;
-      let opaqueHit = false;
-      let before: ScrollMetrics | undefined;
-      let readAfter: () => Promise<ScrollMetrics | undefined>;
-      let dispatchWheel: (dx: number, dy: number) => Promise<unknown>;
-      const baseReceipt: Record<string, unknown> = resolved
-        ? { action: 'scroll', ref: step.ref }
-        : { action: 'scroll' };
-      const preferredFrame = resolved?.element.frame ?? tab.mainFrame;
-
-      if (resolved) {
-        const element = resolved.element;
-        const wantY =
-          step.direction === 'up' ||
-          step.direction === 'down' ||
-          step.to === 'top' ||
-          step.to === 'bottom' ||
-          (rawDy !== 0 && rawDx === 0);
-        const wantX =
-          step.direction === 'left' || step.direction === 'right' || (rawDx !== 0 && rawDy === 0);
-        let ctx = await inspectScrollContext(
-          element.session,
-          { backendNodeId: element.backendNodeId, frameId: element.frame.id },
-          { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
-        );
-        for (let hops = 0; hops < 8 && !ctx.scrollContainer.isDocument; hops++) {
-          const sc = ctx.scrollContainer;
-          const axisMismatch =
-            (wantY && !wantX && !sc.canScrollY && sc.canScrollX) ||
-            (wantX && !wantY && !sc.canScrollX && sc.canScrollY);
-          if (!axisMismatch || sc.backendNodeId === undefined) break;
-          ctx = await inspectScrollContext(
-            element.session,
-            { backendNodeId: sc.backendNodeId, frameId: ctx.frameId },
-            { includeSelf: false, includeClosedShadow: true, ...stepBudget() },
-          );
-        }
-        const clip = ctx.containerViewportClip;
-        if (clip.width <= 0 || clip.height <= 0) {
-          throw new ActionabilityError(
-            'Scroll container is outside the viewport; scroll it into view first with browser_act({ steps: [{ action: "scroll", ref }] })',
-          );
-        }
-        frame = element.frame;
-        targetSession = element.session;
-        waitFrameId = ctx.frameId;
-        scrollerNodeId = ctx.scrollContainer.backendNodeId;
-        before = ctx.scrollContainer;
-        const targetNodeId = scrollerNodeId ?? element.backendNodeId;
-        readAfter = () => inspectContainer(element.session, targetNodeId, ctx.frameId);
-        dispatchWheel = async (dx, dy) => {
-          const { sessionOffset, tabOffset } = await scrollClipOrigins(
-            element.frame,
-            ctx,
-            stepBudget,
-          );
-          const candidates: Array<[number, number]> = [
-            [0.5, 0.5],
-            [0.25, 0.25],
-            [0.75, 0.25],
-            [0.25, 0.75],
-            [0.75, 0.75],
-          ];
-          let anchor: { x: number; y: number } | undefined;
-          for (const [rx, ry] of candidates) {
-            const lx = clip.x + clip.width * rx;
-            const ly = clip.y + clip.height * ry;
-            const hit = await hitTestPoint(
-              element.session,
-              sessionOffset.x + lx,
-              sessionOffset.y + ly,
-              {
-                includeScrollContext: true,
-                includeClosedShadow: true,
-                ...stepBudget(),
-              },
-            );
-            if (!hit || hit.opaqueHost || hit.wheelMutable || hit.frameId !== ctx.frameId) continue;
-            if (
-              scrollerNodeId !== undefined &&
-              hit.scrollContext?.scrollContainer.backendNodeId !== scrollerNodeId
-            )
-              continue;
-            const point = { x: tabOffset.x + lx, y: tabOffset.y + ly };
-            if (!(await hitsFrameOwners(element.frame, point, stepBudget))) continue;
-            anchor = point;
-            break;
+      case 'type': {
+        const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
+        const { text, fromFile } = await resolveStepText(step);
+        const frameGenBefore = resolved?.element.frame.generation;
+        const mainGenBefore = tab.mainFrame.generation;
+        const preGuardPin = captureDocumentPin(resolved ? resolved.element.frame : tab.mainFrame);
+        await guard(resolved ? { element: resolved.element } : undefined);
+        resolved?.element.assertValid();
+        assertDocumentPin(session, tab, preGuardPin);
+        if (resolved) registerWatchFrame?.(resolved.element.frame);
+        return withRefDiag(resolved, async () => {
+          if (resolved) {
+            const pins =
+              resolved.element.frame !== tab.mainFrame
+                ? [resolved.pin, resolved.mainPin]
+                : [resolved.pin];
+            const pinnedWait = pinnedInputWait(...pins);
+            if (fromFile) session.markSensitiveElement(resolved.element);
+            let input;
+            try {
+              input = await resolved.element.type(text, {
+                replace: step.replace,
+                ...(step.clearStrategy ? { clearStrategy: step.clearStrategy } : {}),
+                ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
+                requireResolvedChildIdentity: true,
+                ...pinnedWait,
+              });
+            } finally {
+              if (fromFile) session.markSensitiveElement(resolved.element);
+            }
+            if (batch !== undefined && batchState && step.replace === true) {
+              const editedElement = resolved.element.lastEditedElement ?? resolved.element;
+              batchState.stepInputs.set(batch.stepIndex, {
+                sourceElement: resolved.element,
+                editedElement,
+                ...(editedElement === resolved.element && resolved.element.lastEditableChildTarget
+                  ? { childTarget: resolved.element.lastEditableChildTarget }
+                  : {}),
+                ...(editedElement === resolved.element &&
+                resolved.element.lastEditedChildIdentityLost
+                  ? { childIdentityLost: true }
+                  : {}),
+                ...(resolved.element.lastEditableWasProxy ? { proxyTextarea: true } : {}),
+                ref: resolved.ref,
+                text,
+                fromFile,
+              });
+            }
+            const finished = await finishTextEdit({
+              baseReceipt: { action: 'type', typed: true, ref: resolved.ref, input },
+              element: resolved.element,
+              frameGenBefore,
+              mainGenBefore,
+              submit: step.submit,
+              submitWait: pinnedWait,
+              writtenText: text,
+              fromFile,
+              verifyFullValue: step.replace === true,
+            });
+            if (!baselineCaptured) {
+              recordNoOpBaseline(batchState, 'Preceding type step did not dispatch input');
+            }
+            return finished;
           }
-          if (!anchor) {
-            throw new ActionabilityError(
-              'No unobstructed wheel anchor found inside the scroll container',
+          // Empty no-ref type without submit sends zero input packets and must not arm newDocument.
+          if (text.length === 0) {
+            if (!step.submit) {
+              recordNoOpBaseline(batchState, 'Preceding empty type step did not dispatch input');
+              return finishTextEdit({
+                baseReceipt: { action: 'type', typed: true },
+                mainGenBefore,
+                submit: false,
+                writtenText: text,
+                fromFile,
+              });
+            }
+            await activateWithPins(preGuardPin);
+            const noRefWait = pinnedInputWait(preGuardPin);
+            const finished = await finishTextEdit({
+              baseReceipt: { action: 'type', typed: true },
+              mainGenBefore,
+              submit: true,
+              submitWait: noRefWait,
+              writtenText: text,
+              fromFile,
+            });
+            if (!baselineCaptured) {
+              recordNoOpBaseline(batchState, 'Preceding empty type step did not dispatch input');
+            }
+            return finished;
+          }
+          await activateWithPins(preGuardPin);
+          const noRefWait = pinnedInputWait(preGuardPin);
+          await tab.keyboard.type(text, {
+            ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
+            ...noRefWait,
+          });
+          return finishTextEdit({
+            baseReceipt: { action: 'type', typed: true },
+            mainGenBefore,
+            submit: step.submit,
+            submitWait: noRefWait,
+            writtenText: text,
+            fromFile,
+          });
+        });
+      }
+
+      case 'press_key': {
+        const mainPin = captureDocumentPin(tab.mainFrame);
+        await guard();
+        await activateWithPins(mainPin);
+        const repeat = step.repeat ?? 1;
+        const mainGenBefore = tab.mainFrame.generation;
+        let completedRepeats = 0;
+        try {
+          for (let i = 0; i < repeat; i++) {
+            const interrupted = i > 0 ? interruptionReason(mainGenBefore) : undefined;
+            if (interrupted) {
+              return {
+                receipt: {
+                  action: 'press_key',
+                  pressed: step.key,
+                  completedRepeats,
+                  interruptedBy: interrupted,
+                },
+              };
+            }
+            await tab.keyboard.press(step.key, pinnedInputWait(mainPin));
+            completedRepeats++;
+          }
+        } catch (error) {
+          if (completedRepeats > 0) {
+            throw new EnrichedStepError(error, {
+              completedRepeats,
+              requestedRepeats: repeat,
+              retryable: false,
+            });
+          }
+          throw error;
+        }
+        return {
+          receipt: {
+            action: 'press_key',
+            pressed: step.key,
+            ...(repeat > 1 ? { repeat, completedRepeats } : {}),
+          },
+        };
+      }
+
+      case 'select': {
+        const resolved = await resolveStepElement(step);
+        await guard({ element: resolved.element });
+        verifyPostGuardTarget(resolved);
+        registerWatchFrame?.(resolved.element.frame);
+        return withRefDiag(resolved, async () => {
+          const pins =
+            resolved.element.frame !== tab.mainFrame
+              ? [resolved.pin, resolved.mainPin]
+              : [resolved.pin];
+          const pinnedWait = pinnedInputWait(...pins);
+          let selected: string[];
+          try {
+            selected = await resolved.element.select(step.values, pinnedWait);
+          } catch (error) {
+            if (resolved.element.lastSelectNoOp) {
+              ledger.confirmStepNoOp();
+              baselineCaptured = false;
+            }
+            throw error;
+          }
+          if (resolved.element.lastSelectNoOp || !baselineCaptured) {
+            ledger.confirmStepNoOp();
+            baselineCaptured = false;
+            recordNoOpBaseline(
+              batchState,
+              'Preceding select step did not change selection or dispatch events',
             );
           }
-          return tab.withInput(async () => {
+          return {
+            receipt: {
+              action: 'select',
+              ref: resolved.ref,
+              ...(resolved.dynamic ? { frameId: resolved.frameId } : {}),
+              values: selected,
+            },
+            preferredFrame: resolved.element.frame,
+          };
+        });
+      }
+
+      case 'check': {
+        const resolved = await resolveStepElement(step);
+        const desired = step.checked ?? true;
+        await guard({ element: resolved.element });
+        verifyPostGuardTarget(resolved);
+        registerWatchFrame?.(resolved.element.frame);
+        return withRefDiag(resolved, async () => {
+          const pins =
+            resolved.element.frame !== tab.mainFrame
+              ? [resolved.pin, resolved.mainPin]
+              : [resolved.pin];
+          const res = await resolved.element.setChecked(desired, pinnedInputWait(...pins));
+          // A no-op check (changed: false) dispatched zero input and must not arm a subsequent
+          // newDocument wait against an unrelated background reload.
+          if (res.changed === false || !baselineCaptured) {
+            recordNoOpBaseline(
+              batchState,
+              'Preceding check step did not dispatch input (already in requested state)',
+            );
+          }
+          const verified = await resolved.element
+            .readControlValue({ timeout: 1000, signal })
+            .catch(() => null);
+          return {
+            receipt: {
+              action: 'check',
+              ref: resolved.ref,
+              ...(resolved.dynamic ? { frameId: resolved.frameId } : {}),
+              checked: typeof verified === 'boolean' ? verified : desired,
+              ...res,
+            },
+            preferredFrame: resolved.element.frame,
+          };
+        });
+      }
+
+      case 'scroll': {
+        const rawDx = step.deltaX ?? 0;
+        const rawDy = step.deltaY ?? 0;
+        const hasDeltas = rawDx !== 0 || rawDy !== 0;
+
+        const resolved = step.ref ? await resolveRefWithCandidates(step.ref) : undefined;
+        const preGuardPin = captureDocumentPin(resolved ? resolved.element.frame : tab.mainFrame);
+        await guard(resolved ? { element: resolved.element } : undefined);
+        resolved?.element.assertValid();
+        assertDocumentPin(session, tab, preGuardPin);
+
+        const stepBudget = nextWait;
+        const onlyIntoView =
+          step.to === 'intoView' ||
+          (Boolean(resolved) &&
+            !step.direction &&
+            !hasDeltas &&
+            step.amount === undefined &&
+            step.to === undefined);
+        if (onlyIntoView) {
+          if (!resolved) throw new TypeError('scroll to="intoView" requires ref');
+          await tab.withInput(async () => {
             const activateWait = stepBudget();
             await bounded(tab.activate(), activateWait, 'Activating tab');
-            await tab.mouse.move(anchor.x, anchor.y, stepBudget());
-            return tab.mouse.wheel(dx, dy, {
+            assertDocumentPin(session, tab, preGuardPin, step.action);
+            await resolved.element.scrollIntoView({
               ...stepBudget(),
-              guard: async (checkpoint) => {
-                if (checkpoint.type !== 'wheel') return;
-                element.assertValid();
-                if (!(await hitsFrameOwners(element.frame, checkpoint, stepBudget)))
-                  throw new ActionabilityError('Frame was obscured before wheel dispatch');
-              },
+              beforeDispatch: () => assertDocumentPin(session, tab, preGuardPin, step.action),
+              onSent: captureBaselineNow,
             });
           });
-        };
-      } else {
-        const docBefore = await readDocumentScrollMetrics(tab, stepBudget());
-        const probeX =
-          step.x ?? (tab.mouse.placed ? tab.mouse.position.x : (docBefore?.clientWidth ?? 800) / 2);
-        const probeY =
-          step.y ??
-          (tab.mouse.placed ? tab.mouse.position.y : (docBefore?.clientHeight ?? 600) / 2);
-        const hitBefore = await hitTestPoint(tab.session, probeX, probeY, {
-          includeScrollContext: true,
-          includeClosedShadow: true,
-          ...stepBudget(),
-        }).catch(() => undefined);
-        const innerBefore =
-          hitBefore?.scrollContext && !hitBefore.scrollContext.scrollContainer.isDocument
-            ? hitBefore.scrollContext
-            : undefined;
-        frame = tab.mainFrame;
-        targetSession = tab.session;
-        waitFrameId = tab.mainFrame.id;
-        opaqueHit = Boolean(hitBefore?.opaqueHost);
-        scrollerNodeId = innerBefore?.scrollContainer.backendNodeId;
-        before = innerBefore?.scrollContainer ?? docBefore;
-        readAfter = () =>
-          scrollerNodeId !== undefined
-            ? inspectContainer(tab.session, scrollerNodeId, innerBefore!.frameId)
-            : readDocumentScrollMetrics(tab, stepBudget());
-        dispatchWheel = (dx, dy) =>
-          tab.withInput(async () => {
-            const activateWait = stepBudget();
-            await bounded(tab.activate(), activateWait, 'Activating tab');
-            if (step.x !== undefined || step.y !== undefined)
-              await tab.mouse.move(
-                step.x ?? tab.mouse.position.x,
-                step.y ?? tab.mouse.position.y,
-                stepBudget(),
+          if (!baselineCaptured) {
+            recordNoOpBaseline(
+              batchState,
+              'Preceding scroll step did not dispatch scroll commands',
+            );
+          }
+          return {
+            receipt: {
+              action: 'scroll',
+              scrolledTo: step.ref,
+              scrolledIntoView: true,
+            },
+            preferredFrame: resolved.element.frame,
+          };
+        }
+
+        const inspectContainer = (
+          targetSession: Tab['session'],
+          backendNodeId: number,
+          frameId: string,
+        ) =>
+          inspectScrollContext(
+            targetSession,
+            { backendNodeId, frameId },
+            { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
+          )
+            .then((res) => res.scrollContainer)
+            .catch(() => undefined);
+
+        let frame: Frame;
+        let targetSession: Tab['session'];
+        let waitFrameId: string;
+        let scrollerNodeId: number | undefined;
+        let opaqueHit = false;
+        let before: ScrollMetrics | undefined;
+        let readAfter: () => Promise<ScrollMetrics | undefined>;
+        let dispatchWheel: (dx: number, dy: number) => Promise<unknown>;
+        const baseReceipt: Record<string, unknown> = resolved
+          ? { action: 'scroll', ref: step.ref }
+          : { action: 'scroll' };
+        const preferredFrame = resolved?.element.frame ?? tab.mainFrame;
+
+        if (resolved) {
+          const element = resolved.element;
+          const wantY =
+            step.direction === 'up' ||
+            step.direction === 'down' ||
+            step.to === 'top' ||
+            step.to === 'bottom' ||
+            (rawDy !== 0 && rawDx === 0);
+          const wantX =
+            step.direction === 'left' || step.direction === 'right' || (rawDx !== 0 && rawDy === 0);
+          let ctx = await inspectScrollContext(
+            element.session,
+            { backendNodeId: element.backendNodeId, frameId: element.frame.id },
+            { includeSelf: true, includeClosedShadow: true, ...stepBudget() },
+          );
+          for (let hops = 0; hops < 8 && !ctx.scrollContainer.isDocument; hops++) {
+            const sc = ctx.scrollContainer;
+            const axisMismatch =
+              (wantY && !wantX && !sc.canScrollY && sc.canScrollX) ||
+              (wantX && !wantY && !sc.canScrollX && sc.canScrollY);
+            if (!axisMismatch || sc.backendNodeId === undefined) break;
+            ctx = await inspectScrollContext(
+              element.session,
+              { backendNodeId: sc.backendNodeId, frameId: ctx.frameId },
+              { includeSelf: false, includeClosedShadow: true, ...stepBudget() },
+            );
+          }
+          const clip = ctx.containerViewportClip;
+          if (clip.width <= 0 || clip.height <= 0) {
+            throw new ActionabilityError(
+              'Scroll container is outside the viewport; scroll it into view first with browser_act({ steps: [{ action: "scroll", ref }] })',
+            );
+          }
+          frame = element.frame;
+          targetSession = element.session;
+          waitFrameId = ctx.frameId;
+          scrollerNodeId = ctx.scrollContainer.backendNodeId;
+          before = ctx.scrollContainer;
+          const targetNodeId = scrollerNodeId ?? element.backendNodeId;
+          readAfter = () => inspectContainer(element.session, targetNodeId, ctx.frameId);
+          dispatchWheel = async (dx, dy) => {
+            const { sessionOffset, tabOffset } = await scrollClipOrigins(
+              element.frame,
+              ctx,
+              stepBudget,
+            );
+            const candidates: Array<[number, number]> = [
+              [0.5, 0.5],
+              [0.25, 0.25],
+              [0.75, 0.25],
+              [0.25, 0.75],
+              [0.75, 0.75],
+            ];
+            let anchor: { x: number; y: number } | undefined;
+            for (const [rx, ry] of candidates) {
+              const lx = clip.x + clip.width * rx;
+              const ly = clip.y + clip.height * ry;
+              const hit = await hitTestPoint(
+                element.session,
+                sessionOffset.x + lx,
+                sessionOffset.y + ly,
+                {
+                  includeScrollContext: true,
+                  includeClosedShadow: true,
+                  ...stepBudget(),
+                },
               );
-            else if (!tab.mouse.placed && innerBefore)
-              await tab.mouse.move(probeX, probeY, stepBudget());
-            return tab.mouse.wheel(dx, dy, stepBudget());
-          });
+              if (!hit || hit.opaqueHost || hit.wheelMutable || hit.frameId !== ctx.frameId)
+                continue;
+              if (
+                scrollerNodeId !== undefined &&
+                hit.scrollContext?.scrollContainer.backendNodeId !== scrollerNodeId
+              )
+                continue;
+              const point = { x: tabOffset.x + lx, y: tabOffset.y + ly };
+              if (!(await hitsFrameOwners(element.frame, point, stepBudget))) continue;
+              anchor = point;
+              break;
+            }
+            if (!anchor) {
+              throw new ActionabilityError(
+                'No unobstructed wheel anchor found inside the scroll container',
+              );
+            }
+            return tab.withInput(async () => {
+              const activateWait = stepBudget();
+              await bounded(tab.activate(), activateWait, 'Activating tab');
+              assertDocumentPin(session, tab, preGuardPin, step.action);
+              await tab.mouse.move(anchor.x, anchor.y, {
+                ...stepBudget(),
+                guard: () => assertDocumentPin(session, tab, preGuardPin, step.action),
+              });
+              assertDocumentPin(session, tab, preGuardPin, step.action);
+              return tab.mouse.wheel(dx, dy, {
+                ...stepBudget(),
+                onFirstDispatch: captureBaselineNow,
+                guard: async (checkpoint) => {
+                  if (checkpoint.type === 'wheel') {
+                    element.assertValid();
+                    if (!(await hitsFrameOwners(element.frame, checkpoint, stepBudget)))
+                      throw new ActionabilityError('Frame was obscured before wheel dispatch');
+                    assertDocumentPin(session, tab, preGuardPin, step.action);
+                  } else if (checkpoint.type === 'step' && checkpoint.phase === 'before') {
+                    element.assertValid();
+                    assertDocumentPin(session, tab, preGuardPin, step.action);
+                  }
+                },
+              });
+            });
+          };
+        } else {
+          const docBefore = await readDocumentScrollMetrics(tab, stepBudget());
+          const probeX =
+            step.x ??
+            (tab.mouse.placed ? tab.mouse.position.x : (docBefore?.clientWidth ?? 800) / 2);
+          const probeY =
+            step.y ??
+            (tab.mouse.placed ? tab.mouse.position.y : (docBefore?.clientHeight ?? 600) / 2);
+          const hitBefore = await hitTestPoint(tab.session, probeX, probeY, {
+            includeScrollContext: true,
+            includeClosedShadow: true,
+            ...stepBudget(),
+          }).catch(() => undefined);
+          const innerBefore =
+            hitBefore?.scrollContext && !hitBefore.scrollContext.scrollContainer.isDocument
+              ? hitBefore.scrollContext
+              : undefined;
+          frame = tab.mainFrame;
+          targetSession = tab.session;
+          waitFrameId = tab.mainFrame.id;
+          opaqueHit = Boolean(hitBefore?.opaqueHost);
+          scrollerNodeId = innerBefore?.scrollContainer.backendNodeId;
+          before = innerBefore?.scrollContainer ?? docBefore;
+          readAfter = () =>
+            scrollerNodeId !== undefined
+              ? inspectContainer(tab.session, scrollerNodeId, innerBefore!.frameId)
+              : readDocumentScrollMetrics(tab, stepBudget());
+          dispatchWheel = (dx, dy) =>
+            tab.withInput(async () => {
+              const activateWait = stepBudget();
+              await bounded(tab.activate(), activateWait, 'Activating tab');
+              assertDocumentPin(session, tab, preGuardPin, step.action);
+              const moveGuard = () => assertDocumentPin(session, tab, preGuardPin, step.action);
+              if (step.x !== undefined || step.y !== undefined)
+                await tab.mouse.move(
+                  step.x ?? tab.mouse.position.x,
+                  step.y ?? tab.mouse.position.y,
+                  { ...stepBudget(), guard: moveGuard },
+                );
+              else if (!tab.mouse.placed && innerBefore)
+                await tab.mouse.move(probeX, probeY, { ...stepBudget(), guard: moveGuard });
+              assertDocumentPin(session, tab, preGuardPin, step.action);
+              return tab.mouse.wheel(dx, dy, {
+                ...stepBudget(),
+                onFirstDispatch: captureBaselineNow,
+                guard: (checkpoint) => {
+                  if (
+                    checkpoint.type === 'wheel' ||
+                    (checkpoint.type === 'step' && checkpoint.phase === 'before')
+                  ) {
+                    assertDocumentPin(session, tab, preGuardPin, step.action);
+                  }
+                },
+              });
+            });
+        }
+
+        const { dx, dy } = computeScrollDelta(step, before, !resolved);
+        const runDomScroll = async () => {
+          const beforeDomScroll = () => assertDocumentPin(session, tab, preGuardPin, step.action);
+          beforeDomScroll();
+          if (scrollerNodeId !== undefined) {
+            const scrollerEl = new Element(frame, scrollerNodeId, frame.generation, targetSession);
+            await scrollerEl.evaluate(
+              (el, delta) => {
+                el.scrollBy(delta.dx, delta.dy);
+              },
+              { dx, dy },
+              {
+                world: 'isolated',
+                ...stepBudget(),
+                beforeDispatch: beforeDomScroll,
+                onSent: captureBaselineNow,
+              },
+            );
+          } else {
+            await frame.evaluate(
+              `((dx, dy) => { (document.scrollingElement || document.documentElement || window).scrollBy(dx, dy); })(${dx}, ${dy})`,
+              undefined,
+              {
+                world: 'isolated',
+                ...stepBudget(),
+                beforeDispatch: beforeDomScroll,
+                onSent: captureBaselineNow,
+              },
+            );
+          }
+        };
+
+        const finishScroll = (after: ScrollMetrics | undefined, input?: unknown) => ({
+          receipt: {
+            ...baseReceipt,
+            ...(input !== undefined ? { input } : {}),
+            ...(before && after ? scrollReceipt(before, after, dx, dy, opaqueHit) : {}),
+          },
+          ...(preferredFrame ? { preferredFrame } : {}),
+        });
+
+        if (dx === 0 && dy === 0) {
+          recordNoOpBaseline(batchState, 'Preceding zero-delta scroll did not move viewport');
+          return finishScroll(before);
+        }
+        if (tab.inputBehavior.policy.scroll === 'dom') {
+          await runDomScroll();
+          if (!baselineCaptured) {
+            recordNoOpBaseline(
+              batchState,
+              'Preceding scroll step did not dispatch scroll commands',
+            );
+          }
+          return finishScroll(before ? await readAfter() : undefined);
+        }
+        const input = await dispatchWheel(dx, dy);
+        if (!baselineCaptured) {
+          recordNoOpBaseline(batchState, 'Preceding scroll step did not dispatch wheel events');
+        }
+        if (!before) return finishScroll(undefined, input);
+        let frameWait: WaitOptions | undefined;
+        try {
+          frameWait = stepBudget();
+        } catch {}
+        if (frameWait) {
+          await waitForFrame(targetSession, {
+            frameId: waitFrameId,
+            timeout: Math.min(250, frameWait.timeout ?? 250),
+            signal: frameWait.signal,
+          }).catch(() => {});
+        }
+        return finishScroll(await readAfter(), input);
       }
 
-      const { dx, dy } = computeScrollDelta(step, before, !resolved);
-      const runDomScroll = async () => {
-        if (scrollerNodeId !== undefined) {
-          const scrollerEl = new Element(frame, scrollerNodeId, frame.generation, targetSession);
-          await scrollerEl.evaluate(
-            (el, delta) => {
-              el.scrollBy(delta.dx, delta.dy);
+      case 'upload': {
+        const resolved = await resolveRefWithCandidates(step.ref);
+        const paths = await bounded(
+          session.uploadPaths(step.files),
+          nextWait(),
+          'Resolving upload files',
+        );
+        const pins =
+          resolved.element.frame !== tab.mainFrame
+            ? [resolved.pin, resolved.mainPin]
+            : [resolved.pin];
+        await guard({ element: resolved.element });
+        verifyPostGuardTarget(resolved);
+        return withRefDiag(resolved, async () => {
+          const uploadWait = pinnedInputWait(...pins);
+          await bounded(resolved.element.upload(paths, uploadWait), uploadWait, 'Uploading files');
+          return {
+            receipt: {
+              action: 'upload',
+              ref: step.ref,
+              uploaded: paths.length,
             },
-            { dx, dy },
-            { world: 'isolated', ...stepBudget() },
-          );
-        } else {
-          await frame.evaluate(
-            `((dx, dy) => { (document.scrollingElement || document.documentElement || window).scrollBy(dx, dy); })(${dx}, ${dy})`,
-            undefined,
-            { world: 'isolated', ...stepBudget() },
+            preferredFrame: resolved.element.frame,
+          };
+        });
+      }
+
+      case 'dialog': {
+        const current = session.dialog(tab.id);
+        await guard({ dialog: current });
+        // Re-verify dialog object identity after async beforeAction approval so a replaced, closed,
+        // or newly popped unapproved dialog is never handled under stale approval.
+        if (session.dialog(tab.id) !== current) {
+          throw new ActionabilityError(
+            current
+              ? 'Active JavaScript dialog changed or closed while awaiting approval'
+              : 'A new JavaScript dialog opened while awaiting approval',
           );
         }
-      };
-
-      const finishScroll = (after: ScrollMetrics | undefined, input?: unknown) => ({
-        receipt: {
-          ...baseReceipt,
-          ...(input !== undefined ? { input } : {}),
-          ...(before && after ? scrollReceipt(before, after, dx, dy, opaqueHit) : {}),
-        },
-        ...(preferredFrame ? { preferredFrame } : {}),
-      });
-
-      if (tab.inputBehavior.policy.scroll === 'dom') {
-        await runDomScroll();
-        return finishScroll(before ? await readAfter() : undefined);
-      }
-      const input = await dispatchWheel(dx, dy);
-      if (!before) return finishScroll(undefined, input);
-      await waitForFrame(targetSession, {
-        frameId: waitFrameId,
-        timeout: Math.min(250, stepBudget().timeout ?? 250),
-        signal: stepBudget().signal,
-      }).catch(() => {});
-      return finishScroll(await readAfter(), input);
-    }
-
-    case 'upload': {
-      const resolved = await resolveRefWithCandidates(step.ref);
-      const paths = await bounded(session.uploadPaths(step.files), wait, 'Resolving upload files');
-      await guard({ element: resolved.element });
-      return withRefDiag(resolved, async () => {
-        await bounded(resolved.element.upload(paths, wait), wait, 'Uploading files');
+        const dialogWait = nextWait();
+        dialogWait.signal?.throwIfAborted();
+        await tab.handleDialog(
+          step.accept,
+          step.promptText,
+          withSentHook(dialogWait, captureBaselineNow),
+        );
+        session.clearHandledDialog(tab.id, current);
         return {
           receipt: {
-            action: 'upload',
-            ref: step.ref,
-            uploaded: paths.length,
+            action: 'dialog',
+            handled: true,
+            accepted: step.accept,
+            handledDialog: current,
           },
-          preferredFrame: resolved.element.frame,
         };
-      });
-    }
-
-    case 'dialog': {
-      const current = session.dialog(tab.id);
-      await guard({ dialog: current });
-      await tab.handleDialog(step.accept, step.promptText, wait);
-      session.clearHandledDialog(tab.id, current);
-      return {
-        receipt: {
-          action: 'dialog',
-          handled: true,
-          accepted: step.accept,
-          handledDialog: current,
-        },
-      };
-    }
-
-    case 'wait': {
-      await guard();
-      const waited = await executeWaitCondition(session, tab, step, {
-        timeout: timeout ?? 10_000,
-        signal,
-      });
-      const isPureDelay =
-        step.ms !== undefined &&
-        !step.frameId &&
-        !step.ref &&
-        !step.css &&
-        !step.xpath &&
-        !step.role &&
-        !step.text &&
-        !step.textGone &&
-        !step.url &&
-        !step.loadState;
-      if (isPureDelay) {
-        return { receipt: { action: 'wait', ...waited } };
       }
-      let preferredFrame: Frame = tab.mainFrame;
-      const matchedFrameId =
-        (waited.element as { frameId?: string } | undefined)?.frameId ?? step.frameId;
-      if (matchedFrameId) {
-        try {
-          const f = session.frame(tab.id, matchedFrameId);
-          if (!f.detached) preferredFrame = f;
-        } catch {}
-      } else if (step.ref) {
-        try {
-          const f = session.lookupRef(tab.id, step.ref).element.frame;
-          if (!f.detached) preferredFrame = f;
-        } catch {}
+
+      case 'wait': {
+        await guard();
+        if (!preparedWait) {
+          throw new Error(`Missing prepared wait step at index ${batch?.stepIndex ?? 0}`);
+        }
+        const normalized = preparedWait;
+        const waitSlice = nextWait();
+        const waited = await executeNormalizedWaitStep(
+          session,
+          tab,
+          normalized,
+          { timeout: waitSlice.timeout ?? 10_000, signal: waitSlice.signal ?? signal },
+          batchState,
+        );
+        if (normalized.kind === 'delay') {
+          return { receipt: { action: 'wait', ...waited } };
+        }
+        let preferredFrame: Frame = tab.mainFrame;
+        const matchedFrameId =
+          (waited.element as { frameId?: string } | undefined)?.frameId ??
+          (typeof waited.frameId === 'string' ? waited.frameId : undefined) ??
+          step.frameId;
+        if (matchedFrameId) {
+          try {
+            const f = session.frame(tab.id, matchedFrameId);
+            if (!f.detached) preferredFrame = f;
+          } catch {}
+        } else if (step.ref) {
+          try {
+            const f = session.lookupRef(tab.id, step.ref).element.frame;
+            if (!f.detached) preferredFrame = f;
+          } catch {}
+        }
+        return {
+          receipt: { action: 'wait', ...waited },
+          preferredFrame,
+        };
       }
-      return {
-        receipt: { action: 'wait', ...waited },
-        preferredFrame,
-      };
     }
+  };
+
+  try {
+    return await runStep();
+  } catch (error) {
+    // Any step that has already dispatched a potentially side-effecting CDP command (e.g. select
+    // mutation RPC, file upload, modifier keyDown, mouse/keyboard packet) must never report
+    // retryable: true on failure.
+    if (ledger.stepDispatched) {
+      if (error instanceof EnrichedStepError) {
+        throw new EnrichedStepError(error.inner, {
+          dispatch: 'sent',
+          ...error.extra,
+          retryable: false,
+        });
+      }
+      throw new EnrichedStepError(error, ledger.errorFields());
+    }
+    throw error;
   }
 }

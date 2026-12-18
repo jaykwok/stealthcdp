@@ -544,7 +544,7 @@ export class Mouse {
     return this.action('move', options, async (a) => {
       const target = this.snap(x, y);
       if (options.skipMoveIfAtTarget && this.pointer.placed && this.at(target)) {
-        await a.check({ type: 'step' });
+        await a.check({ type: 'step', phase: 'before' });
         return;
       }
       await this.path(x, y, a);

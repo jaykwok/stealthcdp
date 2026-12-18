@@ -104,7 +104,7 @@ export interface InputPolicy {
  */
 export type InputCheckpoint =
   /** At the start and end of each step and around pauses. */
-  | { readonly type: 'step' }
+  | { readonly type: 'step'; readonly phase?: 'before' | 'after' | 'pause' }
   | { readonly type: 'move' | 'wheel'; readonly x: number; readonly y: number }
   | {
       readonly type: 'mouseDown' | 'mousePressed';
@@ -584,20 +584,20 @@ export class InputBehavior {
         context.report.randomState = this.state;
         try {
           this.coordinator?.assertReady();
-          await context.check();
+          await context.check({ type: 'step', phase: 'before' });
           await context.waitFor(
             this.context.run(context, () =>
               requestLedger.run(context.recordRequest, () => this.prepare(context)),
             ),
           );
-          await context.check();
+          await context.check({ type: 'step', phase: 'before' });
           const running = this.context.run(context, () =>
             requestLedger.run(context.recordRequest, () => task(context)),
           );
           context.track(running);
           await context.waitFor(running);
           await context.flush();
-          await context.check();
+          await context.check({ type: 'step', phase: 'after' });
         } catch (error) {
           fail(context.reason ?? error);
         } finally {
@@ -638,4 +638,11 @@ export interface InputOptions extends WaitOptions {
   cleanupTimeout?: number;
   /** Called at each checkpoint of the action; throwing stops it. See {@link InputCheckpoint}. */
   guard?: (checkpoint: InputCheckpoint) => void | Promise<void>;
+  /**
+   * @internal Called synchronously at the exact transport dispatch of this action's first
+   * committed CDP input command (including standalone `hover`/`move` pointer moves and `scroll`
+   * wheel packets when opted into via `InputAction`, while public `InputReport.dispatched`
+   * excludes moves and wheels). Pass `rearm = true` when transitioning from prep to real input.
+   */
+  onFirstDispatch?: (rearm?: boolean) => void;
 }

@@ -1,4 +1,5 @@
 import type { Tab } from '../page/tab.ts';
+import type { Frame } from '../page/frames.ts';
 import type { Element } from '../dom/element.ts';
 import { StaleElementError } from '../errors.ts';
 import type { Snapshot, SnapshotOptions } from './snapshot.ts';
@@ -6,6 +7,7 @@ import type { Snapshot, SnapshotOptions } from './snapshot.ts';
 const MAX_REFS = 2000;
 const MAX_FRAME_ALIASES = 2000;
 const MAX_SNAPSHOT_HISTORY = 32;
+const MAX_LAST_SNAPSHOTS = 64;
 
 export interface RefMeta {
   readonly role?: string;
@@ -22,8 +24,16 @@ export interface StoredRef {
 export interface InteractiveDiffScope {
   readonly generation: number;
   readonly excludeDisabled: boolean;
+  readonly excludeReadonly: boolean;
   readonly limit: number;
   readonly includeBoxes: boolean;
+}
+
+export interface SnapshotHistoryScope extends InteractiveDiffScope {
+  readonly tabId: string;
+  readonly frameId: string;
+  readonly interactiveOnly: boolean;
+  readonly viewportOnly: boolean;
 }
 
 class AliasMap {
@@ -93,7 +103,22 @@ export class McpRegistry {
   readonly lastSnapshots = new Map<string, Snapshot>();
   private readonly lastInteractiveScopes = new Map<string, InteractiveDiffScope>();
   private snapshotCounter = 0;
-  private snapshotHistory = new Map<string, { cacheKey: string; snapshot: Snapshot }>();
+  private snapshotHistory = new Map<
+    string,
+    { cacheKey: string; snapshot: Snapshot; scope?: SnapshotHistoryScope }
+  >();
+  private static readonly MAX_SENSITIVE_DOCS_PER_TAB = 32;
+  /**
+   * Nodes written via `textFile`, scoped to the owning `Tab` (`WeakMap<object, Map<docKey, Set<backendNodeId>>>`).
+   * - When `loaderId` is present, keys by `(sessionId, frameId, loaderId)` so redaction survives
+   *   same-document context loss, ref LRU eviction, AND BFCache restore of both main and recreated
+   *   child `Frame` objects (bounded to 32 recent documents per tab).
+   * - When `loaderId` is empty, keys by `(sessionId, frameInstanceId, documentCommit)` so a new
+   *   `Frame` object starting at `documentCommit = 0` never collides with a retired frame.
+   */
+  private sensitiveNodes = new WeakMap<object, Map<string, Set<number>>>();
+  private frameInstanceIds = new WeakMap<Frame, number>();
+  private frameInstanceCounter = 0;
 
   get retainedRefs(): number {
     return this.refs.size;
@@ -144,7 +169,7 @@ export class McpRegistry {
   }
 
   addRef(element: Element, meta?: RefMeta): string {
-    const key = `${element.frame.tab.id}|${element.frame.id}|${element.session.id ?? ''}|${element.generation}|${element.backendNodeId}`;
+    const key = `${element.frame.tab.id}|${element.frame.id}|I:${this.frameInstanceId(element.frame)}|${element.session.id ?? ''}|${element.generation}|${element.backendNodeId}`;
     const existing = this.refKeys.get(key);
     if (existing && this.touch(existing, meta)) return existing;
     if (this.refs.size >= MAX_REFS) this.pruneRefs();
@@ -188,6 +213,96 @@ export class McpRegistry {
     return true;
   }
 
+  private frameInstanceId(frame: Frame): number {
+    let id = this.frameInstanceIds.get(frame);
+    if (id === undefined) {
+      id = ++this.frameInstanceCounter;
+      this.frameInstanceIds.set(frame, id);
+    }
+    return id;
+  }
+
+  private sensitiveOwner(element: Element): object {
+    try {
+      return element.frame.tab ?? element.frame;
+    } catch {
+      return element.frame;
+    }
+  }
+
+  private frameDocKey(frame: Frame): string {
+    const sessionPrefix = frame.session.id ?? '';
+    return frame.loaderId
+      ? `${sessionPrefix}|F:${frame.id}|L:${frame.loaderId}`
+      : `${sessionPrefix}|I:${this.frameInstanceId(frame)}|C:${frame.documentCommit}`;
+  }
+
+  private sensitiveDocKey(element: Element): string {
+    const sessionPrefix = element.session.id ?? '';
+    return element.loaderId
+      ? `${sessionPrefix}|F:${element.frame.id}|L:${element.loaderId}`
+      : `${sessionPrefix}|I:${this.frameInstanceId(element.frame)}|C:${element.documentCommit}`;
+  }
+
+  private liveSensitiveDocKeys(owner: object): Set<string> {
+    const keys = new Set<string>();
+    const maybeTab = owner as { closed?: boolean; frames?: readonly Frame[] };
+    if (maybeTab.closed || !Array.isArray(maybeTab.frames)) return keys;
+    for (const frame of maybeTab.frames) {
+      if (!frame.detached) keys.add(this.frameDocKey(frame));
+    }
+    return keys;
+  }
+
+  /** Marks a DOM node identity (`tab`, frame/document identity, `backendNodeId`) as holding sensitive `textFile` input. */
+  markSensitiveElement(element: Element): void {
+    const owner = this.sensitiveOwner(element);
+    let byDoc = this.sensitiveNodes.get(owner);
+    if (!byDoc) {
+      byDoc = new Map();
+      this.sensitiveNodes.set(owner, byDoc);
+    }
+    const docKey = this.sensitiveDocKey(element);
+    let nodes = byDoc.get(docKey);
+    if (!nodes) {
+      nodes = new Set();
+    } else {
+      byDoc.delete(docKey);
+    }
+    byDoc.set(docKey, nodes);
+    if (byDoc.size > McpRegistry.MAX_SENSITIVE_DOCS_PER_TAB) {
+      // Evict idle historical/BFCache entries ahead of currently mounted live documents;
+      // only fall back to strict LRU across live documents when >32 live frames hold textFile data.
+      const liveKeys = this.liveSensitiveDocKeys(owner);
+      while (byDoc.size > McpRegistry.MAX_SENSITIVE_DOCS_PER_TAB) {
+        let victim: string | undefined;
+        for (const key of byDoc.keys()) {
+          if (!liveKeys.has(key)) {
+            victim = key;
+            break;
+          }
+        }
+        victim ??= byDoc.keys().next().value;
+        if (victim === undefined) break;
+        byDoc.delete(victim);
+      }
+    }
+    nodes.add(element.backendNodeId);
+  }
+
+  /** Returns true if this DOM node identity was written via `textFile` in the same document (including after context loss or bounded main/child BFCache restore). */
+  isSensitiveElement(element: Element): boolean {
+    const byDoc = this.sensitiveNodes.get(this.sensitiveOwner(element));
+    if (!byDoc) return false;
+    const docKey = this.sensitiveDocKey(element);
+    const nodes = byDoc.get(docKey);
+    if (!nodes?.has(element.backendNodeId)) return false;
+    // Refresh LRU recency on read hits so actively verified forms outlive stale history.
+    byDoc.delete(docKey);
+    byDoc.set(docKey, nodes);
+    return true;
+  }
+
   pruneRefs(): void {
     for (const [ref, { element, key }] of this.refs) {
       try {
@@ -204,28 +319,46 @@ export class McpRegistry {
     frameId: string,
     options: Pick<
       SnapshotOptions,
-      'interactiveOnly' | 'excludeDisabled' | 'viewportOnly' | 'includeBoxes' | 'limit'
+      | 'interactiveOnly'
+      | 'excludeDisabled'
+      | 'excludeReadonly'
+      | 'viewportOnly'
+      | 'includeBoxes'
+      | 'limit'
     >,
   ): string {
     const boxes = options.includeBoxes !== false ? 1 : 0;
-    return `${tabId}|${frameId}|${options.interactiveOnly ? 1 : 0}|${options.excludeDisabled ? 1 : 0}|${options.viewportOnly ? 1 : 0}|${boxes}|${options.limit}`;
+    return `${tabId}|${frameId}|${options.interactiveOnly ? 1 : 0}|${options.excludeDisabled ? 1 : 0}|${options.excludeReadonly ? 1 : 0}|${options.viewportOnly ? 1 : 0}|${boxes}|${options.limit}`;
   }
 
   recordSnapshot(
     cacheKey: string,
     snapshot: Snapshot,
-    interactiveScope?: { tabId: string; frameId: string; scope: InteractiveDiffScope },
+    historyScope?: SnapshotHistoryScope,
   ): string {
     const id = `s${++this.snapshotCounter}`;
     snapshot.snapshotId = id;
+    this.lastSnapshots.delete(cacheKey);
     this.lastSnapshots.set(cacheKey, snapshot);
-    if (interactiveScope) {
-      this.lastInteractiveScopes.set(
-        `${interactiveScope.tabId}|${interactiveScope.frameId}`,
-        interactiveScope.scope,
-      );
+    while (this.lastSnapshots.size > MAX_LAST_SNAPSHOTS) {
+      const oldest = this.lastSnapshots.keys().next().value;
+      if (!oldest) break;
+      this.lastSnapshots.delete(oldest);
     }
-    this.snapshotHistory.set(id, { cacheKey, snapshot });
+    if (historyScope && historyScope.interactiveOnly && !historyScope.viewportOnly) {
+      this.lastInteractiveScopes.set(`${historyScope.tabId}|${historyScope.frameId}`, {
+        generation: historyScope.generation,
+        excludeDisabled: historyScope.excludeDisabled,
+        excludeReadonly: historyScope.excludeReadonly,
+        limit: historyScope.limit,
+        includeBoxes: historyScope.includeBoxes,
+      });
+    }
+    this.snapshotHistory.set(id, {
+      cacheKey,
+      snapshot,
+      ...(historyScope ? { scope: historyScope } : {}),
+    });
     while (this.snapshotHistory.size > MAX_SNAPSHOT_HISTORY) {
       const oldest = this.snapshotHistory.keys().next().value;
       if (!oldest) break;
@@ -241,6 +374,20 @@ export class McpRegistry {
   ): InteractiveDiffScope | undefined {
     const entry = this.lastInteractiveScopes.get(`${tabId}|${frameId}`);
     return entry && entry.generation === generation ? entry : undefined;
+  }
+
+  lookupSnapshotScope(
+    snapshotId: string,
+    tabId: string,
+    frameId: string,
+    generation: number,
+  ): SnapshotHistoryScope | undefined {
+    const scope = this.snapshotHistory.get(snapshotId)?.scope;
+    if (!scope) return undefined;
+    if (scope.tabId !== tabId || scope.frameId !== frameId || scope.generation !== generation) {
+      return undefined;
+    }
+    return scope;
   }
 
   lookupSnapshot(snapshotId: string, cacheKey: string): Snapshot | undefined {
@@ -304,5 +451,6 @@ export class McpRegistry {
     this.lastSnapshots.clear();
     this.lastInteractiveScopes.clear();
     this.snapshotHistory.clear();
+    this.sensitiveNodes = new WeakMap();
   }
 }

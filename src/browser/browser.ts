@@ -1,6 +1,7 @@
 import type { Protocol } from 'devtools-protocol';
 import {
   Connection,
+  withSentHook,
   type ConnectionOptions,
   type DrainOptions,
   type Session,
@@ -47,6 +48,8 @@ import type { NavigationOptions } from '../page/navigation.ts';
 export interface NewTabOptions extends NavigationOptions {
   /** Open the tab in the background without activating or stealing foreground focus. */
   background?: boolean;
+  /** @internal Invoked if rollback closing a newly created blank tab fails or outlives the open budget. */
+  onUnrecoveredClose?: () => void;
 }
 /**
  * Which page targets a Browser attaches to. "all" adopts every page; "created" adopts only tabs
@@ -757,7 +760,10 @@ export class Browser {
     this.requireHighLevel();
     const step = budget(options, 'Opening a tab');
     const wait = { timeout: this.connection.timeout, ...step() };
-    const created = this.createPage(context, options.background === true).then((targetId) => {
+    let createSent = false;
+    const created = this.createPage(context, options.background === true, () => {
+      createSent = true;
+    }).then((targetId) => {
       hooks.onCreated?.(targetId);
       return targetId;
     });
@@ -766,6 +772,9 @@ export class Browser {
     try {
       targetId = await bounded(created, wait, 'Opening a tab');
     } catch (error) {
+      // Once Target.createTarget cleared beforeSend, a new tab may exist in Chrome whose late
+      // close has not been confirmed before returning to the caller.
+      if (createSent) options.onUnrecoveredClose?.();
       const late = created.then(
         (id) =>
           hooks.close
@@ -792,8 +801,19 @@ export class Browser {
       hooks.track?.(closing);
       await within(closing, step).catch(() => {});
     } else {
+      let closeSettled = false;
+      const closing = this.closeCreated(targetId).then(
+        () => {
+          closeSettled = true;
+        },
+        (closeError: unknown) => {
+          options.onUnrecoveredClose?.();
+          throw closeError;
+        },
+      );
       const report = (closeError: unknown) => this.reportCloseFailure(targetId, closeError);
-      await within(this.closeCreated(targetId), step, report).catch(report);
+      await within(closing, step, report).catch(report);
+      if (!closeSettled) options.onUnrecoveredClose?.();
     }
     if (hooks.isCancelled?.() && hooks.cancelledError) throw hooks.cancelledError(failure);
     throw failure;
@@ -821,14 +841,18 @@ export class Browser {
    * deadline of its own, so that a page Chrome creates after its caller stopped waiting is still
    * reported and can be closed.
    */
-  async createPage(context: BrowserContext, background = false): Promise<string> {
+  async createPage(
+    context: BrowserContext,
+    background = false,
+    onSent?: () => void,
+  ): Promise<string> {
     this.requireHighLevel();
     context.assertOpen();
     if (background) this.pendingBackgroundCreates++;
     try {
       const { targetId } = await this.cdp.sendWith(
         'Target.createTarget',
-        { timeout: MAX_TIMEOUT },
+        withSentHook({ timeout: MAX_TIMEOUT }, onSent),
         {
           url: 'about:blank',
           browserContextId: context.id,

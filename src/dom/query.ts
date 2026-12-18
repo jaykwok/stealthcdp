@@ -38,6 +38,7 @@ export type Selector =
 /** `timeout` and `signal` bound the whole query, including every CDP request it makes. */
 export interface QueryOptions extends WaitOptions {
   pierce?: boolean;
+  /** Require matches to be visible (`true`). Pass `false` to include hidden matches (disabling `{ text }`'s default visible filter). */
   visible?: boolean;
   /** Filter matches by enabled state (`isElementEnabled()`). */
   enabled?: boolean;
@@ -334,11 +335,9 @@ export async function queryByRole(
   const seenBackendIds = new Set<number>();
   const candidates: Element[] = [];
   const candidateAx = axOut ? new Map<Element, { role: string; name: string }>() : undefined;
-  const needFilter =
-    options.visible !== undefined ||
-    options.enabled !== undefined ||
-    filter?.visible !== undefined ||
-    filter?.enabled !== undefined;
+  const wantVisible = filter?.visible ?? (options.visible === true ? true : undefined);
+  const wantEnabled = filter?.enabled ?? options.enabled;
+  const needFilter = wantVisible !== undefined || wantEnabled !== undefined;
 
   for (const ax of nodes) {
     if (allowedSubtree && !allowedSubtree.has(ax.nodeId)) continue;
@@ -375,8 +374,6 @@ export async function queryByRole(
 
   if (!candidates.length || !needFilter) return emit(candidates.slice(0, limit));
 
-  const wantVisible = filter?.visible ?? options.visible;
-  const wantEnabled = filter?.enabled ?? options.enabled;
   const matched: Element[] = [];
   for await (const { offset, results } of batchProbeFilterChunks(
     candidates,
@@ -421,7 +418,7 @@ export async function query(
   const effectiveFilter =
     filter || options.enabled !== undefined
       ? {
-          visible: filter?.visible ?? options.visible,
+          visible: filter?.visible,
           enabled: filter?.enabled ?? options.enabled,
         }
       : undefined;

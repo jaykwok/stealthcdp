@@ -229,6 +229,29 @@ for (const [name, fn] of exportedEntries) {
       getBoundingClientRect: () => ({ left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 }),
     });
     assert.equal(compiled(proxyTextarea), null);
+  } else if (name === 'readPostEditControlInPage') {
+    assert.deepEqual({ ...compiled(mockEl) }, { value: 'hello', isProxy: false });
+    const pw = Object.assign(new MockHTMLInputElement(), { type: 'password', value: 'secret' });
+    assert.deepEqual({ ...compiled(pw) }, { value: '••••', isProxy: false });
+    const visibleTextarea = Object.assign(new MockHTMLTextAreaElement(), { value: 'plain text' });
+    assert.deepEqual({ ...compiled(visibleTextarea) }, { value: 'plain text', isProxy: false });
+    const proxyTextarea = Object.assign(new MockHTMLTextAreaElement(), {
+      value: '   ',
+      getBoundingClientRect: () => ({ left: 0, top: 0, right: 1, bottom: 1, width: 1, height: 1 }),
+    });
+    assert.deepEqual({ ...compiled(proxyTextarea) }, { value: null, isProxy: true });
+    const wrapper = Object.assign(new MockHTMLInputElement(), {
+      tagName: 'DIV',
+      children: [visibleTextarea],
+    });
+    assert.deepEqual(
+      { ...compiled(wrapper, { path: [0], tag: 'TEXTAREA' }) },
+      { value: 'plain text', isProxy: false },
+    );
+    assert.deepEqual(
+      { ...compiled(wrapper, { path: [0], tag: 'INPUT' }) },
+      { value: null, isProxy: false },
+    );
   } else if (name === 'hasVisibleTextInTree') {
     assert.equal(compiled(null, 'Visible sample'), true);
     assert.equal(compiled(null, 'Missing needle'), false);
@@ -262,6 +285,27 @@ for (const [name, fn] of exportedEntries) {
     );
     assert.equal(
       compiled(Object.assign(new MockHTMLInputElement(), { isConnected: false }), 'attached'),
+      false,
+    );
+    assert.equal(
+      compiled(Object.assign(new MockHTMLInputElement(), { isConnected: false }), 'detached'),
+      true,
+    );
+    assert.equal(
+      compiled(
+        Object.assign(new MockHTMLInputElement(), {
+          isConnected: true,
+          getBoundingClientRect: () => ({
+            left: 0,
+            top: 0,
+            right: 0,
+            bottom: 25,
+            width: 0,
+            height: 25,
+          }),
+        }),
+        'visible',
+      ),
       false,
     );
   } else if (name === 'diagnoseObstructionInFrame') {
@@ -309,6 +353,27 @@ for (const [name, fn] of exportedEntries) {
     const st = compiled(input);
     assert.equal(st.tag, 'input');
     assert.equal(st.value, '••••');
+    assert.equal(st.visible, true);
+    const zeroWidth = Object.assign(new MockHTMLInputElement(), {
+      isConnected: true,
+      getBoundingClientRect: () => ({ width: 0, height: 20 }),
+    });
+    assert.equal(compiled(zeroWidth).visible, false);
+    const zeroHeight = Object.assign(new MockHTMLInputElement(), {
+      isConnected: true,
+      getBoundingClientRect: () => ({ width: 20, height: 0 }),
+    });
+    assert.equal(compiled(zeroHeight).visible, false);
+    const hiddenByCheckVisibility = Object.assign(new MockHTMLInputElement(), {
+      isConnected: true,
+      checkVisibility: () => false,
+    });
+    assert.equal(compiled(hiddenByCheckVisibility).visible, false);
+  } else if (name === 'resolveEditableChildInPage') {
+    const inner = { nodeType: 1, tagName: 'INPUT', id: 'f', children: [] };
+    const wrap = { nodeType: 1, tagName: 'DIV', children: [inner] };
+    assert.equal(compiled(wrap, { tag: 'INPUT', path: [0], id: 'f' }), inner);
+    assert.equal(compiled(wrap, { tag: 'TEXTAREA', path: [0] }), null);
   } else if (name === 'checkElementValueInPage') {
     const pwd = Object.assign(new MockHTMLInputElement(), {
       tagName: 'INPUT',
@@ -320,6 +385,34 @@ for (const [name, fn] of exportedEntries) {
     assert.equal(checked.matches, true);
     assert.equal(checked.isPassword, true);
     assert.equal(checked.preview, undefined);
+    const plain = Object.assign(new MockHTMLInputElement(), {
+      tagName: 'INPUT',
+      type: 'text',
+      value: 'hello',
+      isConnected: true,
+    });
+    assert.equal(compiled(plain, { expected: 'hello', includePreview: false }).preview, undefined);
+    assert.equal(compiled(plain, { expected: 'hello', includePreview: true }).preview, 'hello');
+    const proxyTa = Object.assign(new MockHTMLTextAreaElement(), {
+      tagName: 'TEXTAREA',
+      value: 'hello',
+      isConnected: true,
+      getAttribute: (k: string) => (k === 'role' ? 'code' : null),
+    });
+    const proxyChecked = compiled(proxyTa, 'hello');
+    assert.equal(proxyChecked.isProxy, true);
+    assert.equal(proxyChecked.matches, false);
+    const wrap = {
+      nodeType: 1,
+      tagName: 'DIV',
+      textContent: 'OK',
+      isConnected: true,
+      children: [{ nodeType: 1, tagName: 'INPUT', value: '', isConnected: true }],
+    };
+    const wrapped = compiled(wrap, { expected: 'OK', childTarget: { tag: 'INPUT', path: [0] } });
+    assert.equal(wrapped.connected, true);
+    assert.equal(wrapped.matches, false);
+    assert.equal(wrapped.length, 0);
   } else if (name === 'pageFetch') {
     const res = await compiled({
       id: 'f1',
@@ -334,6 +427,54 @@ for (const [name, fn] of exportedEntries) {
   } else if (name === 'waitForFrameInPage') {
     const wf = await compiled({ frames: 1, rafTimeoutMs: 20, hiddenDelayMs: 0 });
     assert.equal(wf.mode, 'hidden-timer');
+  } else if (name === 'isEditableTargetFocusedInPage') {
+    const doc: { activeElement: unknown } = { activeElement: null };
+    const input = Object.assign(new MockHTMLInputElement(), {
+      isConnected: true,
+      getRootNode: () => doc,
+    });
+    doc.activeElement = input;
+    assert.equal(compiled(input, false), true);
+    const other = Object.assign(new MockHTMLInputElement(), {
+      isConnected: true,
+      getRootNode: () => doc,
+    });
+    doc.activeElement = other;
+    assert.equal(compiled(input, false), false);
+    // Rich text contenteditable host: allow inner paragraph, reject nested input inside non-editable island.
+    const nestedInput = Object.assign(new MockHTMLInputElement(), {
+      tagName: 'INPUT',
+      isConnected: true,
+      isContentEditable: false,
+      getRootNode: () => doc,
+      parentElement: null as unknown,
+    });
+    const island = {
+      tagName: 'SPAN',
+      isContentEditable: false,
+      contentEditable: 'false',
+      parentElement: null as unknown,
+    };
+    const para = {
+      tagName: 'P',
+      isContentEditable: true,
+      contentEditable: 'inherit',
+      parentElement: null as unknown,
+    };
+    const editor = {
+      tagName: 'DIV',
+      isConnected: true,
+      isContentEditable: true,
+      getRootNode: () => doc,
+      contains: (node: unknown) => node === para || node === island || node === nestedInput,
+    };
+    nestedInput.parentElement = island;
+    island.parentElement = editor;
+    para.parentElement = editor;
+    doc.activeElement = para;
+    assert.equal(compiled(editor, false), true);
+    doc.activeElement = nestedInput;
+    assert.equal(compiled(editor, false), false);
   }
 }
 

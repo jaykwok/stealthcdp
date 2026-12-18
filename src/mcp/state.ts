@@ -92,12 +92,19 @@ export async function writeState(
   name: string,
   state: SavedStorageState,
   key?: StateKey,
+  options?: {
+    signal?: AbortSignal;
+    onCommitStart?: (commit: Promise<void>) => void;
+  },
 ): Promise<void> {
   try {
+    options?.signal?.throwIfAborted();
     const path = await statePath(directory, principal, name, true);
+    options?.signal?.throwIfAborted();
     const content = key === undefined ? JSON.stringify(state) : await encryptState(state, key);
+    options?.signal?.throwIfAborted();
     // Replacing the entry avoids following links and preserves the previous state on write errors.
-    await writeFileAtomic(path, content, 0o600);
+    await writeFileAtomic(path, content, 0o600, options);
   } catch (cause) {
     const code = (cause as NodeJS.ErrnoException | undefined)?.code;
     if (typeof code === 'string') throw new Error(`Cannot write saved state ${name}`, { cause });

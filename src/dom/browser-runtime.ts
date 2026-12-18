@@ -5,9 +5,11 @@ import type { BrowserClosedShadowLookup } from './closed-shadow.ts';
  * Chromium isolated worlds.
  *
  * CRITICAL CONTRACT (enforced by `scripts/check-browser-runtime.ts` in `npm run check`):
- * Every exported function in this module MUST be 100% self-contained. Never reference module-scope
- * constants, imported helpers, or sibling functions from inside an exported function body — V8
- * evaluates `fn.toString()` in the browser's isolated world where Node/module bindings do not exist.
+ * Every exported function in this module MUST be 100% self-contained once serialized via
+ * `.toString()`. Never reference module-scope constants or imported helpers from inside an
+ * exported function body — V8 evaluates `fn.toString()` in the browser's isolated world where
+ * Node/module bindings do not exist. Shared sibling helpers may only be referenced when explicitly
+ * injected into the serialized body via `withBrowserHelpers(fn, [helper, ...])`.
  */
 
 export function isElementVisible(el: Node): boolean {
@@ -21,8 +23,12 @@ export function isElementVisible(el: Node): boolean {
       : raw
   ) as HTMLElement | null;
   if (!target || (target.nodeType !== undefined && target.nodeType !== 1)) return false;
-  const style = getComputedStyle(target);
-  if (style.display === 'none' || style.visibility === 'hidden') return false;
+  const style = typeof getComputedStyle === 'function' ? getComputedStyle(target) : null;
+  if (
+    style &&
+    (style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse')
+  )
+    return false;
   if (
     typeof target.checkVisibility === 'function' &&
     !target.checkVisibility({ visibilityProperty: true })
@@ -451,28 +457,37 @@ export function prepareEditableElement(
 }
 withBrowserHelpers(prepareEditableElement, [isProxyBufferTextarea]);
 
+/** Resolves an editable child target inside a wrapper element, returning null on any structural mismatch. */
+export function resolveEditableChildInPage(
+  el: Node,
+  childTarget?: EditableChildTarget | null,
+): HTMLElement | null {
+  if (!el || (el.nodeType !== undefined && el.nodeType !== 1)) return null;
+  if (!childTarget || !Array.isArray(childTarget.path) || childTarget.path.length === 0) {
+    return el as HTMLElement;
+  }
+  let cur: HTMLElement | undefined = el as HTMLElement;
+  for (let i = 0; i < childTarget.path.length; i++) {
+    const idx = childTarget.path[i]!;
+    const kids = cur?.children;
+    if (!kids || idx < 0 || idx >= kids.length) return null;
+    cur = kids[idx] as HTMLElement | undefined;
+  }
+  if (!cur || (cur.nodeType !== undefined && cur.nodeType !== 1)) return null;
+  if ((cur.tagName || '').toUpperCase() !== childTarget.tag) return null;
+  if (childTarget.id !== undefined && (cur.id || '') !== childTarget.id) return null;
+  if (childTarget.name !== undefined && (cur.getAttribute?.('name') || '') !== childTarget.name) {
+    return null;
+  }
+  return cur;
+}
+
 export function readElementControlValue(
   el: HTMLElement,
   childTarget?: EditableChildTarget | null,
 ): string | boolean | string[] | null {
-  if (!el || (el.nodeType !== undefined && el.nodeType !== 1)) return null;
-  let target: HTMLElement = el;
-  if (childTarget && Array.isArray(childTarget.path) && childTarget.path.length > 0) {
-    let cur: HTMLElement | undefined = el;
-    for (let i = 0; i < childTarget.path.length; i++) {
-      const idx = childTarget.path[i]!;
-      const kids = cur?.children;
-      if (!kids || idx < 0 || idx >= kids.length) return null;
-      cur = kids[idx] as HTMLElement | undefined;
-    }
-    if (!cur || (cur.nodeType !== undefined && cur.nodeType !== 1)) return null;
-    if ((cur.tagName || '').toUpperCase() !== childTarget.tag) return null;
-    if (childTarget.id !== undefined && (cur.id || '') !== childTarget.id) return null;
-    if (childTarget.name !== undefined && (cur.getAttribute?.('name') || '') !== childTarget.name) {
-      return null;
-    }
-    target = cur;
-  }
+  const target = resolveEditableChildInPage(el, childTarget);
+  if (!target) return null;
   if (target instanceof HTMLTextAreaElement) {
     // Virtualized editors mirror only a cursor-window buffer in hidden/collapsed proxy <textarea>s.
     // Omit value rather than returning misleading partial text, while preserving scrolled-off or
@@ -493,7 +508,49 @@ export function readElementControlValue(
   if (target.isContentEditable) return (target.textContent ?? '').slice(0, 500);
   return null;
 }
-withBrowserHelpers(readElementControlValue, [isProxyBufferTextarea]);
+withBrowserHelpers(readElementControlValue, [resolveEditableChildInPage, isProxyBufferTextarea]);
+
+export interface PostEditControlState {
+  value: string | boolean | string[] | null;
+  isProxy: boolean;
+}
+
+/**
+ * Reads an edited control's masked/typed value and whether the resolved target is a virtualized
+ * proxy `<textarea>`, resolving child identity and checking `isProxyBufferTextarea()` once.
+ */
+export function readPostEditControlInPage(
+  el: HTMLElement,
+  childTarget?: EditableChildTarget | null,
+): PostEditControlState {
+  const target = resolveEditableChildInPage(el, childTarget);
+  if (!target) return { value: null, isProxy: false };
+  if (target instanceof HTMLTextAreaElement) {
+    if (isProxyBufferTextarea(target)) return { value: null, isProxy: true };
+    return { value: target.value, isProxy: false };
+  }
+  if (target instanceof HTMLInputElement) {
+    const t = (target.type || 'text').toLowerCase();
+    if (t === 'password') return { value: target.value ? '••••' : '', isProxy: false };
+    if (t === 'checkbox' || t === 'radio') return { value: target.checked, isProxy: false };
+    return { value: target.value, isProxy: false };
+  }
+  if (target instanceof HTMLSelectElement) {
+    return {
+      value: target.multiple ? Array.from(target.selectedOptions, (o) => o.value) : target.value,
+      isProxy: false,
+    };
+  }
+  const ariaChecked = target.getAttribute?.('aria-checked');
+  if (ariaChecked !== null && ariaChecked !== undefined) {
+    return { value: ariaChecked === 'true', isProxy: false };
+  }
+  if (target.isContentEditable) {
+    return { value: (target.textContent ?? '').slice(0, 500), isProxy: false };
+  }
+  return { value: null, isProxy: false };
+}
+withBrowserHelpers(readPostEditControlInPage, [resolveEditableChildInPage, isProxyBufferTextarea]);
 
 /**
  * Password-safe O(N) visible text probe across light DOM, open shadow roots, and optional
@@ -623,7 +680,9 @@ export function describeElement(el: HTMLElement): ElementBrief {
 withBrowserHelpers(describeElement, [isElementVisible, isElementEnabled]);
 
 export function checkRefState(el: HTMLElement, state: string): boolean {
-  if (state === 'attached') return el.isConnected;
+  if (!el || !el.isConnected) return state === 'detached' || state === 'hidden';
+  if (state === 'detached') return false;
+  if (state === 'attached') return true;
   if (state === 'visible') return isElementVisible(el);
   if (state === 'enabled') return isElementVisible(el) && isElementEnabled(el);
   if (state === 'hidden') return !isElementVisible(el);
@@ -1142,14 +1201,7 @@ export function readElementStateInPage(el: Node): ElementReadState | null {
     href?: unknown;
   };
   const tag = String(node.tagName || '').toLowerCase();
-  const cs = typeof getComputedStyle === 'function' ? getComputedStyle(node) : null;
-  const rect =
-    typeof node.getBoundingClientRect === 'function' ? node.getBoundingClientRect() : null;
-  const visible = Boolean(
-    (!cs ||
-      (cs.display !== 'none' && cs.visibility !== 'hidden' && cs.visibility !== 'collapse')) &&
-    (!rect || rect.width > 0 || rect.height > 0),
-  );
+  const visible = isElementVisible(node);
   const ariaDisabled = node.getAttribute?.('aria-disabled') === 'true';
   let fieldsetDisabled = false;
   if (typeof node.closest === 'function') {
@@ -1211,29 +1263,111 @@ export function readElementStateInPage(el: Node): ElementReadState | null {
   }
   return out;
 }
+withBrowserHelpers(readElementStateInPage, [isElementVisible]);
 
 export interface ElementValueCheck {
   connected: boolean;
   matches: boolean;
   isPassword: boolean;
+  isProxy?: boolean;
   length: number;
   preview?: string;
 }
 
-/** Compares an element's full string value against `expected` without truncating or leaking password values. */
-export function checkElementValueInPage(el: Node, expected: string): ElementValueCheck {
+export interface ElementValueCheckArg {
+  expected: string;
+  childTarget?: EditableChildTarget | null;
+  includePreview?: boolean;
+}
+
+/**
+ * Compares an element's (or its resolved editable child's) full string value against `expected`
+ * without truncating or leaking password values.
+ */
+export function checkElementValueInPage(
+  el: Node,
+  arg: string | ElementValueCheckArg,
+): ElementValueCheck {
   if (!el || el.nodeType !== 1 || !el.isConnected) {
     return { connected: false, matches: false, isPassword: false, length: 0 };
   }
-  const e = el as HTMLElement & { value?: unknown; type?: unknown };
-  const tag = String(e.tagName ?? '').toLowerCase();
-  const isPassword = tag === 'input' && String(e.type ?? '').toLowerCase() === 'password';
-  const actual = typeof e.value === 'string' ? e.value : String(e.textContent ?? '');
+  const expected = typeof arg === 'string' ? arg : arg.expected;
+  const childTarget = typeof arg === 'string' ? undefined : arg.childTarget;
+  const includePreview = typeof arg === 'string' ? true : arg.includePreview !== false;
+  let target: (HTMLElement & { value?: unknown; type?: unknown }) | null = el as HTMLElement & {
+    value?: unknown;
+    type?: unknown;
+  };
+  if (childTarget && Array.isArray(childTarget.path) && childTarget.path.length > 0) {
+    let cur: HTMLElement | undefined = el as HTMLElement;
+    for (let i = 0; i < childTarget.path.length; i++) {
+      const idx = childTarget.path[i]!;
+      const kids = cur?.children;
+      if (!kids || idx < 0 || idx >= kids.length) {
+        return { connected: false, matches: false, isPassword: false, length: 0 };
+      }
+      cur = kids[idx] as HTMLElement | undefined;
+    }
+    if (
+      !cur ||
+      (cur.nodeType !== undefined && cur.nodeType !== 1) ||
+      cur.isConnected === false ||
+      (cur.tagName || '').toUpperCase() !== childTarget.tag ||
+      (childTarget.id !== undefined && (cur.id || '') !== childTarget.id) ||
+      (childTarget.name !== undefined && (cur.getAttribute?.('name') || '') !== childTarget.name)
+    ) {
+      return { connected: false, matches: false, isPassword: false, length: 0 };
+    }
+    target = cur as HTMLElement & { value?: unknown; type?: unknown };
+  }
+  if (typeof HTMLTextAreaElement !== 'undefined' && isProxyBufferTextarea(target)) {
+    return { connected: true, matches: false, isPassword: false, isProxy: true, length: 0 };
+  }
+  const tag = String(target.tagName ?? '').toLowerCase();
+  const isPassword = tag === 'input' && String(target.type ?? '').toLowerCase() === 'password';
+  const actual = typeof target.value === 'string' ? target.value : String(target.textContent ?? '');
   return {
     connected: true,
     matches: actual === expected,
     isPassword,
     length: actual.length,
-    ...(!isPassword && actual.length <= 120 ? { preview: actual } : {}),
+    ...(includePreview && !isPassword && actual.length <= 120 ? { preview: actual } : {}),
   };
+}
+withBrowserHelpers(checkElementValueInPage, [isProxyBufferTextarea]);
+
+/**
+ * Verifies that `el` is still the active editable focus target before inserting text, clearing,
+ * or submitting. When `el` is a `contenteditable` host and `childAllowed` is false, allows focus
+ * only on editable nodes belonging to that same editing host—rejecting nested `<input>`/`<textarea>`/
+ * `<select>`/`<button>` controls, `contenteditable="false"` islands, and nested editing hosts.
+ */
+export function isEditableTargetFocusedInPage(el: HTMLElement, childAllowed: boolean): boolean {
+  if (!el || el.isConnected === false) return false;
+  const root = el.getRootNode?.() as Document | ShadowRoot | undefined;
+  const active = (root?.activeElement ?? null) as HTMLElement | null;
+  if (!active) return false;
+  if (active === el) return true;
+  if (!el.contains?.(active)) return false;
+  if (childAllowed) return true;
+  if (el.isContentEditable !== true) return false;
+  const tag = String(active.tagName || '').toUpperCase();
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || tag === 'BUTTON') return false;
+  if (active.isContentEditable !== true) return false;
+  let cur: HTMLElement | null = active;
+  while (cur && cur !== el) {
+    if (cur.isContentEditable === false) return false;
+    const attr =
+      typeof cur.getAttribute === 'function'
+        ? cur.getAttribute('contenteditable')
+        : cur.contentEditable;
+    if (typeof attr === 'string') {
+      const lower = attr.toLowerCase();
+      if (lower === 'false' || lower === '' || lower === 'true' || lower === 'plaintext-only') {
+        return false;
+      }
+    }
+    cur = cur.parentElement ?? null;
+  }
+  return cur === el;
 }

@@ -13,6 +13,7 @@ import {
   ProtocolError,
   SessionEndedError,
   StealthCdpError,
+  TimeoutError,
 } from '../errors.ts';
 import { isTargetGone } from '../protocol/errors.ts';
 import { bounded, budget, httpOrigin, positiveInt, within, type WaitOptions } from '../utils.ts';
@@ -44,7 +45,7 @@ export interface StorageState {
 }
 /** A state to restore; files saved before the format had a version have none. */
 export type SavedStorageState = Omit<StorageState, 'version'> & { version?: 2 };
-export interface StorageStateOptions {
+export interface StorageStateOptions extends WaitOptions {
   /** Also export these; cookies and localStorage always are. */
   include?: Array<'sessionStorage' | 'indexedDB'>;
   /** Fails the export when its JSON would be larger; 64 MiB by default. */
@@ -52,7 +53,7 @@ export interface StorageStateOptions {
   /** Also writes the state to this file. */
   path?: string;
 }
-export interface RestoreStorageOptions {
+export interface RestoreStorageOptions extends WaitOptions {
   /** Receives the state's sessionStorage, and is left on about:blank. */
   sessionStorageTab?: Tab;
 }
@@ -177,14 +178,20 @@ export class BrowserContext {
     this.assertOpen();
     return this.browser.newTab(url, this, options);
   }
-  async cookies(): Promise<Protocol.Network.Cookie[]> {
+  async cookies(options?: WaitOptions): Promise<Protocol.Network.Cookie[]> {
     this.assertOpen();
-    return (await this.browser.cdp.send('Storage.getCookies', { browserContextId: this.id }))
-      .cookies;
+    return (
+      await this.browser.cdp.sendWith('Storage.getCookies', options ?? {}, {
+        browserContextId: this.id,
+      })
+    ).cookies;
   }
-  async setCookies(cookies: Protocol.Network.CookieParam[]): Promise<void> {
+  async setCookies(cookies: Protocol.Network.CookieParam[], options?: WaitOptions): Promise<void> {
     this.assertOpen();
-    await this.browser.cdp.send('Storage.setCookies', { cookies, browserContextId: this.id });
+    await this.browser.cdp.sendWith('Storage.setCookies', options ?? {}, {
+      cookies,
+      browserContextId: this.id,
+    });
   }
   async clearCookies(): Promise<void> {
     this.assertOpen();
@@ -265,10 +272,11 @@ export class BrowserContext {
   private async atOrigins(
     origins: Iterable<string>,
     fn: (frame: Frame, origin: string) => Promise<void>,
+    step?: () => WaitOptions,
   ): Promise<void> {
     const list = [...origins];
     if (!list.length) return;
-    await this.withTempTab((tab) => this.visitOrigins(tab, list, fn));
+    await this.withTempTab((tab) => this.visitOrigins(tab, list, fn, step), 'about:blank', step);
   }
   /**
    * Navigates `tab` to each origin on an empty page that is fulfilled ahead of the tab's own
@@ -627,39 +635,53 @@ export class BrowserContext {
       throw new TypeError('storageState() takes options; use { path } to write a file');
     const maxBytes = positiveInt(options.maxBytes ?? DEFAULT_STATE_BYTES, 'maxBytes');
     const include = new Set(options.include);
+    const step = budget(options, 'Saving storage state');
     const origins = new Map<string, Record<string, string>>();
     const databases = new Map<string, IndexedDBDatabase[]>();
-    const budget = { left: maxBytes };
+    const byteBudget = { left: maxBytes };
     const pending = new Set(this.origins);
     const all = [...pending];
     const sessionStorage = new Map<string, Record<string, string>>();
     // Live top-level documents hold their origin's first-party storage; read them in place.
     for (const tab of this.tabs) {
+      step();
       const origin = httpOrigin(tab.url);
       if (!origin || tab.crashed) continue;
       if (include.has('sessionStorage') && !sessionStorage.has(origin))
         try {
-          sessionStorage.set(origin, await tab.mainFrame.storage('session', origin));
-        } catch {
+          sessionStorage.set(origin, await tab.mainFrame.storage('session', origin, step()));
+        } catch (error) {
+          if (error instanceof TimeoutError || options.signal?.aborted) throw error;
+          step();
           // Navigated, sandboxed or closed meanwhile: no document holds this tab's storage now.
         }
       if (origins.has(origin)) continue;
       try {
-        origins.set(origin, await tab.mainFrame.storage('local', origin));
+        origins.set(origin, await tab.mainFrame.storage('local', origin, step()));
         pending.delete(origin);
-      } catch {
+      } catch (error) {
+        if (error instanceof TimeoutError || options.signal?.aborted) throw error;
+        step();
         // Navigated, sandboxed or closed meanwhile: read it from the temporary tab instead.
       }
     }
-    await this.atOrigins(include.has('indexedDB') ? all : pending, async (frame, origin) => {
-      if (pending.has(origin)) origins.set(origin, await frame.storage('local', origin));
-      if (!include.has('indexedDB')) return;
-      const found = await exportIndexedDB(frame, origin, budget);
-      if (found.length) databases.set(origin, found);
-    });
+    step();
+    await this.atOrigins(
+      include.has('indexedDB') ? all : pending,
+      async (frame, origin) => {
+        step();
+        if (pending.has(origin)) origins.set(origin, await frame.storage('local', origin, step()));
+        if (!include.has('indexedDB')) return;
+        step();
+        const found = await exportIndexedDB(frame, origin, byteBudget, step());
+        if (found.length) databases.set(origin, found);
+      },
+      step,
+    );
     for (const [origin, values] of origins)
       if (!Object.keys(values).length && !databases.has(origin)) origins.delete(origin);
-    const cookies = (await this.cookies()).map((c) => ({
+    step();
+    const cookies = (await this.cookies(step())).map((c) => ({
       name: c.name,
       value: c.value,
       domain: c.domain,
@@ -685,7 +707,10 @@ export class BrowserContext {
     const text = JSON.stringify(state, null, 2);
     if (Buffer.byteLength(text) > maxBytes)
       throw new RangeError(`Storage state exceeds maxBytes (${maxBytes})`);
-    if (options.path) await writeFileAtomic(options.path, text);
+    if (options.path) {
+      step();
+      await writeFileAtomic(options.path, text, 0o600, { signal: options.signal });
+    }
     return state;
   }
   /**
@@ -700,6 +725,8 @@ export class BrowserContext {
     options: RestoreStorageOptions = {},
   ): Promise<void> {
     this.assertOpen();
+    const step = budget(options, 'Restoring storage state');
+    step();
     if (state.version !== undefined && state.version !== 2)
       throw new TypeError(`Unsupported storage state version: ${String(state.version)}`);
     const entries = new Map<string, Record<string, string>>();
@@ -728,40 +755,59 @@ export class BrowserContext {
       throw new StealthCdpError(
         `Pages of these origins may hold their IndexedDB databases open; close them before restoring: ${holders.map((tab) => tab.url).join(', ')}`,
       );
-    await this.setCookies(state.cookies);
+    await this.setCookies(state.cookies, step());
+    step();
     // Write through a live top-level document of the origin where one exists: a write from the
     // temporary tab reaches other renderers asynchronously, after this method has returned.
     for (const tab of this.tabs) {
+      step();
       const origin = httpOrigin(tab.url);
       const values = origin && entries.get(origin);
       if (!origin || !values || tab.crashed) continue;
       try {
-        await tab.mainFrame.setStorage(values, 'local', true, origin);
+        await tab.mainFrame.setStorage(values, 'local', true, origin, step());
         entries.delete(origin);
-      } catch {
+      } catch (error) {
+        if (error instanceof TimeoutError || options.signal?.aborted) throw error;
+        step();
         // Navigated, sandboxed or closed meanwhile: write it from the temporary tab instead.
       }
     }
     const visits = new Set([...entries.keys(), ...databases.keys()]);
-    await this.atOrigins(visits, async (frame, origin) => {
-      const values = entries.get(origin);
-      if (values) await frame.setStorage(values, 'local', true, origin);
-      const stored = databases.get(origin);
-      if (!stored) return;
-      await importIndexedDB(frame, origin, stored).catch((error: unknown) => {
-        const name = blockedDatabase(error);
-        throw name === undefined
-          ? error
-          : new StealthCdpError(
-              `Another page or worker of ${origin} keeps IndexedDB database ${name} open; it was not restored, and is deleted when that connection closes`,
-              { cause: error },
-            );
-      });
-    });
-    if (target && session.size)
-      await this.visitOrigins(target, [...session.keys()], (frame, origin) =>
-        frame.setStorage(session.get(origin)!, 'session', true, origin),
+    step();
+    await this.atOrigins(
+      visits,
+      async (frame, origin) => {
+        step();
+        const values = entries.get(origin);
+        if (values) await frame.setStorage(values, 'local', true, origin, step());
+        const stored = databases.get(origin);
+        if (!stored) return;
+        step();
+        await importIndexedDB(frame, origin, stored, step()).catch((error: unknown) => {
+          const name = blockedDatabase(error);
+          throw name === undefined
+            ? error
+            : new StealthCdpError(
+                `Another page or worker of ${origin} keeps IndexedDB database ${name} open; it was not restored, and is deleted when that connection closes`,
+                { cause: error },
+              );
+        });
+      },
+      step,
+    );
+    if (target && session.size) {
+      step();
+      await this.visitOrigins(
+        target,
+        [...session.keys()],
+        (frame, origin) => {
+          step();
+          return frame.setStorage(session.get(origin)!, 'session', true, origin, step());
+        },
+        step,
       );
+    }
   }
   close(): Promise<void> {
     if (!this.id)

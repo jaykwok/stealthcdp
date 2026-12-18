@@ -5,6 +5,8 @@ import { SessionEndedError, TimeoutError } from '../errors.ts';
 export interface NavigationOptions extends WaitOptions {
   /** "networkidle" waits for Chrome's networkIdle lifecycle event (no requests for 500ms). */
   waitUntil?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
+  /** @internal Synchronous guard invoked immediately before dispatching the CDP navigation command (e.g. after `Page.getNavigationHistory` in `Tab.go()`). */
+  beforeNavigate?: () => void;
 }
 const lifecycleName = {
   domcontentloaded: 'DOMContentLoaded',

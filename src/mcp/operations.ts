@@ -6,7 +6,7 @@ import { z } from 'zod';
 import type { Frame } from '../page/frames.ts';
 import type { Environment, Tab } from '../page/tab.ts';
 import type { Element } from '../dom/element.ts';
-import { query } from '../dom/query.ts';
+import { query, type Selector } from '../dom/query.ts';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
 import { writeFileAtomic } from '../fs-utils.ts';
 import {
@@ -24,9 +24,11 @@ import {
   type InputPolicy,
 } from '../input/behavior.ts';
 import { isFrameGone } from '../protocol/errors.ts';
-import { bounded, budget, type WaitOptions } from '../utils.ts';
+import { bounded, type WaitOptions } from '../utils.ts';
 import { STATE_NAME_RE } from './auth.ts';
+import { DispatchLedger, type ToolExecution } from './execution.ts';
 import {
+  EvaluatePreflightError,
   evaluateScript,
   MAX_ARGUMENT_LENGTH,
   MAX_SAVE_RESULT_LENGTH,
@@ -51,34 +53,54 @@ import {
 import {
   actWaitOutcomes,
   BrowserMcpSession,
+  DownloadWaitTimeoutError,
   inputBlockedCause,
   matchesPattern,
   type BrowserActionContext,
+  type FrameLocator,
   type SnapshotOptions,
+  type WindowOpenEntry,
 } from './session.ts';
 import { scaleForMaxWidth } from './snapshot.ts';
 import { readState, writeState } from './state.ts';
 import {
   delayPairSchema,
-  EnrichedStepError,
   executeInteractionStep,
-  executeWaitCondition,
   fillDelayPairSchema,
   inputWasSent,
   ModifierReleaseError,
-  resolveSelector,
   stepsPairSchema,
   validateInteractionStep,
   type ExecutableStep,
 } from './step-executor.ts';
 import {
-  armExpectation,
-  executeStructuredCondition,
-  verifyExpectation,
-  type ActExpectInput,
-  type ConditionInput,
+  assertDocumentPin,
+  assertDocumentStable,
+  canonicalHref,
+  captureDocumentPin,
+  EnrichedStepError,
+  frameIdSchema,
+  frameLocatorSchema,
+  normalizeLocator,
+  refSchema,
+  validateFrameTarget,
   type LocatorInput,
-} from './expect.ts';
+} from './targets.ts';
+import {
+  armExpectation,
+  collectExpectRefs,
+  executeNormalizedWaitStep,
+  normalizeActExpect,
+  normalizeCondition,
+  verifyExpectation,
+  waitForDocumentCondition,
+  type ActExpectInput,
+  type BatchExecutionState,
+  type ConditionInput,
+  type NormalizedActExpect,
+  type NormalizedDocumentCondition,
+  type NormalizedWaitStep,
+} from './conditions.ts';
 
 export type SnapshotMode = 'interactive' | 'viewport' | 'full' | 'diff';
 
@@ -124,18 +146,121 @@ export const waitForEnum = z.enum(['none', 'auto', 'settle', 'load']);
 export const waitForDesc =
   'After acting: auto waits briefly for navigation; settle also waits for SPA DOM/resource quiet; load expects navigation; none returns immediately';
 
-export const withSnapshotSchema = z
-  .boolean()
-  .default(false)
-  .describe('Also return a fresh snapshot of the resulting page');
-
 export const snapshotModeEnum = z.enum(['interactive', 'viewport', 'full', 'diff']);
 
-export const snapshotModeSchema = snapshotModeEnum
-  .default('interactive')
+const snapshotConfigBase = {
+  mode: snapshotModeEnum.optional(),
+  excludeDisabled: z.boolean().optional(),
+  excludeReadonly: z.boolean().optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+  frameId: frameIdSchema,
+  frame: frameLocatorSchema.optional(),
+};
+
+export const actSnapshotSchema = z
+  .union([
+    z.boolean(),
+    z.strictObject({
+      ...snapshotConfigBase,
+      root: z.union([z.literal('activeDialog'), refSchema]).optional(),
+    }),
+  ])
+  .default(false)
   .describe(
-    'Snapshot mode when snapshot:true (start with interactive on a new page, then prefer diff for compact incremental updates; diff auto-falls back to interactive after navigation)',
+    'Return a follow-up snapshot: true, false, or { mode?, root? ("activeDialog"|ref), excludeDisabled?, excludeReadonly?, limit?, frameId?, frame? }',
   );
+
+export const modalSnapshotSchema = z
+  .union([
+    z.boolean(),
+    z.strictObject({
+      ...snapshotConfigBase,
+      root: z.literal('activeDialog').optional(),
+    }),
+  ])
+  .default(false)
+  .describe(
+    'Return a follow-up snapshot: true, false, or { mode?, root? ("activeDialog"), excludeDisabled?, excludeReadonly?, limit?, frameId?, frame? }',
+  );
+
+export type SnapshotArg =
+  | boolean
+  | {
+      mode?: SnapshotMode;
+      root?: string;
+      excludeDisabled?: boolean;
+      excludeReadonly?: boolean;
+      limit?: number;
+      frameId?: string;
+      frame?: FrameLocator;
+    };
+
+export interface SnapshotOverrides {
+  excludeDisabled?: boolean;
+  excludeReadonly?: boolean;
+  limit?: number;
+  frameId?: string;
+  frame?: FrameLocator;
+}
+
+export interface NormalizedSnapshotRequest {
+  readonly enabled: boolean;
+  readonly mode: SnapshotMode;
+  readonly root?: string;
+  readonly options?: SnapshotOverrides;
+}
+
+const LEGACY_SNAPSHOT_KEYS = new Set(['snapshotMode', 'snapshotRoot', 'snapshotOptions']);
+
+/** Zod 4 error hook rejecting removed v0.3.x top-level snapshot fields with a migration hint. */
+export function legacySnapshotFieldError(iss: unknown): string | undefined {
+  const issue = iss as { code?: string; keys?: readonly string[] };
+  if (issue.code !== 'unrecognized_keys' || !issue.keys?.length) return undefined;
+  const legacy = issue.keys.filter((k) => LEGACY_SNAPSHOT_KEYS.has(k));
+  if (legacy.length === 0) return undefined;
+  return `Unrecognized key(s): ${legacy.join(', ')}. In v0.4.0, snapshotMode/snapshotRoot/snapshotOptions were merged into snapshot: { mode, root, excludeDisabled, excludeReadonly, limit, frameId, frame }.`;
+}
+
+/** Validates and normalizes the unified `snapshot` argument once before any navigation or action. */
+export function normalizeSnapshotArg(
+  input: SnapshotArg | undefined,
+  label = 'snapshot',
+): NormalizedSnapshotRequest {
+  if (!input) return { enabled: false, mode: 'interactive' };
+  if (input === true) return { enabled: true, mode: 'interactive' };
+  validateFrameTarget(input.frameId, input.frame, `${label}.frame`);
+  if (input.root !== undefined && input.mode === 'diff') {
+    throw new TypeError(
+      `${label}.root cannot be combined with mode="diff"; use mode="interactive" (default), "viewport", or "full"`,
+    );
+  }
+  const hasOptions =
+    input.excludeDisabled !== undefined ||
+    input.excludeReadonly !== undefined ||
+    input.limit !== undefined ||
+    input.frameId !== undefined ||
+    input.frame !== undefined;
+  return {
+    enabled: true,
+    mode: input.mode ?? 'interactive',
+    ...(input.root !== undefined ? { root: input.root } : {}),
+    ...(hasOptions
+      ? {
+          options: {
+            ...(input.excludeDisabled !== undefined
+              ? { excludeDisabled: input.excludeDisabled }
+              : {}),
+            ...(input.excludeReadonly !== undefined
+              ? { excludeReadonly: input.excludeReadonly }
+              : {}),
+            ...(input.limit !== undefined ? { limit: input.limit } : {}),
+            ...(input.frameId !== undefined ? { frameId: input.frameId } : {}),
+            ...(input.frame !== undefined ? { frame: input.frame } : {}),
+          },
+        }
+      : {}),
+  };
+}
 
 export const saveAsArtifactSchema = z
   .strictObject({
@@ -154,6 +279,20 @@ export const saveAsArtifactSchema = z
       .describe(
         'How to encode a string return value (auto writes strings as utf8 and objects as JSON)',
       ),
+    minBytes: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_STREAM_ARTIFACT_BYTES)
+      .optional()
+      .describe('Require at least this many bytes before committing the file'),
+    expectedBytes: z
+      .number()
+      .int()
+      .min(0)
+      .max(MAX_STREAM_ARTIFACT_BYTES)
+      .optional()
+      .describe('Require this exact byte length before committing the file'),
   })
   .describe(
     'Write script output (JSON, text, base64, Blob, or ArrayBuffer) directly inside downloadDir',
@@ -286,6 +425,12 @@ function classifyActionabilityHint(
       hint: 'Wrong action or option for this control; use browser_act steps with action="click" or check available options.',
     };
   }
+  if (/ambiguous/i.test(message)) {
+    return {
+      retryable: false,
+      hint: 'Target or frame selector matched multiple candidates; narrow the selector or pass an explicit ref/frameId.',
+    };
+  }
   if (obscuredBy || /obscured|intercept|hit-test|pointer/i.test(message)) {
     return {
       retryable: true,
@@ -347,11 +492,8 @@ export function toolError(
   } else if (error instanceof ActionabilityError) {
     ({ retryable, hint } = classifyActionabilityHint(message, extra?.obscuredBy));
   } else if (error instanceof TimeoutError) {
-    const alreadyActed = message.startsWith('Action completed, but');
-    retryable = !alreadyActed;
-    hint = alreadyActed
-      ? 'The action already ran; inspect page state before acting again.'
-      : 'Wait for the page condition or increase timeout and retry.';
+    retryable = true;
+    hint = 'Wait for the page condition or increase timeout and retry.';
   } else if (error instanceof InputBlockedError) {
     retryable = false;
     hint = inputBlockedHint(error);
@@ -398,14 +540,21 @@ export async function saveScreenshotFile(
   readOnly: boolean | undefined,
   name: string,
   bytes: Buffer,
+  commit?: {
+    signal?: AbortSignal;
+    onCommitStart?: (commit: Promise<void>) => void;
+  },
 ): Promise<string> {
   if (!dir || readOnly)
     throw new Error('Saving screenshots requires downloadDir and non-readOnly mode');
   if (!name || sanitizeDownloadFilename(name, '') !== name)
     throw new TypeError('saveAs must be a plain file name');
+  commit?.signal?.throwIfAborted();
   const resolvedDir = resolve(dir);
   await mkdir(resolvedDir, { recursive: true });
+  commit?.signal?.throwIfAborted();
   const realDir = await realpath(resolvedDir);
+  commit?.signal?.throwIfAborted();
   const dest = resolve(realDir, name);
   const rel = relative(realDir, dest);
   if (
@@ -419,7 +568,7 @@ export async function saveScreenshotFile(
   ) {
     throw new TypeError('saveAs must be a plain file name');
   }
-  await writeFileAtomic(dest, bytes, 0o600);
+  await writeFileAtomic(dest, bytes, 0o600, commit);
   return name;
 }
 
@@ -428,15 +577,22 @@ export function snapshotOptionsForMode(
   targetFrameId: string | undefined,
   rootRef: string | undefined,
   defaultIncludeBoxes: boolean,
+  overrides?: SnapshotOverrides,
 ): SnapshotOptions {
   const isInteractive = mode === 'interactive' || mode === 'diff';
   return {
-    frameId: targetFrameId,
+    ...(overrides?.frame ? { frame: overrides.frame } : { frameId: targetFrameId }),
     root: rootRef,
     interactiveOnly: isInteractive,
     viewportOnly: mode === 'viewport',
     includeBoxes: isInteractive ? false : defaultIncludeBoxes,
-    limit: 200,
+    ...(overrides?.excludeDisabled !== undefined
+      ? { excludeDisabled: overrides.excludeDisabled }
+      : {}),
+    ...(overrides?.excludeReadonly !== undefined
+      ? { excludeReadonly: overrides.excludeReadonly }
+      : {}),
+    limit: overrides?.limit ?? 200,
     offset: 0,
   };
 }
@@ -458,37 +614,88 @@ export async function attachSnapshot(
   tab: Tab,
   data: Record<string, unknown>,
   opts: {
-    snapshot: boolean;
-    snapshotMode: SnapshotMode;
-    snapshotRoot?: string;
+    snapshot: NormalizedSnapshotRequest;
     preferredFrame?: Frame;
     expectModal?: { modal: import('./session.ts').SnapshotLandmark; frameId: string };
     waitStep: () => WaitOptions;
   },
 ): Promise<CallToolResult> {
   const { session, defaultIncludeBoxes } = ops;
-  if (!opts.snapshot || tab.closed || session.dialog(tab.id)) return result(data);
+  const req = opts.snapshot;
+  if (!req.enabled || tab.closed || session.dialog(tab.id)) return result(data);
+  const overrides = req.options;
+  const explicitLogicalFrame = overrides?.frame;
+  const hasExplicitOverrideFrame =
+    overrides?.frameId !== undefined || explicitLogicalFrame !== undefined;
+  let explicitFrameId: string | undefined;
+  if (hasExplicitOverrideFrame) {
+    try {
+      explicitFrameId = session.resolveFrameTarget(tab.id, {
+        frameId: overrides?.frameId,
+        frame: explicitLogicalFrame,
+      }).id;
+    } catch (error) {
+      return result({
+        ...data,
+        snapshotError: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
   const preferred =
-    opts.preferredFrame && !opts.preferredFrame.detached && tab.frames.includes(opts.preferredFrame)
+    explicitFrameId ??
+    (opts.preferredFrame &&
+    !opts.preferredFrame.detached &&
+    tab.frames.includes(opts.preferredFrame)
       ? opts.preferredFrame.id
-      : undefined;
-  const capture = (targetFrameId?: string, rootRef?: string, mode = opts.snapshotMode) =>
+      : undefined);
+  const filterOverrides: SnapshotOverrides | undefined = overrides
+    ? {
+        ...(overrides.excludeDisabled !== undefined
+          ? { excludeDisabled: overrides.excludeDisabled }
+          : {}),
+        ...(overrides.excludeReadonly !== undefined
+          ? { excludeReadonly: overrides.excludeReadonly }
+          : {}),
+        ...(overrides.limit !== undefined ? { limit: overrides.limit } : {}),
+      }
+    : undefined;
+  const withLogicalFrame = (base: SnapshotOptions, targetFrameId?: string): SnapshotOptions =>
+    explicitLogicalFrame !== undefined && targetFrameId === explicitFrameId
+      ? { ...base, frameId: undefined, frame: explicitLogicalFrame }
+      : base;
+  const capture = (targetFrameId?: string, rootRef?: string, mode = req.mode) =>
     session.snapshot(
       tab.id,
-      snapshotOptionsForMode(mode, targetFrameId, rootRef, defaultIncludeBoxes),
+      withLogicalFrame(
+        snapshotOptionsForMode(mode, targetFrameId, rootRef, defaultIncludeBoxes, filterOverrides),
+        targetFrameId,
+      ),
       opts.waitStep(),
     );
 
-  // Explicit `snapshotRoot: "activeDialog"` MUST stay scoped to the active modal subtree and never
+  // Explicit `snapshot.root: "activeDialog"` MUST stay scoped to the active modal subtree and never
   // silently fall back to a full-page snapshot (which would defeat token bounding).
-  if (opts.snapshotRoot === 'activeDialog') {
+  // Precedence is explicit snapshot.frame/frameId > expect.modal frame > action frame > main frame.
+  if (req.root === 'activeDialog') {
     try {
-      let modalRef = opts.expectModal?.modal.ref ?? undefined;
-      let modalFrameId = opts.expectModal?.frameId;
-      let matchedWithoutRef = Boolean(opts.expectModal && !modalRef);
-      if (!opts.expectModal) {
-        let found = await session.findActiveModal(tab.id, preferred, undefined, opts.waitStep());
-        if (!found && preferred && preferred !== tab.mainFrame.id) {
+      let reuseExpectModal = Boolean(opts.expectModal);
+      if (reuseExpectModal && hasExplicitOverrideFrame && opts.expectModal) {
+        let expectModalRawId: string | undefined;
+        try {
+          expectModalRawId = session.frame(tab.id, opts.expectModal.frameId).id;
+        } catch {}
+        if (expectModalRawId !== explicitFrameId) {
+          reuseExpectModal = false;
+        }
+      }
+      let modalRef = reuseExpectModal ? (opts.expectModal?.modal.ref ?? undefined) : undefined;
+      let modalFrameId = reuseExpectModal ? opts.expectModal?.frameId : undefined;
+      let matchedWithoutRef = Boolean(reuseExpectModal && opts.expectModal && !modalRef);
+      if (!reuseExpectModal) {
+        const modalTarget =
+          explicitLogicalFrame !== undefined ? { frame: explicitLogicalFrame } : preferred;
+        let found = await session.findActiveModal(tab.id, modalTarget, undefined, opts.waitStep());
+        if (!found && !hasExplicitOverrideFrame && preferred && preferred !== tab.mainFrame.id) {
           found = await session.findActiveModal(
             tab.id,
             tab.mainFrame.id,
@@ -504,16 +711,21 @@ export async function attachSnapshot(
         return result({
           ...data,
           snapshotError: matchedWithoutRef
-            ? 'Active modal dialog matched without a DOM ref for snapshotRoot="activeDialog"; run browser_snapshot to observe the page'
-            : 'No active modal dialog found for snapshotRoot="activeDialog"; run browser_snapshot to observe the page',
+            ? 'Active modal dialog matched without a DOM ref for snapshot.root="activeDialog"; run browser_snapshot to observe the page'
+            : 'No active modal dialog found for snapshot.root="activeDialog"; run browser_snapshot to observe the page',
         });
       }
-      const modeForRoot: SnapshotMode =
-        opts.snapshotMode === 'diff' ? 'interactive' : opts.snapshotMode;
       const snapshot = await session.snapshot(
         tab.id,
         {
-          ...snapshotOptionsForMode(modeForRoot, modalFrameId, modalRef, defaultIncludeBoxes),
+          ...snapshotOptionsForMode(
+            req.mode,
+            explicitLogicalFrame !== undefined ? undefined : modalFrameId,
+            modalRef,
+            defaultIncludeBoxes,
+            filterOverrides,
+          ),
+          ...(explicitLogicalFrame !== undefined ? { frame: explicitLogicalFrame } : {}),
           requireActiveDialogRoot: true,
         },
         opts.waitStep(),
@@ -534,15 +746,29 @@ export async function attachSnapshot(
     }
   }
 
-  const useDiff = opts.snapshotMode === 'diff' && !opts.snapshotRoot;
+  const useDiff = req.mode === 'diff' && !req.root;
   const captureDiff = (targetFrameId?: string) => {
-    const base = snapshotOptionsForMode('diff', targetFrameId, undefined, defaultIncludeBoxes);
-    const inherited = session.latestInteractiveDiffScope(tab.id, targetFrameId);
+    const useLogical = explicitLogicalFrame !== undefined && targetFrameId === explicitFrameId;
+    const base = withLogicalFrame(
+      snapshotOptionsForMode(
+        'diff',
+        targetFrameId,
+        undefined,
+        defaultIncludeBoxes,
+        filterOverrides,
+      ),
+      targetFrameId,
+    );
+    const inherited = session.latestInteractiveDiffScope(
+      tab.id,
+      useLogical ? { frame: explicitLogicalFrame } : targetFrameId,
+    );
     const diffOpts: SnapshotOptions = inherited
       ? {
           ...base,
-          excludeDisabled: inherited.excludeDisabled,
-          limit: inherited.limit,
+          excludeDisabled: filterOverrides?.excludeDisabled ?? inherited.excludeDisabled,
+          excludeReadonly: filterOverrides?.excludeReadonly ?? inherited.excludeReadonly,
+          limit: filterOverrides?.limit ?? inherited.limit,
           includeBoxes: inherited.includeBoxes,
         }
       : base;
@@ -563,7 +789,7 @@ export async function attachSnapshot(
   try {
     if (useDiff) {
       const outcome = await withFallback(
-        Boolean(preferred),
+        Boolean(preferred) && !hasExplicitOverrideFrame,
         () => captureDiff(preferred),
         () => captureDiff(undefined),
       );
@@ -584,9 +810,11 @@ export async function attachSnapshot(
         `${JSON.stringify(enriched)}\n\n${BrowserMcpSession.snapshotText(outcome.snapshot)}`,
       );
     }
+    // Never silently expand an explicitly scoped `snapshot.root` or `snapshot.frame`/`frameId`
+    // to a full-page snapshot; only fall back to main frame for an auto-inferred preferredFrame.
     const snapshot = await withFallback(
-      Boolean(preferred || opts.snapshotRoot),
-      () => capture(preferred, opts.snapshotRoot),
+      Boolean(preferred) && !hasExplicitOverrideFrame && !req.root,
+      () => capture(preferred, req.root),
       () => capture(undefined, undefined),
     );
     const enriched = snapshot.activeDialog
@@ -636,6 +864,17 @@ export async function opTabs(
   });
 }
 
+const isEnvironmentMutation = (method: string): boolean => method.startsWith('Emulation.set');
+
+const isStorageMutation = (method: string): boolean =>
+  method === 'Storage.clearDataForOrigin' ||
+  method === 'Storage.clearCookies' ||
+  method === 'Storage.setCookies' ||
+  method === 'Network.deleteCookies' ||
+  method === 'Target.closeTarget' ||
+  method === 'Page.navigate' ||
+  method === 'Runtime.callFunctionOn';
+
 export async function opNavigate(
   ops: McpOpsContext,
   args: {
@@ -646,51 +885,109 @@ export async function opNavigate(
     waitUntil: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
     reloadIfSameDocument?: boolean;
     expect?: ConditionInput;
-    snapshot: boolean;
-    snapshotMode: SnapshotMode;
+    snapshot?: SnapshotArg;
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session, guardAction, limit } = ops;
   const navAction = args.action;
   if (args.background !== undefined && navAction !== 'open') {
     throw new TypeError('background is only supported with action="open"');
   }
+  // Statically validate expect and unified snapshot BEFORE any navigation occurs.
+  const normalizedExpect: NormalizedDocumentCondition | undefined = args.expect
+    ? normalizeCondition(args.expect, 'browser_navigate.expect')
+    : undefined;
+  const snapReq = normalizeSnapshotArg(args.snapshot, 'browser_navigate.snapshot');
   const navTimeout =
     (navAction === 'close_tab' || navAction === 'close_browser') && args.timeout >= limit
       ? undefined
       : args.timeout;
-  const waitStep = budget({ timeout: navTimeout, signal }, `browser_navigate (${navAction})`);
+  if (navTimeout !== undefined) exec.limitTotal(navTimeout);
+  const waitStep = exec.step(signal);
+  const ledger = new DispatchLedger();
 
-  const finishWithExpect = async (tab: Tab, baseData: Record<string, unknown>) => {
-    let payload = baseData;
-    if (args.expect) {
+  const resolveNavTab = () =>
+    exec.boundedSignal(
+      (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+      'Resolving active tab',
+      signal,
+    );
+  const guardNav = (ctx: Omit<BrowserActionContext, 'signal'>) =>
+    exec.guard(guardAction, ctx, signal);
+  const runNav = async <T>(
+    tab: Tab | undefined,
+    invoke: (navWait: WaitOptions) => Promise<T>,
+  ): Promise<T> => {
+    ledger.phase = 'action';
+    const navWait = ledger.sentHook(exec.remaining(signal));
+    try {
+      return await invoke(navWait);
+    } catch (error) {
+      if (ledger.retryForbidden) {
+        const hint = ledger.dispatched
+          ? 'Navigation was already dispatched; inspect the current page before retrying.'
+          : 'A new tab may have been created and could not be confirmed closed; inspect open tabs before retrying.';
+        throw new EnrichedStepError(error, {
+          ...ledger.errorFields({ hint }),
+          ...(tab && !tab.closed ? session.tabInfo(tab, 'compact') : {}),
+        });
+      }
+      throw error;
+    }
+  };
+
+  const finishWithExpect = async (
+    tab: Tab,
+    extraFields: Record<string, unknown> = {},
+    dispatched = ledger.dispatched,
+  ) => {
+    ledger.markActionCompleted(dispatched);
+    let expectFields: Record<string, unknown> = {};
+    let expectFrame: Frame | undefined;
+    if (normalizedExpect) {
+      ledger.phase = 'expect';
       try {
-        const step = waitStep();
-        const detail = await executeStructuredCondition(session, tab, args.expect, {
+        const step = exec.remaining(signal);
+        const detail = await waitForDocumentCondition(session, tab, normalizedExpect, {
           timeout: step.timeout ?? args.timeout,
           signal: step.signal!,
         });
-        payload = {
-          ...baseData,
+        expectFields = {
           expectation: detail.matched === true ? 'met' : 'interrupted',
           verification: detail,
         };
+        const matchedFrameId =
+          (detail.element as { frameId?: string } | undefined)?.frameId ??
+          (typeof detail.frameId === 'string' ? detail.frameId : undefined);
+        if (matchedFrameId) {
+          try {
+            const f = session.frame(tab.id, matchedFrameId);
+            if (!f.detached && f !== tab.mainFrame) expectFrame = f;
+          } catch {}
+        }
       } catch (error) {
+        // Refresh top-level tab summary after expect settles (even on timeout/error).
         return toolError(error, {
-          dispatch: 'sent',
-          actionCompleted: true,
-          failedPhase: 'expect',
+          ...ledger.errorFields({ includePhase: true, includeCompleted: true }),
           expectation: error instanceof TimeoutError ? 'timeout' : 'failed',
-          retryable: false,
-          ...baseData,
+          ...extraFields,
+          ...session.tabInfo(tab, 'compact'),
         });
       }
     }
+    // Refresh top-level tab summary from live tab state after expect settles.
+    const payload: Record<string, unknown> = {
+      ...extraFields,
+      ...session.tabInfo(tab, 'compact'),
+      ...expectFields,
+    };
+    ledger.phase = 'snapshot';
     return attachSnapshot(ops, tab, payload, {
-      snapshot: args.snapshot,
-      snapshotMode: args.snapshotMode,
+      snapshot: snapReq,
+      preferredFrame: expectFrame,
       waitStep,
     });
   };
@@ -698,65 +995,108 @@ export async function opNavigate(
   switch (navAction) {
     case 'open': {
       const targetUrl = args.url ?? 'about:blank';
-      await guardAction({ action: 'open', args, signal });
-      const tab = await session.newTab(signal, targetUrl, {
-        waitUntil: args.waitUntil,
-        ...(args.background ? { background: true } : {}),
-        ...waitStep(),
-      });
-      return finishWithExpect(tab, session.tabInfo(tab, 'compact'));
+      await guardNav({ action: 'open', args });
+      const tab = await runNav(undefined, (navWait) =>
+        session.newTab(signal, targetUrl, {
+          waitUntil: args.waitUntil,
+          ...(args.background ? { background: true } : {}),
+          onUnrecoveredClose: () => ledger.markUnrecoveredResource(),
+          ...navWait,
+        }),
+      );
+      // Creating the tab itself is the requested action for open (including about:blank).
+      return await finishWithExpect(tab, {}, true);
     }
     case 'goto': {
       if (!args.url) throw new TypeError('browser_navigate action="goto" requires url');
-      const tab = await session.resolveTab(args.tabId, signal);
-      await guardAction({
+      const tab = await resolveNavTab();
+      await guardNav({
         action: 'goto',
         tabId: session.tabAlias(tab.id),
         tab,
         args,
-        signal,
       });
       const genBefore = tab.mainFrame.generation;
       if (args.reloadIfSameDocument && isSameDocumentUrl(tab.url, args.url)) {
         if (tab.url !== args.url) {
-          await tab.goto(args.url, { waitUntil: args.waitUntil, ...waitStep() });
+          await runNav(tab, (navWait) =>
+            tab.goto(args.url!, { waitUntil: args.waitUntil, ...navWait }),
+          );
         }
         // Only reload when goto did NOT already trigger a full document replacement.
         if (!tab.closed && tab.mainFrame.generation === genBefore) {
-          await guardAction({
-            action: 'reload',
-            tabId: session.tabAlias(tab.id),
-            tab,
-            args,
-            signal,
-          });
-          await tab.reload({ waitUntil: args.waitUntil, ...waitStep() });
+          const expectedHref = canonicalHref(args.url);
+          try {
+            // Ensure the page actually settled on the requested destination (including hash)
+            // before requesting reload approval or sending Page.reload.
+            if (canonicalHref(tab.url) !== expectedHref) {
+              throw new StaleElementError(
+                'Page URL drifted away from the requested destination before reload',
+                { reason: 'context-gone' },
+              );
+            }
+            const reloadPin = captureDocumentPin(tab.mainFrame);
+            const reloadUrlBefore = tab.url;
+            await guardNav({
+              action: 'reload',
+              tabId: session.tabAlias(tab.id),
+              tab,
+              args,
+            });
+            assertDocumentStable(session, tab, reloadPin, 'reload', reloadUrlBefore);
+            if (canonicalHref(tab.url) !== expectedHref) {
+              throw new StaleElementError(
+                'Page URL drifted away from the requested destination during reload approval',
+                { reason: 'context-gone' },
+              );
+            }
+            await runNav(tab, (navWait) => tab.reload({ waitUntil: args.waitUntil, ...navWait }));
+          } catch (reloadError) {
+            if (ledger.retryForbidden && !(reloadError instanceof EnrichedStepError)) {
+              return toolError(reloadError, {
+                ...ledger.errorFields({
+                  hint: 'Same-document navigation already ran before reload failed; inspect page state before retrying.',
+                }),
+                ...session.tabInfo(tab, 'compact'),
+              });
+            }
+            throw reloadError;
+          }
         }
       } else {
-        await tab.goto(args.url, { waitUntil: args.waitUntil, ...waitStep() });
+        await runNav(tab, (navWait) =>
+          tab.goto(args.url!, { waitUntil: args.waitUntil, ...navWait }),
+        );
       }
-      return finishWithExpect(tab, session.tabInfo(tab, 'compact'));
+      return await finishWithExpect(tab, {}, true);
     }
     case 'back':
     case 'forward':
     case 'reload': {
-      const tab = await session.resolveTab(args.tabId, signal);
-      await guardAction({
+      const tab = await resolveNavTab();
+      // Pin main-document identity and URL after resolving target tab, before approval,
+      // and re-verify both after approval and immediately before dispatching navigation.
+      const navPin = captureDocumentPin(tab.mainFrame);
+      const navUrlBefore = tab.url;
+      await guardNav({
         action: navAction,
         tabId: session.tabAlias(tab.id),
         tab,
         args,
-        signal,
       });
-      const navOpts = { waitUntil: args.waitUntil, ...waitStep() };
-      const moved =
-        navAction === 'reload'
-          ? await tab.reload(navOpts)
-          : await tab.go(navAction === 'back' ? -1 : 1, navOpts);
-      return finishWithExpect(tab, {
-        moved: moved !== undefined,
-        ...session.tabInfo(tab, 'compact'),
+      assertDocumentStable(session, tab, navPin, navAction, navUrlBefore);
+      const resultUrl = await runNav(tab, (navWait) => {
+        const navOpts = {
+          waitUntil: args.waitUntil,
+          beforeNavigate: () => assertDocumentStable(session, tab, navPin, navAction, navUrlBefore),
+          ...navWait,
+        };
+        return navAction === 'reload'
+          ? tab.reload(navOpts)
+          : tab.go(navAction === 'back' ? -1 : 1, navOpts);
       });
+      const moved = resultUrl !== undefined;
+      return await finishWithExpect(tab, { moved }, navAction === 'reload' || moved);
     }
     case 'close_tab': {
       if (!args.tabId) {
@@ -767,10 +1107,10 @@ export async function opNavigate(
           'browser_close_tab requires an explicit tabId such as "t1", not "active"',
         );
       }
-      const tab = await session.resolveTab(args.tabId, signal);
+      const tab = await resolveNavTab();
       const closed = session.tabAlias(tab.id);
-      await guardAction({ action: 'close_tab', tabId: closed, tab, args, signal });
-      const closeWait = waitStep();
+      await guardNav({ action: 'close_tab', tabId: closed, tab, args });
+      const closeWait = exec.remaining(signal);
       try {
         await bounded(tab.close(), closeWait, 'Closing tab');
       } catch (closeError) {
@@ -785,10 +1125,13 @@ export async function opNavigate(
       return result({ closed });
     }
     case 'close_browser': {
-      await guardAction({ action: 'close_browser', args, signal });
-      waitStep();
+      await guardNav({ action: 'close_browser', args });
       await session.release();
       return result({ connected: false });
+    }
+    default: {
+      const exhaustive: never = navAction;
+      throw new TypeError(`Unsupported navigate action: ${String(exhaustive)}`);
     }
   }
 }
@@ -799,9 +1142,11 @@ export async function opSnapshot(
     tabId?: string;
     mode: SnapshotMode;
     frameId?: string;
+    frame?: FrameLocator;
     root?: string;
     includeBoxes?: boolean;
     excludeDisabled?: boolean;
+    excludeReadonly?: boolean;
     since?: string;
     includeViewportChurn?: boolean;
     limit?: number;
@@ -809,31 +1154,48 @@ export async function opSnapshot(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
+  const frameTarget = validateFrameTarget(args.frameId, args.frame, 'browser_snapshot.frame');
   const { session, defaultIncludeBoxes } = ops;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = session.tabAlias(tab.id);
   const useDiff = args.mode === 'diff' || args.since !== undefined;
   const effectiveInteractive = args.mode === 'interactive' || args.mode === 'diff';
   const effectiveViewport = args.mode === 'viewport';
-  const inheritedScope =
-    args.mode === 'diff' && args.since === undefined && !args.root && args.offset === 0
-      ? session.latestInteractiveDiffScope(tabAlias, args.frameId)
+  // Inherit omitted filters from the referenced `since` baseline (explicit diff) or latest
+  // compatible interactive baseline (implicit diff), while respecting any explicit caller overrides.
+  const sinceScope =
+    args.since !== undefined && !args.root && args.offset === 0
+      ? session.snapshotScopeById(tabAlias, args.since, frameTarget)
       : undefined;
+  const inheritedScope =
+    sinceScope ??
+    (args.mode === 'diff' && args.since === undefined && !args.root && args.offset === 0
+      ? session.latestInteractiveDiffScope(tabAlias, frameTarget)
+      : undefined);
   const effectiveBoxes =
     args.includeBoxes ??
     inheritedScope?.includeBoxes ??
     (effectiveInteractive ? false : defaultIncludeBoxes);
   const effectiveExcludeDisabled = args.excludeDisabled ?? inheritedScope?.excludeDisabled;
+  const effectiveExcludeReadonly = args.excludeReadonly ?? inheritedScope?.excludeReadonly;
   const effectiveLimit = args.limit ?? inheritedScope?.limit ?? 200;
   const snapOpts: SnapshotOptions = {
-    frameId: args.frameId,
+    ...frameTarget,
     root: args.root,
     interactiveOnly: effectiveInteractive,
     viewportOnly: effectiveViewport,
     includeBoxes: effectiveBoxes,
     ...(effectiveExcludeDisabled !== undefined
       ? { excludeDisabled: effectiveExcludeDisabled }
+      : {}),
+    ...(effectiveExcludeReadonly !== undefined
+      ? { excludeReadonly: effectiveExcludeReadonly }
       : {}),
     ...(args.since !== undefined ? { since: args.since } : {}),
     ...(args.includeViewportChurn !== undefined
@@ -845,19 +1207,13 @@ export async function opSnapshot(
   if (useDiff) {
     if (args.root || args.offset > 0)
       throw new TypeError('"diff" / "since" cannot be combined with "root" or non-zero "offset"');
-    const outcome = await session.snapshotDiff(tabAlias, snapOpts, {
-      timeout: args.timeout,
-      signal,
-    });
+    const outcome = await session.snapshotDiff(tabAlias, snapOpts, exec.remaining(signal));
     if (outcome.isDiff) {
       return result({ diff: outcome.diff }, BrowserMcpSession.snapshotDiffText(outcome.diff));
     }
     return result(outcome.snapshot, BrowserMcpSession.snapshotText(outcome.snapshot));
   }
-  const snapshot = await session.snapshot(tabAlias, snapOpts, {
-    timeout: args.timeout,
-    signal,
-  });
+  const snapshot = await session.snapshot(tabAlias, snapOpts, exec.remaining(signal));
   return result(snapshot, BrowserMcpSession.snapshotText(snapshot));
 }
 
@@ -867,6 +1223,7 @@ export async function opFind(
     tabId?: string;
     target: LocatorInput;
     frameId?: string;
+    frame?: FrameLocator;
     allFrames: boolean;
     visible?: boolean;
     enabled?: boolean;
@@ -874,17 +1231,38 @@ export async function opFind(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
+  const normalizedTarget = normalizeLocator(args.target, 'browser_find.target');
+  const frameTarget = validateFrameTarget(args.frameId, args.frame, 'browser_find.frame');
+  if (args.allFrames && (args.frameId !== undefined || args.frame !== undefined))
+    throw new TypeError('Give either "frameId"/"frame" or "allFrames", not both');
   const { session } = ops;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = session.tabAlias(tab.id);
-  if (args.allFrames && args.frameId)
-    throw new TypeError('Give either "frameId" or "allFrames", not both');
 
-  const resolvedSelector = resolveSelector(args.target, true)!;
-  const waitStep = budget({ timeout: args.timeout, signal }, 'Finding elements');
+  const resolvedSelector: Selector =
+    normalizedTarget.kind === 'role'
+      ? {
+          role: normalizedTarget.role,
+          ...(normalizedTarget.name !== undefined ? { name: normalizedTarget.name } : {}),
+          ...(normalizedTarget.exact !== undefined ? { exact: normalizedTarget.exact } : {}),
+        }
+      : normalizedTarget.kind === 'css'
+        ? { css: normalizedTarget.css }
+        : normalizedTarget.kind === 'xpath'
+          ? { xpath: normalizedTarget.xpath }
+          : {
+              text: normalizedTarget.text,
+              ...(normalizedTarget.exact !== undefined ? { exact: normalizedTarget.exact } : {}),
+            };
+  const waitStep = exec.step(signal);
   const findLimit = Math.min(args.limit ?? 20, 50);
-  const frames = args.allFrames ? tab.frames : [session.frame(tabAlias, args.frameId)];
+  const frames = args.allFrames ? tab.frames : [session.resolveFrameTarget(tabAlias, frameTarget)];
   const isRole = typeof resolvedSelector === 'object' && 'role' in resolvedSelector;
   const collected: Element[] = [];
   const preKnownAx = new Map<Element, { role: string; name: string }>();
@@ -918,12 +1296,18 @@ export async function opFind(
       throw error;
     }
   }
-  signal.throwIfAborted();
+  exec.signal.throwIfAborted();
+  if (frameTarget.frame && frames.length === 1) {
+    session.assertLogicalFrameMatches(frames[0]!, frameTarget.frame, 'while finding elements');
+  }
   const elements = await session.describeMany(
     collected,
     waitStep(),
     preKnownAx.size ? preKnownAx : undefined,
   );
+  if (frameTarget.frame && frames.length === 1) {
+    session.assertLogicalFrameMatches(frames[0]!, frameTarget.frame, 'while finding elements');
+  }
   return result({ tabId: tabAlias, elements }, renderFindElements(tabAlias, elements));
 }
 
@@ -931,11 +1315,16 @@ export async function opRead(
   ops: McpOpsContext,
   args: { tabId?: string; refs: readonly string[]; timeout: number },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session } = ops;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = session.tabAlias(tab.id);
-  const items = await session.readRefs(tabAlias, args.refs, { timeout: args.timeout, signal });
+  const items = await session.readRefs(tabAlias, args.refs, exec.remaining(signal));
   return result({ tabId: tabAlias, items }, renderReadItems(tabAlias, items));
 }
 
@@ -943,35 +1332,45 @@ export async function opWaitStructured(
   ops: McpOpsContext,
   args: { tabId?: string; condition?: ConditionInput; ms?: number; timeout: number },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   if (args.condition === undefined && args.ms === undefined) {
     throw new TypeError('browser_wait requires either "condition" or "ms"');
   }
-  const tab = await ops.session.resolveTab(args.tabId, signal);
-  const waitStep = budget({ timeout: args.timeout, signal }, 'browser_wait');
-  if (args.ms !== undefined && args.condition === undefined) {
+  const normalizedCondition =
+    args.condition !== undefined
+      ? normalizeCondition(args.condition, 'browser_wait.condition')
+      : undefined;
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
+  if (args.ms !== undefined && normalizedCondition === undefined) {
+    const msStep = exec.remaining(signal);
     return result(
-      await executeWaitCondition(
+      await executeNormalizedWaitStep(
         ops.session,
         tab,
-        { ms: args.ms },
-        { timeout: args.timeout, signal },
+        { kind: 'delay', ms: args.ms },
+        { timeout: msStep.timeout!, signal: msStep.signal! },
       ),
     );
   }
   if (args.ms !== undefined) {
-    const msStep = waitStep();
-    await executeWaitCondition(
+    const msStep = exec.remaining(signal);
+    const delayed = await executeNormalizedWaitStep(
       ops.session,
       tab,
-      { ms: args.ms },
-      { timeout: msStep.timeout ?? args.timeout, signal: msStep.signal! },
+      { kind: 'delay', ms: args.ms },
+      { timeout: msStep.timeout!, signal: msStep.signal! },
     );
+    if (delayed.interruptedByDialog) return result(delayed);
   }
-  const condStep = waitStep();
+  const condStep = exec.remaining(signal);
   return result(
-    await executeStructuredCondition(ops.session, tab, args.condition!, {
-      timeout: condStep.timeout ?? args.timeout,
+    await waitForDocumentCondition(ops.session, tab, normalizedCondition!, {
+      timeout: condStep.timeout!,
       signal: condStep.signal!,
     }),
   );
@@ -993,13 +1392,43 @@ export async function opScreenshot(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
-  const { session, limit } = ops;
+  const { session } = ops;
   const config = session.options;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = session.tabAlias(tab.id);
-  const shotTimeout = args.timeout < limit ? args.timeout : undefined;
-  const waitStep = budget({ timeout: shotTimeout, signal }, 'Screenshot');
+  const waitStep = exec.step(signal);
+  const saveShot = async (image: Buffer): Promise<string | undefined> => {
+    if (!args.saveAs) return undefined;
+    let commitStarted = false;
+    try {
+      return await exec.boundedSignal(
+        (saveSignal) =>
+          saveScreenshotFile(config.downloadDir, ops.effectiveReadOnly, args.saveAs!, image, {
+            signal: saveSignal,
+            onCommitStart: (commit) => {
+              commitStarted = true;
+              session.holdQueue(commit);
+            },
+          }),
+        'Saving screenshot',
+        signal,
+      );
+    } catch (saveError) {
+      if (commitStarted) {
+        throw new EnrichedStepError(saveError, {
+          retryable: false,
+          hint: 'Screenshot file commit already started; inspect the target file before retrying.',
+        });
+      }
+      throw saveError;
+    }
+  };
   if (args.includeFrames && !args.marks)
     throw new TypeError('"includeFrames" applies only when "marks" is set');
   if (args.maxWidth !== undefined && (args.fullPage || args.ref || args.scale !== undefined))
@@ -1023,14 +1452,7 @@ export async function opScreenshot(
       marksWait,
       'Screenshot',
     );
-    const savedFile = args.saveAs
-      ? await saveScreenshotFile(
-          config.downloadDir,
-          ops.effectiveReadOnly,
-          args.saveAs,
-          marked.image,
-        )
-      : undefined;
+    const savedFile = await saveShot(marked.image);
     const meta = {
       tabId: tabAlias,
       marks: marked.legend,
@@ -1095,9 +1517,7 @@ export async function opScreenshot(
       );
     }
   }
-  const savedFile = args.saveAs
-    ? await saveScreenshotFile(config.downloadDir, ops.effectiveReadOnly, args.saveAs, bytes)
-    : undefined;
+  const savedFile = await saveShot(bytes);
   const mimeType =
     format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
   const meta = {
@@ -1136,26 +1556,127 @@ function stepRefs(step: ExecutableStep): string[] {
   return refs;
 }
 
+export interface PreparedBatch {
+  readonly preparedWaits: Map<number, NormalizedWaitStep>;
+  readonly expect?: NormalizedActExpect;
+  readonly snapshot: NormalizedSnapshotRequest;
+  readonly allowDownload: boolean;
+}
+
+/** Single-pass static validation and normalization of `browser_act` steps, `expect`, and `snapshot`. */
+export function prepareBatch(
+  steps: readonly ExecutableStep[],
+  options?: {
+    allowUpload?: boolean;
+    allowDownload?: boolean;
+    expect?: ActExpectInput;
+    snapshot?: SnapshotArg;
+  },
+): { ok: true; batch: PreparedBatch } | { ok: false; error: CallToolResult } {
+  const preparedWaits = new Map<number, NormalizedWaitStep>();
+  for (let i = 0; i < steps.length; i++) {
+    const stepItem = steps[i]!;
+    try {
+      if (stepItem.action === 'upload' && options?.allowUpload === false) {
+        throw new Error('Uploads are disabled; the host must configure an upload directory');
+      }
+      const normalizedWait = validateInteractionStep(stepItem, {
+        allowUpload: options?.allowUpload,
+        batch: { steps, stepIndex: i },
+      });
+      if (normalizedWait) preparedWaits.set(i, normalizedWait);
+    } catch (validationError) {
+      return {
+        ok: false,
+        error: toolError(validationError, {
+          failedStepIndex: i,
+          failedStepAction: stepItem.action,
+          completedSteps: 0,
+          stepResults: [],
+          retryable: false,
+        }),
+      };
+    }
+  }
+  let normalizedExpect: NormalizedActExpect | undefined;
+  if (options?.expect !== undefined) {
+    try {
+      normalizedExpect = normalizeActExpect(options.expect, {
+        allowDownload: options.allowDownload ?? true,
+        steps,
+      });
+    } catch (expectErr) {
+      return {
+        ok: false,
+        error: toolError(expectErr, {
+          failedPhase: 'expect',
+          completedSteps: 0,
+          stepResults: [],
+          retryable: false,
+        }),
+      };
+    }
+  }
+  let snapshot: NormalizedSnapshotRequest;
+  try {
+    snapshot = normalizeSnapshotArg(options?.snapshot, 'browser_act.snapshot');
+  } catch (snapErr) {
+    return {
+      ok: false,
+      error: toolError(snapErr, {
+        failedPhase: 'preflight',
+        completedSteps: 0,
+        stepResults: [],
+        retryable: false,
+      }),
+    };
+  }
+  return {
+    ok: true,
+    batch: {
+      preparedWaits,
+      ...(normalizedExpect ? { expect: normalizedExpect } : {}),
+      snapshot,
+      allowDownload: options?.allowDownload ?? true,
+    },
+  };
+}
+
 export async function opActSteps(
   ops: McpOpsContext,
   args: {
     tabId?: string;
     steps: ExecutableStep[];
     waitFor?: 'none' | 'auto' | 'settle' | 'load';
-    expect?: ActExpectInput;
-    snapshot: boolean;
-    snapshotMode: SnapshotMode;
-    snapshotRoot?: string;
+    prepared: PreparedBatch;
     timeout?: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session, guardAction, defaultToolTimeout, chunkedToolTimeout, limit } = ops;
   if (ops.effectiveReadOnly) {
     throw new Error('browser_act is disabled in read-only / inspect mode');
   }
   const stepsToRun = args.steps;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const {
+    preparedWaits,
+    expect: normalizedExpect,
+    snapshot: snapReq,
+    allowDownload,
+  } = args.prepared;
+
+  const isUnboundedSingleUpload =
+    stepsToRun.length === 1 &&
+    stepsToRun[0]!.action === 'upload' &&
+    args.timeout === undefined &&
+    defaultToolTimeout >= limit;
+
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const policyFillCadence = tab.inputBehavior.policy.fillCadence;
   const policyIsChunked =
     policyFillCadence === 'chunked' ||
@@ -1166,11 +1687,15 @@ export async function opActSteps(
   const computedDefaultTimeout =
     stepsToRun.length > 1 || usesChunkedFill ? chunkedToolTimeout : defaultToolTimeout;
   const effectiveTimeout = args.timeout ?? computedDefaultTimeout;
-  const waitStep = budget({ timeout: effectiveTimeout, signal }, 'Browser action');
+  if (args.timeout === undefined && !isUnboundedSingleUpload) {
+    exec.limitTotal(computedDefaultTimeout);
+  }
+  const waitStep = exec.step(signal);
+  waitStep();
 
   // Local zero-side-effect preflight before dispatching step 0: verify referenced refs belong to
-  // `tab` (read-only lookup, preserving wait/expect hidden/detached semantics) and pre-validate
-  // upload file paths for multi-step batches within the shared budget.
+  // `tab` (read-only lookup, preserving wait/expect hidden/detached semantics), pre-read any
+  // `textFile` inputs once into memory, and pre-validate upload file paths for multi-step batches.
   for (let i = 0; i < stepsToRun.length; i++) {
     const stepItem = stepsToRun[i]!;
     for (const ref of stepRefs(stepItem)) {
@@ -1187,16 +1712,51 @@ export async function opActSteps(
       }
     }
   }
-  if (args.expect && 'ref' in args.expect && typeof args.expect.ref === 'string') {
-    if (!session.hasRef(tab, args.expect.ref)) {
-      return toolError(
-        new StaleElementError('Unknown or expired ref; take a fresh snapshot or find'),
-        {
-          failedPhase: 'expect',
+  if (normalizedExpect) {
+    for (const expectRef of collectExpectRefs(normalizedExpect)) {
+      if (!session.hasRef(tab, expectRef)) {
+        return toolError(
+          new StaleElementError('Unknown or expired ref; take a fresh snapshot or find'),
+          {
+            failedPhase: 'expect',
+            completedSteps: 0,
+            stepResults: [],
+          },
+        );
+      }
+    }
+  }
+  const preloadedTextFiles = new Map<number, string>();
+  for (let i = 0; i < stepsToRun.length; i++) {
+    const stepItem = stepsToRun[i]!;
+    if (
+      (stepItem.action === 'fill' || stepItem.action === 'type') &&
+      'textFile' in stepItem &&
+      typeof stepItem.textFile === 'string'
+    ) {
+      try {
+        const textWait = waitStep();
+        const content = await bounded(
+          session.readTextFile(stepItem.textFile),
+          textWait,
+          'Reading textFile',
+        );
+        preloadedTextFiles.set(i, content);
+      } catch (textFileError) {
+        const isTimeout = textFileError instanceof TimeoutError;
+        return toolError(textFileError, {
+          failedStepIndex: i,
+          failedStepAction: stepItem.action,
           completedSteps: 0,
           stepResults: [],
-        },
-      );
+          ...(isTimeout
+            ? {
+                retryable: true,
+                hint: 'No steps were dispatched; textFile read timed out before step 0. Increase timeout or verify the file path and retry.',
+              }
+            : { retryable: false }),
+        });
+      }
     }
   }
   if (stepsToRun.length > 1) {
@@ -1224,9 +1784,26 @@ export async function opActSteps(
     }
   }
 
-  const openerBefore = args.snapshot ? session.openerTab(tab) : undefined;
-  const armed = args.expect ? armExpectation(session) : undefined;
+  const batchBefore = {
+    tabAlias: session.tabAlias(tab.id),
+    url: tab.url,
+    frame: tab.mainFrame,
+    generation: tab.mainFrame.generation,
+    documentCommit: tab.mainFrame.documentCommit,
+    tabs: new Set(session.tabs().map((t) => t.id)),
+    downloadSeq: session.latestDownload,
+  };
+  const openerBefore = snapReq.enabled ? session.openerTab(tab) : undefined;
+  const armed = normalizedExpect ? armExpectation(session, tab, normalizedExpect) : undefined;
   let lastPreferredFrame: Frame | undefined;
+  const ledger = new DispatchLedger();
+  const batchState: BatchExecutionState = {
+    steps: stepsToRun,
+    stepInputs: new Map(),
+    preloadedTextFiles,
+    ledger,
+    navigationBaseline: { kind: 'unavailable' },
+  };
 
   const defaultStepWaitFor = (stepItem: ExecutableStep) =>
     stepItem.action === 'scroll' ||
@@ -1239,23 +1816,23 @@ export async function opActSteps(
   const stepResults: Array<Record<string, unknown>> = [];
   const batchNewTabs = new Map<string, { tabId: string; url: string }>();
   const batchDownloads = new Map<number, Record<string, unknown>>();
+  const batchWindowOpens: WindowOpenEntry[] = [];
+  const pushWindowOpens = (entries?: readonly WindowOpenEntry[]) => {
+    if (!entries?.length) return;
+    for (const entry of entries) {
+      if (batchWindowOpens.length < 20) batchWindowOpens.push(entry);
+    }
+  };
   let stopReason: 'navigated' | 'dialog' | 'tabClosed' | undefined;
   let partialStopped = false;
   let finalSummary: Record<string, unknown> = {};
-  const initialGen = tab.mainFrame.generation;
+  let initialGen = tab.mainFrame.generation;
 
   for (let i = 0; i < stepsToRun.length; i++) {
     const stepItem = stepsToRun[i]!;
     const isLast = i === stepsToRun.length - 1;
     try {
       const stepWait = waitStep();
-      const innerTimeout =
-        stepsToRun.length === 1 &&
-        stepItem.action === 'upload' &&
-        args.timeout === undefined &&
-        effectiveTimeout >= limit
-          ? undefined
-          : stepWait.timeout;
       let watchFrame: Frame | undefined;
       const targetRef = stepTargetRef(stepItem);
       if (targetRef) {
@@ -1270,25 +1847,28 @@ export async function opActSteps(
         tab,
         {
           waitFor: isLast ? (args.waitFor ?? defaultStepWaitFor(stepItem)) : 'none',
-          timeout: stepWait.timeout!,
+          timeout: stepWait.timeout ?? effectiveTimeout,
           signal: stepWait.signal!,
           watchFrame,
           finalize: async (ctx) => {
             await finalizeStep?.(ctx);
           },
         },
-        async () => {
+        async ({ watchFrame: registerWatchFrame }) => {
           const out = await executeInteractionStep({
             session,
             tab,
             step: stepItem,
-            timeout: innerTimeout,
+            preparedWait: preparedWaits.get(i),
+            exec,
             signal: stepWait.signal!,
             guardAction,
             registerFinalize: (fn) => {
               finalizeStep = fn;
             },
+            registerWatchFrame,
             batch: { stepIndex: i, totalSteps: stepsToRun.length },
+            batchState,
           });
           if (out.preferredFrame) lastPreferredFrame = out.preferredFrame;
           return out.receipt;
@@ -1299,6 +1879,7 @@ export async function opActSteps(
       if (summary.downloads) {
         for (const dl of summary.downloads) batchDownloads.set(dl.sequence, dl);
       }
+      pushWindowOpens(summary.windowOpens);
       const partialStop = (
         stepReceipt as { interruptedBy?: 'navigated' | 'dialog' | 'tabClosed' } | undefined
       )?.interruptedBy;
@@ -1318,6 +1899,15 @@ export async function opActSteps(
         ...(stepReceipt ?? {}),
         ...(summary.pending ? { pending: true } : {}),
       });
+      const acknowledgedMainNav =
+        stepItem.action === 'wait' &&
+        stepItem.newDocument === true &&
+        !stepItem.frame &&
+        !stepItem.frameId;
+      if (acknowledgedMainNav) {
+        // An explicit main-frame newDocument wait acknowledged this navigation; re-anchor guard.
+        initialGen = tab.mainFrame.generation;
+      }
       if (!isLast) {
         if (stepTabClosed) {
           stopReason = 'tabClosed';
@@ -1327,7 +1917,13 @@ export async function opActSteps(
           stopReason = 'dialog';
           break;
         }
-        if (stepNavigated) {
+        const nextStep = stepsToRun[i + 1];
+        const nextExpectsMainNav =
+          nextStep?.action === 'wait' &&
+          nextStep.newDocument === true &&
+          !nextStep.frame &&
+          !nextStep.frameId;
+        if (stepNavigated && !acknowledgedMainNav && !nextExpectsMainNav) {
           stopReason = 'navigated';
           break;
         }
@@ -1343,6 +1939,7 @@ export async function opActSteps(
         if (postWait.summary.downloads) {
           for (const dl of postWait.summary.downloads) batchDownloads.set(dl.sequence, dl);
         }
+        pushWindowOpens(postWait.summary.windowOpens);
         const postReceipt = postWait.result as Record<string, unknown> | undefined;
         postPartial = postReceipt?.interruptedBy as
           'navigated' | 'dialog' | 'tabClosed' | undefined;
@@ -1356,15 +1953,16 @@ export async function opActSteps(
           });
         }
       }
-      const dispatchedInput = stepsToRun.slice(0, i + 1).some((item) => item.action !== 'wait');
       return toolError(stepError, {
         ...(postPartialFields ?? {}),
+        ...ledger.errorFields(),
         ...(postWait
           ? {
-              ...(dispatchedInput ? { dispatch: 'sent' } : {}),
               actionCompleted: !postPartial,
               failedPhase: 'wait',
-              ...(postPartial ? { stoppedEarly: true, stopReason: postPartial } : {}),
+              ...(postPartial
+                ? { stoppedEarly: true, stopReason: postPartial, retryable: false }
+                : {}),
             }
           : {}),
         failedStepIndex: i,
@@ -1373,7 +1971,7 @@ export async function opActSteps(
         stepResults,
         ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
         ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
-        ...(i > 0 || (postWait && dispatchedInput) ? { retryable: false } : {}),
+        ...(batchWindowOpens.length ? { windowOpens: batchWindowOpens } : {}),
       });
     }
   }
@@ -1401,22 +1999,68 @@ export async function opActSteps(
     ...finalSummary,
     ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
     ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
+    ...(batchWindowOpens.length ? { windowOpens: batchWindowOpens } : {}),
   };
 
-  const hasInputStep = stepsToRun
-    .slice(0, stepResults.length)
-    .some((item) => item.action !== 'wait');
+  let expectNavigated = false;
+  const refreshActSummary = () => {
+    const closed = tab.closed;
+    payload.tabClosed = closed;
+    payload.url = closed ? null : tab.url;
+    payload.loading = !closed && tab.mainFrame.loading;
+    payload.navigated =
+      !closed &&
+      (Boolean(payload.navigated) ||
+        expectNavigated ||
+        tab.url !== batchBefore.url ||
+        tab.mainFrame !== batchBefore.frame ||
+        tab.mainFrame.generation !== batchBefore.generation ||
+        tab.mainFrame.documentCommit !== batchBefore.documentCommit);
+    payload.dialog = session.dialog(tab.id) ?? null;
+    for (const liveTab of session.tabs()) {
+      if (!batchBefore.tabs.has(liveTab.id)) {
+        const alias = session.tabAlias(liveTab.id);
+        batchNewTabs.set(alias, { tabId: alias, url: liveTab.url });
+      }
+    }
+    if (batchNewTabs.size) payload.newTabs = [...batchNewTabs.values()];
+    if (allowDownload) {
+      for (const dl of session.downloadList({ tabId: batchBefore.tabAlias })) {
+        if (dl.sequence > batchBefore.downloadSeq) {
+          batchDownloads.set(dl.sequence, dl as unknown as Record<string, unknown>);
+        }
+      }
+      if (batchDownloads.size) payload.downloads = [...batchDownloads.values()];
+    }
+  };
 
   let expectModal: { modal: import('./session.ts').SnapshotLandmark; frameId: string } | undefined;
-  if (args.expect && armed && remainingSteps === 0 && pendingSteps === 0 && !partialStopped) {
+  let expectPreferredFrame: Frame | undefined;
+  if (normalizedExpect && armed && remainingSteps === 0 && pendingSteps === 0 && !partialStopped) {
+    ledger.phase = 'expect';
+    ledger.markActionCompleted();
+    const offExpectNav = tab.framesManager.changes.on(({ frame }) => {
+      if (frame === tab.mainFrame && !frame.detached) expectNavigated = true;
+    });
     try {
       const expectWait = waitStep();
-      const verification = await verifyExpectation(session, tab, args.expect, armed, {
-        timeout: expectWait.timeout ?? effectiveTimeout,
-        signal: expectWait.signal!,
-      });
-      if (hasInputStep) payload.dispatch = 'sent';
+      const verification = await verifyExpectation(
+        session,
+        tab,
+        normalizedExpect,
+        armed,
+        {
+          timeout: expectWait.timeout ?? effectiveTimeout,
+          signal: expectWait.signal!,
+        },
+        { allowDownload, batchState },
+      );
+      refreshActSummary();
+      if (ledger.dispatched) payload.dispatch = 'sent';
       payload.expectation = verification.matched ? 'met' : 'interrupted';
+      if (verification.matchedIndex !== undefined) {
+        payload.matchedIndex = verification.matchedIndex;
+      }
       payload.verification = verification;
       if (verification.download) payload.download = verification.download;
       if (verification.modal) {
@@ -1424,72 +2068,63 @@ export async function opActSteps(
         if (verification.frameId) {
           expectModal = { modal: verification.modal, frameId: verification.frameId };
           try {
-            lastPreferredFrame = session.frame(tab.id, verification.frameId);
+            expectPreferredFrame = session.frame(tab.id, verification.frameId);
           } catch {}
         }
+      } else if (verification.frameId) {
+        try {
+          const matchedFrame = session.frame(tab.id, verification.frameId);
+          if (!matchedFrame.detached && matchedFrame !== tab.mainFrame) {
+            expectPreferredFrame = matchedFrame;
+          }
+        } catch {}
       }
       if (verification.newTab) payload.newTab = verification.newTab;
     } catch (expectError) {
+      refreshActSummary();
       return toolError(expectError, {
-        ...(hasInputStep ? { dispatch: 'sent' } : {}),
-        actionCompleted: pendingSteps === 0 && !partialStopped,
-        failedPhase: 'expect',
-        expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
-        retryable: false,
         ...payload,
+        ...ledger.errorFields({ includePhase: true }),
+        actionCompleted: pendingSteps === 0 && !partialStopped,
+        expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
       });
+    } finally {
+      offExpectNav();
     }
   }
 
-  if (finalSummary.dialog) return result(payload);
-  if (finalSummary.tabClosed) {
-    const candidate = args.snapshot ? (session.openerTab(tab) ?? openerBefore) : undefined;
+  if (payload.dialog) return result(payload);
+  if (payload.tabClosed) {
+    if (!snapReq.enabled) return result(payload);
+    // Explicit non-activeDialog root ref or frame belonged to the closed tab; never silently
+    // drop it and widen to a full-page snapshot of the opener tab.
+    if (
+      (snapReq.root && snapReq.root !== 'activeDialog') ||
+      snapReq.options?.frameId !== undefined ||
+      snapReq.options?.frame !== undefined
+    ) {
+      return result({
+        ...payload,
+        snapshotError:
+          'Closed tab invalidated explicit snapshot root/frame scope; run browser_snapshot on an open tab to observe the page',
+      });
+    }
+    const candidate = session.openerTab(tab) ?? openerBefore;
     const opener = candidate && !candidate.closed ? candidate : undefined;
     if (!opener || session.dialog(opener.id)) return result(payload);
     return attachSnapshot(ops, opener, payload, {
-      snapshot: true,
-      snapshotMode: args.snapshotMode,
-      ...(args.snapshotRoot === 'activeDialog' ? { snapshotRoot: 'activeDialog' } : {}),
+      snapshot: snapReq,
       waitStep,
     });
   }
+  // Preserve explicit `snapReq.root` unconditionally so stale roots after navigation return
+  // `snapshotError` rather than silently expanding to a full-page snapshot.
   return attachSnapshot(ops, tab, payload, {
-    snapshot: args.snapshot,
-    snapshotMode: args.snapshotMode,
-    snapshotRoot:
-      args.snapshotRoot === 'activeDialog'
-        ? 'activeDialog'
-        : finalSummary.navigated
-          ? undefined
-          : args.snapshotRoot,
-    preferredFrame: finalSummary.navigated ? undefined : lastPreferredFrame,
+    snapshot: snapReq,
+    preferredFrame: expectPreferredFrame ?? (payload.navigated ? undefined : lastPreferredFrame),
     expectModal,
     waitStep,
   });
-}
-
-export function prevalidateSteps(
-  steps: readonly ExecutableStep[],
-  options?: { allowUpload?: boolean },
-): CallToolResult | undefined {
-  for (let i = 0; i < steps.length; i++) {
-    const stepItem = steps[i]!;
-    try {
-      if (stepItem.action === 'upload' && options?.allowUpload === false) {
-        throw new Error('Uploads are disabled; the host must configure an upload directory');
-      }
-      validateInteractionStep(stepItem);
-    } catch (validationError) {
-      return toolError(validationError, {
-        failedStepIndex: i,
-        failedStepAction: stepItem.action,
-        completedSteps: 0,
-        stepResults: [],
-        retryable: false,
-      });
-    }
-  }
-  return undefined;
 }
 
 export async function opEvaluate(
@@ -1497,6 +2132,7 @@ export async function opEvaluate(
   args: {
     tabId?: string;
     frameId?: string;
+    frame?: FrameLocator;
     ref?: string;
     script?: string;
     scriptFile?: string;
@@ -1507,56 +2143,102 @@ export async function opEvaluate(
     allowInline: boolean;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session, guardAction } = ops;
   const config = session.options;
-  if (ops.effectiveReadOnly) {
-    throw new Error('Script evaluation is disabled in read-only / inspect mode');
-  }
-  if (args.allowInline) {
-    if ((args.script === undefined) === (args.scriptFile === undefined)) {
-      throw new TypeError('Provide exactly one of "script" or "scriptFile"');
+  const ledger = new DispatchLedger();
+  let source: string;
+  let tab: Tab;
+  let tabAlias: string;
+  let element: Element | undefined;
+  let frame: Frame;
+  let framePin!: ReturnType<typeof captureDocumentPin>;
+  let evalSlice!: WaitOptions;
+  try {
+    if (ops.effectiveReadOnly) {
+      throw new Error('Script evaluation is disabled in read-only / inspect mode');
     }
-  } else if (args.scriptFile === undefined) {
-    throw new TypeError('"scriptFile" is required');
-  }
-  // Validate static saveAs destination options before executing any page script.
-  if (args.saveAs) {
-    validateSaveArtifactOptions(config.downloadDir, ops.effectiveReadOnly, args.saveAs);
-  }
+    const frameTarget = validateFrameTarget(args.frameId, args.frame, 'frame');
+    if (args.allowInline) {
+      if ((args.script === undefined) === (args.scriptFile === undefined)) {
+        throw new TypeError('Provide exactly one of "script" or "scriptFile"');
+      }
+    } else if (args.scriptFile === undefined) {
+      throw new TypeError('"scriptFile" is required');
+    }
+    // Validate static saveAs destination options before executing any page script.
+    if (args.saveAs) {
+      validateSaveArtifactOptions(config.downloadDir, ops.effectiveReadOnly, args.saveAs);
+    }
 
-  const source =
-    args.scriptFile !== undefined
-      ? await resolveScriptFile(config.scriptDir, args.scriptFile, [
-          config.downloadDir,
-          config.stateDir,
-        ])
-      : args.script!;
-  const scriptSha256 = createHash('sha256').update(source, 'utf8').digest('hex');
+    exec.remaining(signal);
+    if (args.scriptFile !== undefined) {
+      source = await exec.runBounded(
+        () =>
+          resolveScriptFile(config.scriptDir, args.scriptFile!, [
+            config.downloadDir,
+            config.stateDir,
+          ]),
+        'Reading scriptFile',
+        signal,
+      );
+    } else {
+      source = args.script!;
+    }
+    const scriptSha256 = createHash('sha256').update(source, 'utf8').digest('hex');
 
-  const tab = await session.resolveTab(args.tabId, signal);
-  const tabAlias = session.tabAlias(tab.id);
-  const element = args.ref ? session.element(tabAlias, args.ref) : undefined;
-  const rawFrameId = args.frameId ? session.resolveFrameId(args.frameId) : undefined;
-  if (element && rawFrameId && element.frame.id !== rawFrameId)
-    throw new StaleElementError('ref belongs to a different frame');
-  const frame = element?.frame ?? session.frame(tabAlias, args.frameId);
-  await guardAction({
-    action: 'evaluate',
-    tabId: tabAlias,
-    tab,
-    ...(element ? { element } : {}),
-    args: { ...args, scriptSha256 },
-    signal,
-  });
+    tab = await exec.boundedSignal(
+      (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+      'Resolving active tab',
+      signal,
+    );
+    tabAlias = session.tabAlias(tab.id);
+    element = args.ref ? session.element(tabAlias, args.ref) : undefined;
+    const explicitFrame =
+      frameTarget.frameId !== undefined || frameTarget.frame !== undefined
+        ? session.resolveFrameTarget(tabAlias, frameTarget)
+        : undefined;
+    if (element && explicitFrame && element.frame.id !== explicitFrame.id)
+      throw new StaleElementError('ref belongs to a different frame');
+    frame = element?.frame ?? explicitFrame ?? session.frame(tabAlias, undefined);
+    framePin = captureDocumentPin(frame, frameTarget);
+    await exec.guard(
+      guardAction,
+      {
+        action: 'evaluate',
+        tabId: tabAlias,
+        tab,
+        ...(element ? { element } : {}),
+        args: { ...args, scriptSha256 },
+      },
+      signal,
+    );
+    // Re-verify element and document identity (including logical frame uniqueness/URL) after
+    // beforeAction approval so mid-approval navigation cannot run scripts against a new document.
+    element?.assertValid();
+    assertDocumentPin(session, tab, framePin, 'evaluate');
+    evalSlice = exec.remaining(signal);
+  } catch (preflightError) {
+    return toolError(preflightError, {
+      failedPhase: 'preflight',
+      scriptCompleted: false,
+    });
+  }
 
   let evaluated;
   try {
     evaluated = await evaluateScript(frame, source, args.arg, {
       world: args.world,
-      timeout: args.timeout,
-      signal,
+      timeout: evalSlice.timeout!,
+      signal: evalSlice.signal!,
       element,
+      ledger,
+      beforeDispatch: () => {
+        exec.remaining(signal);
+        element?.assertValid();
+        assertDocumentPin(session, tab, framePin, 'evaluate');
+      },
       ...(args.saveAs
         ? {
             maxResultLength: MAX_SAVE_RESULT_LENGTH,
@@ -1564,20 +2246,40 @@ export async function opEvaluate(
             streamBinary: {
               maxBytes: MAX_STREAM_ARTIFACT_BYTES,
               saveStream: (meta, pump, assertCurrent) =>
-                saveArtifactStream(
-                  config.downloadDir,
-                  ops.effectiveReadOnly,
-                  args.saveAs!,
-                  meta,
-                  pump,
-                  MAX_STREAM_ARTIFACT_BYTES,
-                  assertCurrent,
+                exec.boundedSignal(
+                  (saveSignal) =>
+                    saveArtifactStream(
+                      config.downloadDir,
+                      ops.effectiveReadOnly,
+                      args.saveAs!,
+                      meta,
+                      async (writeChunk) =>
+                        pump(async (chunk) => {
+                          saveSignal.throwIfAborted();
+                          await writeChunk(chunk);
+                          saveSignal.throwIfAborted();
+                        }),
+                      MAX_STREAM_ARTIFACT_BYTES,
+                      () => {
+                        saveSignal.throwIfAborted();
+                        assertCurrent();
+                      },
+                      (commit) => session.holdQueue(commit),
+                    ),
+                  'Saving streamed artifact',
+                  signal,
                 ),
             },
           }
         : {}),
     });
   } catch (evalError) {
+    if (evalError instanceof EvaluatePreflightError) {
+      return toolError(evalError.cause ?? evalError, {
+        failedPhase: 'preflight',
+        scriptCompleted: false,
+      });
+    }
     if (evalError instanceof ArtifactSaveError) {
       return toolError(evalError.cause ?? evalError, {
         failedPhase: 'save',
@@ -1585,7 +2287,15 @@ export async function opEvaluate(
         retryable: false,
       });
     }
-    throw evalError;
+    return toolError(evalError, {
+      failedPhase: 'exec',
+      retryable: false,
+      ...(evalError instanceof TimeoutError
+        ? {
+            hint: 'Script execution timed out after dispatch; inspect page or backend state before retrying to avoid duplicate side effects.',
+          }
+        : {}),
+    });
   }
 
   if (args.saveAs) {
@@ -1593,11 +2303,14 @@ export async function opEvaluate(
       return result({ saved: true, tabId: tabAlias, ...evaluated.artifact });
     }
     try {
-      const saved = await saveEvaluateArtifact(
-        config.downloadDir,
-        ops.effectiveReadOnly,
-        evaluated,
-        args.saveAs,
+      const saved = await exec.boundedSignal(
+        (saveSignal) =>
+          saveEvaluateArtifact(config.downloadDir, ops.effectiveReadOnly, evaluated, args.saveAs!, {
+            signal: saveSignal,
+            onCommitStart: (commit) => session.holdQueue(commit),
+          }),
+        'Saving evaluated artifact',
+        signal,
       );
       return result({ saved: true, tabId: tabAlias, ...saved });
     } catch (saveError) {
@@ -1622,11 +2335,20 @@ export async function opDownloads(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session } = ops;
   if (args.action === 'list') {
     const resolvedTabId = args.tabId
-      ? session.tabAlias((await session.resolveTab(args.tabId, signal)).id)
+      ? session.tabAlias(
+          (
+            await exec.boundedSignal(
+              (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+              'Resolving active tab',
+              signal,
+            )
+          ).id,
+        )
       : undefined;
     return result({
       downloads: session.downloadList({
@@ -1642,14 +2364,33 @@ export async function opDownloads(
     if (!entry) throw new Error(`Unknown download: ${args.id}`);
     return result({ download: entry });
   }
-  const tab = await session.resolveTab(args.tabId, signal);
-  const entry = await session.waitForDownload(
-    session.tabAlias(tab.id),
-    args.after,
-    { timeout: args.timeout, signal },
-    { ...(args.filter ? { filter: args.filter } : {}) },
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
   );
-  return result({ download: entry });
+  try {
+    const entry = await session.waitForDownload(
+      session.tabAlias(tab.id),
+      args.after,
+      exec.remaining(signal),
+      { ...(args.filter ? { filter: args.filter } : {}) },
+    );
+    return result({ download: entry });
+  } catch (error) {
+    if (error instanceof DownloadWaitTimeoutError) {
+      return toolError(error, {
+        failedPhase: error.phase,
+        retryable: true,
+        ...(error.download ? { download: error.download } : {}),
+        hint:
+          error.phase === 'in_progress'
+            ? 'Download has already started; retry browser_downloads(action="wait") to continue waiting without re-triggering the download.'
+            : 'No matching download started yet; retry browser_downloads(action="wait") or verify the download trigger.',
+      });
+    }
+    throw error;
+  }
 }
 
 export async function opNetworkRead(
@@ -1683,18 +2424,20 @@ export async function opNetworkBody(
   ops: McpOpsContext,
   args: { tabId?: string; requestId: string; maxBytes?: number; timeout: number },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
-  const tab = await ops.session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = ops.session.tabAlias(tab.id);
   return result(
     await ops.session.networkBody(
       tabAlias,
       args.requestId,
       args.maxBytes,
-      {
-        timeout: args.timeout,
-        signal,
-      },
+      exec.remaining(signal),
       ops.canCapture,
     ),
   );
@@ -1736,18 +2479,27 @@ export async function opCapture(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
-  const tab = await ops.session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = ops.session.tabAlias(tab.id);
   if (args.channel === 'network') {
-    const capturing = await ops.session.capture(tabAlias, args.action);
+    const capturing = await exec.runBounded(
+      () => ops.session.capture(tabAlias, args.action),
+      'Capture',
+      signal,
+    );
     return result({ tabId: tabAlias, channel: 'network', capturing });
   }
   const status = await ops.session.consoleCapture(
     tabAlias,
     args.action,
     { includeRuntime: args.includeRuntime },
-    { timeout: args.timeout, signal },
+    exec.remaining(signal),
   );
   return result({ tabId: tabAlias, channel: 'console', ...status });
 }
@@ -1760,16 +2512,22 @@ export async function opInputPolicy(
     policy?: Record<string, unknown>;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session, guardAction } = ops;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = session.tabAlias(tab.id);
   if (args.subAction === 'set') {
     if (ops.effectiveReadOnly)
       throw new Error('Modifying input_policy is disabled in read-only mode');
     if (!args.policy) throw new TypeError('input_policy set requires policy');
     const validated = checkedInputPolicy(args.policy as InputPolicy);
-    await guardAction({ action: 'input_policy', tabId: tabAlias, tab, args, signal });
+    await exec.guard(guardAction, { action: 'input_policy', tabId: tabAlias, tab, args }, signal);
+    exec.remaining(signal);
     tab.setInputPolicy(validated);
   }
   return result({
@@ -1792,10 +2550,15 @@ export async function opEnvironment(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session, guardAction } = ops;
   const config = session.options;
-  const tab = await session.resolveTab(args.tabId, signal);
+  const tab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+    'Resolving active tab',
+    signal,
+  );
   const tabAlias = session.tabAlias(tab.id);
   const host = config.environmentDiagnostics;
   const inspectOpts = {
@@ -1808,16 +2571,14 @@ export async function opEnvironment(
     const report = await tab.inspectEnvironment({
       worker: args.worker,
       webgl: args.webgl,
-      timeout: args.timeout,
-      signal,
+      ...exec.remaining(signal),
     });
     return result({ tabId: tabAlias, report });
   }
   if (args.subAction === 'diagnose') {
     const diag = await tab.diagnoseEnvironment({
       ...inspectOpts,
-      timeout: args.timeout,
-      signal,
+      ...exec.remaining(signal),
     });
     return result({
       tabId: tabAlias,
@@ -1829,26 +2590,55 @@ export async function opEnvironment(
   if (args.subAction === 'align') {
     if (!args.environment && !args.geoip)
       throw new TypeError('environment align requires environment or geoip');
-    await guardAction({ action: 'environment', tabId: tabAlias, tab, args, signal });
-    const aligned = await tab.alignEnvironment(
-      {
-        ...(args.environment ? { environment: args.environment as Environment } : {}),
-        ...(args.geoip ? { geoip: args.geoip } : {}),
-        inspect: inspectOpts,
-        timeout: args.timeout,
-        signal,
-      },
-      config.geoIPResolver,
-    );
-    return result({ tabId: tabAlias, alignment: aligned });
+    await exec.guard(guardAction, { action: 'environment', tabId: tabAlias, tab, args }, signal);
+    const ledger = new DispatchLedger();
+    try {
+      const aligned = await ledger.track(
+        () =>
+          tab.alignEnvironment(
+            {
+              ...(args.environment ? { environment: args.environment as Environment } : {}),
+              ...(args.geoip ? { geoip: args.geoip } : {}),
+              inspect: inspectOpts,
+              ...exec.remaining(signal),
+            },
+            config.geoIPResolver,
+          ),
+        isEnvironmentMutation,
+      );
+      return result({ tabId: tabAlias, alignment: aligned });
+    } catch (error) {
+      if (ledger.retryForbidden) {
+        throw new EnrichedStepError(
+          error,
+          ledger.errorFields({
+            hint: 'Environment overrides were already dispatched; inspect the current environment before retrying.',
+          }),
+        );
+      }
+      throw error;
+    }
   }
   if (!args.environment) throw new TypeError('environment set requires environment');
-  await guardAction({ action: 'environment', tabId: tabAlias, tab, args, signal });
-  await tab.setEnvironment(args.environment as Environment, {
-    timeout: args.timeout,
-    signal,
-  });
-  return result({ tabId: tabAlias, state: tab.environmentState() });
+  await exec.guard(guardAction, { action: 'environment', tabId: tabAlias, tab, args }, signal);
+  const ledger = new DispatchLedger();
+  try {
+    await ledger.track(
+      () => tab.setEnvironment(args.environment as Environment, exec.remaining(signal)),
+      isEnvironmentMutation,
+    );
+    return result({ tabId: tabAlias, state: tab.environmentState() });
+  } catch (error) {
+    if (ledger.retryForbidden) {
+      throw new EnrichedStepError(
+        error,
+        ledger.errorFields({
+          hint: 'Environment overrides were already dispatched; inspect the current environment before retrying.',
+        }),
+      );
+    }
+    throw error;
+  }
 }
 
 export async function opStorageState(
@@ -1875,6 +2665,7 @@ export async function opStorageState(
     timeout: number;
   },
   signal: AbortSignal,
+  exec: ToolExecution,
 ): Promise<CallToolResult> {
   const { session, guardAction, principal } = ops;
   const config = session.options;
@@ -1887,44 +2678,95 @@ export async function opStorageState(
       );
     }
   }
-  const tab = args.tabId ? await session.resolveTab(args.tabId, signal) : undefined;
+  const tab = args.tabId
+    ? await exec.boundedSignal(
+        (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
+        'Resolving active tab',
+        signal,
+      )
+    : undefined;
   const browserContext = session.context(tab);
-  await guardAction({
-    action: 'storage_state',
-    ...(tab ? { tabId: session.tabAlias(tab.id), tab } : {}),
-    args,
+  await exec.guard(
+    guardAction,
+    {
+      action: 'storage_state',
+      ...(tab ? { tabId: session.tabAlias(tab.id), tab } : {}),
+      args,
+    },
     signal,
-  });
+  );
   if (args.subAction === 'clear_site_data') {
-    const cleared = await browserContext.clearSiteData({
-      domains: args.domains,
-      origins: args.origins,
-      excludeDomains: args.excludeDomains,
-      excludeOrigins: args.excludeOrigins,
-      allKnown: args.allKnown === true,
-      openTabs: args.openTabs,
-      types: args.types,
-      timeout: args.timeout,
-      signal,
-    });
-    return result({ cleared });
+    const ledger = new DispatchLedger();
+    try {
+      const cleared = await ledger.track(
+        () =>
+          browserContext.clearSiteData({
+            domains: args.domains,
+            origins: args.origins,
+            excludeDomains: args.excludeDomains,
+            excludeOrigins: args.excludeOrigins,
+            allKnown: args.allKnown === true,
+            openTabs: args.openTabs,
+            types: args.types,
+            ...exec.remaining(signal),
+          }),
+        isStorageMutation,
+      );
+      return result({ cleared });
+    } catch (error) {
+      if (ledger.retryForbidden) {
+        throw new EnrichedStepError(
+          error,
+          ledger.errorFields({
+            hint: 'Site data clearing was already dispatched; inspect storage state before retrying.',
+          }),
+        );
+      }
+      throw error;
+    }
   }
   if (!config.stateDir)
     throw new Error('storage_state is disabled; the host must configure stateDir');
   if (!args.name) throw new TypeError(`storage_state "${args.subAction}" requires name`);
   if (args.subAction === 'save') {
-    const saved = await bounded(
-      browserContext.storageState({
-        include:
-          args.include ??
-          (['indexedDB', ...(tab ? (['sessionStorage'] as const) : [])] as Array<
-            'sessionStorage' | 'indexedDB'
-          >),
-      }),
-      { timeout: args.timeout, signal },
+    const saved = await exec.boundedSignal(
+      (saveSignal) =>
+        browserContext.storageState({
+          include:
+            args.include ??
+            (['indexedDB', ...(tab ? (['sessionStorage'] as const) : [])] as Array<
+              'sessionStorage' | 'indexedDB'
+            >),
+          signal: saveSignal,
+        }),
       'Saving storage state',
+      signal,
     );
-    await writeState(config.stateDir, principal, args.name, saved, config.stateKey);
+    const saveLedger = new DispatchLedger();
+    try {
+      await exec.boundedSignal(
+        (writeSignal) =>
+          writeState(config.stateDir!, principal, args.name!, saved, config.stateKey, {
+            signal: writeSignal,
+            onCommitStart: (commit) => {
+              saveLedger.markDispatched();
+              session.holdQueue(commit);
+            },
+          }),
+        'Writing storage state',
+        signal,
+      );
+    } catch (error) {
+      if (saveLedger.retryForbidden) {
+        throw new EnrichedStepError(
+          error,
+          saveLedger.errorFields({
+            hint: 'State file commit was already dispatched; inspect saved state before retrying.',
+          }),
+        );
+      }
+      throw error;
+    }
     return result({
       saved: args.name,
       cookies: saved.cookies.length,
@@ -1932,17 +2774,42 @@ export async function opStorageState(
     });
   }
   if (args.subAction === 'restore') {
-    const loaded = await readState(config.stateDir, principal, args.name, config.stateKey);
-    await bounded(
-      browserContext.restoreStorage(loaded, { ...(tab ? { sessionStorageTab: tab } : {}) }),
-      { timeout: args.timeout, signal },
-      'Restoring storage state',
+    const loaded = await exec.runBounded(
+      () => readState(config.stateDir!, principal, args.name!, config.stateKey),
+      'Reading storage state',
+      signal,
     );
-    return result({
-      restored: args.name,
-      cookies: loaded.cookies.length,
-      origins: loaded.origins.length,
-    });
+    const ledger = new DispatchLedger();
+    try {
+      await ledger.track(
+        () =>
+          exec.boundedSignal(
+            (restoreSignal) =>
+              browserContext.restoreStorage(loaded, {
+                ...(tab ? { sessionStorageTab: tab } : {}),
+                signal: restoreSignal,
+              }),
+            'Restoring storage state',
+            signal,
+          ),
+        isStorageMutation,
+      );
+      return result({
+        restored: args.name,
+        cookies: loaded.cookies.length,
+        origins: loaded.origins.length,
+      });
+    } catch (error) {
+      if (ledger.retryForbidden) {
+        throw new EnrichedStepError(
+          error,
+          ledger.errorFields({
+            hint: 'Storage restore was already dispatched; inspect storage state before retrying.',
+          }),
+        );
+      }
+      throw error;
+    }
   }
   throw new TypeError(`Unsupported storage_state operation: ${String(args.subAction)}`);
 }

@@ -1,5 +1,8 @@
+import assert from 'node:assert/strict';
 import { describe, test } from 'node:test';
 import { PassThrough } from 'node:stream';
+import type { Protocol } from 'devtools-protocol';
+import { poll } from '../../src/utils.ts';
 import { expect } from '../fixtures/expect.ts';
 import {
   ProtocolError,
@@ -9,6 +12,7 @@ import {
 } from '../../src/index.ts';
 import { Connection, PipeDecoder, PipeTransport, type Transport } from '../../src/raw/index.ts';
 import { project } from '../../src/dom/element.ts';
+import { ScriptedChrome } from '../../src/testing/index.ts';
 class FakeTransport implements Transport {
   onmessage?: (message: string) => void;
   onclose?: (reason: Error) => void;
@@ -365,4 +369,47 @@ describe('pipe framing and coordinates', () => {
       y: 70,
     });
   });
+});
+
+test('Connection pairs consecutive plain-session crashes by generation without cancelling recovered requests', async () => {
+  const chrome = await ScriptedChrome.start();
+  try {
+    let resolveRecovered: ((value: Protocol.Runtime.EvaluateResponse) => void) | undefined;
+    chrome.handle('Runtime.evaluate', () => new Promise((r) => (resolveRecovered = r)));
+    chrome.handle('Page.bringToFront', () => {});
+    const browser = await chrome.connect();
+    try {
+      const tab = browser.tabs[0]!;
+      const sid = tab.session.id!;
+      const tid = tab.id;
+      let crashCount = 0;
+      tab.session.crashed?.on(() => {
+        crashCount++;
+      });
+      // Two rapid Inspector crashes before the two lagging browser-level Target crash notices arrive.
+      chrome.emit('Inspector.targetCrashed', undefined, sid);
+      chrome.emit('Inspector.targetCrashed', undefined, sid);
+      await poll(
+        async () => (crashCount === 2 ? true : undefined),
+        { timeout: 2000 },
+        'two crashes',
+      );
+      const recovered = tab.session.send('Runtime.evaluate', { expression: '1+1' });
+      await poll(
+        async () => (resolveRecovered ? true : undefined),
+        { timeout: 2000 },
+        'recovered sent',
+      );
+      chrome.emit('Target.targetCrashed', { targetId: tid, status: 'crashed', errorCode: 1 });
+      chrome.emit('Target.targetCrashed', { targetId: tid, status: 'crashed', errorCode: 1 });
+      await tab.session.send('Page.bringToFront');
+      assert.equal(crashCount, 2, 'lagging paired target crashes must not trigger a third crash');
+      resolveRecovered!({ result: { type: 'number', value: 2 } });
+      assert.equal((await recovered).result.value, 2);
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await chrome.close();
+  }
 });

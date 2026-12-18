@@ -5,6 +5,7 @@ import { Frame, FrameManager } from '../../src/page/frames.ts';
 import type { Tab } from '../../src/page/tab.ts';
 import { TimeoutError } from '../../src/errors.ts';
 import type { Transport } from '../../src/transport/transport.ts';
+import { ScriptedChrome } from '../../src/testing/index.ts';
 
 // A renderer that answers only the listed methods; everything else stalls until the
 // connection deadline (deliberately far beyond the caller's own budget).
@@ -236,5 +237,103 @@ test('piercing query refreshes revision-0 shadow cache once on dynamic addition,
   } finally {
     manager.dispose();
     await connection.close();
+  }
+});
+
+test('QueryOptions.visible=false is unrestricted across selectors/enabled while Locator.filter({ visible: false }) stays hidden-only', async () => {
+  await using chrome = await ScriptedChrome.start();
+  let lastSearchArgs: unknown[] = [];
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 7 }));
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: 'n1',
+        ignored: false,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Save' },
+        backendDOMNodeId: 101,
+      },
+      {
+        nodeId: 'n2',
+        ignored: false,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Hidden' },
+        backendDOMNodeId: 102,
+      },
+    ],
+  }));
+  chrome.handle('DOM.describeNode', (p) => ({
+    node: p?.pierce
+      ? makeNode(1, 9, { frameId: 'root', children: [] })
+      : makeNode(Number(String(p?.objectId ?? '').replace('el-', '')) || 101, 1),
+  }));
+  chrome.handle('DOM.resolveNode', (p) => ({
+    object: { type: 'object', objectId: `el-${p?.backendNodeId ?? 101}` },
+  }));
+  chrome.handle('Runtime.getProperties', () => ({
+    result: [
+      {
+        name: '0',
+        value: { type: 'object', objectId: 'el-101' },
+        configurable: true,
+        enumerable: true,
+      },
+    ],
+  }));
+  chrome.handle('Runtime.releaseObjectGroup', () => {});
+  chrome.handle('Runtime.callFunctionOn', (p) => {
+    const fn = String(p.functionDeclaration ?? '');
+    if (isDocLookup(p)) return { result: { type: 'object', objectId: 'doc-1' } };
+    if (fn.includes('spec.visible')) {
+      const ids = (p.arguments ?? [])
+        .slice(1)
+        .map((a) => Number(String(a.objectId ?? '').replace('el-', '')));
+      return {
+        result: {
+          type: 'object',
+          value: ids.map((id) => ({
+            ok: true,
+            value: { visible: id === 101, enabled: true },
+          })),
+        },
+      };
+    }
+    lastSearchArgs = (p.arguments ?? []).map((a) => a.value);
+    return { result: { type: 'object', objectId: 'matches-1' } };
+  });
+
+  await using browser = await chrome.connect();
+  const tab = browser.tabs[0]!;
+
+  // 1. Visible role button: waitFor('attached') succeeds and waitFor('detached') times out.
+  const saveBtn = tab.locator({ role: 'button', name: 'Save' });
+  expect(await saveBtn.count()).toBe(1);
+  await saveBtn.waitFor({ state: 'attached', timeout: 200 });
+  await expect(saveBtn.waitFor({ state: 'detached', timeout: 120 })).rejects.toThrow(TimeoutError);
+
+  // 2. Role query with visible=false + enabled=true returns BOTH visible (101) and hidden (102);
+  //    visible=true returns only 101; Locator.filter({ visible: false }) returns only hidden 102.
+  const allEnabled = await tab.queryAll({ role: 'button' }, { visible: false, enabled: true });
+  expect(allEnabled.map((e) => e.backendNodeId)).toEqual([101, 102]);
+  const visibleOnly = await tab.queryAll({ role: 'button' }, { visible: true, enabled: true });
+  expect(visibleOnly.map((e) => e.backendNodeId)).toEqual([101]);
+  const hiddenOnly = await tab.locator({ role: 'button' }).filter({ visible: false }).all();
+  expect(hiddenOnly.map((e) => e.backendNodeId)).toEqual([102]);
+
+  // 3. Nested has: { role } inside Locator.waitFor({ state: 'attached' }) matches visible role child.
+  await tab
+    .locator('.card')
+    .filter({ has: { role: 'button', name: 'Save' } })
+    .waitFor({ state: 'attached', timeout: 200 });
+
+  // 4. Table-driven check for CSS / XPath / text with visible: false + enabled: true:
+  //    spec.matchVisible must stay undefined (unrestricted), with the require-visible arg false.
+  for (const selector of [{ css: '.btn' }, { xpath: '//button' }, { text: 'Save' }] as const) {
+    lastSearchArgs = [];
+    await tab.queryAll(selector, { visible: false, enabled: true });
+    const spec = lastSearchArgs[0] as { matchVisible?: boolean; matchEnabled?: boolean };
+    expect(spec.matchVisible).toBeUndefined();
+    expect(spec.matchEnabled).toBe(true);
+    expect(lastSearchArgs[1]).toBe(false);
   }
 });

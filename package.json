@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.3.2",
+  "version": "0.4.0",
   "description": "Agent-native low-trace Chrome/Chromium/Edge automation over CDP without Runtime.enable, with intent-split MCP toolsets and zero-token CLI",
   "keywords": [
     "stealthcdp",
@@ -70,7 +70,7 @@
   "scripts": {
     "mcp": "node src/mcp/cli.ts",
     "check": "tsc --noEmit && tsc -p tsconfig.test.json && node scripts/check-browser-runtime.ts && node scripts/check-docs.ts",
-    "build": "tsc && node scripts/copy-assets.ts",
+    "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node scripts/copy-assets.ts",
     "test": "node --test --test-timeout=60000 \"test/unit/*.test.ts\"",
     "test:integration": "node --test --test-concurrency=1 --test-timeout=60000 \"test/integration/*.test.ts\"",
     "test:audit": "node --test --test-concurrency=1 --test-timeout=60000 test/unit/execution-context.test.ts test/integration/runtime.test.ts",

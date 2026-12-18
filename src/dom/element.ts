@@ -5,6 +5,7 @@ import { resolve } from 'node:path';
 import { access } from 'node:fs/promises';
 import {
   ON_LATE_REPLY,
+  withSentHook,
   type Session,
   type Command,
   type Params,
@@ -21,7 +22,7 @@ import {
   type ReleaseGroupRef,
   type ResolveNodeSend,
 } from '../page/runtime.ts';
-import { isContextGone, isNodeGone, isNoLayoutObject } from '../protocol/errors.ts';
+import { isContextGone, isNodeGone, isNoLayoutObject, isObjectGone } from '../protocol/errors.ts';
 import { ActionabilityError, ProtocolError, StaleElementError } from '../errors.ts';
 import {
   BUILD_CLOSED_SHADOW_LOOKUP_BODY,
@@ -47,14 +48,20 @@ import {
 } from '../utils.ts';
 import {
   checkComposedHit,
+  checkElementValueInPage,
   inspectCheckableElement,
+  isEditableTargetFocusedInPage,
   isElementEnabled,
   isElementVisible,
   isInComposedTree,
   prepareEditableElement,
   readElementControlValue,
+  readPostEditControlInPage,
+  resolveEditableChildInPage,
   type CheckableInspection,
   type EditableChildTarget,
+  type ElementValueCheck,
+  type PostEditControlState,
 } from './browser-runtime.ts';
 import { query, type QueryOptions, type Selector } from './query.ts';
 import {
@@ -93,12 +100,16 @@ export interface FillOptions extends InputOptions {
    * `InputPolicy.fillDelay`, default `[12, 36]` ms) and mid-insertion focus checks.
    */
   cadence?: FillCadence;
+  /** @internal Fail before mutating when wrapper redirection cannot resolve the inner editable node ID. */
+  requireResolvedChildIdentity?: boolean;
 }
 export interface TypeOptions extends KeyboardTypeOptions {
   /** Select the whole value first, so the typed text replaces it. */
   replace?: boolean;
   /** Clearing strategy used when `replace: true`. Defaults to `'auto'`. */
   clearStrategy?: ClearStrategy;
+  /** @internal Fail before mutating when wrapper redirection cannot resolve the inner editable node ID. */
+  requireResolvedChildIdentity?: boolean;
 }
 export interface SetCheckedResult {
   changed: boolean;
@@ -583,11 +594,21 @@ export class Element {
   readonly backendNodeId: Protocol.DOM.BackendNodeId;
   readonly generation: number;
   readonly session: Session;
+  /** @internal Committed document counter at element creation (survives same-doc context loss). */
+  readonly documentCommit: number;
+  /** @internal Document loader ID at element creation (preserved across BFCache restores). */
+  readonly loaderId: string;
   private readonly activeGroups = new Map<string, ReleaseGroupRef>();
   /** @internal True when the most recent `fill()` / `type()` targeted a virtualized proxy `<textarea>`. */
   lastEditableWasProxy = false;
   /** @internal Exact DOM path to the child control when the most recent `fill()` / `type()` resolved a wrapper. */
   lastEditableChildTarget?: EditableChildTarget;
+  /** @internal Exact child `Element` (`backendNodeId`) when the most recent `fill()` / `type()` resolved a wrapper. */
+  lastEditedElement?: Element;
+  /** @internal True when wrapper editing resolved to an inner child whose `backendNodeId` could not be pinned. */
+  lastEditedChildIdentityLost = false;
+  /** @internal True when the most recent `select()` completed without mutating selection or dispatching events. */
+  lastSelectNoOp = false;
   constructor(
     frame: Frame,
     backendNodeId: Protocol.DOM.BackendNodeId,
@@ -598,6 +619,8 @@ export class Element {
     this.backendNodeId = backendNodeId;
     this.generation = generation;
     this.session = session;
+    this.documentCommit = frame.documentCommit;
+    this.loaderId = frame.loaderId;
   }
   /** @internal */
   assertValid(): void {
@@ -626,6 +649,19 @@ export class Element {
     const sending = action.send(session, method, ...params);
     return own ? bounded(sending, own, 'Element read') : sending;
   }
+  private sendObserved<M extends Command>(
+    session: Session,
+    method: M,
+    onSent: (() => void) | undefined,
+    ...params: Params<M>
+  ): Promise<Result<M>> {
+    if (!onSent) return this.send(session, method, ...params);
+    const action = this.frame.tab.inputBehavior.current;
+    const own = operation.getStore()?.();
+    if (!action) return session.sendWith(method, withSentHook(own ?? {}, onSent), ...params);
+    const sending = action.sendObserved(session, method, { onSent }, ...params);
+    return own ? bounded(sending, own, 'Element read') : sending;
+  }
   private async sendNode<M extends Command>(
     method: M,
     params: Params<M>[0],
@@ -634,12 +670,14 @@ export class Element {
       noLayoutMessage?: string;
       staleMessage?: string;
       staleReason?: 'node-detached' | 'frame-detached';
+      onSent?: () => void;
     } = {},
   ): Promise<Result<M>> {
     try {
-      return await this.send(
+      return await this.sendObserved(
         opts.session ?? this.session,
         method,
+        opts.onSent,
         ...([params] as unknown as Params<M>),
       );
     } catch (error) {
@@ -762,6 +800,8 @@ export class Element {
     declaration: string,
     arg?: A,
     options: ElementEvaluateOptions = {},
+    onBeforeCall?: () => void | Promise<void>,
+    onSent?: () => void,
   ): Promise<T> {
     if (options.world !== undefined && !['main', 'isolated'].includes(options.world))
       throw new TypeError('Invalid execution world');
@@ -770,7 +810,8 @@ export class Element {
         options.world ?? 'isolated',
         async (objectId, objectGroup) => {
           const detachedSentinel = `__scdp_detached_${randomUUID()}__`;
-          const result = await this.send(this.session, 'Runtime.callFunctionOn', {
+          await onBeforeCall?.();
+          const result = await this.sendObserved(this.session, 'Runtime.callFunctionOn', onSent, {
             objectId,
             objectGroup,
             functionDeclaration: `function(arg){if(!this.isConnected)throw ${JSON.stringify(detachedSentinel)};return (${declaration})(this,arg)}`,
@@ -798,9 +839,20 @@ export class Element {
   async evaluate<T = unknown, A = unknown>(
     fn: (element: HTMLElement, arg: A) => T | Promise<T>,
     arg?: A,
-    options: ElementEvaluateOptions = {},
+    options: ElementEvaluateOptions & {
+      /** @internal Synchronous guard invoked right before dispatching the evaluation CDP command. */
+      beforeDispatch?: () => void;
+      /** @internal Invoked synchronously when the evaluation CDP command reaches the transport. */
+      onSent?: () => void;
+    } = {},
   ): Promise<T> {
-    return this.evaluateDeclaration(fn.toString(), arg, options);
+    return this.evaluateDeclaration(
+      fn.toString(),
+      arg,
+      options,
+      options.beforeDispatch,
+      options.onSent,
+    );
   }
   private evaluateIsolated<T = unknown, A = unknown>(
     fn: (element: HTMLElement, arg: A) => T | Promise<T>,
@@ -867,12 +919,15 @@ export class Element {
       this.evaluateIsolated(readElementControlValue),
     );
   }
-  /** @internal Reads the edited control's value, following the exact child path when fill/type resolved a wrapper. */
-  async readPostEditControlValue(
-    options: WaitOptions = {},
-  ): Promise<string | boolean | string[] | null> {
+  /** @internal Reads the edited control's value and proxy-buffer state, following the exact edited child identity when fill/type resolved a wrapper. */
+  async readPostEditControlState(options: WaitOptions = {}): Promise<PostEditControlState> {
+    if (this.lastEditedElement) {
+      return this.lastEditedElement.read('readControlValue', options, () =>
+        this.lastEditedElement!.evaluateIsolated(readPostEditControlInPage),
+      );
+    }
     return this.read('readControlValue', options, () =>
-      this.evaluateIsolated(readElementControlValue, this.lastEditableChildTarget),
+      this.evaluateIsolated(readPostEditControlInPage, this.lastEditableChildTarget),
     );
   }
   async describe(options: WaitOptions = {}): Promise<Protocol.DOM.Node> {
@@ -925,16 +980,17 @@ export class Element {
       if (state.checked === checked) return { changed: false };
       if (state.rendered) await this.scrollIntoView(this.step());
       const label = state.native === false ? undefined : await this.labelToClick();
-      const clickBudget = this.step();
+      // Reuse the outer setChecked input action's guard and onFirstDispatch via this.step().
+      const clickOpts: InputOptions = this.step();
       if (label)
         // The control can become disabled while the pointer moves; its label would still act.
-        await label.clickElement(clickBudget, async () => {
+        await label.clickElement(clickOpts, async () => {
           if ((await read()).disabled)
             throw new ActionabilityError(
               'Control became disabled during pointer movement; click not dispatched',
             );
         });
-      else await this.click(clickBudget);
+      else await this.click(clickOpts);
       try {
         await poll(
           async () => ((await read()).checked === checked ? true : undefined),
@@ -1097,7 +1153,7 @@ export class Element {
       await this.sendNode('DOM.focus', { backendNodeId: this.backendNodeId });
     });
   }
-  async upload(files: string[], options: WaitOptions = {}): Promise<void> {
+  async upload(files: string[], options: InputOptions = {}): Promise<void> {
     await this.read('upload', options, async () => {
       if (options.signal?.aborted) throw abortReason(options.signal);
       this.assertValid();
@@ -1106,10 +1162,16 @@ export class Element {
         if (options.signal?.aborted) throw abortReason(options.signal);
         await access(path);
       }
-      await this.sendNode('DOM.setFileInputFiles', {
-        backendNodeId: this.backendNodeId,
-        files: paths,
-      });
+      await options.guard?.({ type: 'step', phase: 'before' });
+      this.assertValid();
+      await this.sendNode(
+        'DOM.setFileInputFiles',
+        {
+          backendNodeId: this.backendNodeId,
+          files: paths,
+        },
+        { onSent: options.onFirstDispatch ? () => options.onFirstDispatch?.() : undefined },
+      );
     });
   }
   private async localPoint(
@@ -1458,26 +1520,39 @@ export class Element {
       return this.isHitObjectInside(session, contextId, objectId, hitObjectId, group);
     });
   }
-  private async scrollNodeIntoView(): Promise<void> {
+  private async scrollNodeIntoView(
+    beforeDispatch?: () => void,
+    onSent?: () => void,
+  ): Promise<void> {
+    beforeDispatch?.();
+    this.assertValid();
     await this.sendNode(
       'DOM.scrollIntoViewIfNeeded',
       { backendNodeId: this.backendNodeId },
-      { noLayoutMessage: 'Element does not have a layout object' },
+      { noLayoutMessage: 'Element does not have a layout object', onSent },
     );
   }
   /**
    * Scrolls like a user (wheel at the pointer) in human mode when the element is in the main
    * frame, then lets Chrome finish if needed.
    */
-  async scrollIntoView(options: WaitOptions = {}): Promise<void> {
+  async scrollIntoView(
+    options: WaitOptions & {
+      /** @internal Synchronous guard invoked right before dispatching scroll commands. */
+      beforeDispatch?: () => void;
+      /** @internal Invoked synchronously when the first scroll command reaches the transport. */
+      onSent?: () => void;
+    } = {},
+  ): Promise<void> {
     // One budget covers the geometry reads, the wheel and Chrome's scroll.
     await this.read('Scroll into view', options, async () => {
       this.assertValid();
       const { mode, scroll } = this.frame.tab.inputBehavior.policy;
       if (scroll === 'wheel' || (scroll === 'auto' && mode === 'human'))
-        if (this.frame === this.frame.tab.mainFrame) await this.wheelIntoView();
+        if (this.frame === this.frame.tab.mainFrame)
+          await this.wheelIntoView(options.beforeDispatch, options.onSent);
       // A no-op when already visible; also covers clipped scroll containers and nested frames.
-      await this.scrollNodeIntoView();
+      await this.scrollNodeIntoView(options.beforeDispatch, options.onSent);
     });
   }
   private async discoverClosedShadowForWheel(): Promise<readonly ClosedShadowRootEntry[]> {
@@ -1665,7 +1740,7 @@ export class Element {
     }
     return 'unsafe';
   }
-  private async wheelIntoView(): Promise<void> {
+  private async wheelIntoView(beforeDispatch?: () => void, onSent?: () => void): Promise<void> {
     const tab = this.frame.tab;
     const random = () => tab.inputBehavior.random();
     let closedEntries = await this.discoverClosedShadowForWheel();
@@ -1705,6 +1780,14 @@ export class Element {
       await tab.mouse.wheel(dx, dy, {
         ...this.step(),
         until,
+        ...(onSent ? { onFirstDispatch: onSent } : {}),
+        ...(beforeDispatch
+          ? {
+              guard: (checkpoint: InputCheckpoint) => {
+                if (checkpoint.type === 'wheel') beforeDispatch();
+              },
+            }
+          : {}),
         ...(probeUnsupported
           ? {}
           : {
@@ -1800,6 +1883,7 @@ export class Element {
     op: 'fill' | 'type',
     selectContent: boolean,
     strategy: ClearStrategy,
+    requireResolvedChildIdentity = false,
   ): Promise<{
     mode: 'none' | 'dom' | 'shortcut';
     hadSelection: boolean;
@@ -1807,6 +1891,8 @@ export class Element {
   }> {
     this.lastEditableWasProxy = false;
     this.lastEditableChildTarget = undefined;
+    this.lastEditedElement = undefined;
+    this.lastEditedChildIdentityLost = false;
     const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
       op,
       selectContent,
@@ -1839,13 +1925,208 @@ export class Element {
         ? (parsed.childTarget as EditableChildTarget)
         : undefined;
     this.lastEditableWasProxy = parsed?.proxyTextarea === true;
+    let childResolutionCause: unknown;
+    if (resolvedToChild && this.lastEditableChildTarget) {
+      const resolved = await this.resolveEditableChildElement(this.lastEditableChildTarget);
+      this.lastEditedElement = resolved.element;
+      childResolutionCause = resolved.error;
+      if (!this.lastEditedElement) this.lastEditedChildIdentityLost = true;
+    } else if (resolvedToChild) {
+      this.lastEditedChildIdentityLost = true;
+    }
+    if (requireResolvedChildIdentity && this.lastEditedChildIdentityLost) {
+      throw new ActionabilityError(
+        'Cannot edit wrapper control: inner editable element identity could not be resolved',
+        childResolutionCause !== undefined ? { cause: childResolutionCause } : undefined,
+      );
+    }
     return { mode, hadSelection, resolvedToChild };
   }
+  private async resolveEditableChildElement(
+    childTarget: EditableChildTarget,
+  ): Promise<{ element?: Element; error?: unknown }> {
+    try {
+      const backendNodeId = await this.withIsolatedObject(async (objectId, group) => {
+        const res = await this.send(this.session, 'Runtime.callFunctionOn', {
+          objectId,
+          objectGroup: group,
+          functionDeclaration: `function(t){return (${resolveEditableChildInPage.toString()})(this,t)}`,
+          arguments: [{ value: childTarget }],
+          returnByValue: false,
+        });
+        const childObjId = res.result.objectId;
+        if (!childObjId) return undefined;
+        const described = await this.send(this.session, 'DOM.describeNode', {
+          objectId: childObjId,
+          depth: 0,
+        });
+        return described.node.backendNodeId;
+      });
+      if (typeof backendNodeId === 'number' && backendNodeId > 0) {
+        return { element: new Element(this.frame, backendNodeId, this.generation, this.session) };
+      }
+      return {};
+    } catch (error) {
+      // Plain edits degrade gracefully via lastEditableChildTarget; textFile fails fast with `error`.
+      return { error };
+    }
+  }
+  private async runWithActionFocusHandle<T, A>(
+    declaration: string,
+    arg: A,
+    options: WaitOptions = {},
+  ): Promise<T> {
+    const action = this.frame.tab.inputBehavior.current;
+    if (!action) {
+      return this.evaluateDeclaration<T, A>(declaration, arg, {
+        world: 'isolated',
+        ...options,
+      });
+    }
+    return this.read('focus check', options, async () => {
+      this.assertValid();
+      const step = this.step();
+      const contextId = await this.frame.context('isolated', step);
+      this.assertValid();
+      const cacheKey = `${this.session.id}:${this.frame.id}:${this.generation}:${this.backendNodeId}`;
+      let cached = action.getCachedHandle(cacheKey);
+      if (cached && cached.contextId !== contextId) {
+        action.invalidateCachedHandle(cacheKey);
+        cached = undefined;
+      }
+      if (!cached) {
+        const group: ReleaseGroupRef & { released: boolean } = {
+          name: `scdp-element-${++objectGroupId}`,
+          released: false,
+        };
+        this.activeGroups.set(group.name, group);
+        let objectId: string;
+        try {
+          objectId = (await resolveBackendNode(this.sendResolve(this.session), this.backendNodeId, {
+            session: this.session,
+            wait: operation.getStore()?.() ?? {},
+            group,
+            objectGroup: group.name,
+            executionContextId: contextId,
+            required: true,
+            missingMessage: 'Node no longer exists',
+          }))!;
+          this.assertValid();
+        } catch (error) {
+          group.released = true;
+          this.activeGroups.delete(group.name);
+          await this.releaseGroup(group.name);
+          throw error;
+        }
+        this.activeGroups.delete(group.name);
+        cached = { session: this.session, objectId, group, contextId };
+        action.cacheHandle(cacheKey, cached);
+      }
+      const detachedSentinel = `__scdp_detached_${randomUUID()}__`;
+      let result: Protocol.Runtime.CallFunctionOnResponse;
+      try {
+        result = await this.send(this.session, 'Runtime.callFunctionOn', {
+          objectId: cached.objectId,
+          objectGroup: cached.group.name,
+          functionDeclaration: `function(arg){if(!this.isConnected)throw ${JSON.stringify(detachedSentinel)};return (${declaration})(this,arg)}`,
+          arguments: [argument(arg)],
+          returnByValue: true,
+          awaitPromise: true,
+        });
+      } catch (error) {
+        if (isObjectGone(error) || isContextGone(error) || isNodeGone(error)) {
+          action.invalidateCachedHandle(cacheKey);
+          throw new StaleElementError('Element was removed from its document', {
+            cause: error,
+            reason: isContextGone(error) ? 'context-gone' : 'node-detached',
+          });
+        }
+        throw error;
+      }
+      if (result.exceptionDetails) {
+        const desc = formatExceptionDetails(result.exceptionDetails);
+        if (desc.includes(detachedSentinel)) {
+          releaseRemoteObjects(this.session, [result.exceptionDetails.exception?.objectId]);
+          action.invalidateCachedHandle(cacheKey);
+          throw new StaleElementError('Element was removed from its document', {
+            reason: 'node-detached',
+          });
+        }
+        checkException(result, this.session);
+      }
+      this.assertValid();
+      return valueOf(result.result) as T;
+    });
+  }
+  private async checkFocusTarget(
+    allowDescendant: boolean,
+    options: WaitOptions = {},
+  ): Promise<boolean> {
+    const result = await this.runWithActionFocusHandle<unknown, boolean>(
+      isEditableTargetFocusedInPage.toString(),
+      allowDescendant,
+      options,
+    );
+    return result === true;
+  }
+  /**
+   * @internal Verifies editable focus and, when `expectedValue` is supplied, performs a full
+   * no-preview value comparison in the same `Runtime.callFunctionOn` on the action-scoped handle.
+   */
+  async checkEditTargetBeforeSubmit(
+    options: WaitOptions & { expectedValue?: string } = {},
+  ): Promise<{ focused: boolean; check?: ElementValueCheck }> {
+    const { expectedValue, ...waitOptions } = options;
+    const focusTarget = this.lastEditedElement ?? this;
+    const allowDescendant = !this.lastEditedElement && this.lastEditedChildIdentityLost;
+    if (expectedValue === undefined) {
+      return { focused: await focusTarget.checkFocusTarget(allowDescendant, waitOptions) };
+    }
+    const childTarget =
+      !this.lastEditedElement && this.lastEditableChildTarget
+        ? this.lastEditableChildTarget
+        : undefined;
+    const combinedDeclaration = `function(el,a){var f=(${isEditableTargetFocusedInPage.toString()})(el,a.allowDescendant);if(!f)return {focused:false};return {focused:true,check:(${checkElementValueInPage.toString()})(el,a.check)};}`;
+    const res = await focusTarget.runWithActionFocusHandle<
+      { focused?: unknown; check?: ElementValueCheck } | undefined,
+      {
+        allowDescendant: boolean;
+        check: { expected: string; childTarget?: EditableChildTarget; includePreview: false };
+      }
+    >(
+      combinedDeclaration,
+      {
+        allowDescendant,
+        check: {
+          expected: expectedValue,
+          ...(childTarget ? { childTarget } : {}),
+          includePreview: false,
+        },
+      },
+      waitOptions,
+    );
+    return {
+      focused: res?.focused === true,
+      ...(res?.check ? { check: res.check } : {}),
+    };
+  }
+  /** @internal Verifies the active editable control (or resolved inner child) still holds focus. */
+  async assertEditTargetFocused(
+    options: WaitOptions = {},
+    message = 'Edit target lost focus before submit',
+  ): Promise<void> {
+    const focusTarget = this.lastEditedElement ?? this;
+    const allowDescendant = !this.lastEditedElement && this.lastEditedChildIdentityLost;
+    const focused = await focusTarget.checkFocusTarget(allowDescendant, options);
+    if (!focused) throw new ActionabilityError(message);
+  }
   private async assertFocused(resolvedToChild: boolean, message: string): Promise<void> {
-    const focused = await this.evaluateIsolated((el, childAllowed) => {
-      const active = (el.getRootNode() as Document | ShadowRoot).activeElement;
-      return active === el || (childAllowed && active !== null && el.contains(active));
-    }, resolvedToChild);
+    // When a wrapper already resolved its specific inner editable child, verify focus on that
+    // exact child via the shared browser-runtime predicate so sibling or nested controls inside
+    // the same wrapper/contenteditable cannot receive the write.
+    const focusTarget = this.lastEditedElement ?? this;
+    const allowDescendant = !this.lastEditedElement && resolvedToChild;
+    const focused = await focusTarget.checkFocusTarget(allowDescendant);
     if (!focused) throw new ActionabilityError(message);
   }
   private async clearWithShortcut(options: InputOptions): Promise<void> {
@@ -1887,7 +2168,9 @@ export class Element {
       );
       this.assertValid();
       await this.frame.tab.mouse.click(point.x, point.y, {
-        ...options,
+        ...this.step(),
+        button: options.button,
+        clickCount: options.clickCount,
         targetWidth: point.targetWidth,
         skipMoveIfAtTarget: oopif && confirmedPointer !== undefined,
         // OOPIF hit confirmation itself moves the pointer; never run it with a held button. A
@@ -1924,6 +2207,7 @@ export class Element {
                 : 'Frame pointer hit was lost; click not dispatched',
             );
           await check?.();
+          this.assertValid();
         },
       });
     });
@@ -1934,6 +2218,7 @@ export class Element {
       this.assertValid();
       const { u, v } = this.pickTargetUV();
       const oopif = this.session !== this.frame.tab.session;
+      const currentAction = this.frame.tab.inputBehavior.current;
       const pollBudget =
         options.timeout === undefined ? narrower(this.step(), { timeout: 10_000 }) : this.step();
       const ensureScrolled = this.scrollOnce();
@@ -1941,16 +2226,32 @@ export class Element {
         async (step) => {
           if (!(await ensureScrolled(step))) return undefined;
           const local = await this.localPoint(u, v, { requireEnabled: false, requireHit: true });
-          return local && (await this.unobscured(local, step)) ? local : undefined;
+          if (!local) return undefined;
+          // OOPIF hover delivers real pointer movement during `receivesPointer()`; mark only
+          // that hit-delivery move as primary hover dispatch so `wheelIntoView` stays excluded.
+          const checkHit = () => this.unobscured(local, step);
+          return (
+            oopif && currentAction
+              ? await currentAction.withMoveDispatch(checkHit)
+              : await checkHit()
+          )
+            ? local
+            : undefined;
         },
         pollBudget,
         'visible and unobscured element',
       );
-      await this.frame.tab.mouse.move(point.x, point.y, {
-        ...options,
-        skipMoveIfAtTarget: oopif,
-        guard: () => this.assertValid(),
-      });
+      this.assertValid();
+      const moveHover = () =>
+        this.frame.tab.mouse.move(point.x, point.y, {
+          ...this.step(),
+          skipMoveIfAtTarget: oopif,
+          guard: () => {
+            this.assertValid();
+          },
+        });
+      if (currentAction) await currentAction.withMoveDispatch(moveHover);
+      else await moveHover();
       return { x: point.x, y: point.y };
     });
   }
@@ -1971,7 +2272,7 @@ export class Element {
     });
   }
   async fill(text: string, options: FillOptions = {}): Promise<void> {
-    const { clearStrategy = 'auto', cadence, ...input } = options;
+    const { clearStrategy = 'auto', cadence, requireResolvedChildIdentity, ...input } = options;
     if (!['auto', 'dom', 'shortcut'].includes(clearStrategy))
       throw new TypeError('Invalid clearStrategy');
     const effectiveCadence = resolveEffectiveFillCadence(
@@ -1988,16 +2289,20 @@ export class Element {
         'fill',
         true,
         clearStrategy,
+        requireResolvedChildIdentity === true,
       );
       this.assertValid();
       if (input.signal?.aborted) throw abortReason(input.signal);
+      const fillGuard = () => {
+        this.assertValid();
+      };
       const checkFocus = () =>
         this.assertFocused(resolvedToChild, 'Fill target lost focus before insertion');
       const insertContent = async () => {
         if (effectiveCadence !== 'chunked') {
           await this.frame.tab.keyboard.insertText(text, {
-            ...input,
-            guard: () => this.assertValid(),
+            ...this.step(),
+            guard: fillGuard,
           });
           return;
         }
@@ -2006,27 +2311,30 @@ export class Element {
         const chunks = splitFillChunks(text, DEFAULT_FILL_CHUNK_SIZE, rand, true);
         if (chunks.length <= 1) {
           await this.frame.tab.keyboard.insertText(text, {
-            ...input,
-            guard: () => this.assertValid(),
+            ...this.step(),
+            guard: fillGuard,
           });
           return;
         }
         const [minDelay, maxDelay] = behavior.policy.fillDelay;
-        await this.withIsolatedObject(async (objectId) => {
-          const verifyMidFillFocus = async (completedChunks: number, insertedChars: number) => {
+        const focusTarget = this.lastEditedElement ?? this;
+        const allowDescendant = !this.lastEditedElement && resolvedToChild;
+        await focusTarget.withIsolatedObject(async (objectId) => {
+          const verifyChunkFocus = async (completedChunks: number, insertedChars: number) => {
             let reply: Protocol.Runtime.CallFunctionOnResponse;
             try {
-              reply = await this.send(this.session, 'Runtime.callFunctionOn', {
+              reply = await focusTarget.send(focusTarget.session, 'Runtime.callFunctionOn', {
                 objectId,
-                functionDeclaration:
-                  'function(childAllowed){if(!this.isConnected)return false;const a=(this.getRootNode()).activeElement;return a===this||(childAllowed&&a!==null&&this.contains(a))}',
-                arguments: [{ value: resolvedToChild }],
+                functionDeclaration: `function(childAllowed){return (${isEditableTargetFocusedInPage.toString()})(this,childAllowed)}`,
+                arguments: [{ value: allowDescendant }],
                 returnByValue: true,
               });
             } catch (error) {
               if (isNodeGone(error) || isContextGone(error)) {
                 throw new StaleElementError(
-                  `Fill target became detached mid-insertion after ${completedChunks}/${chunks.length} chunks (${insertedChars} chars)`,
+                  completedChunks === 0
+                    ? 'Fill target became detached before insertion'
+                    : `Fill target became detached mid-insertion after ${completedChunks}/${chunks.length} chunks (${insertedChars} chars)`,
                   { cause: error, reason: isContextGone(error) ? 'context-gone' : 'node-detached' },
                 );
               }
@@ -2034,7 +2342,9 @@ export class Element {
             }
             if (reply.result.value !== true) {
               throw new ActionabilityError(
-                `Fill target lost focus mid-insertion after ${completedChunks}/${chunks.length} chunks (${insertedChars} chars)`,
+                completedChunks === 0
+                  ? 'Fill target lost focus before insertion'
+                  : `Fill target lost focus mid-insertion after ${completedChunks}/${chunks.length} chunks (${insertedChars} chars)`,
               );
             }
           };
@@ -2043,12 +2353,13 @@ export class Element {
           for (let i = 0; i < chunks.length; i++) {
             this.assertValid();
             if (input.signal?.aborted) throw abortReason(input.signal);
-            if (i > 0) await verifyMidFillFocus(i, insertedChars);
+            // Re-verify focus on every chunk including chunk 0 so focus loss during
+            // withIsolatedObject() / DOM.resolveNode cannot misdeliver the first chunk.
+            await verifyChunkFocus(i, insertedChars);
             const stepWait = this.step();
             await this.frame.tab.keyboard.insertText(chunks[i]!, {
-              ...input,
               ...stepWait,
-              guard: () => this.assertValid(),
+              guard: fillGuard,
             });
             insertedChars += Array.from(chunks[i]!).length;
             if (i < chunks.length - 1) {
@@ -2065,9 +2376,15 @@ export class Element {
           }
         });
       };
-      await checkFocus();
       if (mode === 'shortcut') {
-        await this.clearWithShortcut({ ...input, guard: () => this.assertValid() });
+        const clearGuard = async (checkpoint: InputCheckpoint) => {
+          fillGuard();
+          if (checkpoint.type === 'keyDown' || checkpoint.type === 'char') {
+            await this.assertFocused(resolvedToChild, 'Fill target lost focus before clearing');
+            fillGuard();
+          }
+        };
+        await this.clearWithShortcut({ ...this.step(), guard: clearGuard });
         if (text !== '') {
           await checkFocus();
           await insertContent();
@@ -2075,11 +2392,12 @@ export class Element {
         if (input.signal?.aborted) throw abortReason(input.signal);
         return;
       }
+      await checkFocus();
       if (text === '') {
         if (hadSelection) {
           await this.frame.tab.keyboard.press('Backspace', {
-            ...input,
-            guard: () => this.assertValid(),
+            ...this.step(),
+            guard: fillGuard,
           });
         }
       } else {
@@ -2094,7 +2412,16 @@ export class Element {
    * deletes the value with Backspace.
    */
   async type(text: string | string[], options: TypeOptions = {}): Promise<InputReport> {
-    const { replace, clearStrategy = 'auto', ...input } = options;
+    const { replace, clearStrategy = 'auto', requireResolvedChildIdentity, ...input } = options;
+    const {
+      guard: _guard,
+      onFirstDispatch: _onFirstDispatch,
+      timeout: _timeout,
+      signal: _signal,
+      commandTimeout: _commandTimeout,
+      cleanupTimeout: _cleanupTimeout,
+      ...keyboardTypeExtra
+    } = input;
     if (!['auto', 'dom', 'shortcut'].includes(clearStrategy))
       throw new TypeError('Invalid clearStrategy');
     return this.input('type', input, async () => {
@@ -2106,26 +2433,35 @@ export class Element {
         mode,
         hadSelection: selected,
         resolvedToChild,
-      } = await this.prepareEditable('type', replace === true, clearStrategy);
-      const guarded = {
-        ...input,
-        guard: async (checkpoint: InputCheckpoint) => {
-          this.assertValid();
-          if (!['keyDown', 'char', 'text'].includes(checkpoint.type)) return;
-          await this.assertFocused(
-            resolvedToChild,
-            'Typing target lost focus; no further text inserted',
-          );
-        },
+      } = await this.prepareEditable(
+        'type',
+        replace === true,
+        clearStrategy,
+        requireResolvedChildIdentity === true,
+      );
+      const typeGuard = async (checkpoint: InputCheckpoint) => {
+        this.assertValid();
+        if (!['keyDown', 'char', 'text'].includes(checkpoint.type)) return;
+        await this.assertFocused(
+          resolvedToChild,
+          'Typing target lost focus; no further text inserted',
+        );
+        this.assertValid();
       };
+      const pressOptions = (): InputOptions => ({ ...this.step(), guard: typeGuard });
+      const typeOptions = (): KeyboardTypeOptions => ({
+        ...keyboardTypeExtra,
+        ...this.step(),
+        guard: typeGuard,
+      });
       const isEmpty = (typeof text === 'string' ? text : text.join('')) === '';
       if (mode === 'shortcut') {
-        await this.clearWithShortcut(guarded);
-        if (isEmpty) return this.frame.tab.keyboard.type('', guarded);
+        await this.clearWithShortcut(pressOptions());
+        if (isEmpty) return this.frame.tab.keyboard.type('', typeOptions());
       } else if (selected && isEmpty) {
-        await this.frame.tab.keyboard.press('Backspace', guarded);
+        await this.frame.tab.keyboard.press('Backspace', pressOptions());
       }
-      return this.frame.tab.keyboard.type(text, guarded);
+      return this.frame.tab.keyboard.type(text, typeOptions());
     });
   }
   async select(values: string | string[], options: InputOptions = {}): Promise<string[]> {
@@ -2142,140 +2478,192 @@ export class Element {
       step();
       const requested = Array.isArray(values) ? values : [values];
       const human = this.frame.tab.inputBehavior.policy.mode === 'human';
-      const inspected = await operation.run(step, () =>
-        this.evaluateIsolated(
-          (el, { requested, human }) => {
-            if (!(el instanceof HTMLSelectElement)) {
-              const role = el.getAttribute?.('role')?.trim().toLowerCase();
-              if (role === 'combobox' || role === 'listbox') {
-                return {
-                  ok: false as const,
-                  error: `select() requires a native <select> element (target has role="${role}"; click the combobox and then click the desired option instead)`,
-                };
-              }
-              return { ok: false as const, error: 'select() requires a select element' };
-            }
-            if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true')
-              return { ok: false as const, error: 'select() target is disabled' };
-            const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
-            const optionsList = Array.from(el.options);
-            const matchedIndices = new Set<number>();
-            const missing: string[] = [];
-            for (const item of requested) {
-              let found = optionsList.findIndex((o) => o.value === item);
-              if (found < 0) {
-                const targetLabel = norm(item);
-                found = optionsList.findIndex(
-                  (o) =>
-                    norm(o.label ?? '') === targetLabel ||
-                    norm(o.textContent ?? '') === targetLabel,
-                );
-              }
-              if (found < 0) missing.push(item);
-              else if (optionsList[found]!.matches(':disabled'))
-                return { ok: false as const, error: `Option "${item}" is disabled` };
-              else matchedIndices.add(found);
-            }
-            if (missing.length > 0) {
-              const available = optionsList
-                .slice(0, 12)
-                .map((o) => JSON.stringify(o.value || norm(o.label || o.textContent || '')))
-                .join(', ');
-              return {
-                ok: false as const,
-                error: `select() option not found: ${missing.map((m) => JSON.stringify(m)).join(', ')}${available ? ` (available: ${available})` : ''}`,
-              };
-            }
-            // In human mode on single-select with 1 target option, navigate with real keyboard
-            // arrows, counting only enabled options (Chromium skips disabled options on Arrow keys).
-            if (human && !el.multiple && matchedIndices.size === 1) {
-              const targetIndex = [...matchedIndices][0]!;
-              const currentIndex = el.selectedIndex;
-              if (currentIndex === targetIndex) {
-                return {
-                  ok: true as const,
-                  mode: 'done' as const,
-                  values: Array.from(el.selectedOptions, (option) => option.value),
-                };
-              }
-              if (currentIndex >= 0) {
-                const dir = targetIndex > currentIndex ? 1 : -1;
-                let enabledSteps = 0;
-                for (
-                  let k = currentIndex + dir;
-                  dir > 0 ? k <= targetIndex : k >= targetIndex;
-                  k += dir
-                ) {
-                  if (!optionsList[k]?.matches(':disabled')) enabledSteps++;
-                }
-                if (enabledSteps > 0 && enabledSteps <= 30) {
-                  el.focus();
-                  if ((el.getRootNode() as Document | ShadowRoot).activeElement === el) {
-                    return {
-                      ok: true as const,
-                      mode: 'keyboard' as const,
-                      delta: dir * enabledSteps,
-                      targetIndex,
-                      targetValue: optionsList[targetIndex]!.value,
-                    };
-                  }
-                }
-              }
-            }
-            for (let i = 0; i < optionsList.length; i++) {
-              optionsList[i]!.selected = matchedIndices.has(i);
-            }
-            el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+      this.lastSelectNoOp = false;
+      const selectInPage = (
+        el: HTMLElement,
+        { requested: req, human: isHuman }: { requested: string[]; human: boolean },
+      ) => {
+        if (!(el instanceof HTMLSelectElement)) {
+          const role = el.getAttribute?.('role')?.trim().toLowerCase();
+          if (role === 'combobox' || role === 'listbox') {
+            return {
+              ok: false as const,
+              error: `select() requires a native <select> element (target has role="${role}"; click the combobox and then click the desired option instead)`,
+            };
+          }
+          return { ok: false as const, error: 'select() requires a select element' };
+        }
+        if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true')
+          return { ok: false as const, error: 'select() target is disabled' };
+        const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
+        const optionsList = Array.from(el.options);
+        const matchedIndices = new Set<number>();
+        const missing: string[] = [];
+        for (const item of req) {
+          let found = optionsList.findIndex((o) => o.value === item);
+          if (found < 0) {
+            const targetLabel = norm(item);
+            found = optionsList.findIndex(
+              (o) =>
+                norm(o.label ?? '') === targetLabel || norm(o.textContent ?? '') === targetLabel,
+            );
+          }
+          if (found < 0) missing.push(item);
+          else if (optionsList[found]!.matches(':disabled'))
+            return { ok: false as const, error: `Option "${item}" is disabled` };
+          else matchedIndices.add(found);
+        }
+        if (missing.length > 0) {
+          const available = optionsList
+            .slice(0, 12)
+            .map((o) => JSON.stringify(o.value || norm(o.label || o.textContent || '')))
+            .join(', ');
+          return {
+            ok: false as const,
+            error: `select() option not found: ${missing.map((m) => JSON.stringify(m)).join(', ')}${available ? ` (available: ${available})` : ''}`,
+          };
+        }
+        // In human mode on single-select with 1 target option, navigate with real keyboard
+        // arrows, counting only enabled options (Chromium skips disabled options on Arrow keys).
+        if (isHuman && !el.multiple && matchedIndices.size === 1) {
+          const targetIndex = [...matchedIndices][0]!;
+          const currentIndex = el.selectedIndex;
+          if (currentIndex === targetIndex) {
             return {
               ok: true as const,
               mode: 'done' as const,
+              changed: false as const,
               values: Array.from(el.selectedOptions, (option) => option.value),
             };
-          },
+          }
+          if (currentIndex >= 0) {
+            const dir = targetIndex > currentIndex ? 1 : -1;
+            let enabledSteps = 0;
+            for (
+              let k = currentIndex + dir;
+              dir > 0 ? k <= targetIndex : k >= targetIndex;
+              k += dir
+            ) {
+              if (!optionsList[k]?.matches(':disabled')) enabledSteps++;
+            }
+            if (enabledSteps > 0 && enabledSteps <= 30) {
+              el.focus();
+              if ((el.getRootNode() as Document | ShadowRoot).activeElement === el) {
+                return {
+                  ok: true as const,
+                  mode: 'keyboard' as const,
+                  delta: dir * enabledSteps,
+                  targetIndex,
+                  targetValue: optionsList[targetIndex]!.value,
+                };
+              }
+            }
+          }
+        }
+        for (let i = 0; i < optionsList.length; i++) {
+          optionsList[i]!.selected = matchedIndices.has(i);
+        }
+        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+        return {
+          ok: true as const,
+          mode: 'done' as const,
+          changed: true as const,
+          values: Array.from(el.selectedOptions, (option) => option.value),
+        };
+      };
+      // Re-verify the guard (including logical frame uniqueness) and capture the commit baseline
+      // AFTER acquiring the input lock and resolving the node, right before the mutating selection RPC.
+      const inspected = await operation.run(step, () =>
+        this.evaluateDeclaration<
+          ReturnType<typeof selectInPage>,
+          { requested: string[]; human: boolean }
+        >(
+          selectInPage.toString(),
           { requested, human },
+          { world: 'isolated' },
+          async () => {
+            await options.guard?.({ type: 'step', phase: 'before' });
+            this.assertValid();
+          },
+          options.onFirstDispatch ? () => options.onFirstDispatch?.() : undefined,
         ),
       );
-      if (!inspected.ok) throw new ActionabilityError(inspected.error);
+      if (!inspected.ok) {
+        this.lastSelectNoOp = true;
+        throw new ActionabilityError(inspected.error);
+      }
       if (inspected.mode === 'keyboard') {
         const key = inspected.delta > 0 ? 'ArrowDown' : 'ArrowUp';
         const stepsCount = Math.abs(inspected.delta);
+        let keyboardRearmed = false;
         for (let i = 0; i < stepsCount; i++) {
           await this.frame.tab.keyboard.press(key, {
             ...options,
             ...step(),
+            onFirstDispatch: options.onFirstDispatch
+              ? () => {
+                  if (!keyboardRearmed) {
+                    keyboardRearmed = true;
+                    options.onFirstDispatch?.(true);
+                  }
+                }
+              : undefined,
             guard: async (checkpoint) => {
               this.assertValid();
+              // Re-verify focus on every keyDown before invoking the caller guard once so a
+              // sibling control taking focus stops keyboard selection and skips DOM fallback.
+              if (checkpoint.type === 'keyDown') {
+                await this.assertFocused(
+                  false,
+                  'Select target lost focus before keyboard selection',
+                );
+                this.assertValid();
+              }
               await options.guard?.(checkpoint);
+              this.assertValid();
             },
           });
         }
+        const applyFallbackSelect = (
+          el: HTMLElement,
+          { targetValue, targetIndex }: { targetValue: string; targetIndex: number },
+        ) => {
+          if (!(el instanceof HTMLSelectElement)) return undefined;
+          const option = el.options[targetIndex];
+          if (
+            !option ||
+            option.value !== targetValue ||
+            option.matches(':disabled') ||
+            el.matches(':disabled')
+          )
+            return undefined;
+          if (el.selectedIndex !== targetIndex) {
+            option.selected = true;
+            el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }
+          return Array.from(el.selectedOptions, (option) => option.value);
+        };
         const verified = await operation.run(step, () =>
-          this.evaluateIsolated(
-            (el, { targetValue, targetIndex }) => {
-              if (!(el instanceof HTMLSelectElement)) return undefined;
-              const option = el.options[targetIndex];
-              if (
-                !option ||
-                option.value !== targetValue ||
-                option.matches(':disabled') ||
-                el.matches(':disabled')
-              )
-                return undefined;
-              if (el.selectedIndex !== targetIndex) {
-                option.selected = true;
-                el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-                el.dispatchEvent(new Event('change', { bubbles: true }));
-              }
-              return Array.from(el.selectedOptions, (option) => option.value);
-            },
+          this.evaluateDeclaration<
+            string[] | undefined,
+            { targetValue: string; targetIndex: number }
+          >(
+            applyFallbackSelect.toString(),
             { targetValue: inspected.targetValue, targetIndex: inspected.targetIndex },
+            { world: 'isolated' },
+            async () => {
+              await options.guard?.({ type: 'step', phase: 'before' });
+              this.assertValid();
+            },
           ),
         );
         if (!verified)
           throw new ActionabilityError('Requested select option changed or became disabled');
         return verified;
       }
+      if (inspected.changed === false) this.lastSelectNoOp = true;
       return inspected.values;
     });
     // Bound lock acquisition separately so an in-flight input retains its own cleanup and error report.
@@ -2307,7 +2695,7 @@ export class Element {
           ? await target.clickablePoint(this.step())
           : { x: target.x, y: target.y };
       if (mode === 'pointer') {
-        await tab.mouse.drag(from, to, steps, { ...input, ...this.step() });
+        await tab.mouse.drag(from, to, steps, this.step());
         return { from, to, html5: false };
       }
       let interceptedData: Protocol.Input.DragData | undefined;
@@ -2324,7 +2712,12 @@ export class Element {
           if (mode === 'html5') interceptEnabled = false;
         }
         if (interceptEnabled) {
-          await tab.mouse.move(from.x, from.y, this.step());
+          await tab.mouse.move(from.x, from.y, {
+            ...this.step(),
+            guard: () => {
+              this.assertValid();
+            },
+          });
           await tab.mouse.down('left', this.step());
           try {
             const midX = from.x + (to.x - from.x) * 0.35;
@@ -2347,7 +2740,7 @@ export class Element {
             await tab.mouse.up({ timeout: 2000 }).catch(() => {});
           }
         } else if (mode === 'auto') {
-          await tab.mouse.drag(from, to, steps, { ...input, ...this.step() });
+          await tab.mouse.drag(from, to, steps, this.step());
           return { from, to, html5: false };
         }
         if (interceptedData || mode === 'html5') {
@@ -2356,19 +2749,36 @@ export class Element {
             dragOperationsMask: 19,
           };
           let dropped = false;
+          let dragDispatched = false;
+          const assertDragTargets = async () => {
+            await input.guard?.({ type: 'step', phase: 'before' });
+            this.assertValid();
+            if (target instanceof Element) target.assertValid();
+          };
           try {
-            await this.send(tab.session, 'Input.dispatchDragEvent', {
-              type: 'dragEnter',
-              x: to.x,
-              y: to.y,
-              data: dragData,
-            });
+            await assertDragTargets();
+            await this.sendObserved(
+              tab.session,
+              'Input.dispatchDragEvent',
+              () => {
+                dragDispatched = true;
+                input.onFirstDispatch?.();
+              },
+              {
+                type: 'dragEnter',
+                x: to.x,
+                y: to.y,
+                data: dragData,
+              },
+            );
+            await assertDragTargets();
             await this.send(tab.session, 'Input.dispatchDragEvent', {
               type: 'dragOver',
               x: to.x,
               y: to.y,
               data: dragData,
             });
+            await assertDragTargets();
             await this.send(tab.session, 'Input.dispatchDragEvent', {
               type: 'drop',
               x: to.x,
@@ -2377,7 +2787,7 @@ export class Element {
             });
             dropped = true;
           } finally {
-            if (!dropped) {
+            if (!dropped && (dragDispatched || interceptedData)) {
               await tab.session
                 .sendWith(
                   'Input.dispatchDragEvent',

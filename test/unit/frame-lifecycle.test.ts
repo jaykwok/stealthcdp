@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { Connection } from '../../src/protocol/connection.ts';
+import { Element } from '../../src/dom/element.ts';
 import { Frame, FrameManager, JSHandle } from '../../src/page/frames.ts';
 import { StaleElementError } from '../../src/errors.ts';
 import type { Tab } from '../../src/page/tab.ts';
@@ -163,4 +164,98 @@ test('waitForFunction fails at once on a handle from a replaced document', async
     frame.waitForFunction((value) => !!value, handle, { timeout: 5000 }),
   ).rejects.toBeInstanceOf(StaleElementError);
   expect(performance.now() - started).toBeLessThan(1000);
+});
+
+test('same-session mergeTree loader change invalidates handles and emits cross-document change once', async () => {
+  const connection = new Connection({ send() {}, close() {} });
+  const session = connection.session('page');
+  const manager = new FrameManager(
+    {
+      configureSession: async () => {},
+      reportError: () => {},
+      noteOrigin: () => {},
+    } as unknown as Tab,
+    session,
+  );
+  const changed: Array<{ id: string; sameDocument: boolean }> = [];
+  manager.changes.on((ev) => {
+    changed.push({ id: ev.frame.id, sameDocument: ev.sameDocument });
+  });
+  try {
+    const merge = (
+      manager as unknown as {
+        mergeTree(tree: unknown, s: typeof session, parent?: string): void;
+      }
+    ).mergeTree.bind(manager);
+    const baseFrame = {
+      id: 'sub',
+      parentId: 'root',
+      url: 'https://fixture.test/a',
+      loaderId: 'loader-1',
+      name: '',
+      securityOrigin: 'https://fixture.test',
+      mimeType: 'text/html',
+      domainAndRegistry: 'fixture.test',
+      secureContextType: 'Secure',
+      crossOriginIsolatedContextType: 'NotIsolated',
+      gatedAPIFeatures: [],
+    };
+    const innerFrame = {
+      ...baseFrame,
+      id: 'inner',
+      parentId: 'sub',
+      url: 'https://fixture.test/inner',
+      loaderId: 'inner-1',
+    };
+    merge({ frame: baseFrame, childFrames: [{ frame: innerFrame }] }, session, 'root');
+    const sub = manager.frames.get('sub')!;
+    const oldInner = manager.frames.get('inner')!;
+    const el = new Element(sub, 121, sub.generation, sub.session);
+    const innerEl = new Element(oldInner, 122, oldInner.generation, oldInner.session);
+    const genBefore = sub.generation;
+    const commitBefore = sub.documentCommit;
+    expect(changed).toEqual([]);
+
+    // Same loaderId (even partial tree omitting childFrames) does not re-invalidate or retire descendants.
+    merge({ frame: { ...baseFrame, url: 'https://fixture.test/a#hash' } }, session, 'root');
+    expect(sub.generation).toBe(genBefore);
+    expect(sub.documentCommit).toBe(commitBefore);
+    expect(changed).toEqual([]);
+    expect(oldInner.detached).toBe(false);
+    expect(manager.frames.get('inner')).toBe(oldInner);
+    el.assertValid();
+    innerEl.assertValid();
+
+    // New loaderId on same session invalidates handles, retires old descendants, advances counters,
+    // emits change, and creates a fresh Frame instance if a new child reuses the same id.
+    merge(
+      {
+        frame: { ...baseFrame, url: 'https://fixture.test/b', loaderId: 'loader-2' },
+        childFrames: [{ frame: { ...innerFrame, loaderId: 'inner-2' } }],
+      },
+      session,
+      'root',
+    );
+    expect(sub.generation).toBe(genBefore + 1);
+    expect(sub.documentCommit).toBe(commitBefore + 1);
+    expect(changed).toEqual([{ id: 'sub', sameDocument: false }]);
+    expect(() => el.assertValid()).toThrow(StaleElementError);
+    expect(oldInner.detached).toBe(true);
+    expect(() => innerEl.assertValid()).toThrow(StaleElementError);
+    const freshInner = manager.frames.get('inner')!;
+    expect(freshInner).not.toBe(oldInner);
+    expect(freshInner.detached).toBe(false);
+
+    // Replacing loaderId without childFrames retires the descendant completely.
+    merge(
+      { frame: { ...baseFrame, url: 'https://fixture.test/c', loaderId: 'loader-3' } },
+      session,
+      'root',
+    );
+    expect(freshInner.detached).toBe(true);
+    expect(manager.frames.get('inner')).toBeUndefined();
+  } finally {
+    manager.dispose();
+    await connection.close();
+  }
 });

@@ -657,6 +657,7 @@ export async function runCliSubcommand(
     '--diff',
     '--boxes',
     '--exclude-disabled',
+    '--exclude-readonly',
     '--exact',
     '--all-frames',
     '--visible',
@@ -872,6 +873,7 @@ export async function runCliSubcommand(
       pickFlags(flags, toolArgs, {
         '--boxes': ['includeBoxes', 'bool'],
         '--exclude-disabled': ['excludeDisabled', 'bool'],
+        '--exclude-readonly': ['excludeReadonly', 'bool'],
         '--since': 'since',
         '--root': 'root',
         '--frame': 'frameId',
@@ -1266,8 +1268,7 @@ export async function runCliSubcommand(
       throw new TypeError(`Unknown CLI subcommand: ${cmd}`);
   }
   if (cmd !== 'snap' && takeFlag('--diff')) {
-    toolArgs.snapshot = true;
-    toolArgs.snapshotMode = 'diff';
+    toolArgs.snapshot = { mode: 'diff' };
   } else if (snapAfter && SNAP_COMMANDS.has(cmd)) {
     toolArgs.snapshot = true;
   }

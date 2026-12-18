@@ -61,3 +61,85 @@ test('a timeout aborts the page request', async () => {
   assert.equal(error.aborted, true);
   assert.equal(f.log.aborted, 1);
 });
+
+test('timeout or abort while waiting for isolated world never dispatches pageFetch', async () => {
+  for (const mode of ['timeout', 'abort'] as const) {
+    await using chrome = await ScriptedChrome.start();
+    let releaseWorld!: () => void;
+    const worldGate = new Promise<void>((resolve) => {
+      releaseWorld = resolve;
+    });
+    const dispatched: string[] = [];
+    chrome.handle('Page.createIsolatedWorld', async () => {
+      await worldGate;
+      return { executionContextId: 9 };
+    });
+    chrome.handle('Runtime.callFunctionOn', ({ functionDeclaration }) => {
+      dispatched.push(String(functionDeclaration));
+      return { result: { type: 'object', value: { ok: true } } };
+    });
+    await using browser = await chrome.connect();
+    const tab = browser.tabs[0]!;
+    tab.mainFrame.invalidate();
+
+    const controller = new AbortController();
+    if (mode === 'abort') setTimeout(() => controller.abort(new Error('caller-stop')), 25);
+    const started = performance.now();
+    const error = await tab
+      .fetch('https://fixture.invalid/post', {
+        method: 'POST',
+        timeout: mode === 'timeout' ? 60 : 5_000,
+        signal: controller.signal,
+      })
+      .catch((e: unknown) => e);
+    const elapsed = performance.now() - started;
+    releaseWorld();
+    await sleep(60);
+
+    assert.ok(error instanceof FetchCancelledError, `${mode}: ${String(error)}`);
+    assert.equal(error.aborted, true, mode);
+    assert.ok(elapsed < 1_000, `${mode} should not wait 2s for abortPageFetch (${elapsed}ms)`);
+    assert.equal(
+      dispatched.some((code) => code.includes('function pageFetch(')),
+      false,
+      `${mode} must not dispatch pageFetch after cancellation`,
+    );
+    assert.equal(dispatched.length, 0, `${mode} must not dispatch abortPageFetch before send`);
+  }
+});
+
+test('synchronous abort inside beforeSend prevents dispatching pageFetch or abortPageFetch', async () => {
+  await using chrome = await ScriptedChrome.start();
+  const controller = new AbortController();
+  const events: string[] = [];
+  await using browser = await chrome.connect({
+    beforeSend(method, params) {
+      if (
+        method === 'Runtime.callFunctionOn' &&
+        String(
+          (params as { functionDeclaration?: string } | undefined)?.functionDeclaration,
+        ).includes('function pageFetch(')
+      ) {
+        events.push('abort');
+        controller.abort(new Error('beforeSend-cancel'));
+      }
+    },
+  });
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 9 }));
+  chrome.handle('Runtime.callFunctionOn', ({ functionDeclaration }) => {
+    events.push(
+      String(functionDeclaration).includes('function pageFetch(') ? 'pageFetch' : 'abortPageFetch',
+    );
+    return { result: { type: 'boolean', value: false } };
+  });
+
+  const error = await browser.tabs[0]!.fetch('https://fixture.invalid/post', {
+    method: 'POST',
+    signal: controller.signal,
+  }).catch((e: unknown) => e);
+  await sleep(30);
+
+  assert.ok(error instanceof FetchCancelledError);
+  assert.equal(error.aborted, true);
+  assert.deepEqual(events, ['abort']);
+});

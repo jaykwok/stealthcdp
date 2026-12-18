@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { Frame } from './frames.ts';
 import { abortPageFetch, pageFetch } from '../dom/browser-runtime.ts';
-import { FetchCancelledError } from '../errors.ts';
+import { FetchCancelledError, TimeoutError } from '../errors.ts';
 import {
   abortReason,
   bounded,
@@ -56,23 +56,74 @@ export async function frameFetch<T>(
   if (signal?.aborted) throw abortReason(signal);
   const id = randomUUID();
   const { generation, session } = frame;
-  // The page request must outlive the caller's wait, so it is stopped explicitly below.
+  const deadline = performance.now() + timeout;
+  const dispatchGate = new AbortController();
+  let cancelled = false;
+  let dispatched = false;
+  let preDispatchCancelled = false;
+  const forwardAbort = () => {
+    if (dispatched) return;
+    preDispatchCancelled = true;
+    dispatchGate.abort(abortReason(signal!));
+  };
+  signal?.addEventListener('abort', forwardAbort, { once: true });
+  const detachAbort = () => {
+    signal?.removeEventListener('abort', forwardAbort);
+  };
+  // The page request must outlive the caller's wait once dispatched, so it is stopped explicitly below.
   const request = frame.evaluate(
     pageFetch,
     { id, url, init, responseType, maxBytes },
-    { world: 'isolated', timeout: Math.min(timeout + 5_000, MAX_TIMEOUT) },
+    {
+      world: 'isolated',
+      timeout: Math.min(timeout + 5_000, MAX_TIMEOUT),
+      signal: dispatchGate.signal,
+      beforeDispatch: () => {
+        if (cancelled || signal?.aborted || performance.now() >= deadline) {
+          preDispatchCancelled = true;
+          throw new Error('Page fetch cancelled before dispatch');
+        }
+      },
+      onSent: () => {
+        dispatched = true;
+        detachAbort();
+      },
+    },
   );
   // Registered before bounded() subscribes, so it is set before the caller sees the outcome.
   let finished = false;
   void request.then(
-    () => (finished = true),
-    () => (finished = true),
+    () => {
+      finished = true;
+      detachAbort();
+    },
+    () => {
+      finished = true;
+      detachAbort();
+    },
   );
   try {
     return (await bounded(request, { timeout, signal }, 'Page fetch')) as FetchResponse<T>;
   } catch (error) {
+    detachAbort();
     // Otherwise the caller stopped waiting: a timeout, or an abort with any reason.
-    if (finished) throw error;
+    if (finished && !preDispatchCancelled) throw error;
+    cancelled = true;
+    if (!dispatched) {
+      if (!dispatchGate.signal.aborted) {
+        dispatchGate.abort(error);
+      }
+      const cause = preDispatchCancelled
+        ? signal?.aborted
+          ? abortReason(signal)
+          : new TimeoutError(`Page fetch timed out after ${timeout}ms`)
+        : error;
+      throw new FetchCancelledError(
+        `Page fetch of ${url} was cancelled before the request was dispatched`,
+        true,
+        { cause },
+      );
+    }
     let aborted: boolean;
     try {
       aborted = await frame.evaluate(abortPageFetch, id, { world: 'isolated', timeout: 2_000 });

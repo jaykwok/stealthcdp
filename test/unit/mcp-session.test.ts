@@ -28,7 +28,9 @@ import { createBrowserMcpServer, toolError } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
+import assert from 'node:assert/strict';
 import { EventHub, poll } from '../../src/utils.ts';
+import { createLaunchedMcpFixture } from '../fixtures/mcp-scripted.ts';
 
 const free = new AbortController().signal;
 /** A promise settled from outside, for an action or operation that must stay in progress. */
@@ -412,19 +414,25 @@ test('snapshots mask passwords by attribute name, whatever other attribute value
     6: ['name', 'type', 'id', 'password'],
     7: undefined,
   };
-  tab.session.sendWith = async () => ({
-    nodes: Object.keys(fields).map((id) => ({
-      nodeId: id,
-      role: { value: 'textbox' },
-      name: { value: `field ${id}` },
-      value: { value: `value-${id}` },
-      backendDOMNodeId: Number(id),
-    })),
-  });
-  tab.session.send = async (_: string, { backendNodeId }: { backendNodeId: number }) => {
-    const attributes = fields[backendNodeId];
-    if (!attributes) throw new Error('Node is gone');
-    return { node: { attributes } };
+  tab.session.sendWith = async (
+    method: string,
+    _wait: unknown,
+    params?: { backendNodeId?: number },
+  ) => {
+    if (method === 'DOM.describeNode') {
+      const attributes = fields[params!.backendNodeId!];
+      if (!attributes) throw new Error('Node is gone');
+      return { node: { attributes } };
+    }
+    return {
+      nodes: Object.keys(fields).map((id) => ({
+        nodeId: id,
+        role: { value: 'textbox' },
+        name: { value: `field ${id}` },
+        value: { value: `value-${id}` },
+        backendDOMNodeId: Number(id),
+      })),
+    };
   };
   const { nodes } = await session.snapshot('tab', { limit: 10 }, {});
   expect(nodes.map((node) => node.value)).toEqual([
@@ -1279,4 +1287,37 @@ test('browser_admin exposes storage_clear_site_data without stateDir and screens
     })) as CallToolResult;
     expect(reply.isError).toBe(true);
   }
+});
+
+test('SessionStatus and browser://state expose permanent connection-level inputBlocked without leaking error details', async (t) => {
+  const f = await createLaunchedMcpFixture(t);
+  await f.tool('browser_navigate', { action: 'open', url: 'about:blank' });
+
+  const readState = async () => {
+    const res = await f.client.readResource({ uri: 'browser://state' });
+    return JSON.parse((res.contents[0] as { text: string }).text) as Record<string, unknown>;
+  };
+
+  assert.equal(f.session.status().inputBlocked, false);
+  assert.equal((await readState()).inputBlocked, false);
+  assert.equal(reported(await f.tool('browser_tabs')).inputBlocked, false);
+
+  // Transient cleanup-in-progress must NOT report permanent inputBlocked.
+  f.browser.input.cleaningStarted();
+  try {
+    assert.equal(f.session.status().inputBlocked, false);
+    assert.equal((await readState()).inputBlocked, false);
+  } finally {
+    f.browser.input.cleaningFinished();
+  }
+
+  // Permanent coordinator block sets inputBlocked: true without exposing internal error details.
+  f.browser.input.block(new Error('SECRET_CLEANUP_DETAIL'));
+  assert.equal(f.session.status().inputBlocked, true);
+  const stateText = (
+    (await f.client.readResource({ uri: 'browser://state' })).contents[0] as { text: string }
+  ).text;
+  assert.equal(JSON.parse(stateText).inputBlocked, true);
+  assert.doesNotMatch(stateText, /SECRET_CLEANUP_DETAIL/);
+  assert.equal(reported(await f.tool('browser_tabs')).inputBlocked, true);
 });

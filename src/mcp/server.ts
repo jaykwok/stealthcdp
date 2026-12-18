@@ -31,6 +31,7 @@ export {
   type McpProtocolProfile,
 } from './protocol.ts';
 import { z } from 'zod';
+import { ToolExecution } from './execution.ts';
 import {
   AGENT_MCP_TOOLS,
   BrowserMcpSession,
@@ -451,13 +452,15 @@ function createBrowserMcpServerInternal(
     context: AgentToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
     open = false,
+    setupSignal?: AbortSignal,
   ): Promise<T> =>
     runWithProgress(context, (progress) =>
-      session.run(
+      session.runWithDeadline(
         context.mcpReq.signal,
-        async (signal) => {
+        setupSignal,
+        async (runSignal) => {
           await progress(1, 'Running');
-          return task(signal);
+          return task(runSignal);
         },
         open,
       ),
@@ -465,29 +468,44 @@ function createBrowserMcpServerInternal(
   const runInterrupt = <T>(
     context: AgentToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
+    signal: AbortSignal = context.mcpReq.signal,
   ): Promise<T> =>
     runWithProgress(context, (progress) =>
-      session.interrupt(context.mcpReq.signal, async (signal) => {
+      session.interrupt(signal, async (intSignal) => {
         await progress(1, 'Running');
-        return task(signal);
+        return task(intSignal);
       }),
     );
   const runTool = async (
     context: AgentToolReqContext,
-    task: (signal: AbortSignal) => Promise<CallToolResult>,
-    opts?: { open?: boolean; interrupt?: boolean },
+    task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
+    opts?: {
+      open?: boolean;
+      interrupt?: boolean;
+      timeout?: number;
+      label?: string;
+      onError?: (error: unknown) => CallToolResult;
+    },
   ): Promise<CallToolResult> => {
+    const exec = new ToolExecution({
+      timeout: opts?.timeout,
+      signal: context.mcpReq.signal,
+      label: opts?.label ?? 'Browser operation',
+    });
     try {
       session.assertNoRemoteHandoff();
       const execute = (signal: AbortSignal) => {
         session.assertNoRemoteHandoff();
-        return task(signal);
+        exec.linkSignal(signal);
+        return task(signal, exec);
       };
       return await (opts?.interrupt
-        ? runInterrupt(context, execute)
-        : runQueued(context, execute, opts?.open));
+        ? runInterrupt(context, execute, context.mcpReq.signal)
+        : runQueued(context, execute, opts?.open, exec.signal));
     } catch (error) {
-      return toolError(error);
+      return opts?.onError ? opts.onError(error) : toolError(error);
+    } finally {
+      exec.dispose();
     }
   };
 

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
 
 /** @internal Returns true when the OS reports `pid` is still alive (`EPERM` counts as live). */
 export function isPidAlive(pid: number): boolean {
@@ -38,22 +39,48 @@ export async function writeExclusiveFile(
   mode?: number,
 ): Promise<void> {
   const handle = await createExclusiveFile(path, content, mode);
-  await handle.close();
+  try {
+    await handle.close();
+  } catch (error) {
+    await rm(path, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
  * @internal Writes `content` to a unique exclusive sibling temp file (never following symlinks at
- * the staging path) and atomically renames it onto `path`.
+ * the staging path) and atomically renames it onto `path`. When `options.signal` aborts before
+ * `rename()`, removes the temp file without replacing `path`.
  */
 export async function writeFileAtomic(
   path: string,
   content: string | Uint8Array,
   mode = 0o600,
+  options?: {
+    signal?: AbortSignal;
+    onCommitStart?: (commit: Promise<void>) => void;
+  },
 ): Promise<void> {
-  const temp = `${path}.${process.pid}.${randomUUID().slice(0, 8)}.tmp`;
+  options?.signal?.throwIfAborted();
+  let temp: string | undefined;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    options?.signal?.throwIfAborted();
+    const candidate = join(dirname(path), `.stealthcdp-${process.pid}-${randomUUID()}.tmp`);
+    try {
+      await writeExclusiveFile(candidate, content, mode);
+      temp = candidate;
+      break;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 2) continue;
+      throw error;
+    }
+  }
+  if (!temp) throw new Error('Could not allocate exclusive temporary file');
   try {
-    await writeExclusiveFile(temp, content, mode);
-    await rename(temp, path);
+    options?.signal?.throwIfAborted();
+    const committing = rename(temp, path);
+    options?.onCommitStart?.(committing);
+    await committing;
   } catch (error) {
     await rm(temp, { force: true }).catch(() => {});
     throw error;

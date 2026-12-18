@@ -156,6 +156,27 @@ export type LedgerOptions = WaitOptions & {
 };
 /** @internal Records requests sent within an async context, such as an input action. */
 export const requestLedger = new AsyncLocalStorage<RequestRecorder>();
+/**
+ * @internal Composes an `onSent` callback with any active request ledger so callers observe real
+ * transport dispatch (strictly after `beforeSend` allows the command through).
+ */
+export function withSentHook(options: LedgerOptions, onSent?: () => void): LedgerOptions {
+  if (!onSent) return options;
+  const outer = options[REQUEST_LEDGER] ?? requestLedger.getStore();
+  return {
+    ...options,
+    [REQUEST_LEDGER]: (...args) => {
+      const recorded = outer?.(...args);
+      return {
+        sent: () => {
+          recorded?.sent?.();
+          onSent();
+        },
+        replied: recorded?.replied,
+      };
+    },
+  };
+}
 export class Connection {
   private nextId = 0;
   private pending = new Map<number, Pending>();

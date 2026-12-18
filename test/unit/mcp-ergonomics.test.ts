@@ -477,8 +477,7 @@ test('action snapshot follows child iframe and falls back to main frame when ifr
   const inChild = await f.tool('browser_act', {
     tabId,
     steps: [{ action: 'hover', ref: childRef }],
-    snapshot: true,
-    snapshotMode: 'interactive',
+    snapshot: { mode: 'interactive' },
   });
   expect(inChild.isError).toBeFalsy();
   expect(axFrameIds.at(-1)).toBe('child-raw');
@@ -506,11 +505,26 @@ test('browser_wait supports already-detached ref, dialog interruption, url glob,
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const tab = f.session.tab(tabId);
 
-  // 1. Already-detached ref (expired document generation) satisfies state:'detached' and 'hidden' immediately.
+  // 1. Already-detached ref (expired document after navigation) satisfies state:'detached' immediately.
   const staleRef = f.session.addRef(
     new Element(tab.mainFrame, 77, tab.mainFrame.generation, tab.session),
   );
-  tab.mainFrame.invalidate();
+  f.chrome.emit(
+    'Page.frameNavigated',
+    {
+      frame: {
+        ...frameTemplate,
+        id: tab.mainFrame.id,
+        loaderId: 'nav-2',
+        url: 'https://app.test/',
+      },
+      type: 'Navigation',
+    },
+    tab.session.id,
+  );
+  for (let i = 0; i < 80 && tab.mainFrame.loaderId !== 'nav-2'; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
   const detached = await f.tool('browser_wait', {
     tabId,
     condition: { ref: staleRef, state: 'detached' },
@@ -619,23 +633,36 @@ test('text waits execute the serialized probe and selector filtering precedes li
   };
   const doc = { body, querySelectorAll: () => items };
   const style = () => ({ display: 'block', visibility: 'visible' });
-  f.chrome.handle('Runtime.evaluate', (p) => ({
-    result: {
-      type: 'boolean',
-      value: Function(
-        'document',
-        'getComputedStyle',
-        'HTMLInputElement',
-        `return (${p.expression})`,
-      )(doc, style, class {}),
-    },
-  }));
+  f.chrome.handle('Runtime.evaluate', (p) => {
+    if (p.returnByValue !== true) return { result: { type: 'object', objectId: '1.1.1' } };
+    return {
+      result: {
+        type: 'boolean',
+        value: Function(
+          'document',
+          'getComputedStyle',
+          'HTMLInputElement',
+          `return (${p.expression})`,
+        )(doc, style, class {}),
+      },
+    };
+  });
   expect(
     reported(
       await f.tool('browser_wait', { tabId, condition: { target: { text: 'Order "ready"' } } }),
     ).matched,
   ).toBe(true);
   body.textContent = text.nodeValue = '';
+  f.chrome.handle('DOM.describeNode', () => ({ node: domNode(1, '#document') }));
+  f.chrome.handle('Runtime.callFunctionOn', (p) => {
+    if (p.functionDeclaration.includes('Object.defineProperty(this,k')) {
+      return { result: { type: 'string', value: p.arguments?.[1]?.value } };
+    }
+    if (p.returnByValue === false) {
+      return { result: { type: 'object', objectId: '1.1.2' } };
+    }
+    return { result: { type: 'boolean', value: false } };
+  });
   expect(
     reported(await f.tool('browser_wait', { tabId, condition: { textGone: 'Order "ready"' } }))
       .matched,

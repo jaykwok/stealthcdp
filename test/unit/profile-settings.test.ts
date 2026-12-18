@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { mkdtemp, readFile, readdir, rm, writeFile, mkdir } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
+import { expect } from '../fixtures/expect.ts';
+import { acquireProfileLock } from '../../src/browser/launcher.ts';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { Browser, StealthCdpError, updateProfileSettings } from '../../src/index.ts';
@@ -109,4 +111,25 @@ test('prepareProfile is told whether the profile is temporary and holds earlier 
   } finally {
     await rm(root, { recursive: true, force: true });
   }
+});
+
+test('acquireProfileLock reclaims stale .stealthcdp.lock.reclaim from dead local PIDs while rejecting live ones', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-reclaim-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const deadPid = 999_999_991;
+  await writeFile(join(dir, '.stealthcdp.lock'), `${deadPid}\n${hostname()}\n1000\n`);
+  await writeFile(join(dir, '.stealthcdp.lock.reclaim'), `${deadPid}\n${hostname()}\n1001\n`);
+
+  const handle = await acquireProfileLock(dir);
+  await handle.close();
+  await rm(join(dir, '.stealthcdp.lock'), { force: true });
+
+  // Live local reclaim file (same PID + same instance) must still block concurrent recovery
+  await writeFile(join(dir, '.stealthcdp.lock'), `${deadPid}\n${hostname()}\n1000\n`);
+  await writeFile(
+    join(dir, '.stealthcdp.lock.reclaim'),
+    `${process.pid}\n${hostname()}\n${String(performance.timeOrigin)}\n`,
+  );
+  await expect(acquireProfileLock(dir)).rejects.toThrow(StealthCdpError);
 });

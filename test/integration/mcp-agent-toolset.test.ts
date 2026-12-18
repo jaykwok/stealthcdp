@@ -157,8 +157,7 @@ test('default agent 10-toolset end-to-end: snapshot/since, ARIA modal text, read
     tabId,
     steps: [{ action: 'click', ref: approveRef }],
     expect: { modal: { name: 'Confirm approval' } },
-    snapshot: true,
-    snapshotMode: 'diff',
+    snapshot: { mode: 'diff' },
   });
   assert.equal(modalAct.expectation, 'met');
   assert.equal(modalAct.stepResults[0].observedChange, 'dialog');

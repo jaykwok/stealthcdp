@@ -7,6 +7,7 @@ import type { Session } from '../protocol/connection.ts';
 import type { Element } from '../dom/element.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
 import { budget, type WaitOptions } from '../utils.ts';
+import { DispatchLedger } from './execution.ts';
 import { ArtifactSaveError, STREAM_BINARY_CHUNK_BYTES, type SavedArtifact } from './scripts.ts';
 
 export const MAX_SCRIPT_LENGTH = 32_768;
@@ -30,6 +31,14 @@ export type EvaluatePacketResult =
   | { type: 'json'; value: unknown }
   | { type: 'binary'; base64: string; mediaType?: string }
   | { type: 'streamed'; artifact: SavedArtifact };
+
+/** Error raised before the user script CDP command is actually dispatched. */
+export class EvaluatePreflightError extends Error {
+  constructor(message: string, options?: { cause?: unknown }) {
+    super(message, options);
+    this.name = 'EvaluatePreflightError';
+  }
+}
 
 const UNWRAP_EVAL_ENVELOPE_FN = `function() {
   if (this && typeof this === 'object' && this.type === 'stream') {
@@ -157,6 +166,8 @@ export async function evaluateScript(
     maxResultLength?: number;
     acceptBinary?: boolean;
     streamBinary?: BinaryStreamOptions;
+    beforeDispatch?: () => void;
+    ledger: DispatchLedger;
   },
 ): Promise<EvaluatePacketResult> {
   const maxResultLength = options.maxResultLength ?? MAX_RESULT_LENGTH;
@@ -177,6 +188,10 @@ export async function evaluateScript(
   // Encode twice: a JS string containing JSON, not an object literal. This also
   // preserves own __proto__ keys and keeps argument text separate from code.
   const argument = JSON.stringify(JSON.stringify(arg));
+  const { ledger } = options;
+  const markDispatched = () => {
+    ledger.markDispatched();
+  };
   try {
     const step = budget(options, 'evaluation');
     const unwrapRemote = async (
@@ -314,6 +329,8 @@ export async function evaluateScript(
           world: options.world,
           ...wait,
           executionTimeout: wait.timeout,
+          beforeDispatch: options.beforeDispatch,
+          onSent: markDispatched,
         });
         return unwrapRemote(handle.object, handle.session, handle.generation, true);
       }
@@ -321,6 +338,8 @@ export async function evaluateScript(
         world: options.world,
         ...wait,
         executionTimeout: wait.timeout,
+        beforeDispatch: options.beforeDispatch,
+        onSent: markDispatched,
       });
       return { kind: 'packet', packet: value };
     };
@@ -342,7 +361,9 @@ export async function evaluateScript(
       outcome = await element.withObject(
         async (objectId, objectGroup) => {
           element.assertValid();
-          const call = await element.session.sendWith('Runtime.callFunctionOn', step(), {
+          const callWait = ledger.sentHook(step());
+          options.beforeDispatch?.();
+          const call = await element.session.sendWith('Runtime.callFunctionOn', callWait, {
             objectId,
             objectGroup,
             functionDeclaration,
@@ -367,6 +388,7 @@ export async function evaluateScript(
           // inside closed shadow roots) without firing DOM events or leaving branded strings.
           const contextId = await frame.context(options.world, step());
           element.assertValid();
+          options.beforeDispatch?.();
           const binding = `__$${randomBytes(12).toString('hex')}`;
           let consumed = false;
           try {
@@ -390,6 +412,7 @@ export async function evaluateScript(
             });
             checkException(setup);
             element.assertValid();
+            options.beforeDispatch?.();
             const result = await run(binding);
             consumed = true;
             element.assertValid();
@@ -457,6 +480,12 @@ export async function evaluateScript(
       throw new EvaluationError('Invalid or oversized script result');
     return { type: 'json', value: JSON.parse(packet.json) as unknown };
   } catch (error) {
+    if (error instanceof ArtifactSaveError || error instanceof EvaluatePreflightError) throw error;
+    if (!ledger.dispatched) {
+      throw new EvaluatePreflightError(error instanceof Error ? error.message : String(error), {
+        cause: error,
+      });
+    }
     if (error instanceof EvaluationError) throw new EvaluationError(error.message.slice(0, 4000));
     throw error;
   }

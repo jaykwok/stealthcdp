@@ -1621,7 +1621,8 @@ test('batch shares scroll target validation, wait states and iframe snapshot sel
   assert.ok(!f.chrome.commands.some((c) => c.method === 'Input.dispatchMouseEvent'));
   t.mock.method(f.session, 'findByRole', async () => []);
   assert.equal(
-    reported(await batch({ action: 'wait', role: 'button', state: 'hidden' })).completedSteps,
+    reported(await batch({ action: 'wait', target: { role: 'button' }, state: 'hidden' }))
+      .completedSteps,
     1,
   );
   f.chrome.handle('Accessibility.getFullAXTree', () => ({ nodes: [] }));

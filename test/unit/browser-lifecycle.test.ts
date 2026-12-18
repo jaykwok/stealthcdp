@@ -9,6 +9,7 @@ import { BrowserProcess } from '../../src/browser/launcher.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { poll } from '../../src/utils.ts';
+import { expect } from '../fixtures/expect.ts';
 
 test('unattached downloads use a known context or a single unambiguous download directory', async (t) => {
   await using dir = await mkdtempDisposable(join(tmpdir(), 'stealthcdp-download-'));
@@ -253,4 +254,53 @@ test('a failed BrowserContext.close() keeps the context registered and can be re
   // Subsequent close is idempotent and sends no extra CDP command.
   await context.close();
   assert.equal(disposeCalls, 2);
+});
+
+test('browser-root worker auto-attach ignores waitingForDebugger:false so manual attachSession is not detached', async (t) => {
+  const chrome = await ScriptedChrome.start();
+  t.after(() => chrome.close());
+  chrome.handle('Target.setAutoAttach', () => {});
+  chrome.handle('Emulation.setUserAgentOverride', () => {});
+  chrome.handle('Runtime.runIfWaitingForDebugger', () => {});
+  const detachedSessions: string[] = [];
+  chrome.handle('Target.detachFromTarget', (params) => {
+    detachedSessions.push(String(params?.sessionId ?? ''));
+  });
+
+  const browser = await chrome.connect();
+  t.after(() => browser.close().catch(() => {}));
+  await browser.ensureWorkerAutoAttach();
+  detachedSessions.length = 0;
+
+  // 1. Manual attach emits Target.attachedToTarget with waitingForDebugger: false -> must NOT be detached!
+  chrome.emit('Target.attachedToTarget', {
+    sessionId: 'manual-worker-1',
+    waitingForDebugger: false,
+    targetInfo: {
+      targetId: 'worker-1',
+      type: 'service_worker',
+      title: 'SW',
+      url: 'https://app.test/sw.js',
+      attached: true,
+      canAccessOpener: false,
+    },
+  });
+  await browser.cdp.send('Browser.getVersion');
+  expect(detachedSessions).toEqual([]);
+
+  // 2. Auto-attached worker paused at startup (waitingForDebugger: true) gets UA override + resume + detach.
+  chrome.emit('Target.attachedToTarget', {
+    sessionId: 'auto-worker-2',
+    waitingForDebugger: true,
+    targetInfo: {
+      targetId: 'worker-2',
+      type: 'shared_worker',
+      title: 'SharedWorker',
+      url: 'https://app.test/shared.js',
+      attached: true,
+      canAccessOpener: false,
+    },
+  });
+  await poll(async () => (detachedSessions.length === 1 ? true : undefined), { timeout: 2000 });
+  expect(detachedSessions).toEqual(['auto-worker-2']);
 });

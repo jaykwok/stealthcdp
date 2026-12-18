@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import type { Protocol } from 'devtools-protocol';
 import { Element, TimeoutError } from '../../src/index.ts';
 import { ScriptedChrome, NO_REPLY, type RecordedCommand } from '../../src/testing/index.ts';
 import { delay } from '../../src/utils.ts';
+import { evaluateScript } from '../../src/mcp/evaluate.ts';
+import { DispatchLedger } from '../../src/mcp/execution.ts';
 
 test('element evaluation selects a world without changing subsequent built-in probes', async () => {
   await using chrome = await ScriptedChrome.start();
@@ -136,4 +139,74 @@ test('an element read inside an input action keeps its own deadline and signal',
       .catch((error: unknown) => error);
   });
   assert.equal(failure, stop);
+});
+
+test('evaluateScript(world="main", element) uses Runtime.callFunctionOn with zero globalThis writes', async () => {
+  const chrome = await ScriptedChrome.start();
+  try {
+    chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 7 }));
+    chrome.handle('Runtime.evaluate', (params) => {
+      if (params.expression === 'this.document') {
+        return { result: { type: 'object', objectId: '1.7.1' } };
+      }
+      return { result: { type: 'object', value: { type: 'json', json: '"from-eval"' } } };
+    });
+    chrome.handle('DOM.describeNode', () => ({
+      node: {
+        nodeId: 1,
+        backendNodeId: 1,
+        nodeType: 9,
+        nodeName: '#document',
+        localName: '',
+        nodeValue: '',
+      },
+    }));
+    chrome.handle('DOM.resolveNode', (params) => ({
+      object: {
+        type: 'object',
+        objectId: params?.executionContextId === 7 ? '1.7.2' : '1.1.2',
+      },
+    }));
+    chrome.handle('Runtime.callFunctionOn', (params) => {
+      const fn = String(params.functionDeclaration ?? '');
+      if (fn.includes('return this.isConnected'))
+        return { result: { type: 'boolean', value: true } };
+      if (fn.includes('JSON.parse(rawArg)')) {
+        return { result: { type: 'object', value: { type: 'json', json: '{"ok":true}' } } };
+      }
+      return { result: { type: 'undefined' } };
+    });
+    const browser = await chrome.connect();
+    try {
+      const tab = browser.tabs[0]!;
+      const el = new Element(tab.mainFrame, 42, tab.mainFrame.generation, tab.session);
+      const before = chrome.commands.length;
+      const out = await evaluateScript(tab.mainFrame, 'return { ok: true };', null, {
+        world: 'main',
+        timeout: 2000,
+        element: el,
+        ledger: new DispatchLedger(),
+      });
+      assert.deepEqual(out, { type: 'json', value: { ok: true } });
+      const callFns = chrome.commands
+        .slice(before)
+        .filter((c) => c.method === 'Runtime.callFunctionOn')
+        .map((c) =>
+          String((c.params as Protocol.Runtime.CallFunctionOnRequest).functionDeclaration),
+        );
+      assert.equal(
+        callFns.some((fn) => fn.includes('Object.defineProperty')),
+        false,
+        'main-world element evaluation must not call Object.defineProperty on globalThis',
+      );
+      assert.equal(
+        callFns.some((fn) => fn.includes('JSON.parse(rawArg)')),
+        true,
+      );
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await chrome.close();
+  }
 });

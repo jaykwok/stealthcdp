@@ -1,7 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
-import { Element, InputActionError, Keyboard, TimeoutError, type Tab } from '../../src/index.ts';
+import type { Protocol } from 'devtools-protocol';
+import {
+  Element,
+  InputActionError,
+  Keyboard,
+  StaleElementError,
+  TimeoutError,
+  type Tab,
+} from '../../src/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { CONTROL, LABEL, scriptDom } from '../fixtures/scripted-dom.ts';
 
@@ -309,4 +317,173 @@ test('scrolling an element into view calls the caller guard once per wheel event
   ).length;
   assert.equal(wheels, 1);
   assert.equal(checks, wheels);
+});
+
+test('Element.evaluate skips separate isConnected RTT while preserving detached StaleElementError', async () => {
+  const chrome = await ScriptedChrome.start();
+  try {
+    chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 3 }));
+    chrome.handle('DOM.resolveNode', () => ({ object: { type: 'object', objectId: 'node-1' } }));
+    let connected = true;
+    chrome.handle('Runtime.callFunctionOn', (params): Protocol.Runtime.CallFunctionOnResponse => {
+      const fn = String(params.functionDeclaration ?? '');
+      if (fn.includes('__scdp_detached_') && !connected) {
+        const match = /__scdp_detached_[^"]+__/.exec(fn);
+        return {
+          result: { type: 'undefined' },
+          exceptionDetails: { exceptionId: 1, text: match![0], lineNumber: 0, columnNumber: 0 },
+        };
+      }
+      return { result: { type: 'string', value: 'ok-value' } };
+    });
+    const browser = await chrome.connect();
+    try {
+      const tab = browser.tabs[0]!;
+      const el = new Element(tab.mainFrame, 10, tab.mainFrame.generation, tab.session);
+      const before = chrome.commands.length;
+      assert.equal(await el.evaluate((node) => node.tagName), 'ok-value');
+      const callFns = chrome.commands
+        .slice(before)
+        .filter((c) => c.method === 'Runtime.callFunctionOn')
+        .map((c) => (c.params as Protocol.Runtime.CallFunctionOnRequest).functionDeclaration);
+      assert.equal(
+        callFns.includes('function(){return this.isConnected}'),
+        false,
+        'evaluate() must not emit a redundant pre-call isConnected round-trip',
+      );
+      connected = false;
+      await assert.rejects(
+        () => el.evaluate((node) => node.tagName),
+        (err: unknown) => err instanceof StaleElementError && err.reason === 'node-detached',
+      );
+    } finally {
+      await browser.close();
+    }
+  } finally {
+    await chrome.close();
+  }
+});
+
+test('Element.click, fill, type, and select invoke the caller guard at most once per dispatch checkpoint', async () => {
+  await using f = await scriptedElement();
+  f.chrome.handle('Input.insertText', () => {});
+  f.chrome.handle('Input.dispatchKeyEvent', () => {});
+  f.chrome.handle('Input.dispatchMouseEvent', () => {});
+
+  // 1. click: caller guard fires once for mouseDown.
+  let mouseDownCalls = 0;
+  await f.element.click({
+    guard: (cp) => {
+      if (cp.type === 'mouseDown') mouseDownCalls++;
+    },
+  });
+  assert.equal(mouseDownCalls, 1);
+
+  // 2. fill & type: caller guard fires once per text/keyDown checkpoint (never doubled by nested action).
+  const origCall = f.chrome.handle.bind(f.chrome);
+  origCall('Runtime.callFunctionOn', (params) => {
+    const fn = String(params.functionDeclaration ?? '');
+    if (fn.includes('selectContent')) {
+      return {
+        result: {
+          type: 'object',
+          value: { ok: true, mode: 'dom', hadSelection: false, resolvedToChild: false },
+        },
+      };
+    }
+    if (fn.includes('matchedIndices')) {
+      return {
+        result: {
+          type: 'object',
+          value: { ok: true, mode: 'keyboard', delta: 1, targetIndex: 1, targetValue: 'b' },
+        },
+      };
+    }
+    if (fn.includes('targetIndex')) {
+      return { result: { type: 'object', value: ['b'] } };
+    }
+    return { result: { type: 'boolean', value: true } };
+  });
+
+  let fillTextCalls = 0;
+  await f.element.fill('hello', {
+    clearStrategy: 'dom',
+    guard: (cp) => {
+      if (cp.type === 'text') fillTextCalls++;
+    },
+  });
+  assert.equal(fillTextCalls, 1);
+
+  let typeTextCalls = 0;
+  await f.element.type('ab', {
+    guard: (cp) => {
+      if (cp.type === 'text') typeTextCalls++;
+    },
+  });
+  assert.equal(typeTextCalls, 2);
+
+  // 3. human-mode select: caller guard fires once per ArrowDown keyDown and once per phase:'before' RPC.
+  f.tab.setInputPolicy({ mode: 'human', pressDelay: [0, 0], pause: [0, 0] });
+  let selectKeyDowns = 0;
+  let selectBeforeSteps = 0;
+  await f.element.select(['b'], {
+    guard: (cp) => {
+      if (cp.type === 'keyDown') selectKeyDowns++;
+      if (cp.type === 'step' && cp.phase === 'before') selectBeforeSteps++;
+    },
+  });
+  assert.equal(selectKeyDowns, 1);
+  // Two explicit pre-mutation RPCs (selectInPage + applyFallbackSelect) + two InputBehavior.run pre-checks.
+  assert.ok(selectBeforeSteps >= 2);
+});
+
+test('Element.type forwards onSegment for both early stop (false) and thrown errors', async () => {
+  await using f = await scriptedElement();
+  const sent: string[] = [];
+  f.chrome.handle('Input.insertText', (p) => {
+    sent.push(p.text);
+  });
+
+  // 1. Returning false stops typing cleanly after the first segment.
+  const seen: string[] = [];
+  const report = await f.element.type('abc', {
+    onSegment: async (segment) => {
+      seen.push(segment);
+      return false;
+    },
+  });
+  assert.equal(report.status, 'completed');
+  assert.deepEqual({ sent, seen }, { sent: ['a'], seen: ['a'] });
+
+  // 2. Throwing in onSegment interrupts typing with InputActionError preserving the cause.
+  sent.length = 0;
+  const stopError = new Error('stop after first segment');
+  const err = await actionFailure(
+    f.element.type('xyz', {
+      onSegment: async () => {
+        throw stopError;
+      },
+    }),
+  );
+  assert.equal(err.cause, stopError);
+  assert.deepEqual(sent, ['x']);
+});
+
+test('Element.setChecked invokes caller mouseDown guard once on both control and label click paths', async () => {
+  for (const which of ['control', 'label'] as const) {
+    await using f = await scriptedElement();
+    if (which === 'label') {
+      f.dom.useLabel = true;
+      f.dom.control.rendered = false;
+    }
+    let mouseDownCalls = 0;
+    const res = await f.element.setChecked(true, {
+      guard: (cp) => {
+        if (cp.type === 'mouseDown') mouseDownCalls++;
+      },
+    });
+    assert.equal(res.clicked, which);
+    assert.equal(f.dom.pressed.length, 1);
+    assert.equal(mouseDownCalls, 1);
+  }
 });

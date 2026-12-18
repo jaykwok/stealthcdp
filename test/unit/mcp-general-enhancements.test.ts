@@ -434,7 +434,8 @@ test('Element.fill and Element.type support editor containers, shortcut clearing
     op: 'fill',
     text: 'int main() {\n  return 0;\n}',
   });
-  expect(winFill.focusArgs).toEqual([true, true]);
+  // Four focus checks for shortcut fill: before Control, before 'a', before Backspace, and before insertText.
+  expect(winFill.focusArgs).toEqual([true, true, true, true]);
   expect(
     winFill.dispatchedKeys
       .filter((k) => k.type === 'rawKeyDown')
@@ -867,14 +868,13 @@ test('defaultIncludeBoxes:false omits boxes by default and snapshotDiff isolates
   });
   expect(replyText(withBoxes)).toContain('@10,80 100x30');
 
-  // 2. Follow-up snapshotMode:'diff' (interactiveOnly:true) after a full snapshot MUST NOT diff against the full baseline!
+  // 2. Follow-up snapshot: { mode: 'diff' } (interactiveOnly:true) after a full snapshot MUST NOT diff against the full baseline!
   t.mock.method(Element.prototype, 'hover', async () => {});
   const btnRef = reported(fullSnap).nodes.find((n: any) => n.role === 'button').ref;
   const firstDiff = await f.tool('browser_act', {
     tabId,
     steps: [{ action: 'hover', ref: btnRef }],
-    snapshot: true,
-    snapshotMode: 'diff',
+    snapshot: { mode: 'diff' },
   });
   // First interactive snapshot returns baseline (not a bogus diff removing "Question 1"!)
   expect(reported(firstDiff).snapshotDiff).toBeUndefined();
@@ -886,8 +886,7 @@ test('defaultIncludeBoxes:false omits boxes by default and snapshotDiff isolates
   const secondDiff = await f.tool('browser_act', {
     tabId,
     steps: [{ action: 'hover', ref: btnRef }],
-    snapshot: true,
-    snapshotMode: 'diff',
+    snapshot: { mode: 'diff' },
   });
   expect(reported(secondDiff).snapshot).toBeUndefined();
   expect(reported(secondDiff).snapshotDiff).toBeDefined();
@@ -2619,20 +2618,39 @@ test('proxy <textarea> omits misleading value in readElementControlValue and ann
   let targetIsProxy = true;
   let targetResolvedToChild = false;
   let lastChildTargetArg: unknown;
+  let lastReadObjectId: unknown;
   let readThrows = false;
   let navigateDuringRead = false;
-  f.chrome.handle('DOM.resolveNode', () => ({
-    object: { type: 'object', objectId: 'ta-obj' },
+  f.chrome.handle('DOM.resolveNode', (p) => ({
+    object: {
+      type: 'object',
+      objectId: p?.backendNodeId === 81 ? 'child-ta-obj' : 'ta-obj',
+    },
   }));
+  f.chrome.handle('DOM.describeNode', (p) => {
+    if (p?.objectId === 'child-ta-obj') {
+      return {
+        node: {
+          nodeId: 81,
+          backendNodeId: 81,
+          nodeType: 1,
+          nodeName: 'TEXTAREA',
+          localName: 'textarea',
+          nodeValue: '',
+        },
+      };
+    }
+    throw new Error(`Unexpected describeNode objectId: ${String(p?.objectId)}`);
+  });
   f.chrome.handle('Runtime.callFunctionOn', (p) => {
     const fn = String(p.functionDeclaration ?? '');
     if (fn === 'function(){return this.isConnected}')
       return { result: { type: 'boolean', value: true } };
-    if (fn.includes('function readElementControlValue(')) {
-      lastChildTargetArg = p.arguments?.[0]?.value;
+    if (fn.includes('function readPostEditControlInPage(')) {
+      lastReadObjectId = p.objectId;
       if (navigateDuringRead) {
         f.chrome.commitNavigation(tab.session.id!, 'https://navigated.test/');
-        return { result: { type: 'object', subtype: 'null', value: null } };
+        return { result: { type: 'object', value: { value: null, isProxy: false } } };
       }
       if (readThrows) {
         return {
@@ -2646,8 +2664,12 @@ test('proxy <textarea> omits misleading value in readElementControlValue and ann
         };
       }
       return targetIsProxy
-        ? { result: { type: 'object', subtype: 'null', value: null } }
-        : { result: { type: 'string', value: 'hello world' } };
+        ? { result: { type: 'object', value: { value: null, isProxy: true } } }
+        : { result: { type: 'object', value: { value: 'hello world', isProxy: false } } };
+    }
+    if (fn.startsWith('function(t){return (') && fn.includes('resolveEditableChildInPage')) {
+      lastChildTargetArg = p.arguments?.[0]?.value;
+      return { result: { type: 'object', objectId: 'child-ta-obj' } };
     }
     if (fn.includes('activeElement')) return { result: { type: 'boolean', value: true } };
     return {
@@ -2690,6 +2712,7 @@ test('proxy <textarea> omits misleading value in readElementControlValue and ann
   expect(normalFill.value).toBe('hello world');
   expect('valueOmitted' in normalFill).toBe(false);
   expect(lastChildTargetArg).toEqual({ path: [0], tag: 'TEXTAREA', id: 'field-a' });
+  expect(lastReadObjectId).toBe('child-ta-obj');
   targetResolvedToChild = false;
 
   // If readControlValue fails mid-read on a proxy textarea, do not falsely tag valueOmitted.

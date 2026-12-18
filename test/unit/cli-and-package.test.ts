@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import {
   chmod,
   lstat,
@@ -28,6 +28,9 @@ import { readState } from '../../src/mcp/state.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { removeTree } from '../../src/utils.ts';
 import { PACKAGE } from '../../src/version.ts';
+import type { Protocol } from 'devtools-protocol';
+import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
 
 const ROOT = resolve(import.meta.dirname, '../..');
 
@@ -791,4 +794,254 @@ test('CLI snap --since preserves --full/--viewport mode and net/console read for
   await expect(runCliSubcommand(['downloads', 'list', '--limit', '3'], conn)).rejects.toThrow(
     /Option --limit is not supported by stealthcdp downloads/,
   );
+});
+
+test('stealthcdp zero-token CLI subcommands communicate over local socket daemon', async (t) => {
+  const chrome = await ScriptedChrome.start();
+  t.after(() => chrome.close());
+  chrome.handle('Page.bringToFront', () => {});
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Continue' },
+        backendDOMNodeId: 10,
+      },
+    ],
+  }));
+  chrome.handle('Runtime.evaluate', () => ({
+    result: {
+      type: 'object',
+      value: { visible: true, focused: true },
+    },
+  }));
+
+  const browser = await chrome.connect();
+  t.after(() => browser.close().catch(() => {}));
+  t.mock.method(Browser, 'launch', async () => browser);
+
+  const token = 'c'.repeat(40);
+  const socketServer = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'cli-user' },
+    browser: { extensions: ['admin'] },
+  });
+  t.after(() => socketServer.close());
+
+  const conn = { path: socketServer.path, token, leaseId: 'cli-test' };
+  const openOut = await runCliSubcommand(['open', '--json'], conn);
+  expect(openOut.exitCode).toBe(0);
+  expect(JSON.parse(openOut.stdout)).toMatchObject({ tabId: 't1' });
+
+  const tabsOut = await runCliSubcommand(['tabs', '--json'], conn);
+  expect(tabsOut.exitCode).toBe(0);
+  expect(JSON.parse(tabsOut.stdout)).toMatchObject({ connected: true, activeTabId: 't1' });
+
+  const snapOut = await runCliSubcommand(['snap', '--tab', 't1'], conn);
+  expect(snapOut.exitCode).toBe(0);
+  expect(snapOut.stdout).toContain('button "Continue" [e1]');
+
+  const closeOut = await runCliSubcommand(['close', '--all', '--json'], conn);
+  expect(closeOut.exitCode).toBe(0);
+  expect(JSON.parse(closeOut.stdout)).toEqual({ connected: false });
+});
+
+test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) with --diff and rejects invalid combos', async () => {
+  await assert.rejects(
+    () => runCliSubcommand(['click', 'e1', '--stdin']),
+    /only supported with stealthcdp batch/,
+  );
+  await assert.rejects(() => runCliSubcommand(['tabs', '--diff']), /only supported on snap/);
+  const dummy = { path: 'unused.sock', token: 'x'.repeat(32) };
+  await assert.rejects(
+    () => runCliSubcommand(['batch', '[]', '--stdin'], dummy, '[]'),
+    /either a JSON steps argument or --stdin/,
+  );
+  await assert.rejects(
+    () => runCliSubcommand(['batch', '--stdin'], dummy, '\uFEFF   '),
+    /No JSON steps received on stdin/,
+  );
+  await assert.rejects(
+    () => runCliSubcommand(['batch', '--stdin'], dummy, '{"notSteps":1}'),
+    /Expected a JSON array/,
+  );
+  await assert.rejects(
+    () =>
+      runCliSubcommand(
+        ['batch', '--stdin'],
+        dummy,
+        '{"tabId":"t2","timeout":500,"steps":[{"action":"wait","ms":1}]}',
+      ),
+    /Unsupported top-level batch key\(s\): tabId, timeout/,
+  );
+  await assert.rejects(
+    () => runCliSubcommand(['dialog', 'dismis'], dummy),
+    /Usage: stealthcdp dialog <accept\|dismiss>/,
+  );
+
+  const chrome = await ScriptedChrome.start();
+  const token = randomBytes(24).toString('hex');
+  const manager = new BrowserSessionManager({ connect: { endpoint: chrome.endpoint } });
+  const server = await startBrowserMcpSocketServer({
+    manager,
+    tokens: { [token]: 'cli-test' },
+  });
+  try {
+    chrome.handle('Accessibility.getFullAXTree', () => ({ nodes: [] }));
+    chrome.handle('Page.bringToFront', () => {});
+    chrome.handle('Input.dispatchMouseEvent', () => {});
+    chrome.handle('DOMSnapshot.captureSnapshot', () => ({ documents: [], strings: [] }));
+    chrome.handle(
+      'Page.getLayoutMetrics',
+      () =>
+        ({
+          cssLayoutViewport: { clientWidth: 1280, clientHeight: 720, pageX: 0, pageY: 0 },
+          cssContentSize: { width: 1280, height: 720, x: 0, y: 0 },
+        }) as unknown as Protocol.Page.GetLayoutMetricsResponse,
+    );
+    const conn = { path: server.path, token };
+    const opened = await runCliSubcommand(['open', '--snap', '--json'], conn);
+    assert.equal(opened.exitCode, 0, opened.stderr);
+    const payloadBuf = Buffer.concat([
+      Buffer.from([0xef, 0xbb, 0xbf]),
+      Buffer.from(JSON.stringify({ steps: [{ action: 'wait', ms: 1 }] }), 'utf8'),
+    ]);
+    async function* splitChunks() {
+      yield payloadBuf.subarray(0, 2);
+      yield payloadBuf.subarray(2, 10);
+      yield payloadBuf.subarray(10);
+    }
+    const batched = await runCliSubcommand(
+      ['batch', '--stdin', '--diff', '--json'],
+      conn,
+      splitChunks(),
+    );
+    assert.equal(batched.exitCode, 0, batched.stderr);
+    const parsed = JSON.parse(batched.stdout) as {
+      completedSteps: number;
+      snapshotDiff?: unknown;
+    };
+    assert.equal(parsed.completedSteps, 1);
+    assert.ok(parsed.snapshotDiff, 'expected incremental snapshotDiff when --diff follows --snap');
+    const hovered = await runCliSubcommand(['hover', '10,10', '--diff', '--json'], conn);
+    assert.equal(hovered.exitCode, 0, hovered.stderr);
+  } finally {
+    await server.close();
+    await manager.close();
+    await chrome.close();
+  }
+});
+
+test('CLI thin client supports snap --offset, find --frame/--limit, wait --ms/--frame, and snapshot size stays compact', async (t) => {
+  const chrome = await ScriptedChrome.start();
+  chrome.handle('Page.bringToFront', () => {});
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Runtime.releaseObjectGroup', () => {});
+  chrome.handle('DOM.resolveNode', (params) => ({
+    object: { type: 'object', objectId: `obj-${params?.backendNodeId ?? 0}` },
+  }));
+  chrome.handle('Runtime.callFunctionOn', (params) => {
+    if (params.functionDeclaration === 'function(){return this.isConnected}') {
+      return { result: { type: 'boolean', value: true } };
+    }
+    const ids = (params.arguments ?? [])
+      .slice(1)
+      .map((a: any) => Number(String(a.objectId ?? '').replace('obj-', '')));
+    return {
+      result: {
+        type: 'object',
+        value: ids.map((id) => ({
+          ok: true,
+          value: {
+            tag: 'button',
+            text: `Action ${id - 200}`,
+            visible: true,
+            enabled: true,
+            box: { x: 10, y: 10, width: 120, height: 30 },
+          },
+        })),
+      },
+    };
+  });
+  chrome.handle('Page.getLayoutMetrics', () => layoutMetrics(800, 600, 600));
+  const buttons = [1, 2, 3].map((i) => makeAxButton(`b${i}`, 200 + i, `Action ${i}`));
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: 'root',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['t1', ...buttons.map((b) => b.nodeId)],
+      },
+      {
+        nodeId: 't1',
+        ignored: false,
+        role: { type: 'role', value: 'StaticText' },
+        name: { type: 'computedString', value: 'Long explanatory text '.repeat(8) },
+      },
+      ...buttons,
+    ],
+  }));
+  const browser = await chrome.connect();
+  chrome.handle('DOMSnapshot.captureSnapshot', () =>
+    makeLayoutSnapshot([browser.tabs[0]!.mainFrame.id], [[201, 202, 203]]),
+  );
+  t.mock.method(Browser, 'launch', async () => browser);
+
+  const token = randomBytes(24).toString('hex');
+  const manager = new BrowserSessionManager();
+  const socketServer = await startBrowserMcpSocketServer({
+    manager,
+    tokens: { [token]: 'cli-user' },
+  });
+  t.after(async () => {
+    await socketServer.close();
+    await manager.close();
+    await browser.close().catch(() => {});
+    await chrome.close();
+  });
+
+  const conn = { path: socketServer.path, token };
+  const opened = await runCliSubcommand(['open', 'about:blank', '--json'], conn);
+  assert.equal(opened.exitCode, 0);
+
+  // snap --limit 1 --offset 1 paginates cleanly without Unknown option error.
+  const page1 = await runCliSubcommand(['snap', '--limit', '1', '--offset', '0', '--json'], conn);
+  assert.equal(page1.exitCode, 0);
+  const page2 = await runCliSubcommand(['snap', '--limit', '1', '--offset', '1', '--json'], conn);
+  assert.equal(page2.exitCode, 0);
+  assert.equal((page2.data as { offset: number; nodes: Array<{ name: string }> }).offset, 1);
+  assert.equal((page2.data as { nodes: Array<{ name: string }> }).nodes[0]?.name, 'Action 2');
+
+  // Snapshot efficiency sanity: interactive < full, and unchanged diff < interactive.
+  const fullSnap = await runCliSubcommand(['snap', '--full'], conn);
+  const interactiveSnap = await runCliSubcommand(['snap'], conn);
+  const diffSnap = await runCliSubcommand(['snap', '--diff'], conn);
+  assert.equal(fullSnap.exitCode, 0);
+  assert.equal(interactiveSnap.exitCode, 0);
+  assert.equal(diffSnap.exitCode, 0);
+  assert.ok(interactiveSnap.stdout.length < fullSnap.stdout.length);
+  assert.ok(diffSnap.stdout.length < interactiveSnap.stdout.length);
+
+  // wait --ms and --frame/--url work via CLI.
+  const waitMs = await runCliSubcommand(['wait', '--ms', '5', '--json'], conn);
+  assert.equal(waitMs.exitCode, 0);
+  assert.equal((waitMs.data as { matched: boolean }).matched, true);
+
+  const waitUrl = await runCliSubcommand(
+    ['wait', '--url', 'about:blank', '--frame', 'f1', '--json'],
+    conn,
+  );
+  assert.equal(waitUrl.exitCode, 0);
+  assert.equal((waitUrl.data as { matched: boolean }).matched, true);
+
+  // find --role --frame --limit works via CLI.
+  const found = await runCliSubcommand(
+    ['find', '--role', 'button', '--frame', 'f1', '--limit', '1', '--json'],
+    conn,
+  );
+  assert.equal(found.exitCode, 0);
+  assert.equal((found.data as { elements: unknown[] }).elements.length, 1);
 });
