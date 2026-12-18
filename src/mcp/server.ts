@@ -353,7 +353,7 @@ function createBrowserMcpServerInternal(
   const handoffAvailable = !effectiveReadOnly && (remoteHandoffAvailable || localHandoffAvailable);
 
   const activeTools: string[] = resolveAgentToolNames(effectiveToolset, config, handoffAvailable);
-  const instructions = buildAgentMcpInstructions(activeTools);
+  const instructions = buildAgentMcpInstructions(activeTools, effectiveReadOnly);
 
   if (profile === 'auto') {
     const sharedBinding: BrowserMcpBinding = {

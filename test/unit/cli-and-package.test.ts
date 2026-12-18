@@ -21,8 +21,13 @@ import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
 import { Download, sanitizeDownloadFilename } from '../../src/browser/download.ts';
 import { isEncryptedState, decryptState } from '../../src/browser/state-crypto.ts';
-import { parseServerArgs } from '../../src/mcp/cli.ts';
-import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
+import {
+  parseServerArgs,
+  resolveDaemonExtensionFlags,
+  validateDaemonStartFlags,
+} from '../../src/cli/server-args.ts';
+import { resolveAgentToolNames } from '../../src/mcp/agent-tools.ts';
+import { runCliSubcommand } from '../../src/cli/index.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { readState } from '../../src/mcp/state.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
@@ -271,6 +276,7 @@ test('CLI daemon start serializes concurrent launches and daemon stop uses authe
   assert.equal(d1.running, true);
   assert.equal(d1.pid, d2.pid);
   assert.equal(d1.path, d2.path);
+  assert.equal((JSON.parse(await readFile(stateFile, 'utf8')) as { ping?: boolean }).ping, true);
 
   const statusRunning = JSON.parse((await runCliSubcommand(['daemon', 'status'])).stdout) as {
     running: boolean;
@@ -530,8 +536,9 @@ test('parseServerArgs defaults CLI downloadDir to ~/Downloads/stealthcdp and for
     () => parseServerArgs(['--session-idle-ms', '120000']),
     /--session-idle-ms requires --mcp-transport http/,
   );
-  assert.throws(() => parseServerArgs(['--http', '--max-sessions-per-lease', '0']), TypeError);
-  assert.throws(() => parseServerArgs(['--http', '--session-idle-ms', '0']), TypeError);
+  assert.throws(() => parseServerArgs(['--http', '--max-sessions-per-lease', '0']), RangeError);
+  assert.throws(() => parseServerArgs(['--http', '--session-idle-ms', '0']), RangeError);
+  assert.throws(() => parseServerArgs(['--http', '--session-idle-ms', '2147483648']), RangeError);
 });
 
 test('Download sanitizes suggestedFilename and deduplicates completed files without overwriting', async (t) => {
@@ -848,33 +855,31 @@ test('stealthcdp zero-token CLI subcommands communicate over local socket daemon
   expect(JSON.parse(closeOut.stdout)).toEqual({ connected: false });
 });
 
-test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) with --diff and rejects invalid combos', async () => {
+test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and rejects removed batch & invalid combos', async () => {
   await assert.rejects(
     () => runCliSubcommand(['click', 'e1', '--stdin']),
-    /only supported with stealthcdp batch/,
+    /Option --stdin is not supported by stealthcdp click/,
   );
-  await assert.rejects(() => runCliSubcommand(['tabs', '--diff']), /only supported on snap/);
+  await assert.rejects(
+    () => runCliSubcommand(['tabs', '--diff']),
+    /Option --diff is not supported by stealthcdp tabs/,
+  );
   const dummy = { path: 'unused.sock', token: 'x'.repeat(32) };
   await assert.rejects(
-    () => runCliSubcommand(['batch', '[]', '--stdin'], dummy, '[]'),
-    /either a JSON steps argument or --stdin/,
+    () => runCliSubcommand(['batch', '[]'], dummy),
+    /stealthcdp batch was removed in v0\.5\.0; migrate to "stealthcdp act"/,
   );
   await assert.rejects(
-    () => runCliSubcommand(['batch', '--stdin'], dummy, '\uFEFF   '),
-    /No JSON steps received on stdin/,
+    () => runCliSubcommand(['act', '{}', '--stdin'], dummy, '{}'),
+    /at most one JSON input source/,
   );
   await assert.rejects(
-    () => runCliSubcommand(['batch', '--stdin'], dummy, '{"notSteps":1}'),
-    /Expected a JSON array/,
+    () => runCliSubcommand(['act', '--stdin'], dummy, '\uFEFF   '),
+    /No JSON received on stdin/,
   );
   await assert.rejects(
-    () =>
-      runCliSubcommand(
-        ['batch', '--stdin'],
-        dummy,
-        '{"tabId":"t2","timeout":500,"steps":[{"action":"wait","ms":1}]}',
-      ),
-    /Unsupported top-level batch key\(s\): tabId, timeout/,
+    () => runCliSubcommand(['act', '--stdin'], dummy, '[]'),
+    /stealthcdp act expects a JSON object/,
   );
   await assert.rejects(
     () => runCliSubcommand(['dialog', 'dismis'], dummy),
@@ -913,13 +918,13 @@ test('CLI thin client supports batch --stdin (BOM + chunked UTF-8 + envelope) wi
       yield payloadBuf.subarray(2, 10);
       yield payloadBuf.subarray(10);
     }
-    const batched = await runCliSubcommand(
-      ['batch', '--stdin', '--diff', '--json'],
+    const acted = await runCliSubcommand(
+      ['act', '--stdin', '--diff', '--json'],
       conn,
       splitChunks(),
     );
-    assert.equal(batched.exitCode, 0, batched.stderr);
-    const parsed = JSON.parse(batched.stdout) as {
+    assert.equal(acted.exitCode, 0, acted.stderr);
+    const parsed = JSON.parse(acted.stdout) as {
       completedSteps: number;
       snapshotDiff?: unknown;
     };
@@ -1044,4 +1049,198 @@ test('CLI thin client supports snap --offset, find --frame/--limit, wait --ms/--
   );
   assert.equal(found.exitCode, 0);
   assert.equal((found.data as { elements: unknown[] }).elements.length, 1);
+});
+
+test('daemon start rejects managed flags, preserves explicit run_script opt-in, and refuses config-bearing reuse', async (t) => {
+  // 1. Daemon-managed transport/socket/token/HTTP flags are rejected before touching daemon state.
+  for (const bad of [
+    ['--http'],
+    ['--mcp-transport', 'stdio'],
+    ['--socket-path', '/tmp/custom.sock'],
+    ['--socket-path=/tmp/custom.sock'],
+    ['--token-env', 'MY_TOKEN'],
+    ['--port', '3200'],
+    ['--session-idle-ms', '5000'],
+    ['--remote-handoff'],
+  ]) {
+    assert.throws(() => validateDaemonStartFlags(bad), /managed by stealthcdp daemon/);
+  }
+  assert.throws(() => validateDaemonStartFlags(['--read-only', '--toolset', 'agent']), TypeError);
+
+  // 2. --script-dir alone never auto-enables browser_run_script; explicit --extensions run_script does.
+  const scriptDirDefault = validateDaemonStartFlags([
+    '--script-dir',
+    '/tmp/scripts',
+    '--disable-tool',
+    'browser_evaluate',
+  ]);
+  const defaultTools = resolveAgentToolNames('agent', scriptDirDefault.browser, false);
+  assert.equal(defaultTools.includes('browser_run_script'), false);
+  assert.equal(defaultTools.includes('browser_evaluate'), false);
+  assert.deepEqual(resolveDaemonExtensionFlags(['--script-dir', '/tmp/scripts']), [
+    '--extensions',
+    'downloads,evaluate,network,console,admin',
+  ]);
+
+  const scriptDirExplicit = validateDaemonStartFlags([
+    '--script-dir',
+    '/tmp/scripts',
+    '--extensions',
+    'run_script',
+  ]);
+  const explicitTools = resolveAgentToolNames('agent', scriptDirExplicit.browser, false);
+  assert.equal(explicitTools.includes('browser_run_script'), true);
+  assert.equal(explicitTools.includes('browser_evaluate'), false);
+
+  // 3. Live daemon refuses explicit-option reuse (both fast path and concurrent race), while no-arg reuses.
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-daemon-conflict-'));
+  const stateFile = join(dir, 'daemon.json');
+  const prevState = process.env.STEALTHCDP_CLI_STATE;
+  process.env.STEALTHCDP_CLI_STATE = stateFile;
+  t.after(async () => {
+    await runCliSubcommand(['daemon', 'stop']).catch(() => {});
+    if (prevState === undefined) delete process.env.STEALTHCDP_CLI_STATE;
+    else process.env.STEALTHCDP_CLI_STATE = prevState;
+    await removeTree(dir);
+  });
+
+  const started = await runCliSubcommand(['daemon', 'start']);
+  const first = JSON.parse(started.stdout) as { running: boolean; pid: number; path: string };
+  assert.equal(first.running, true);
+
+  // No-arg daemon start reuses the running daemon.
+  const reused = JSON.parse((await runCliSubcommand(['daemon', 'start'])).stdout) as {
+    pid: number;
+  };
+  assert.equal(reused.pid, first.pid);
+
+  // Explicit --read-only (or any flag) MUST fail instead of silently reusing the writable daemon.
+  await assert.rejects(
+    () => runCliSubcommand(['daemon', 'start', '--read-only']),
+    new RegExp(
+      `already running \\(pid ${first.pid}\\).*stealthcdp daemon stop.*STEALTHCDP_CLI_STATE`,
+    ),
+  );
+  await assert.rejects(
+    () => runCliSubcommand(['daemon', 'start', '--headful']),
+    /explicit startup options are not applied/,
+  );
+
+  // Existing daemon stays alive and untouched.
+  const stillRunning = JSON.parse((await runCliSubcommand(['daemon', 'status'])).stdout) as {
+    running: boolean;
+    pid: number;
+  };
+  assert.equal(stillRunning.running, true);
+  assert.equal(stillRunning.pid, first.pid);
+
+  // Stop and test concurrent no-arg vs explicit-flag launch: both must never silently reuse with mismatched flags.
+  await runCliSubcommand(['daemon', 'stop']);
+  const results = await Promise.allSettled([
+    runCliSubcommand(['daemon', 'start']),
+    runCliSubcommand(['daemon', 'start', '--read-only']),
+  ]);
+  const fulfilled = results.filter((r) => r.status === 'fulfilled');
+  const rejected = results.filter((r) => r.status === 'rejected');
+  // Either no-arg won and --read-only rejected (1 fulfilled, 1 rejected),
+  // OR --read-only won first and no-arg legitimately reused it (2 fulfilled with same PID).
+  assert.ok(fulfilled.length >= 1);
+  if (rejected.length === 1) {
+    assert.equal(results[1]!.status, 'rejected');
+    assert.match(String((results[1] as PromiseRejectedResult).reason), /already running/);
+  } else {
+    assert.equal(fulfilled.length, 2);
+    const p0 = JSON.parse(
+      (results[0] as PromiseFulfilledResult<{ stdout: string }>).value.stdout,
+    ) as {
+      pid: number;
+    };
+    const p1 = JSON.parse(
+      (results[1] as PromiseFulfilledResult<{ stdout: string }>).value.stdout,
+    ) as {
+      pid: number;
+    };
+    assert.equal(p0.pid, p1.pid);
+  }
+});
+
+test('act --stdin keeps 1 MiB raw JSON read guard while rejecting >256 KiB wire frames with actionable error', async (t) => {
+  const token = 'f'.repeat(40);
+  const server = await startBrowserMcpSocketServer({ tokens: { [token]: 'cli-size-user' } });
+  t.after(() => server.close());
+  const conn = { path: server.path, token, leaseId: 'cli-size-test' };
+
+  // 1. Pretty-printed JSON > 256 KiB raw (under 1 MiB) that compacts well under 256 KiB succeeds.
+  const paddedAct = { steps: Array.from({ length: 10 }, () => ({ action: 'wait', ms: 1 })) };
+  const prettyPayload = JSON.stringify(paddedAct, null, 2) + ' '.repeat(270_000);
+  assert.ok(Buffer.byteLength(prettyPayload, 'utf8') > 256 * 1024);
+  const prettyRes = await runCliSubcommand(['act', '--stdin', '--json'], conn, prettyPayload);
+  // Reaches server cleanly (fails only because no browser is open, not frame/size error).
+  assert.equal(prettyRes.exitCode, 1);
+  assert.match(prettyRes.stderr ?? '', /No browser yet|browser_navigate/i);
+
+  // 2. Compacted payload > 256 KiB wire frame fails with explicit RangeError (not "Connection closed").
+  const hugeAct = JSON.stringify({
+    steps: [
+      { action: 'fill', ref: 'e1', text: 'x'.repeat(90_000) },
+      { action: 'fill', ref: 'e1', text: 'y'.repeat(90_000) },
+      { action: 'fill', ref: 'e1', text: 'z'.repeat(90_000) },
+    ],
+  });
+  await assert.rejects(
+    () => runCliSubcommand(['act', '--stdin', '--json'], conn, hugeAct),
+    (err: unknown) => {
+      assert.ok(err instanceof RangeError);
+      assert.match(err.message, /exceeds the 262144-byte limit/);
+      assert.match(err.message, /textFile/);
+      return true;
+    },
+  );
+});
+
+test('CLI HTTP startup log prints effective leaseIdleMs, sessionIdleMs, source, and maxSessionsPerLease', async (t) => {
+  const { spawn } = await import('node:child_process');
+  const cliEntry = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const token = 'l'.repeat(40);
+  const child = spawn(
+    process.execPath,
+    [cliEntry, '--http', '--port', '0', '--lease-idle-ms', '28800000'],
+    {
+      env: { ...process.env, STEALTHCDP_MCP_TOKEN: token },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    },
+  );
+  t.after(() => {
+    if (child.exitCode === null) child.kill();
+  });
+  let stderr = '';
+  const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+    const timer = setTimeout(
+      () => rejectUrl(new Error(`Timed out waiting for HTTP startup: ${stderr}`)),
+      10_000,
+    );
+    child.stderr.setEncoding('utf8');
+    child.stderr.on('data', (chunk: string) => {
+      stderr += chunk;
+      const m = /Local HTTP listening at (http:\/\/[^\s/]+)\/mcp/.exec(stderr);
+      if (m) {
+        clearTimeout(timer);
+        resolveUrl(m[1]!);
+      }
+    });
+    child.once('exit', (code) => {
+      clearTimeout(timer);
+      rejectUrl(new Error(`CLI exited early (${code}): ${stderr}`));
+    });
+  });
+  assert.match(stderr, /leaseIdleMs=28800000ms/);
+  assert.match(stderr, /sessionIdleMs=28800000ms \(lease\)/);
+  assert.match(stderr, /maxSessionsPerLease=16/);
+
+  const shutdownRes = await fetch(`${url}/admin/shutdown`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}` },
+  });
+  assert.equal(shutdownRes.status, 202);
+  await new Promise<void>((done) => child.once('exit', () => done()));
 });

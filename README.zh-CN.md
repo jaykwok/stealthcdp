@@ -9,7 +9,7 @@
 - **静默纯净的 CDP 协议栈。** 默认路径绝不发送 `Runtime.enable`、`Runtime.addBinding`、`Console.enable`、`Debugger.enable` 或 `DOM.getDocument`。通过 `DOM.describeNode` + `DOM.resolveNode` 定位主世界与隔离世界，精准收窄 `Target.setAutoAttach` 范围而不暴露任何页面可观测的调试代理，并全程保留 Chrome 沙箱与站点隔离。
 - **全帧与闭合 Shadow DOM 支持。** 同进程与跨进程 `<iframe>`（OOPIF）自动路由至独立 CDP 会话；CSS（含 `>>>` Shadow 穿透组合符）、XPath、文本与原生 ARIA `{ role, name }` 查询均可穿透 open 与 closed Shadow DOM。
 - **可信且拟人的交互输入。** 动作执行前校验可见性、稳定性与坐标命中，已发出的输入绝不重放。可选 `human` 模式由 32 位 Mulberry32 种子驱动，生成可复现的 Fitts/最小加加速度曲线轨迹、微颤、HTML5 与指针拖拽及字素级键盘输入。
-- **Agent 原生 MCP 工具集与零 Token CLI。** `stealthcdp` 默认采用按意图拆分的 **`agent` 工具集**（10 个核心工具 + 按宿主能力门控的 `browser_downloads`、`browser_evaluate`、`browser_run_script`、`browser_admin` 等扩展），`--read-only` 自动收敛为严格只读的 6 工具 **`inspect` 工具集**；在单一 `stdio`、`/mcp` 与 `socket` 端点上自动协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`，并提供 27 个本地守护进程子命令（`stealthcdp open|snap|read|fill|batch|downloads|...`）与 `daemon` 生命周期管理。
+- **Agent 原生 MCP 工具集与零 Token CLI。** `stealthcdp` 默认采用按意图拆分的 **`agent` 工具集**（10 个核心工具 + 按宿主能力门控的 `browser_downloads`、`browser_evaluate`、`browser_run_script`、`browser_admin` 等扩展），`--read-only` 自动收敛为严格只读的 6 工具 **`inspect` 工具集**；在单一 `stdio`、`/mcp` 与 `socket` 端点上自动协商 MCP `2026-07-28` 与 `2025-11-25` / `2025-06-18`，并基于同一执行内核提供三层本地 CLI 入口（`open|snap|find|click|fill|upload|run` 高频快捷命令、完整 `act --stdin` 与通用 `tools|describe|call|resource`）及 `daemon` 生命周期管理。
 
 ## 架构概览
 
@@ -69,19 +69,27 @@ await tab.screenshot({ path: 'page.png', fullPage: true });
 }
 ```
 
-亦可作为多租约鉴权 HTTP 服务运行，或通过本地守护进程执行零 Schema Token 的 CLI 子命令：
+亦可作为多租约鉴权 HTTP 服务运行：
 
 ```sh
-# 启动带鉴权的 Streamable HTTP 服务（在单一 /mcp 端点同时支持新旧版本 MCP 客户端）
+# 前台启动带鉴权的 Streamable HTTP 服务（在单一 /mcp 端点同时支持新旧版本 MCP 客户端）
 export STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)"
 stealthcdp --http --port 3100 --input-mode human --remote-handoff
+```
 
-# 基于本地鉴权 Socket 守护进程的零 Token CLI 工作流
+或通过后台本地守护进程执行零 Schema Token 的 CLI 子命令：
+
+```sh
+# 基于本地鉴权 Socket 守护进程的可直接运行 CLI 工作流
 stealthcdp daemon start --input-mode human
 stealthcdp open https://example.com --snap
-# 交互表单时请将 e3/e5 替换为当前页面快照返回的实际引用
-stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click","ref":"e5"}]' --diff
+stealthcdp snap --diff
+stealthcdp shot example.png
+stealthcdp tools
 stealthcdp daemon stop
+
+# 表单页面多步 `act` 示意命令（example.com 无搜索表单，请替换为目标页面定位器）
+# stealthcdp act '{"steps":[{"action":"fill","target":{"css":"#q"},"text":"hello"},{"action":"click","target":{"role":"button","name":"Search"}}],"snapshot":{"mode":"diff"}}'
 ```
 
 默认 **`agent` 工具集**（`AGENT_MCP_TOOLS`，10 个核心工具）与按宿主配置门控的扩展工具：

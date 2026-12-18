@@ -1,9 +1,8 @@
 import { Browser } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
-import { isProxyProtocol } from '../optional/proxy.ts';
 import type { BrowserMcpOptions } from './session.ts';
 import { OperationQueue } from './queue.ts';
-import { defaultMcpLaunchOptions } from './auth.ts';
+import { defaultMcpLaunchOptions, validateMcpProxyOption } from './auth.ts';
 import { settleAll } from '../utils.ts';
 
 export interface BrowserAllocation {
@@ -42,15 +41,7 @@ export class BrowserPool {
     this.contextsPerBrowser = contextsPerBrowser;
     this.queueLimit = queueLimit;
     this.exclusive = !!(options.connect || options.launch?.userDataDir);
-    if (options.proxy) {
-      const proxy = new URL(options.proxy);
-      if (!isProxyProtocol(proxy.protocol)) throw new TypeError('Unsupported proxy protocol');
-      if (options.connect) throw new TypeError('A proxy cannot be applied to a connected browser');
-      if ((proxy.username || proxy.password) && this.exclusive)
-        throw new TypeError(
-          'Authenticated proxies need per-lease contexts; omit userDataDir or use an unauthenticated proxy',
-        );
-    }
+    validateMcpProxyOption(options);
   }
   private launchOptions() {
     const launch = defaultMcpLaunchOptions(this.options.launch);
@@ -64,18 +55,12 @@ export class BrowserPool {
     const parsed = new URL(proxy);
     return parsed.username || parsed.password ? { proxy } : { proxyServer: proxy };
   }
-  private needsBrowserClose(browser: Browser): boolean {
-    if ('needsClose' in browser && typeof browser.needsClose === 'boolean') {
-      return browser.needsClose;
-    }
-    return !browser.closed;
-  }
   private async closeBrowser(browser: Browser): Promise<void> {
     try {
       await browser.close();
       this.pendingClose.delete(browser);
     } catch (error) {
-      if (this.needsBrowserClose(browser)) this.pendingClose.add(browser);
+      if (browser.needsClose) this.pendingClose.add(browser);
       else this.pendingClose.delete(browser);
       throw error;
     }

@@ -1,8 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { lstat, open, realpath, stat } from 'node:fs/promises';
+import { lstat, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import type { Protocol } from 'devtools-protocol';
+import { readBoundedRegularFile } from '../fs-utils.ts';
 import { Browser, type ConnectOptions, type NewTabOptions } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
 import type { LaunchOptions } from '../browser/launcher.ts';
@@ -310,7 +311,7 @@ export interface BrowserMcpOptions {
   downloadDir?: string;
   /** Read-only allowlisted directory for `browser_evaluate({ scriptFile })` / `browser_run_script`. */
   scriptDir?: string;
-  /** MCP toolset preset: `'agent'` (default 10 core tools + extensions) or `'inspect'` (strict 6 read-only observation tools). */
+  /** MCP toolset preset: `'agent'` (default 10 core tools + extensions) or `'inspect'` (6 core read-only observation tools plus optional read-only `network`/`console` readers when enabled in `extensions`). */
   toolset?: BrowserMcpToolset;
   /** Explicit extension list for `'agent'`/`'inspect'` toolsets (intersected with host permissions). */
   extensions?: readonly BrowserMcpExtension[];
@@ -328,7 +329,7 @@ export interface BrowserMcpOptions {
   allowConsoleRuntime?: boolean;
   /** Optional host policy hook invoked before state-mutating or navigation actions. */
   beforeAction?: (ctx: BrowserActionContext) => void | Promise<void>;
-  /** Default value of `includeBoxes` for snapshots. Defaults to `true`. */
+  /** Default value of `includeBoxes` for `full`/`viewport` snapshots (defaults to `true`; `interactive` and `diff` default to `false`, and `diff`/`since` inherit from their baseline unless overridden). */
   defaultIncludeBoxes?: boolean;
   /** Custom class-name matcher for non-ARIA selected/active/checked state extraction in snapshots. */
   selectedClassPattern?: RegExp | false;
@@ -794,9 +795,7 @@ export class BrowserMcpSession {
             this.dialogs.delete(tab.id);
             this.dialogFrames.delete(tab.id);
             if (this.lastActiveTabId === tab.id) this.lastActiveTabId = undefined;
-            if (!this.downloads.some((d) => d.tabId === tab.id)) {
-              this.downloadCursors.delete(tab.id);
-            }
+            this.downloadCursors.delete(tab.id);
             this.registry.onTabClosed(
               tab.id,
               this.tabs().filter((t) => t.id !== tab.id),
@@ -1044,7 +1043,8 @@ export class BrowserMcpSession {
 
   /**
    * Serialized startup helper: connects or launches the browser inside the session operation queue,
-   * enforces remote handoff exclusivity, opens an initial tab when none exist, and returns status.
+   * enforces remote handoff exclusivity, opens an initial tab when none exist (unless
+   * `options.ensureTab === false`), and returns status.
    */
   async ensureStarted(
     signal?: AbortSignal,
@@ -1230,7 +1230,7 @@ export class BrowserMcpSession {
       ];
       const refreshHint = hintTools.length ? `; refresh ${hintTools.join(' or ')}` : '';
       const migrationHint = frameId
-        ? ', or use frame: { name } to match a child iframe by name'
+        ? ', or use frame: { name } to match a child iframe by name (e.g. {"frame":{"name":"checkout"}})'
         : '';
       throw new StaleElementError(`Unknown frame${refreshHint}${migrationHint}`, {
         reason: 'frame-detached',
@@ -2426,33 +2426,30 @@ export class BrowserMcpSession {
    * Reads a strict UTF-8 text file inside the host-configured `uploadDir` for `fill`/`type`
    * `textFile` inputs, enforcing realpath containment, regular file, single link, byte/char limits.
    */
-  async readTextFile(file: string): Promise<string> {
+  async readTextFile(file: string, options: { signal?: AbortSignal } = {}): Promise<string> {
+    options.signal?.throwIfAborted();
     const [real] = await this.uploadPaths([file]);
-    const handle = await open(real!, 'r');
+    const raw = await readBoundedRegularFile(real!, {
+      maxBytes: MAX_TEXT_FILE_BYTES,
+      signal: options.signal,
+      onNotRegular: () => new TypeError(`Text file must be a regular file: ${file}`),
+      onExceed: (bytes) =>
+        new RangeError(
+          `Text file exceeds ${MAX_TEXT_FILE_BYTES} bytes limit (${bytes} bytes): ${file}`,
+        ),
+    });
+    let text: string;
     try {
-      const info = await handle.stat();
-      if (!info.isFile()) throw new TypeError(`Text file must be a regular file: ${file}`);
-      if (info.size > MAX_TEXT_FILE_BYTES) {
-        throw new RangeError(
-          `Text file exceeds ${MAX_TEXT_FILE_BYTES} bytes limit (${info.size} bytes): ${file}`,
-        );
-      }
-      const raw = await handle.readFile();
-      let text: string;
-      try {
-        text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
-      } catch {
-        throw new TypeError(`Text file is not valid UTF-8: ${file}`);
-      }
-      if (text.length > MAX_TEXT_FILE_CHARS) {
-        throw new RangeError(
-          `Text file exceeds ${MAX_TEXT_FILE_CHARS} characters limit (${text.length} chars): ${file}`,
-        );
-      }
-      return text;
-    } finally {
-      await handle.close().catch(() => {});
+      text = new TextDecoder('utf-8', { fatal: true }).decode(raw);
+    } catch {
+      throw new TypeError(`Text file is not valid UTF-8: ${file}`);
     }
+    if (text.length > MAX_TEXT_FILE_CHARS) {
+      throw new RangeError(
+        `Text file exceeds ${MAX_TEXT_FILE_CHARS} characters limit (${text.length} chars): ${file}`,
+      );
+    }
+    return text;
   }
 
   async uploadPaths(files: string[]): Promise<string[]> {
@@ -2569,7 +2566,7 @@ export class BrowserMcpSession {
         throw error;
       }
     const shouldAdvance = options.advanceCursor ?? (after === undefined && !filter);
-    if (shouldAdvance) {
+    if (shouldAdvance && !tab.closed && !tab.session.closed && this.browser === browser) {
       this.downloadCursors.set(
         rawTabId,
         Math.max(entry!.sequence, this.downloadCursors.get(rawTabId) ?? 0),
@@ -2634,6 +2631,7 @@ export class BrowserMcpSession {
     for (const pool of this.worldPools.values()) pool.dispose();
     this.worldPools.clear();
     this.lastActiveTabId = undefined;
+    this.downloadCursors.clear();
     this.dialogs.clear();
     this.dialogFrames.clear();
     this.unwatch?.();

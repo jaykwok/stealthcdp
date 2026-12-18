@@ -11,6 +11,9 @@ const free = new AbortController().signal;
 function fakeBrowser(closing?: Error, contextClosing?: Error) {
   const browser: any = {
     closed: false,
+    get needsClose() {
+      return !browser.closed;
+    },
     input: {},
     closes: 0,
     close: async () => {

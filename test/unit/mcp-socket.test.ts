@@ -16,10 +16,14 @@ import {
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
+import { Client } from '@modelcontextprotocol/client';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
 import { poll } from '../../src/utils.ts';
 import {
   BrowserMcpSocketClientTransport,
+  DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
+  socketAuthExchange,
+  socketJsonRpcFrameBytes,
   startBrowserMcpSocketServer,
 } from '../../src/mcp/socket.ts';
 
@@ -291,4 +295,193 @@ test('a socket server that fails to start leaves no manager or temporary directo
     '100 bytes',
   );
   expect(await readdir(long)).toEqual([]);
+});
+
+test('socket client rejects oversized UTF-8 frames before sending while keeping the SDK connection healthy', async (t) => {
+  const server = await startBrowserMcpSocketServer({ tokens: { [token]: 'alice' } });
+  t.after(() => server.close());
+
+  const transport = new BrowserMcpSocketClientTransport({ path: server.path, token });
+  const client = new Client({ name: 'frame-guard-test', version: '1' });
+  t.after(() => client.close().catch(() => {}));
+  await client.connect(transport);
+
+  // Measure the exact serialized JSON-RPC frame envelope for a browser_act call.
+  const makeActArgs = (text: string) => ({
+    steps: [{ action: 'fill', ref: 'e1', text }],
+  });
+  // Client.callTool sends id=2 (id=0 initialize, id=1 or similar — calculate from actual envelope size).
+  const probeFrame = socketJsonRpcFrameBytes({
+    jsonrpc: '2.0',
+    id: 1,
+    method: 'tools/call',
+    params: { name: 'browser_act', arguments: makeActArgs('') },
+  });
+  const baseOverhead = probeFrame;
+
+  // 1. Over-limit multibyte UTF-8 frame: character count < 256 KiB, but UTF-8 bytes > 256 KiB.
+  // Each '中' is 3 UTF-8 bytes.
+  const overMultiByte = '中'.repeat(
+    Math.ceil((DEFAULT_SOCKET_MAX_MESSAGE_BYTES - baseOverhead + 9) / 3),
+  );
+  expect(overMultiByte.length).toBeLessThan(DEFAULT_SOCKET_MAX_MESSAGE_BYTES);
+  const overErr = await client
+    .callTool({ name: 'browser_act', arguments: makeActArgs(overMultiByte) })
+    .then(
+      () => undefined,
+      (error: unknown) => error,
+    );
+  expect(overErr).toBeInstanceOf(RangeError);
+  expect((overErr as Error).message).toMatch(
+    /Socket MCP request frame \(\d+ bytes\) exceeds the 262144-byte limit/,
+  );
+  expect((overErr as Error).message).toMatch(/textFile/);
+
+  // 2. The exact same SDK connection must remain healthy immediately after pre-send rejection.
+  const tabsReply = await client.callTool({ name: 'browser_tabs', arguments: {} });
+  expect(tabsReply.isError).toBeUndefined();
+  expect(tabsReply.structuredContent).toMatchObject({ connected: false, tabs: [] });
+
+  // 3. A single frame at exactly DEFAULT_SOCKET_MAX_MESSAGE_BYTES clears the client guard
+  //    (split across 3 fill steps so each step stays under the 100,000-char Zod cap).
+  const exactShell = {
+    jsonrpc: '2.0' as const,
+    id: 3,
+    method: 'tools/call',
+    params: {
+      name: 'browser_act',
+      arguments: {
+        steps: [
+          { action: 'fill', ref: 'e1', text: '' },
+          { action: 'fill', ref: 'e1', text: '' },
+          { action: 'fill', ref: 'e1', text: '' },
+        ],
+      },
+    },
+  };
+  const remaining = DEFAULT_SOCKET_MAX_MESSAGE_BYTES - socketJsonRpcFrameBytes(exactShell);
+  const exactArgs = {
+    steps: [
+      { action: 'fill', ref: 'e1', text: 'a'.repeat(90_000) },
+      { action: 'fill', ref: 'e1', text: 'b'.repeat(90_000) },
+      { action: 'fill', ref: 'e1', text: 'c'.repeat(remaining - 180_000) },
+    ],
+  };
+  expect(
+    socketJsonRpcFrameBytes({
+      jsonrpc: '2.0',
+      id: 3,
+      method: 'tools/call',
+      params: { name: 'browser_act', arguments: exactArgs },
+    }),
+  ).toBe(DEFAULT_SOCKET_MAX_MESSAGE_BYTES);
+  const exactReply = await client.callTool({ name: 'browser_act', arguments: exactArgs });
+  // Reaches the server (fails on "No browser yet", NOT transport frame rejection or Connection closed).
+  expect(exactReply.isError).toBe(true);
+  expect(JSON.stringify(exactReply.content)).toMatch(/No browser yet|browser_navigate/i);
+});
+
+test('socket action="ping" authenticates without allocating a lease even under maxLeases: 1', async (t) => {
+  const token = 'p'.repeat(40);
+  const server = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'alice' },
+    browser: { maxLeases: 1 },
+  });
+  const path = server.path;
+  t.after(async () => {
+    await server.close();
+  });
+
+  // 1. Ping before any client connects leaves leases at 0 and cleans up all temporary auth listeners.
+  let pingBaseEnd = 0;
+  let pingBaseClose = 0;
+  const first = await socketAuthExchange(
+    path,
+    { type: 'stealthcdp-auth', token, action: 'ping' },
+    2000,
+    (s) => {
+      pingBaseEnd = s.listenerCount('end');
+      pingBaseClose = s.listenerCount('close');
+    },
+  );
+  expect(first.socket.listenerCount('data')).toBe(0);
+  expect(first.socket.listenerCount('end')).toBe(pingBaseEnd);
+  expect(first.socket.listenerCount('close')).toBe(pingBaseClose);
+  first.socket.destroy();
+  expect(first.reply).toMatchObject({ type: 'stealthcdp-auth', ok: true, pid: process.pid });
+  expect(server.manager.stats().leases).toBe(0);
+
+  // Normal auth handshake also detaches all temporary auth line() listeners.
+  let authBaseEnd = 0;
+  let authBaseClose = 0;
+  const authOnly = await socketAuthExchange(
+    path,
+    { type: 'stealthcdp-auth', token, leaseId: 'work' },
+    2000,
+    (s) => {
+      authBaseEnd = s.listenerCount('end');
+      authBaseClose = s.listenerCount('close');
+    },
+  );
+  expect(authOnly.socket.listenerCount('data')).toBe(0);
+  expect(authOnly.socket.listenerCount('end')).toBe(authBaseEnd);
+  expect(authOnly.socket.listenerCount('close')).toBe(authBaseClose);
+  authOnly.socket.destroy();
+  expect(server.manager.stats().leases).toBe(1);
+
+  // 2. First custom lease succeeds because ping did not take the single lease slot.
+  const transport = new BrowserMcpSocketClientTransport({ path, token, leaseId: 'work' });
+  const client = new Client({ name: 'work-client', version: '0.0.1' });
+  t.after(async () => {
+    await client.close();
+  });
+  await client.connect(transport);
+  expect(server.manager.stats().leases).toBe(1);
+
+  // 3. Ping still succeeds even while the sole lease slot is occupied.
+  const whileFull = await socketAuthExchange(
+    path,
+    { type: 'stealthcdp-auth', token, action: 'ping' },
+    2000,
+  );
+  whileFull.socket.destroy();
+  expect(whileFull.reply).toMatchObject({ type: 'stealthcdp-auth', ok: true, pid: process.pid });
+  expect(server.manager.stats().leases).toBe(1);
+});
+
+test('startBrowserMcpSocketServer rejects derived writeTimeout overflow before constructing manager or timers', async (t) => {
+  const token = 'w'.repeat(40);
+  const origSetInterval = globalThis.setInterval;
+  let intervalCount = 0;
+  t.mock.method(globalThis, 'setInterval', (...args: Parameters<typeof setInterval>) => {
+    intervalCount++;
+    return origSetInterval(...args);
+  });
+
+  await expect(
+    startBrowserMcpSocketServer({
+      tokens: { [token]: 'alice' },
+      browser: { operationTimeout: 2_147_483_647 },
+    }),
+  ).rejects.toThrow(RangeError);
+  expect(intervalCount).toBe(0);
+
+  // Injected manager also validates derived writeTimeout, while explicit writeTimeout override succeeds.
+  const manager = new BrowserSessionManager({ operationTimeout: 2_147_483_647 });
+  t.after(async () => {
+    await manager.close();
+  });
+  await expect(
+    startBrowserMcpSocketServer({
+      tokens: { [token]: 'alice' },
+      manager,
+    }),
+  ).rejects.toThrow(RangeError);
+
+  const server = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'alice' },
+    manager,
+    writeTimeout: 60_000,
+  });
+  await server.close();
 });

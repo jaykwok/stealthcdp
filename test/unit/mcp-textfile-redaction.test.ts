@@ -2091,3 +2091,83 @@ test('plain-text readback freezes mid-write proxy transition without polluting e
     else assert.equal(r.completedSteps, 4, evidence);
   }
 });
+
+test('readTextFile strips one leading UTF-8 BOM while preserving whitespace and newlines, and browser_act hints include static examples', async (t) => {
+  const uploadDir = await mkdtemp(join(tmpdir(), 'stealthcdp-bom-hints-'));
+  t.after(() => rm(uploadDir, { recursive: true, force: true }));
+  await writeFile(join(uploadDir, 'bom-lf.txt'), Buffer.from('efbbbf6162630a', 'hex'));
+  await writeFile(join(uploadDir, 'bom-crlf.txt'), Buffer.from('efbbbf6162630d0a', 'hex'));
+  await writeFile(join(uploadDir, 'spaces.txt'), Buffer.from('20206162632020', 'hex'));
+  await writeFile(join(uploadDir, 'double-bom.txt'), Buffer.from('efbbbfefbbbf616263', 'hex'));
+
+  const f = await agentFixture(t, { uploadDir });
+  assert.equal(await f.session.readTextFile('bom-lf.txt'), 'abc\n');
+  assert.equal(await f.session.readTextFile('bom-crlf.txt'), 'abc\r\n');
+  assert.equal(await f.session.readTextFile('spaces.txt'), '  abc  ');
+  assert.equal(await f.session.readTextFile('double-bom.txt'), '\uFEFFabc');
+
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+
+  // 1. type + textFile missing ref
+  const typeNoRef = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'type', textFile: 'spaces.txt' }],
+    }),
+  );
+  assert.match(String(typeNoRef.message), /requires "ref"/);
+  assert.match(String(typeNoRef.message), /"textFile":"body\.txt"/);
+  assert.doesNotMatch(String(typeNoRef.message), /spaces\.txt/);
+
+  // 2. ref + frame conflict
+  const refFrame = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'click', ref: 'e1', frame: { name: 'secret_frame' } }],
+    }),
+  );
+  assert.match(String(refFrame.message), /cannot specify "frameId" or "frame"/);
+  assert.match(String(refFrame.message), /"frame":\{"name":"checkout"\}/);
+  assert.doesNotMatch(String(refFrame.message), /secret_frame/);
+
+  // 3. matchStepIndex combined with frame/newDocument & invalid prior reference
+  const matchCombo = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [
+        { action: 'fill', ref: 'e1', text: 'x' },
+        { action: 'wait', matchStepIndex: 0, frame: { name: 'secret_frame' } },
+      ],
+    }),
+  );
+  assert.match(String(matchCombo.message), /cannot be combined with other wait fields/);
+  assert.match(String(matchCombo.message), /"matchStepIndex":0,"stableMs":300/);
+
+  const matchBadPrior = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [
+        { action: 'click', ref: 'e1' },
+        { action: 'wait', matchStepIndex: 0 },
+      ],
+    }),
+  );
+  assert.match(String(matchBadPrior.message), /must reference an earlier "fill" or "type"/);
+  assert.match(String(matchBadPrior.message), /"matchStepIndex":0,"stableMs":300/);
+
+  // 4. newDocument without preceding non-wait step
+  const newDocNoPrior = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'wait', newDocument: true, target: { css: '#done' } }],
+    }),
+  );
+  assert.match(String(newDocNoPrior.message), /requires at least one preceding non-wait step/);
+  assert.match(String(newDocNoPrior.message), /"newDocument":true,"target":\{"css":"#done"\}/);
+
+  // 5. unknown frameId includes frame: { name } and static example
+  const badFrame = reported(await f.tool('browser_snapshot', { tabId, frameId: 'legacy_name' }));
+  assert.match(String(badFrame.message), /Unknown frame/);
+  assert.match(String(badFrame.message), /frame: \{ name \}/);
+  assert.match(String(badFrame.message), /\{"frame":\{"name":"checkout"\}\}/);
+});

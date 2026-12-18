@@ -238,7 +238,7 @@ const MATH_ROOT_ROLES = new Set(['MathMLMath', 'math']);
 
 type AXNode = Protocol.Accessibility.AXNode;
 
-export function isHiddenIgnored(node: AXNode): boolean {
+function isHiddenIgnored(node: AXNode): boolean {
   return node.ignoredReasons?.some((r) => HIDDEN_IGNORED_REASONS.has(r.name)) === true;
 }
 
@@ -326,7 +326,7 @@ const INTERACTIVE = new Set([
   'MenuListOption',
   'PopUpButton',
 ]);
-export const DIALOG_ROLES = new Set(['dialog', 'alertdialog']);
+const DIALOG_ROLES = new Set(['dialog', 'alertdialog']);
 const FEEDBACK_ROLES = new Set(['alert', 'alertdialog', 'status']);
 export const LANDMARK_ROLES = new Set([
   'banner',
@@ -1286,7 +1286,7 @@ type ViewportWidthMetrics = {
 };
 
 /** @internal Derives physical-pixels-per-CSS-pixel scale from `Page.getLayoutMetrics`. */
-export function deviceScaleFactorFromMetrics(
+function deviceScaleFactorFromMetrics(
   metrics: ViewportWidthMetrics | undefined,
   preferVisual = false,
 ): number {

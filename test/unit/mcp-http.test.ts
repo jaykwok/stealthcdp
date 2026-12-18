@@ -13,7 +13,7 @@ import { expect } from '../fixtures/expect.ts';
 import { createBrowserMcpHttpService, startBrowserMcpHttpServer } from '../../src/mcp/http.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
-import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
+import { runCliSubcommand } from '../../src/cli/index.ts';
 import { NavigationWatcher } from '../../src/page/navigation.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { fakeFrame } from '../fixtures/mcp-scripted.ts';
@@ -397,4 +397,311 @@ test('HTTP expired session vs auth error wording and NavigationWatcher zero-CDP 
     assert.match(err.message, /waitUntil="load" \+ expect/);
     return true;
   });
+});
+
+test('HTTP sessionIdleMs defaults to manager.limits.leaseIdleMs across 2025 protocols, explicit overrides, and injected managers', async (t) => {
+  const token = 'h'.repeat(40);
+  const authHeaders = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+
+  // 1. Explicit invalid sessionIdleMs fails before constructing BrowserSessionManager (no timer leak).
+  const setIntervalMock = t.mock.method(globalThis, 'setInterval');
+  assert.throws(
+    () => createBrowserMcpHttpService({ tokens: { [token]: 'alice' }, sessionIdleMs: 0 }),
+    /session idle time/i,
+  );
+  assert.equal(setIntervalMock.mock.callCount(), 0);
+  setIntervalMock.mock.restore();
+
+  // 2. Default sessionIdleMs matches default leaseIdleMs (30 minutes).
+  const defaultSvc = createBrowserMcpHttpService({ tokens: { [token]: 'alice' } });
+  t.after(() => defaultSvc.close());
+  assert.deepEqual(defaultSvc.limits, {
+    leaseIdleMs: 1_800_000,
+    sessionIdleMs: 1_800_000,
+    sessionIdleSource: 'lease',
+    maxSessionsPerLease: 16,
+  });
+
+  // 3. Simulated 301s idle on an 8-hour lease survives for both 2025-11-25 and 2025-06-18,
+  //    both via browser options and via an injected manager, while explicit short sessionIdleMs expires.
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+
+  const eightHours = 8 * 60 * 60 * 1000;
+  const leaseMatched = createBrowserMcpHttpService({
+    tokens: { [token]: 'alice' },
+    browser: { leaseIdleMs: eightHours },
+  });
+  t.after(() => leaseMatched.close());
+  assert.equal(leaseMatched.limits.sessionIdleMs, eightHours);
+  assert.equal(leaseMatched.limits.sessionIdleSource, 'lease');
+
+  const injectedManager = new BrowserSessionManager({ leaseIdleMs: eightHours });
+  const injectedSvc = createBrowserMcpHttpService({
+    tokens: { [token]: 'alice' },
+    manager: injectedManager,
+  });
+  t.after(() => injectedSvc.close());
+  assert.equal(injectedSvc.limits.sessionIdleMs, eightHours);
+  assert.equal(injectedSvc.limits.sessionIdleSource, 'lease');
+
+  const shortExplicit = createBrowserMcpHttpService({
+    tokens: { [token]: 'alice' },
+    browser: { leaseIdleMs: eightHours },
+    sessionIdleMs: 5_000,
+  });
+  t.after(() => shortExplicit.close());
+  assert.equal(shortExplicit.limits.leaseIdleMs, eightHours);
+  assert.equal(shortExplicit.limits.sessionIdleMs, 5_000);
+  assert.equal(shortExplicit.limits.sessionIdleSource, 'explicit');
+
+  const initSession = async (
+    svc: ReturnType<typeof createBrowserMcpHttpService>,
+    protocolVersion: '2025-11-25' | '2025-06-18',
+    leaseHeader?: string,
+  ): Promise<string> => {
+    const reqHeaders: Record<string, string> = {
+      ...authHeaders,
+      ...(leaseHeader ? { 'browser-lease-id': leaseHeader } : {}),
+    };
+    const initRes = await svc.fetch(
+      new Request('http://127.0.0.1:3100/mcp', {
+        method: 'POST',
+        headers: reqHeaders,
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion,
+            capabilities: {},
+            clientInfo: { name: 'test', version: '1' },
+          },
+        }),
+      }),
+    );
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get('mcp-session-id');
+    assert.ok(sid, `expected mcp-session-id for ${protocolVersion}`);
+    await initRes.text();
+    const initializedRes = await svc.fetch(
+      new Request('http://127.0.0.1:3100/mcp', {
+        method: 'POST',
+        headers: { ...reqHeaders, 'mcp-session-id': sid },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      }),
+    );
+    assert.ok(initializedRes.status < 300);
+    await initializedRes.text();
+    return sid;
+  };
+
+  const listTools = (
+    svc: ReturnType<typeof createBrowserMcpHttpService>,
+    sid: string,
+    leaseHeader?: string,
+  ) =>
+    svc.fetch(
+      new Request('http://127.0.0.1:3100/mcp', {
+        method: 'POST',
+        headers: {
+          ...authHeaders,
+          'mcp-session-id': sid,
+          ...(leaseHeader ? { 'browser-lease-id': leaseHeader } : {}),
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      }),
+    );
+
+  const sid2025Nov = await initSession(leaseMatched, '2025-11-25', 'long-lease');
+  const sid2025Jun = await initSession(leaseMatched, '2025-06-18', 'long-lease');
+  const sidInjected = await initSession(injectedSvc, '2025-11-25', 'injected-lease');
+  const sidShort = await initSession(shortExplicit, '2025-11-25', 'short-lease');
+
+  // Advance simulated clock by 301s and let the 1000ms sweep interval run once.
+  now += 301_000;
+  await new Promise((r) => setTimeout(r, 1150));
+
+  const resNov = await listTools(leaseMatched, sid2025Nov, 'long-lease');
+  assert.equal(resNov.status, 200);
+  await resNov.text();
+
+  const resJun = await listTools(leaseMatched, sid2025Jun, 'long-lease');
+  assert.equal(resJun.status, 200);
+  await resJun.text();
+
+  const resInj = await listTools(injectedSvc, sidInjected, 'injected-lease');
+  assert.equal(resInj.status, 200);
+  await resInj.text();
+
+  // Explicit 5s sessionIdleMs expired after 301s, while the 8h lease remains valid for re-init.
+  const resShortExpired = await listTools(shortExplicit, sidShort, 'short-lease');
+  assert.equal(resShortExpired.status, 404);
+  await resShortExpired.text();
+
+  const sidReinit = await initSession(shortExplicit, '2025-11-25', 'short-lease');
+  const resReinit = await listTools(shortExplicit, sidReinit, 'short-lease');
+  assert.equal(resReinit.status, 200);
+  await resReinit.text();
+
+  // 4. Stateless MCP 2026-07-28 POST works without any mcp-session-id header.
+  const modernRes = await leaseMatched.fetch(
+    new Request('http://127.0.0.1:3100/mcp', {
+      method: 'POST',
+      headers: {
+        ...authHeaders,
+        'browser-lease-id': 'long-lease',
+        'mcp-protocol-version': '2026-07-28',
+        'mcp-method': 'tools/list',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 10,
+        method: 'tools/list',
+        params: {
+          _meta: {
+            'io.modelcontextprotocol/protocolVersion': '2026-07-28',
+            'io.modelcontextprotocol/clientCapabilities': {},
+            'io.modelcontextprotocol/clientInfo': { name: 'test', version: '1' },
+          },
+        },
+      }),
+    }),
+  );
+  assert.equal(modernRes.status, 200);
+  assert.equal(modernRes.headers.get('mcp-session-id'), null);
+  await modernRes.text();
+});
+
+test('HTTP 2025 sessions expire lazily before sweep tick while active SSE streams stay alive', async (t) => {
+  const token = 'lazy-expiry-token-12345678901234567890';
+  let now = Date.now();
+  t.mock.method(Date, 'now', () => now);
+
+  const service = createBrowserMcpHttpService({
+    tokens: { [token]: 'alice' },
+    browser: { leaseIdleMs: 600_000 },
+    sessionIdleMs: 5_000,
+  });
+  t.after(async () => {
+    await service.close();
+  });
+
+  const authHeaders = {
+    authorization: `Bearer ${token}`,
+    'content-type': 'application/json',
+    accept: 'application/json, text/event-stream',
+  };
+  const init = async (lease: string): Promise<string> => {
+    const res = await service.fetch(
+      new Request('http://127.0.0.1:3100/mcp', {
+        method: 'POST',
+        headers: { ...authHeaders, 'browser-lease-id': lease },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-11-25',
+            capabilities: {},
+            clientInfo: { name: 'lazy-test', version: '1' },
+          },
+        }),
+      }),
+    );
+    assert.equal(res.status, 200);
+    const sid = res.headers.get('mcp-session-id');
+    assert.ok(sid);
+    await res.text();
+    return sid;
+  };
+  const listTools = (sid: string, lease: string) =>
+    service.fetch(
+      new Request('http://127.0.0.1:3100/mcp', {
+        method: 'POST',
+        headers: { ...authHeaders, 'mcp-session-id': sid, 'browser-lease-id': lease },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} }),
+      }),
+    );
+
+  const sidIdle = await init('lease-idle');
+  const sidStream = await init('lease-stream');
+
+  // Open a live SSE stream on sidStream so record.active > 0 while idle clock advances.
+  const sseAbort = new AbortController();
+  const sseRes = await service.fetch(
+    new Request('http://127.0.0.1:3100/mcp', {
+      method: 'GET',
+      headers: {
+        authorization: `Bearer ${token}`,
+        accept: 'text/event-stream',
+        'mcp-session-id': sidStream,
+        'browser-lease-id': 'lease-stream',
+      },
+      signal: sseAbort.signal,
+    }),
+  );
+  assert.equal(sseRes.status, 200);
+
+  // Advance clock past sessionIdleMs WITHOUT waiting for the 1000ms sweep timer.
+  now += 5_100;
+
+  // Idle session expires immediately on access before the sweep tick runs.
+  const idleRes = await listTools(sidIdle, 'lease-idle');
+  assert.equal(idleRes.status, 404);
+  await idleRes.text();
+
+  // Session with an open SSE stream remains alive and serves requests.
+  const liveRes = await listTools(sidStream, 'lease-stream');
+  assert.equal(liveRes.status, 200);
+  await liveRes.text();
+
+  sseAbort.abort();
+  await sseRes.body?.cancel().catch(() => {});
+});
+
+test('createBrowserMcpHttpService rejects derived timeout overflow before creating manager or timers', async (t) => {
+  const token = 'derived-timeout-token-12345678901234567';
+  const origSetInterval = globalThis.setInterval;
+  let intervalCount = 0;
+  t.mock.method(globalThis, 'setInterval', (...args: Parameters<typeof setInterval>) => {
+    intervalCount++;
+    return origSetInterval(...args);
+  });
+
+  assert.throws(
+    () =>
+      createBrowserMcpHttpService({
+        tokens: { [token]: 'alice' },
+        browser: { operationTimeout: 2_147_483_647 },
+      }),
+    RangeError,
+  );
+  assert.equal(intervalCount, 0);
+
+  const manager = new BrowserSessionManager({ operationTimeout: 2_147_483_647 });
+  t.after(async () => {
+    await manager.close();
+  });
+  assert.throws(
+    () =>
+      createBrowserMcpHttpService({
+        tokens: { [token]: 'alice' },
+        manager,
+      }),
+    RangeError,
+  );
+
+  // Explicit requestTimeout & streamTimeout overrides succeed cleanly.
+  const svc = createBrowserMcpHttpService({
+    tokens: { [token]: 'alice' },
+    manager,
+    requestTimeout: 60_000,
+    streamTimeout: 60_000,
+  });
+  await svc.close();
 });

@@ -320,6 +320,33 @@ describe('CDP connection', () => {
     expect(closeErr.cause).toBe(rawClose);
     await customConn.close();
   });
+  test('PipeTransport stops dispatching remaining frames in the same chunk after close() and destroys streams even if onclose throws', async () => {
+    const readable = new PassThrough();
+    const writable = new PassThrough();
+    const pipe = new PipeTransport(readable, writable);
+    const events: string[] = [];
+    pipe.onmessage = (message) => {
+      events.push(message);
+      if (message === 'a') void pipe.close();
+    };
+    pipe.onclose = () => {
+      events.push('closed');
+    };
+    readable.write(Buffer.from('a\0b\0'));
+    expect(events).toEqual(['a', 'closed']);
+    expect(readable.destroyed).toBe(true);
+    expect(writable.destroyed).toBe(true);
+
+    const readable2 = new PassThrough();
+    const writable2 = new PassThrough();
+    const pipe2 = new PipeTransport(readable2, writable2);
+    pipe2.onclose = () => {
+      throw new Error('onclose boom');
+    };
+    expect(() => pipe2.close()).toThrow('onclose boom');
+    expect(readable2.destroyed).toBe(true);
+    expect(writable2.destroyed).toBe(true);
+  });
   test('local JSON serialization errors propagate directly without wrapping as DisconnectedError or closing the connection', async () => {
     const t = new FakeTransport();
     const c = new Connection(t);

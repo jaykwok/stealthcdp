@@ -196,17 +196,17 @@ async function readDocumentScrollMetrics(
 const numberPair = (item: z.ZodNumber) =>
   z.array(item).min(2).max(2) as unknown as z.ZodType<[number, number]>;
 
-export const modifierKeySchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
-export const modifiersSchema = z.array(modifierKeySchema).max(4).optional();
+const modifierKeySchema = z.enum(['Alt', 'Control', 'Meta', 'Shift']);
+const modifiersSchema = z.array(modifierKeySchema).max(4).optional();
 export const delayPairSchema = numberPair(z.number().min(0).max(3000));
 export const fillDelayPairSchema = numberPair(z.number().min(0).max(10_000));
 export const stepsPairSchema = numberPair(z.number().int().min(1).max(120));
-export const endpointSchema = z.union([
+const endpointSchema = z.union([
   refSchema,
   z.strictObject({ ref: refSchema }),
   z.strictObject({ x: z.number().finite(), y: z.number().finite() }),
 ]);
-export const cadenceSchema = z.enum(['instant', 'chunked']);
+const cadenceSchema = z.enum(['instant', 'chunked']);
 
 const textFileFieldSchema = z
   .string()
@@ -214,7 +214,7 @@ const textFileFieldSchema = z
   .max(500)
   .describe('Relative UTF-8 text file path inside uploadDir (mutually exclusive with text)');
 
-export function buildSingleStepSchema(allowUpload: boolean, includeDialog = true) {
+export function buildSingleStepSchema(allowUpload: boolean) {
   const fillBase = {
     action: z.literal('fill'),
     ref: refSchema.optional(),
@@ -329,15 +329,6 @@ export function buildSingleStepSchema(allowUpload: boolean, includeDialog = true
           }),
         ]
       : []),
-    ...(includeDialog
-      ? [
-          z.strictObject({
-            action: z.literal('dialog'),
-            accept: z.boolean(),
-            promptText: z.string().max(10_000).optional(),
-          }),
-        ]
-      : []),
     waitStepSchema,
   ] as const;
   return z.discriminatedUnion(
@@ -347,6 +338,31 @@ export function buildSingleStepSchema(allowUpload: boolean, includeDialog = true
 }
 
 export type ExecutableStep = z.infer<ReturnType<typeof buildSingleStepSchema>>;
+
+export type DialogStep = {
+  action: 'dialog';
+  accept: boolean;
+  promptText?: string;
+};
+
+const REF_FRAME_EXAMPLES: Record<string, readonly [refEx: string, targetEx: string]> = {
+  click: [
+    '{"action":"click","ref":"e1"}',
+    '{"action":"click","target":{"css":"#ok"},"frame":{"name":"checkout"}}',
+  ],
+  fill: [
+    '{"action":"fill","ref":"e1","text":"hello"}',
+    '{"action":"fill","target":{"css":"#note"},"frame":{"name":"checkout"},"text":"hello"}',
+  ],
+  select: [
+    '{"action":"select","ref":"e1","values":["US"]}',
+    '{"action":"select","target":{"css":"#country"},"frame":{"name":"checkout"},"values":["US"]}',
+  ],
+  check: [
+    '{"action":"check","ref":"e1","checked":true}',
+    '{"action":"check","target":{"role":"checkbox","name":"Agree"},"frame":{"name":"checkout"},"checked":true}',
+  ],
+};
 
 function validateRefOrTargetStep(step: {
   action: string;
@@ -360,7 +376,13 @@ function validateRefOrTargetStep(step: {
   }
   if (step.ref !== undefined) {
     if (step.frameId !== undefined || step.frame !== undefined) {
-      throw new TypeError(`${step.action} with "ref" cannot specify "frameId" or "frame"`);
+      const [refEx, targetEx] = REF_FRAME_EXAMPLES[step.action] ?? [
+        `{"action":"${step.action}","ref":"e1"}`,
+        `{"action":"${step.action}","target":{"css":"#ok"},"frame":{"name":"checkout"}}`,
+      ];
+      throw new TypeError(
+        `${step.action} with "ref" cannot specify "frameId" or "frame" (e.g. ${refEx} or ${targetEx})`,
+      );
     }
     return;
   }
@@ -418,7 +440,9 @@ export function validateInteractionStep(
         throw new Error('textFile is disabled; the host must configure an upload directory');
       }
       if (hasTextFile && !step.ref) {
-        throw new TypeError('type action with "textFile" requires "ref"');
+        throw new TypeError(
+          'type action with "textFile" requires "ref" (e.g. {"action":"type","ref":"e1","textFile":"body.txt"}; use "fill" for dynamic "target")',
+        );
       }
       if (step.replace && !step.ref) {
         throw new TypeError('type action with replace: true requires ref');
@@ -449,6 +473,12 @@ export function validateInteractionStep(
         throw new TypeError(
           'Give either "direction" or wheel deltas ("deltaX"/"deltaY"), not both',
         );
+      }
+      if (step.to !== undefined && step.amount !== undefined) {
+        throw new TypeError('"amount" cannot be combined with "to"');
+      }
+      if (step.to !== undefined && step.direction !== undefined) {
+        throw new TypeError('Give either "to" or "direction", not both');
       }
       if (step.pages !== undefined && !step.direction) {
         throw new TypeError('"pages" requires "direction"');
@@ -573,7 +603,7 @@ async function enrichErrorWithDiagnostics(
 export async function executeInteractionStep(options: {
   session: BrowserMcpSession;
   tab: Tab;
-  step: ExecutableStep;
+  step: ExecutableStep | DialogStep;
   preparedWait?: NormalizedWaitStep;
   exec: ToolExecution;
   signal: AbortSignal;

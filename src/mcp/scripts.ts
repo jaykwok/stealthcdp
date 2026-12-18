@@ -12,9 +12,9 @@ import {
 } from 'node:fs/promises';
 import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
-import { writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
+import { readBoundedRegularFile, writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
 
-export const MAX_SCRIPT_FILE_BYTES = 64 * 1024;
+const MAX_SCRIPT_FILE_BYTES = 64 * 1024;
 /** Raw decoded byte limit for inline `saveAs` artifacts (matches the 16 MiB base64/JSON wire cap). */
 export const MAX_ARTIFACT_BYTES = 12 * 1024 * 1024;
 /** Max raw byte limit for chunked binary (`Blob` / `ArrayBuffer`) streaming `saveAs` artifacts. */
@@ -98,7 +98,7 @@ function maybeRealpathSync(dir: string): string {
  * Returns true if two directory paths are identical or one is nested inside the other
  * (comparing both logical `resolve()` paths and existing `realpathSync()` paths).
  */
-export function directoriesOverlap(dirA: string, dirB: string): boolean {
+function directoriesOverlap(dirA: string, dirB: string): boolean {
   const resA = resolve(dirA);
   const resB = resolve(dirB);
   if (isSameOrInside(resA, resB) || isSameOrInside(resB, resA)) return true;
@@ -202,7 +202,9 @@ export async function resolveScriptFile(
   scriptDir: string | undefined,
   scriptFile: string,
   forbiddenDirs: ReadonlyArray<string | undefined> = [],
+  options: { signal?: AbortSignal } = {},
 ): Promise<string> {
+  options.signal?.throwIfAborted();
   if (!scriptDir) {
     throw new Error('Running script files requires the host to configure scriptDir');
   }
@@ -268,23 +270,17 @@ export async function resolveScriptFile(
     }
   }
 
-  const handle = await open(realTarget, 'r');
-  try {
-    const info = await handle.stat();
-    if (!info.isFile()) {
-      throw new TypeError('scriptFile must be a regular file');
-    }
-    if (info.size > MAX_SCRIPT_FILE_BYTES) {
-      throw new RangeError(`Script file exceeds ${MAX_SCRIPT_FILE_BYTES} bytes`);
-    }
-    const source = await handle.readFile({ encoding: 'utf8' });
-    if (!source.trim()) {
-      throw new TypeError('Script file is empty');
-    }
-    return source;
-  } finally {
-    await handle.close().catch(() => {});
+  const raw = await readBoundedRegularFile(realTarget, {
+    maxBytes: MAX_SCRIPT_FILE_BYTES,
+    signal: options.signal,
+    onNotRegular: () => new TypeError('scriptFile must be a regular file'),
+    onExceed: () => new RangeError(`Script file exceeds ${MAX_SCRIPT_FILE_BYTES} bytes`),
+  });
+  const source = raw.toString('utf8');
+  if (!source.trim()) {
+    throw new TypeError('Script file is empty');
   }
+  return source;
 }
 
 function splitStemExt(filename: string): { stem: string; ext: string } {

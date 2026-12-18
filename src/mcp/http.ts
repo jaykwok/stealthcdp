@@ -23,7 +23,14 @@ import {
 } from './protocol.ts';
 import { serveFetch } from './serve.ts';
 import { handoffResponse } from './handoff.ts';
-import { jsonError, matchCredential, positiveMs, validateCredentials } from './auth.ts';
+import {
+  DEFAULT_OPERATION_TIMEOUT_MS,
+  jsonError,
+  matchCredential,
+  positiveMs,
+  resolveDerivedHttpTimeouts,
+  validateCredentials,
+} from './auth.ts';
 import { positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserMcpHttpOptions {
@@ -38,7 +45,10 @@ export interface BrowserMcpHttpOptions {
   maxRequestsPerLease?: number;
   /** Max concurrent stateful 2025-era MCP sessions per lease on `/mcp`; defaults to `16`. */
   maxSessionsPerLease?: number;
-  /** Idle timeout in ms for stateful 2025-era MCP sessions; defaults to `300_000` (5 minutes). */
+  /**
+   * Idle timeout in ms for stateful 2025-era MCP sessions; defaults to the manager's
+   * `limits.leaseIdleMs` (`1_800_000`, 30 minutes).
+   */
   sessionIdleMs?: number;
   /** Defaults to max(35s, operationTimeout + 5s). */
   requestTimeout?: number;
@@ -55,8 +65,16 @@ export interface BrowserMcpHttpOptions {
   onShutdown?: () => void;
 }
 
+export interface BrowserMcpHttpLimits {
+  readonly leaseIdleMs: number;
+  readonly sessionIdleMs: number;
+  readonly sessionIdleSource: 'explicit' | 'lease';
+  readonly maxSessionsPerLease: number;
+}
+
 export interface BrowserMcpHttpService {
   readonly manager: BrowserSessionManager;
+  readonly limits: BrowserMcpHttpLimits;
   fetch(request: Request): Promise<Response>;
   close(): Promise<void>;
 }
@@ -142,6 +160,10 @@ function createLegacySessionPool(
       const id = request.headers.get('mcp-session-id');
       const message = body as { method?: string } | undefined;
       let record = id ? sessions.get(id) : undefined;
+      if (record && !record.active && Date.now() - record.lastUsed >= options.idleMs) {
+        void closeRecord(record).catch(options.onerror);
+        record = undefined;
+      }
       if (id && !record)
         return jsonError(
           404,
@@ -242,24 +264,38 @@ function httpService(options: BrowserMcpHttpOptions): {
   const maxBody = positiveInt(options.maxRequestBodySize ?? 256 * 1024, 'body size');
   const maxRequests = positiveInt(options.maxRequestsPerLease ?? 16, 'requests per lease');
   const maxSessions = positiveInt(options.maxSessionsPerLease ?? 16, 'sessions per lease');
-  const sessionIdleMs = positiveMs(options.sessionIdleMs ?? 300_000, 'session idle time');
+  if (options.sessionIdleMs !== undefined) positiveMs(options.sessionIdleMs, 'session idle time');
   if (options.requestTimeout !== undefined) positiveMs(options.requestTimeout, 'request timeout');
   if (options.streamTimeout !== undefined) positiveMs(options.streamTimeout, 'stream timeout');
+  const expectedOperationTimeout = options.manager
+    ? options.manager.limits.operationTimeout
+    : positiveMs(
+        options.browser?.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT_MS,
+        'operationTimeout',
+      );
+  const { requestTimeout: timeout, streamTimeout } = resolveDerivedHttpTimeouts(
+    expectedOperationTimeout,
+    options.requestTimeout,
+    options.streamTimeout,
+  );
   const manager = options.manager ?? new BrowserSessionManager(options.browser);
+  const sessionIdleSource: BrowserMcpHttpLimits['sessionIdleSource'] =
+    options.sessionIdleMs !== undefined ? 'explicit' : 'lease';
+  const sessionIdleMs = positiveMs(
+    options.sessionIdleMs ?? manager.limits.leaseIdleMs,
+    'session idle time',
+  );
+  const httpLimits: BrowserMcpHttpLimits = {
+    leaseIdleMs: manager.limits.leaseIdleMs,
+    sessionIdleMs,
+    sessionIdleSource,
+    maxSessionsPerLease: maxSessions,
+  };
   const endpoints = new Map<string, Endpoint>();
   const lifetime = new AbortController();
   let closed = false,
     shuttingDown = false,
     closing: Promise<void> | undefined;
-  const operation = manager.limits.operationTimeout;
-  const timeout = positiveMs(
-    options.requestTimeout ?? Math.max(35000, operation + 5000),
-    'request timeout',
-  );
-  const streamTimeout = positiveMs(
-    options.streamTimeout ?? Math.max(60000, operation + 10000),
-    'stream timeout',
-  );
   const report = (error: unknown) => {
     try {
       options.onError?.(error instanceof Error ? error : new Error(String(error)));
@@ -405,6 +441,7 @@ function httpService(options: BrowserMcpHttpOptions): {
 
   const service: BrowserMcpHttpService = {
     manager,
+    limits: httpLimits,
     async fetch(original: Request): Promise<Response> {
       if (closed) return error(503, 'Service stopping');
       const url = new URL(original.url),
@@ -646,6 +683,7 @@ export async function startBrowserMcpHttpServer(
   return {
     url: `http://${hostText}:${server.port}`,
     manager: service.manager,
+    limits: service.limits,
     fetch: (req) => service.fetch(req),
     async close() {
       try {

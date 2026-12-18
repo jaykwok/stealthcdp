@@ -48,7 +48,9 @@ export class PipeTransport implements Transport {
   constructor(readable: Readable, writable: Writable, maxBytes?: number) {
     this.readable = readable;
     this.writable = writable;
-    const decoder = new PipeDecoder((m) => this.onmessage?.(m), maxBytes);
+    const decoder = new PipeDecoder((m) => {
+      if (!this.closed) this.onmessage?.(m);
+    }, maxBytes);
     readable.on('data', (b: Buffer) => {
       try {
         decoder.push(b);
@@ -71,9 +73,12 @@ export class PipeTransport implements Transport {
   private fail(error: Error): void {
     if (this.closed) return;
     this.closed = true;
-    this.onclose?.(error);
-    this.readable.destroy();
-    this.writable.destroy();
+    try {
+      this.onclose?.(error);
+    } finally {
+      this.readable.destroy();
+      this.writable.destroy();
+    }
   }
   send(message: string): Promise<void> {
     if (this.closed) return Promise.reject(new DisconnectedError('CDP pipe is closed'));

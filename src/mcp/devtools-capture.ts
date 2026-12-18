@@ -495,6 +495,9 @@ export class DevtoolsCaptureManager {
   ): Promise<{ capturing: boolean; runtimeEnabled: boolean }> {
     const rawTabId = tab.id;
     const existing = this.consoles.get(rawTabId);
+    if (action !== 'start' && options.includeRuntime !== undefined) {
+      throw new TypeError('includeRuntime is only supported for consoleCapture action="start"');
+    }
     if (action === 'clear') {
       if (existing) existing.entries.length = 0;
       return { capturing: !!existing, runtimeEnabled: existing?.runtimeEnabled ?? false };

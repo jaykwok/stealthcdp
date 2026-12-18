@@ -1,6 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
+import fsPromises, {
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  rm,
+  symlink,
+  writeFile,
+} from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -1483,5 +1492,144 @@ test('browser_evaluate and browser_run_script enforce one shared deadline across
         }
       }
     }
+  }
+});
+
+test('resolveScriptFile enforces 64 KiB + 1 byte bounded reads, supports AbortSignal cancellation, and propagates boundedSignal timeout', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-script-bounded-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const exactScript = join(dir, 'exact-64k.js');
+  const exactPrefix = 'return "';
+  const exactSuffix = '";';
+  const exactBody = `${exactPrefix}${'x'.repeat(65_536 - exactPrefix.length - exactSuffix.length)}${exactSuffix}`;
+  await writeFile(exactScript, exactBody, 'utf8');
+  assert.equal((await resolveScriptFile(dir, 'exact-64k.js')).length, 65_536);
+
+  const growScript = join(dir, 'grow.js');
+  await writeFile(growScript, 'return 1;', 'utf8');
+
+  const origOpen = fsPromises.open;
+  let totalRead = 0;
+  let calls = 0;
+  let closed = false;
+  let abortCtrl: AbortController | undefined;
+  const openSpy = t.mock.method(
+    fsPromises,
+    'open',
+    async (...args: Parameters<typeof fsPromises.open>) => {
+      const realHandle = await origOpen(...args);
+      const huge = Buffer.alloc(120_000, 0x61);
+      totalRead = 0;
+      calls = 0;
+      closed = false;
+      return {
+        stat: async () => ({ isFile: () => true, size: 9 }),
+        read: async (buf: Buffer, offset: number, length: number, position: number | null) => {
+          calls++;
+          if (abortCtrl && calls === 1) abortCtrl.abort(new Error('script-read-abort'));
+          const pos = position ?? totalRead;
+          const count = Math.min(length, Math.max(0, huge.length - pos));
+          huge.copy(buf, offset, pos, pos + count);
+          totalRead += count;
+          return { bytesRead: count, buffer: buf };
+        },
+        close: async () => {
+          closed = true;
+          await realHandle.close();
+        },
+      } as unknown as Awaited<ReturnType<typeof fsPromises.open>>;
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(resolveScriptFile(dir, 'grow.js'), /Script file exceeds 65536 bytes/);
+    assert.equal(totalRead, 65_537, 'resolveScriptFile must stop reading at 64 KiB + 1 byte');
+    assert.equal(closed, true);
+
+    abortCtrl = new AbortController();
+    await assert.rejects(
+      resolveScriptFile(dir, 'grow.js', [], { signal: abortCtrl.signal }),
+      /script-read-abort/,
+    );
+    assert.equal(calls, 1);
+    assert.equal(closed, true);
+  } finally {
+    abortCtrl = undefined;
+    openSpy.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // Real MCP boundedSignal timeout propagation: slow first chunk times out before chunk 2 and closes handle.
+  const scriptDir = join(dir, 'scripts-sub');
+  const uploadDir = join(dir, 'uploads-sub');
+  await mkdir(scriptDir);
+  await mkdir(uploadDir);
+  await writeFile(join(scriptDir, 'slow.js'), 'return 1;', 'utf8');
+  await writeFile(join(uploadDir, 'slow.txt'), 'hello', 'utf8');
+  const f = await agentFixture(t, {
+    scriptDir,
+    uploadDir,
+    extensions: ['evaluate', 'run_script'],
+  });
+  await f.tool('browser_navigate', { action: 'open' });
+
+  let slowReadCalls = 0;
+  let slowClosed = false;
+  const slowOpenSpy = t.mock.method(
+    fsPromises,
+    'open',
+    async (...args: Parameters<typeof fsPromises.open>) => {
+      const realHandle = await origOpen(...args);
+      const payload = Buffer.alloc(65_000, 0x61);
+      slowReadCalls = 0;
+      slowClosed = false;
+      return {
+        stat: async () => ({ isFile: () => true, size: 65_000 }),
+        read: async (buf: Buffer, offset: number, length: number, position: number | null) => {
+          slowReadCalls++;
+          await tick(140);
+          const pos = position ?? 0;
+          const count = Math.min(length, 32_768, Math.max(0, payload.length - pos));
+          payload.copy(buf, offset, pos, pos + count);
+          return { bytesRead: count, buffer: buf };
+        },
+        close: async () => {
+          slowClosed = true;
+          await realHandle.close();
+        },
+      } as unknown as Awaited<ReturnType<typeof fsPromises.open>>;
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    // (a) browser_run_script times out in preflight, stops after chunk 1, and closes handle.
+    const runRes = await f.tool('browser_run_script', { scriptFile: 'slow.js', timeout: 55 });
+    const runData = reported(runRes);
+    assert.equal(runRes.isError, true);
+    assert.equal(runData.error, 'TimeoutError');
+    assert.equal(runData.failedPhase, 'preflight');
+    assert.equal(runData.scriptCompleted, false);
+    assert.equal(runData.retryable, true);
+    await tick(160);
+    assert.equal(slowReadCalls, 1);
+    assert.equal(slowClosed, true);
+
+    // (b) browser_act textFile also times out before step 0, stops after chunk 1, and closes handle.
+    const actRes = await f.tool('browser_act', {
+      steps: [{ action: 'fill', target: { css: '#q' }, textFile: 'slow.txt' }],
+      timeout: 55,
+    });
+    const actData = reported(actRes);
+    assert.equal(actRes.isError, true);
+    assert.equal(actData.error, 'TimeoutError');
+    assert.equal(actData.completedSteps, 0);
+    assert.equal(actData.retryable, true);
+    await tick(160);
+    assert.equal(slowReadCalls, 1);
+    assert.equal(slowClosed, true);
+  } finally {
+    slowOpenSpy.mock.restore();
+    syncBuiltinESMExports();
   }
 });

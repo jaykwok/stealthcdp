@@ -9,6 +9,7 @@ import { Element } from '../../src/dom/element.ts';
 import { StaleElementError } from '../../src/errors.ts';
 import {
   armExpectation,
+  normalizeActExpect,
   normalizeCondition,
   verifyExpectation,
   waitForDocumentCondition,
@@ -281,7 +282,13 @@ test('browser_act watches targeted child iframe and tracks per-frame loading ind
   } as any;
   await assert.rejects(
     () =>
-      verifyExpectation(fakeSession, fakeTab, { download: true }, armed, { timeout: 200, signal }),
+      verifyExpectation(
+        fakeSession,
+        fakeTab,
+        normalizeActExpect({ download: true }, { allowDownload: true }),
+        armed,
+        { timeout: 200, signal },
+      ),
     (err: unknown) => {
       assert.ok(err instanceof Error);
       assert.match(err.message, /state="canceled"/);
@@ -1876,10 +1883,16 @@ test('value stability cleanup enforces deadline and abort signal, and pollCondit
           stableMs: 0,
         });
         const run = () =>
-          verifyExpectation(f.session, tab, { ref, value: 'OK', stableMs: 0 }, armed, {
-            timeout: 400,
-            signal: ac.signal,
-          });
+          verifyExpectation(
+            f.session,
+            tab,
+            normalizeActExpect({ ref, value: 'OK', stableMs: 0 }, { allowDownload: false }),
+            armed,
+            {
+              timeout: 400,
+              signal: ac.signal,
+            },
+          );
         if (cancelDuringCleanup) await assert.rejects(run, /cancelled-in-cleanup/);
         else assert.equal((await run()).matched, true);
       } else {

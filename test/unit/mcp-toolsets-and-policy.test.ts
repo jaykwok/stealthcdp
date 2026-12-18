@@ -6,8 +6,8 @@ import { test, type TestContext } from 'node:test';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { Browser, Element } from '../../src/index.ts';
-import { parseServerArgs } from '../../src/mcp/cli.ts';
-import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
+import { parseServerArgs } from '../../src/cli/server-args.ts';
+import { runCliSubcommand } from '../../src/cli/index.ts';
 import {
   AGENT_MCP_TOOLS,
   BrowserSessionManager,

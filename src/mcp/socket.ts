@@ -14,8 +14,21 @@ import {
 } from '@modelcontextprotocol/server';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
 import { createBrowserMcpServer, serveBrowserMcpDualEra } from './server.ts';
-import { matchCredential, positiveMs, validateCredentials } from './auth.ts';
+import {
+  DEFAULT_OPERATION_TIMEOUT_MS,
+  matchCredential,
+  positiveMs,
+  resolveDerivedSocketWriteTimeout,
+  validateCredentials,
+} from './auth.ts';
 import { positiveInt } from '../utils.ts';
+
+export const DEFAULT_SOCKET_MAX_MESSAGE_BYTES = 256 * 1024;
+
+/** Computes the exact UTF-8 NDJSON wire frame size (including trailing newline) for an MCP message. */
+export function socketJsonRpcFrameBytes(message: JSONRPCMessage): number {
+  return Buffer.byteLength(JSON.stringify(message), 'utf8') + 1;
+}
 
 export interface BrowserMcpSocketOptions {
   tokens: Record<string, string>;
@@ -43,9 +56,8 @@ export interface BrowserMcpSocketClientOptions {
   token: string;
   /** Omit to create a lease. Keep the returned leaseId to reconnect. */
   leaseId?: string;
-  /** @internal Authenticated server PID reported during socket handshake, when available. */
-  serverPid?: number;
   handshakeTimeout?: number;
+  maxMessageSize?: number;
 }
 function localPath(path: string) {
   if (process.platform === 'win32') {
@@ -63,14 +75,17 @@ async function line(socket: Socket, timeout: number): Promise<unknown> {
       clearTimeout(timer);
       socket.off('data', data);
       socket.off('error', fail);
-      socket.off('end', stop);
-      socket.off('close', stop);
+      socket.off('end', onClose);
+      socket.off('close', onClose);
     };
-    const fail = (cause?: Error) => {
+    const fail = (cause?: Error, emptyClose = false) => {
       cleanup();
-      reject(new Error('Socket authentication failed or timed out', { cause }));
+      const err = new Error('Socket authentication failed or timed out', { cause });
+      if (emptyClose) Object.assign(err, { emptyClose: true });
+      reject(err);
     };
     const stop = () => fail();
+    const onClose = () => fail(undefined, buffer.length === 0);
     const data = (chunk: Buffer) => {
       const newline = chunk.indexOf(10);
       const part = newline < 0 ? chunk : chunk.subarray(0, newline);
@@ -88,12 +103,12 @@ async function line(socket: Socket, timeout: number): Promise<unknown> {
         stop();
       }
     };
-    socket.on('data', data).once('error', fail).once('end', stop).once('close', stop);
+    socket.on('data', data).once('error', fail).once('end', onClose).once('close', onClose);
     socket.resume();
   });
 }
 
-/** @internal Returns true on Windows or when `dir` is a real, owner-only (`0700`) directory. */
+/** @internal Returns true on Windows or when `dir` is a real directory owned by the current uid with zero group/other permission bits (`(mode & 0o077) === 0`). */
 export async function isOwnerOnlyRealDir(dir: string): Promise<boolean> {
   if (process.platform === 'win32') return true;
   try {
@@ -151,7 +166,7 @@ class SocketTransport implements Transport {
   constructor(
     socket: Socket,
     limits = {
-      messages: 256 * 1024,
+      messages: DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
       output: 8 * 1024 * 1024,
       requests: 16,
       write: 60000,
@@ -206,7 +221,7 @@ class SocketTransport implements Transport {
   async send(message: JSONRPCMessage) {
     if (this.closed || this.socket.destroyed || !this.socket.writable)
       throw new Error('Socket transport closed');
-    const size = Buffer.byteLength(JSON.stringify(message)) + 1;
+    const size = socketJsonRpcFrameBytes(message);
     if (size + this.socket.writableLength > this.limits.output) {
       this.fail(new Error('Socket output buffer limit exceeded'));
       throw new Error('Socket output buffer limit exceeded');
@@ -247,7 +262,10 @@ export async function startBrowserMcpSocketServer(
   if (options.manager && options.browser) throw new TypeError('Choose manager or browser options');
   const connectionLimit = positiveInt(options.maxConnections ?? 32, 'maxConnections');
   const handshakeTimeout = positiveMs(options.handshakeTimeout ?? 5000, 'handshakeTimeout');
-  const messagesLimit = positiveInt(options.maxMessageSize ?? 256 * 1024, 'maxMessageSize');
+  const messagesLimit = positiveInt(
+    options.maxMessageSize ?? DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
+    'maxMessageSize',
+  );
   const outputLimit = positiveInt(
     options.maxOutputBufferSize ?? 8 * 1024 * 1024,
     'maxOutputBufferSize',
@@ -257,6 +275,16 @@ export async function startBrowserMcpSocketServer(
     'maxRequestsPerConnection',
   );
   if (options.writeTimeout !== undefined) positiveMs(options.writeTimeout, 'writeTimeout');
+  const expectedOperationTimeout = options.manager
+    ? options.manager.limits.operationTimeout
+    : positiveMs(
+        options.browser?.operationTimeout ?? DEFAULT_OPERATION_TIMEOUT_MS,
+        'operationTimeout',
+      );
+  const writeTimeout = resolveDerivedSocketWriteTimeout(
+    expectedOperationTimeout,
+    options.writeTimeout,
+  );
   // Everything that can be refused outright is, before a temporary directory or manager exists.
   let path =
     options.path ??
@@ -271,10 +299,7 @@ export async function startBrowserMcpSocketServer(
     messages: messagesLimit,
     output: outputLimit,
     requests: requestsLimit,
-    write: positiveMs(
-      options.writeTimeout ?? Math.max(60000, manager.limits.operationTimeout + 10000),
-      'writeTimeout',
-    ),
+    write: writeTimeout,
   };
   let directory: string | undefined;
   const connections = new Map<
@@ -306,12 +331,14 @@ export async function startBrowserMcpSocketServer(
       (async () => {
         try {
           const auth = (await line(socket, handshakeTimeout)) as Record<string, unknown> | null;
+          const isPing = auth !== null && auth.action === 'ping' && auth.leaseId === undefined;
           const isShutdown =
             auth !== null &&
             auth.action === 'shutdown' &&
             auth.leaseId === undefined &&
             typeof options.onShutdown === 'function';
-          const allowedKeys = isShutdown
+          const isControl = isPing || isShutdown;
+          const allowedKeys = isControl
             ? ['type', 'token', 'action']
             : ['type', 'token', 'leaseId'];
           if (
@@ -319,7 +346,7 @@ export async function startBrowserMcpSocketServer(
             auth.type !== 'stealthcdp-auth' ||
             typeof auth.token !== 'string' ||
             Object.keys(auth).some((k) => !allowedKeys.includes(k)) ||
-            (!isShutdown &&
+            (!isControl &&
               auth.leaseId !== undefined &&
               (typeof auth.leaseId !== 'string' || auth.leaseId.length > 200))
           )
@@ -327,6 +354,12 @@ export async function startBrowserMcpSocketServer(
           const principal = matchCredential(credentials, auth.token);
           if (!principal || closing || socket.destroyed)
             throw new Error('Socket authentication failed');
+          if (isPing) {
+            socket.end(
+              JSON.stringify({ type: 'stealthcdp-auth', ok: true, pid: process.pid }) + '\n',
+            );
+            return;
+          }
           if (isShutdown) {
             socket.end(
               JSON.stringify({ type: 'stealthcdp-auth', shutdown: true, pid: process.pid }) + '\n',
@@ -433,10 +466,15 @@ export class BrowserMcpSocketClientTransport implements Transport {
   private closed = false;
   private options: BrowserMcpSocketClientOptions;
   private handshakeTimeout: number;
+  private maxMessageSize: number;
   constructor(options: BrowserMcpSocketClientOptions) {
     this.options = options;
     localPath(options.path);
     this.handshakeTimeout = positiveMs(options.handshakeTimeout ?? 5000, 'handshakeTimeout');
+    this.maxMessageSize = positiveInt(
+      options.maxMessageSize ?? DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
+      'maxMessageSize',
+    );
   }
   async start() {
     if (this.started || this.closed) throw new Error('Socket client already started or closed');
@@ -468,7 +506,7 @@ export class BrowserMcpSocketClientTransport implements Transport {
           : undefined;
       this.wire = new SocketTransport(socket, {
         messages: 8 * 1024 * 1024,
-        output: 256 * 1024,
+        output: this.maxMessageSize,
         requests: 64,
         write: 60000,
       });
@@ -483,6 +521,21 @@ export class BrowserMcpSocketClientTransport implements Transport {
   }
   async send(message: JSONRPCMessage) {
     if (!this.wire) throw new Error('Socket client not connected');
+    const frameBytes = socketJsonRpcFrameBytes(message);
+    if (frameBytes > this.maxMessageSize) {
+      const method = 'method' in message ? message.method : undefined;
+      const params =
+        'params' in message && message.params && typeof message.params === 'object'
+          ? (message.params as Record<string, unknown>)
+          : undefined;
+      const hint =
+        method === 'tools/call' && params?.name === 'browser_act'
+          ? '; pass large text via uploadDir "textFile" (--text-file) instead of inline text'
+          : '';
+      throw new RangeError(
+        `Socket MCP request frame (${frameBytes} bytes) exceeds the ${this.maxMessageSize}-byte limit${hint}`,
+      );
+    }
     await this.wire.send(message);
   }
   async close() {

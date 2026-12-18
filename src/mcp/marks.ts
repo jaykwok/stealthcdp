@@ -170,11 +170,9 @@ export async function markedScreenshot(
   session: BrowserMcpSession,
   tabId: string,
   marks: 'interactive' | 'all',
-  scaleOrOptions: number | MarkedScreenshotOptions | undefined,
+  options: MarkedScreenshotOptions = {},
   signal: AbortSignal,
 ): Promise<{ image: Buffer; legend: LegendEntry[]; truncated: boolean }> {
-  const options: MarkedScreenshotOptions =
-    typeof scaleOrOptions === 'number' ? { scale: scaleOrOptions } : (scaleOrOptions ?? {});
   const tab = session.tab(tabId);
   const snapshot = await session.snapshot(
     tabId,

@@ -1,4 +1,4 @@
-import {
+import fsPromises, {
   mkdir,
   mkdtemp,
   readdir,
@@ -8,6 +8,7 @@ import {
   symlink,
   writeFile,
 } from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join, sep } from 'node:path';
 import { test, type TestContext } from 'node:test';
@@ -29,7 +30,7 @@ import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import assert from 'node:assert/strict';
-import { EventHub, poll } from '../../src/utils.ts';
+import { EventHub, poll, removeTree } from '../../src/utils.ts';
 import { createLaunchedMcpFixture } from '../fixtures/mcp-scripted.ts';
 
 const free = new AbortController().signal;
@@ -918,6 +919,9 @@ test('BrowserPool retains entries whose close() failed so subsequent close() ret
     get closed() {
       return closed;
     },
+    get needsClose() {
+      return !closed;
+    },
     input: { blocked: false },
     async newContext() {
       return { id: 'ctx-1', async close() {} };
@@ -1320,4 +1324,135 @@ test('SessionStatus and browser://state expose permanent connection-level inputB
   assert.equal(JSON.parse(stateText).inputBlocked, true);
   assert.doesNotMatch(stateText, /SECRET_CLEANUP_DETAIL/);
   assert.equal(reported(await f.tool('browser_tabs')).inputBlocked, true);
+});
+
+test('download cursors clear on tab close and session release, and readTextFile enforces bounded chunked reads', async (t) => {
+  await using chrome = await ScriptedChrome.start();
+  chrome.handle('Browser.setDownloadBehavior', () => {});
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-cursors-text-'));
+  t.after(() => removeTree(dir));
+  const manager = new BrowserSessionManager({
+    connect: { endpoint: chrome.endpoint },
+    downloadDir: dir,
+    uploadDir: dir,
+  });
+  t.after(() => manager.close());
+  const lease = manager.create('cursor-test');
+  const session = manager.session('cursor-test', lease.id);
+
+  // 1. Create and close 105 tabs each with a canceled download + waitForDownload.
+  for (let i = 0; i < 105; i++) {
+    const tab = await session.newTab(new AbortController().signal, 'about:blank');
+    const alias = session.tabAlias(tab.id);
+    const guid = `dl-cursor-${i}`;
+    chrome.emit('Browser.downloadWillBegin', {
+      frameId: tab.mainFrame.id,
+      guid,
+      url: `https://example.test/f-${i}.bin`,
+      suggestedFilename: `f-${i}.bin`,
+    });
+    chrome.emit('Browser.downloadProgress', {
+      guid,
+      totalBytes: 10,
+      receivedBytes: 0,
+      state: 'canceled',
+    });
+    await session.waitForDownload(alias, undefined, { timeout: 2000 });
+    await tab.close();
+  }
+  const cursors = (session as unknown as { downloadCursors: Map<string, number> }).downloadCursors;
+  assert.equal(cursors.size, 0, 'closed tabs must remove their download wait cursors');
+  assert.equal(
+    session.downloadList({}).length,
+    100,
+    'bounded 100-entry download history preserved',
+  );
+
+  // 2. readTextFile uses bounded chunked reads: caps concurrent growth at MAX_TEXT_FILE_BYTES + 1
+  //    and stops between chunks when cancelled via options.signal.
+  const sampleFile = join(dir, 'growing.txt');
+  await writeFile(sampleFile, 'hello', 'utf8');
+  const exactTextFile = join(dir, 'exact-100k-chars.txt');
+  await writeFile(exactTextFile, 'a'.repeat(100_000), 'utf8');
+  assert.equal((await session.readTextFile('exact-100k-chars.txt')).length, 100_000);
+
+  const origOpen = fsPromises.open;
+  let totalReadBytes = 0;
+  let readCalls = 0;
+  let handleClosed = false;
+  let abortOnFirstRead: AbortController | undefined;
+  const openSpy = t.mock.method(
+    fsPromises,
+    'open',
+    async (...args: Parameters<typeof fsPromises.open>) => {
+      const realHandle = await origOpen(...args);
+      const fakePayload = Buffer.alloc(500_000, 0x61);
+      handleClosed = false;
+      totalReadBytes = 0;
+      readCalls = 0;
+      return {
+        stat: async () => ({ isFile: () => true, size: 5 }),
+        read: async (buf: Buffer, offset: number, length: number, position: number | null) => {
+          readCalls++;
+          if (abortOnFirstRead && readCalls === 1) {
+            abortOnFirstRead.abort(new Error('textfile-mid-abort'));
+          }
+          const pos = position ?? totalReadBytes;
+          const count = Math.min(length, Math.max(0, fakePayload.length - pos));
+          fakePayload.copy(buf, offset, pos, pos + count);
+          totalReadBytes += count;
+          return { bytesRead: count, buffer: buf };
+        },
+        close: async () => {
+          handleClosed = true;
+          await realHandle.close();
+        },
+      } as unknown as Awaited<ReturnType<typeof fsPromises.open>>;
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(
+      session.readTextFile('growing.txt'),
+      /Text file exceeds 400000 bytes limit \(400001 bytes\)/,
+    );
+    assert.equal(
+      totalReadBytes,
+      400_001,
+      'readTextFile must never read past MAX_TEXT_FILE_BYTES + 1',
+    );
+    assert.equal(handleClosed, true);
+
+    abortOnFirstRead = new AbortController();
+    await assert.rejects(
+      session.readTextFile('growing.txt', { signal: abortOnFirstRead.signal }),
+      /textfile-mid-abort/,
+    );
+    assert.equal(readCalls, 1, 'readTextFile must stop immediately after chunk observing abort');
+    assert.equal(handleClosed, true);
+  } finally {
+    abortOnFirstRead = undefined;
+    openSpy.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  // 3. Session release clears any remaining live-tab download cursors.
+  const liveTab = await session.newTab(new AbortController().signal, 'about:blank');
+  const liveAlias = session.tabAlias(liveTab.id);
+  chrome.emit('Browser.downloadWillBegin', {
+    frameId: liveTab.mainFrame.id,
+    guid: 'dl-live-release',
+    url: 'https://example.test/live.bin',
+    suggestedFilename: 'live.bin',
+  });
+  chrome.emit('Browser.downloadProgress', {
+    guid: 'dl-live-release',
+    totalBytes: 5,
+    receivedBytes: 0,
+    state: 'canceled',
+  });
+  await session.waitForDownload(liveAlias, undefined, { timeout: 2000 });
+  assert.equal(cursors.size, 1);
+  await session.release();
+  assert.equal(cursors.size, 0);
 });

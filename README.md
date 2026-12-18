@@ -9,7 +9,7 @@ If you like StealthCDP, please give it a ⭐ on [GitHub](https://github.com/jayk
 - **Quiet CDP.** Never sends `Runtime.enable`, `Runtime.addBinding`, `Console.enable`, `Debugger.enable`, or `DOM.getDocument` on default paths. Resolves main and isolated execution worlds via `DOM.describeNode` + `DOM.resolveNode`, scopes `Target.setAutoAttach` without leaking page-observable inspector agents, and leaves Chrome's sandbox and site isolation on.
 - **Frames and Shadow DOM.** Same-process and out-of-process iframes (OOPIFs) route through dedicated CDP sessions. CSS (including the `>>>` shadow-piercing combinator), XPath, text, and native ARIA `{ role, name }` queries pierce open and closed Shadow DOM.
 - **Trusted, realistic input.** Actions verify visibility, stability, and hit-testing without replaying already-dispatched input. Optional seeded `human` mode drives Mulberry32 reproducible Fitts/minimum-jerk trajectories, micro-tremor, HTML5 & pointer drags, and grapheme-segmented keyboard typing.
-- **Agent-native MCP toolsets & zero-token CLI.** `stealthcdp` defaults to the intent-split **`agent` toolset** (10 core tools + host-gated extensions such as `browser_downloads`, `browser_evaluate`, `browser_run_script`, and `browser_admin`), auto-switches `--read-only` to the strict 6-tool **`inspect` toolset**, automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides 27 shell subcommands (`stealthcdp open|snap|read|fill|batch|downloads|...`) plus `daemon` lifecycle controls for zero-schema-token CLI workflows.
+- **Agent-native MCP toolsets & zero-token CLI.** `stealthcdp` defaults to the intent-split **`agent` toolset** (10 core tools + host-gated extensions such as `browser_downloads`, `browser_evaluate`, `browser_run_script`, and `browser_admin`), auto-switches `--read-only` to the strict 6-tool **`inspect` toolset**, automatically negotiates both MCP `2026-07-28` and `2025-11-25` / `2025-06-18` on `stdio`, `/mcp`, and `socket`, and provides a unified three-tier local CLI (high-frequency shortcuts like `open|snap|find|click|fill|upload|run`, full `act --stdin`, and generic `tools|describe|call|resource`) plus `daemon` lifecycle controls over the exact same MCP execution kernel.
 
 ## Architecture
 
@@ -69,19 +69,27 @@ Configure `stealthcdp` for any MCP client (`2026-07-28`, `2025-11-25`, or `2025-
 }
 ```
 
-Or run as a multi-lease authenticated HTTP server or zero-token local CLI daemon:
+Or run as a multi-lease authenticated HTTP server:
 
 ```sh
-# Authenticated Streamable HTTP service (serves both modern and legacy MCP clients on /mcp)
+# Foreground Streamable HTTP service (serves both modern and legacy MCP clients on /mcp)
 export STEALTHCDP_MCP_TOKEN="$(openssl rand -hex 32)"
 stealthcdp --http --port 3100 --input-mode human --remote-handoff
+```
 
-# Zero-token local CLI workflow backed by an authenticated local socket daemon
+Or drive a background zero-token local CLI daemon:
+
+```sh
+# Runnable local CLI workflow backed by an authenticated local socket daemon
 stealthcdp daemon start --input-mode human
 stealthcdp open https://example.com --snap
-# Replace e3/e5 with refs returned by the current page snapshot when interacting with a form
-stealthcdp batch '[{"action":"fill","ref":"e3","text":"hello"},{"action":"click","ref":"e5"}]' --diff
+stealthcdp snap --diff
+stealthcdp shot example.png
+stealthcdp tools
 stealthcdp daemon stop
+
+# Illustrative multi-step `act` on a page with a search form (replace locators for your target page)
+# stealthcdp act '{"steps":[{"action":"fill","target":{"css":"#q"},"text":"hello"},{"action":"click","target":{"role":"button","name":"Search"}}],"snapshot":{"mode":"diff"}}'
 ```
 
 The default **`agent` toolset** (`AGENT_MCP_TOOLS`, 10 core tools) plus host-gated extensions:

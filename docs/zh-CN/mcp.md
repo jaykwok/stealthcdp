@@ -93,32 +93,46 @@ await httpService.close();
 
 ## 零 Token CLI 薄客户端子命令（`stealthcdp <cmd>`）
 
-具备终端执行能力的编码智能体可完全跳过 MCP 工具 Schema 注入开销，直接通过简洁子命令操控常驻本地守护进程（原生对接 `agent` 工具集；未显式传入 `--toolset`、`--extensions` 或 `--read-only` 时，CLI 守护进程会自动启用 `downloads,evaluate,network,console,admin`，因此下方示例中的 `net`、`console` 与 `close browser` 可直接运行；若显式传入 `--toolset agent`，则按标准 MCP 默认扩展生效，需另配 `--extensions`）：
+具备终端执行能力的编码智能体可完全跳过 MCP 工具 Schema 注入开销，复用同一套 MCP 执行内核，通过三层 CLI 子命令操控常驻本地守护进程：
+
+1. **高频快捷命令**（`open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close`、`snap`、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`eval`、`run`、`downloads`、`net`、`console`），覆盖日常高频参数（`--frame-name`/`--frame-url`、`click`/`fill`/`select`/`check` 动态定位器、`--text-file`、`--wait-until`/`--wait-for`/`--expect`/`--snapshot`、`--save-as`/`--min-bytes`/`--expected-bytes`、`--resource-types`、`--levels`、`--max-bytes` 等）。（`batch` 已在 `v0.5.0` 移除，请改用 `act`。）
+2. **完整动作对象（`act`）**：通过内联参数、`--stdin` 或 `--file <path>` 提交完整 `browser_act` JSON 请求，并支持 `--tab`、`--timeout`、`--snap`、`--diff` 简写（与 JSON 顶层字段存在任何重叠时在连接前直接报错拒绝）。
+3. **通用 MCP 发现与直接调用（`tools`、`describe <tool>`、`call <tool>`、`resource list|read <uri>`）**：当前守护进程暴露的全部工具（含 `browser_admin` 全部子操作、低频选项及未来新增字段）均可立即调用，无需在 CLI 侧重复维护第二份 Schema。`call` 仅接受连接/输入/输出六项选项（`--stdin`、`--file`、`--lease`、`--socket-path`、`--token-env`、`--json`）并原样透传 JSON 对象（省略输入时传 `{}`）。`browser_handoff` 可通过 `tools`/`describe` 查看描述，但本地 CLI 调用前会明确拒绝并提示改用支持 elicitation 或 HTTP 远程接管的客户端。
+
+未显式传入 `--toolset`、`--extensions` 或 `--read-only` 时，CLI 守护进程默认启用 `downloads,evaluate,network,console,admin`，因此 `net`、`console` 与 `close browser` 可开箱即用（仅传 `--script-dir` **不会**自动启用 `run_script`，白名单脚本模式需显式传 `--script-dir ./scripts --extensions run_script` 配合 `stealthcdp run`）。向 `stealthcdp daemon start` 传显式启动参数时，会先用共享服务端解析器预检全部选项——包括派生 Socket/HTTP 超时上限、代理与持久目录兼容性及别名冲突——禁止覆盖守护进程托管的传输/Socket/Token 参数，若已有存活守护进程则拒绝带参复用（即使参数一致也不重新应用；请先执行 `stealthcdp daemon stop` 或通过 `STEALTHCDP_CLI_STATE` 隔离实例）。守护进程探活采用无租约鉴权 `ping` 握手（v0.5.0 状态文件记录 `ping: true`，即便连接数满载也不会回退到占用租约的旧握手；仅 v0.4.x 历史状态文件保留一次立即空断连兼容回退）；端点无响应时直接报可重试错误，不会误删或替换存活进程：
 
 ```bash
-# 准备白名单脚本（函数体）并启动本地守护进程（状态文件权限受限为当前用户 0600）
-mkdir -p ./scripts && printf 'return { title: document.title };\n' > ./scripts/extract.js
-stealthcdp daemon start --input-mode human --script-dir ./scripts
+# 准备脚本与上传沙箱目录，显式开启 run_script 启动本地守护进程（状态文件 0600 权限）
+mkdir -p ./scripts ./uploads
+printf 'return { title: document.title };\n' > ./scripts/extract.js
+printf 'Order note\n' > ./uploads/body.txt
+printf 'Quarterly report\n' > ./uploads/title.txt
+stealthcdp daemon start --input-mode human --script-dir ./scripts --upload-dir ./uploads \
+  --extensions downloads,evaluate,run_script,network,console,admin
 
-# 同页可直接执行的完整路径：打开页面、开启采集、快照/基线对比、截图、白名单脚本落盘与读取采集
-stealthcdp open https://example.com --snap
+# 同页可直接执行的路径：快捷命令、快照/基线对比、截图、白名单 run 落盘与读取采集
+stealthcdp open https://example.com --wait-until domcontentloaded --snap
 stealthcdp net start
 stealthcdp console start
-stealthcdp snap --exclude-disabled --limit 200 --offset 0
+stealthcdp snap --exclude-disabled --exclude-readonly --no-boxes --limit 200 --offset 0
 stealthcdp snap --since s1
-stealthcdp shot --marks interactive
-stealthcdp eval --script-file extract.js --save-as export.json
+stealthcdp shot preview.png --marks interactive --include-frames --max-width 1280
+stealthcdp run extract.js --save-as export.json --min-bytes 2
 stealthcdp downloads list --filter "*.csv"
-stealthcdp net read --errors --limit 20
-stealthcdp console read --errors --limit 20
+stealthcdp net read --errors --resource-types Fetch,XHR --limit 20
+stealthcdp console read --levels warning,error --limit 20
 
-# 表单与子帧示意命令（请将 e3/e5/f2 替换为当前页面快照返回的实际引用与帧 ID）
+# 表单/子帧示意命令（example.com 无此类表单，请替换为目标页面实际的 ref 与子帧名称）
 stealthcdp read e3 e5
-stealthcdp wait --text "Saved" --frame f2
-stealthcdp fill e3 "agent@example.com" --submit --diff
-stealthcdp batch --stdin --diff <<'EOF'
-[{"action":"fill","ref":"e3","text":"user"},{"action":"click","ref":"e5"}]
+stealthcdp wait --ms 200 --text "Saved" --frame-name checkout
+stealthcdp fill --role textbox --name "Notes" --frame-name checkout --text-file body.txt
+stealthcdp act --stdin <<'EOF'
+{"steps":[{"action":"fill","target":{"css":"#title"},"textFile":"title.txt"},{"action":"wait","matchStepIndex":0,"stableMs":300},{"action":"click","target":{"role":"button","name":"Submit"}}],"expect":{"anyOf":[{"modal":true},{"newTab":true}]},"snapshot":{"mode":"diff"}}
 EOF
+stealthcdp tools
+stealthcdp describe browser_admin
+stealthcdp call browser_admin '{"command":{"action":"input_policy_get","tabId":"t1"}}' --json
+stealthcdp resource read browser://tabs/t1/snapshot
 
 # 关闭指定标签页或整条浏览器会话，再停止守护进程
 stealthcdp close t1
@@ -126,13 +140,13 @@ stealthcdp close browser
 stealthcdp daemon stop
 ```
 
-支持的 CLI 子命令包括：`daemon`（`start|stop|status`，支持 `--input-mode` 与 `--input-activate-tab auto|never` 任意顺序组合）、`open`（`--background`）、`goto`（`--reload`）、`back`、`forward`、`reload`、`tabs`（`--filter`、`--verbose`）、`close`（`<tabId>` / `--tab <id>` / `browser` / `--all`）、`snap`（`--full|--viewport|--diff`、`--since`、`--exclude-disabled`、`--exclude-readonly`、`--limit`、`--offset`）、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`dialog`、`batch`、`eval`（`--script-file`、`--save-as`、`--overwrite`、`--encoding`）、`downloads`（`list|wait|get`）、`net`（`start|stop|read|clear|body`、`--limit`）与 `console`（`start|stop|read|clear`、`--limit`）。子命令不支持的选项与裸 `close` 会在连接守护进程前直接拒绝。追加 `--json` 输出结构化 JSON；导航与交互命令含 `hover`、`dialog` 均支持 `--snap` 或 `--diff`；`batch` 支持 `--stdin` 读取不超过 1 MiB 的 JSON 步骤数组或严格 `{ "steps": [...] }` 对象，`dialog` 仅接受 `accept` 或 `dismiss`。注意启用 `--input-activate-tab never` 或 `background: true` 时，Chromium 可能节流后台标签页定时器与动画帧（卡顿输入仍由 StealthCDP 呈现恢复机制兜底）。
+执行 `stealthcdp <cmd> --help` 可查看单个子命令的选项与示例（不会启动或连接守护进程）。子命令解析器支持 `--` 终止选项（如 `stealthcdp fill e1 -- --literal`）和 `--key=value`（布尔选项支持 `--flag=true|false`，如 `stealthcdp find --text=--json`），在连接前拒绝重复、冲突或无效子命令选项（如 `open --tab`、`downloads get --tab`、`console stop|clear --runtime`、`scroll top|bottom|intoView --amount` 与裸 `close`），将 `SIGINT` 取消透传给在途 MCP 请求，并原子落盘本地 `shot <file>` 截图（回报 `{ path, bytes, mimeType }`，与服务端 `--save-as` 互斥；`marks` 标注截图严格要求 `format: "png"`）。服务端模式参数（`stealthcdp-mcp` / `stealthcdp daemon start ...`）同样在取值选项上支持 `--key=value`（服务端布尔开关不接受值），拒绝重复标量选项及别名冲突（`--http` 与 `--mcp-transport`、`--transport` 与 `--browser-transport`、`--input-mode` 与 `--input-policy`），并允许重复传入列表项（`--extensions`、`--disable-tool`）。内联/`--stdin`/`--file` 原始 JSON 读入上限为 1 MiB，客户端发送前独立校验实际 UTF-8 JSON-RPC 帧长不超过默认 256 KiB 且不破坏健康连接（大文本请使用 `uploadDir` 的 `--text-file` / `textFile`）。注意启用 `--input-activate-tab never` 或 `background: true` 时，Chromium 可能节流后台标签页定时器与动画帧（卡顿输入仍由 StealthCDP 呈现恢复机制兜底）。
 
 ## 安全边界与 `beforeAction` 策略钩子
 
 - **只读模式（`--read-only` / `readOnly: true`）**：默认自动切换为 `toolset: 'inspect'`（严格仅暴露 6 个只读观察工具，移除 `saveAs`、`browser_capture` 与 `browser_response_body`；仅在 `extensions` 显式列出时追加只读 `network`/`console`），执行工具注册、Schema 裁剪与操作层只读校验，跳过 `Browser.setDownloadBehavior`；配置外部 `--endpoint` / `connect` 时会在首次观察调用惰性连接已有浏览器而不新建或导航标签页（观察该外部浏览器既有标签页需一并传 `--expose-existing-tabs` / `exposeExistingTabs: true`）。同时传 `readOnly: true` 与 `toolset: 'agent'` 会抛出 `TypeError`。
-- **目录沙箱隔离**。文件上传（`uploadDir`）、`browser_act` 的 `textFile` 文本注入（`fill`/`type`，与 `uploadDir` 同一宿主门控且 `type` 必须指定 `ref`，在第 0 步之前按严格 UTF-8 预读，限制 400 KiB / 100,000 字符；对包装控件写入时若无法解析内部实际可编辑子控件的 `backendNodeId` 则在清空/输入前直接快速失败，且焦点校验直接绑定该已解析子控件；输入前即按所属 `Tab` 与 `(sessionId, frameId, loaderId)`——`loaderId` 为空时按 `Frame` 实例与 `documentCommit` 回退——在每标签页最多 32 个文档的有界真 LRU 缓存中（读取命中时刷新新近度，淘汰时优先清理已离开的历史/BFCache 文档而非当前存活文档）对目标节点加注脱敏标记，跨同文档上下文重建、ref LRU 淘汰以及主帧与重建子帧的 BFCache 往返恢复依然生效，防止文件正文在输入回执——含后续普通 `type`/`fill` 追加与 `submit: true` 失败回执——跨引用/跨批次稳态校验或错误消息中回显；注意节点身份脱敏受每标签页 32 个文档缓存上限约束且仅绑定目标 DOM 节点，不追踪页面脚本将正文复制到新创建 DOM 节点或其他字段后的内容，且显式页面观察工具如 `browser_snapshot` 与 `browser_read` 仍如实反映已渲染的页面 DOM 内容）、下载、截图及 `eval` 的 `saveAs` 落盘产物均强制校验目录边界（其中 `eval` 的 `saveAs` 在原子提交前校验可选 `minBytes`/`expectedBytes`，对 JSON/文本/内联产物上限 12 MiB 解码字节 / 16 MiB Base64 或 JSON 字符传输上限，超过 12 MiB 的 `Blob`/`ArrayBuffer` 自动单次执行按 3 MiB 分片流式写入独占暂存文件并校验增量 SHA-256，最高支持 100 MiB，通过原子 `rename`/`link` 提交，仅在不支持硬链接的文件系统回退为排他 `COPYFILE_EXCL`；内联截图走独立的 `MAX_SCREENSHOT_BYTES` 上限，浏览器常规下载不受 `saveAs` 上限约束）。白名单 `.js`/`.mjs` 脚本库（`scriptDir`，强制 `realpath` 包含、常规文件与解析后后缀校验，且禁止与 `downloadDir`/`stateDir` 重叠）以及加密会话状态（`stateDir` 和 32 字节 `stateKey`）同样强制校验目录边界。编程 API 与 `--endpoint` 连接需显式开启下载。CLI 自行启动的非只读/非 `inspect` 浏览器（含 `--user-data-dir`）默认使用 `~/Downloads/stealthcdp`，可用 `--download-dir` 指定其他目录或用 `--no-download-dir` 关闭。
+- **目录沙箱隔离**。文件上传（`uploadDir`）、`browser_act` 的 `textFile` 文本注入（`fill`/`type`，与 `uploadDir` 同一宿主门控且 `type` 必须指定 `ref`，在第 0 步之前按严格 UTF-8 预读，限制 400,000 字节 / 100,000 个 UTF-16 码元（`text.length`）（解码时仅移除开头至多一个 UTF-8 BOM，原样保留尾部 `LF`/`CRLF` 换行与首尾空格，不做自动 `trim`）；对包装控件写入时若无法解析内部实际可编辑子控件的 `backendNodeId` 则在清空/输入前直接快速失败，且焦点校验直接绑定该已解析子控件；输入前即按所属 `Tab` 与 `(sessionId, frameId, loaderId)`——`loaderId` 为空时按 `Frame` 实例与 `documentCommit` 回退——在每标签页最多 32 个文档的有界真 LRU 缓存中（读取命中时刷新新近度，淘汰时优先清理已离开的历史/BFCache 文档而非当前存活文档）对目标节点加注脱敏标记，跨同文档上下文重建、ref LRU 淘汰以及主帧与重建子帧的 BFCache 往返恢复依然生效，防止文件正文在输入回执——含后续普通 `type`/`fill` 追加与 `submit: true` 失败回执——跨引用/跨批次稳态校验或错误消息中回显；注意节点身份脱敏受每标签页 32 个文档缓存上限约束且仅绑定目标 DOM 节点，不追踪页面脚本将正文复制到新创建 DOM 节点或其他字段后的内容，且显式页面观察工具如 `browser_snapshot` 与 `browser_read` 仍如实反映已渲染的页面 DOM 内容）、下载、截图及 `eval` 的 `saveAs` 落盘产物均强制校验目录边界（其中 `eval` 的 `saveAs` 在原子提交前校验可选 `minBytes`/`expectedBytes`，对 JSON/文本/内联产物上限 12 MiB 解码字节 / 16 MiB Base64 或 JSON 字符传输上限，超过 12 MiB 的 `Blob`/`ArrayBuffer` 自动单次执行按 3 MiB 分片流式写入独占暂存文件并校验增量 SHA-256，最高支持 100 MiB，通过原子 `rename`/`link` 提交，仅在不支持硬链接的文件系统回退为排他 `COPYFILE_EXCL`；内联截图走独立的 `MAX_SCREENSHOT_BYTES` 上限，浏览器常规下载不受 `saveAs` 上限约束）。白名单 `.js`/`.mjs` 脚本库（`scriptDir`，强制 `realpath` 包含、常规文件与解析后后缀校验，且禁止与 `downloadDir`/`stateDir` 重叠）以及加密会话状态（`stateDir` 和 32 字节 `stateKey`）同样强制校验目录边界。编程 API 与 `--endpoint` 连接需显式开启下载。CLI 自行启动的非只读/非 `inspect` 浏览器（含 `--user-data-dir`）默认使用 `~/Downloads/stealthcdp`，可用 `--download-dir` 指定其他目录或用 `--no-download-dir` 关闭。
 - **手动下载**。Chrome 的下载目录对整个浏览器上下文生效，包括与 `--endpoint` 连接共享默认上下文的其他标签页。对未附着标签页或瞬态弹窗触发的新下载，StealthCDP 会在下载完成后按 Chrome 建议的文件名和扩展名保存，清洗不安全字符并避免覆盖同名文件。若目标已消失，只有在所有活跃上下文已配置的下载目录去重后仅有一个时才恢复文件名，否则保留 GUID。无法关联到标签页的下载不会出现在 MCP 下载回执中，也不会推进等待游标。
 - **原生下载控件**。调用 `Browser.setDownloadBehavior` 后，Chromium 会挂载 DevTools 下载代理，不再转发原生打开操作。如需在有头独立配置中保留 Chrome 原生下载气泡与点击打开功能，请传 `--no-download-dir`，并通过配置目录的 `Preferences`（如使用 `updateProfileSettings()`）设置 `download.default_directory` 和 `download.prompt_for_download`。
-- **HTTP 生命周期与 2025 时代会话配额**：配置 `onShutdown`（CLI `--http` 模式自动接入）后，本地环回 HTTP 服务提供幂等的 Bearer 鉴权 `POST /admin/shutdown`（返回 `202`）优雅关闭入口；服务端配置的任意已认证令牌均可调用该入口，因此在共享多租户宿主中除非信任所有令牌停机，否则不要配置 `onShutdown`。`/mcp` 上有状态兼容会话默认每个 lease 最多 `16` 个并发会话（`--max-sessions-per-lease` / `maxSessionsPerLease`），空闲超时 `300_000` ms（`--session-idle-ms` / `sessionIdleMs`）；满额返回 `429` 前会先同步回收已超时的空闲会话。
+- **HTTP 生命周期与 2025 时代会话配额**：配置 `onShutdown`（CLI `--http` 模式自动接入）后，本地环回 HTTP 服务提供幂等的 Bearer 鉴权 `POST /admin/shutdown`（返回 `202`）优雅关闭入口；服务端配置的任意已认证令牌均可调用该入口，因此在共享多租户宿主中除非信任所有令牌停机，否则不要配置 `onShutdown`。`/mcp` 上有状态兼容会话默认每个 lease 最多 `16` 个并发会话（`--max-sessions-per-lease` / `maxSessionsPerLease`），空闲超时（`--session-idle-ms` / `sessionIdleMs`）默认跟随管理器的 `limits.leaseIdleMs`（均未指定时为 `1_800_000` ms 即 30 分钟，HTTP 启动日志会打印生效值与来源），满额返回 `429` 前会先同步回收已超时的空闲会话，并在定时清扫前访问已超期空闲会话时惰性过期（正在处理请求与活跃 SSE 流的会话继续受保护）。由于默认空闲槽位保留期延长，多短连接客户端共享同一租约时可显式传入更短的 `--session-idle-ms` 或通过 `DELETE` 主动释放会话。遇到 `404` 恢复时需区分**仅会话过期**与**租约已过期**：若仅旧会话超时且租约仍有效（例如显式设置了短于 `--lease-idle-ms` 的 `--session-idle-ms`），保留同一 `Browser-Lease-Id` 重新初始化 `/mcp` 即可恢复，无需重启浏览器；若租约本身也已过期（例如按默认 30 分钟同时超时后），继续携带旧租约 UUID 初始化仍会返回 `404`，需改用新租约重新初始化（默认策略下省略旧 UUID，或在 `requireLeaseHeader: true` 下重新申请租约），且原有页面与 `ref` 不保证保留。
 - **`beforeAction` 审计钩子**：宿主应用可拦截每次 `BrowserActionContext`（`open`、`goto`、`reload`、`click`、`fill`、含 `scriptSha256` 的 `evaluate`、`storage_state` 等），抛出 `ActionBlockedError` 拒绝越权域名或敏感操作。

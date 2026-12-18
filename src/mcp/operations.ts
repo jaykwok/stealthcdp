@@ -104,7 +104,7 @@ import {
 
 export type SnapshotMode = 'interactive' | 'viewport' | 'full' | 'diff';
 
-export const MAX_SCREENSHOT_BYTES = 4_500_000;
+const MAX_SCREENSHOT_BYTES = 4_500_000;
 
 export const readAnnotations: ToolAnnotations = {
   readOnlyHint: true,
@@ -535,7 +535,7 @@ export function toolError(
   return { ...result(data), isError: true };
 }
 
-export async function saveScreenshotFile(
+async function saveScreenshotFile(
   dir: string | undefined,
   readOnly: boolean | undefined,
   name: string,
@@ -572,7 +572,7 @@ export async function saveScreenshotFile(
   return name;
 }
 
-export function snapshotOptionsForMode(
+function snapshotOptionsForMode(
   mode: SnapshotMode,
   targetFrameId: string | undefined,
   rootRef: string | undefined,
@@ -845,13 +845,10 @@ function isSameDocumentUrl(current: string, target: string): boolean {
 
 export async function opTabs(
   ops: McpOpsContext,
-  filterOrOptions: string | { filter?: string; verbose?: boolean } | undefined,
+  options: { filter?: string; verbose?: boolean } = {},
   signal: AbortSignal,
 ): Promise<CallToolResult> {
-  const { filter, verbose } =
-    typeof filterOrOptions === 'string'
-      ? { filter: filterOrOptions, verbose: false }
-      : { filter: filterOrOptions?.filter, verbose: filterOrOptions?.verbose === true };
+  const { filter, verbose } = { filter: options.filter, verbose: options.verbose === true };
   const status = await ops.session.statusWithActivity(signal, verbose ? 'full' : 'compact');
   if (!filter) return result(status);
   const filtered = status.tabs.filter(
@@ -994,6 +991,9 @@ export async function opNavigate(
 
   switch (navAction) {
     case 'open': {
+      if (args.tabId !== undefined) {
+        throw new TypeError('browser_navigate action="open" does not accept tabId');
+      }
       const targetUrl = args.url ?? 'about:blank';
       await guardNav({ action: 'open', args });
       const tab = await runNav(undefined, (navWait) =>
@@ -1151,7 +1151,6 @@ export async function opSnapshot(
     includeViewportChurn?: boolean;
     limit?: number;
     offset: number;
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,
@@ -1228,7 +1227,6 @@ export async function opFind(
     visible?: boolean;
     enabled?: boolean;
     limit?: number;
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,
@@ -1313,7 +1311,7 @@ export async function opFind(
 
 export async function opRead(
   ops: McpOpsContext,
-  args: { tabId?: string; refs: readonly string[]; timeout: number },
+  args: { tabId?: string; refs: readonly string[] },
   signal: AbortSignal,
   exec: ToolExecution,
 ): Promise<CallToolResult> {
@@ -1330,7 +1328,7 @@ export async function opRead(
 
 export async function opWaitStructured(
   ops: McpOpsContext,
-  args: { tabId?: string; condition?: ConditionInput; ms?: number; timeout: number },
+  args: { tabId?: string; condition?: ConditionInput; ms?: number },
   signal: AbortSignal,
   exec: ToolExecution,
 ): Promise<CallToolResult> {
@@ -1389,7 +1387,6 @@ export async function opScreenshot(
     scale?: number;
     maxWidth?: number;
     saveAs?: string;
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,
@@ -1436,6 +1433,8 @@ export async function opScreenshot(
   if (args.marks) {
     if (args.ref || args.fullPage)
       throw new TypeError('"marks" cannot be combined with "ref" or "fullPage"');
+    if (args.format !== 'png')
+      throw new TypeError('"marks" screenshots only support format: "png"');
     const marksWait = waitStep();
     const marked = await bounded(
       markedScreenshot(
@@ -1475,7 +1474,7 @@ export async function opScreenshot(
     const el = session.element(tabAlias, args.ref);
     const shotWait = waitStep();
     bytes = await bounded(
-      el.screenshot({ format, quality: args.quality, ...shotWait }),
+      el.screenshot({ format, quality: args.quality, scale: args.scale, ...shotWait }),
       shotWait,
       'Element screenshot',
     );
@@ -1509,7 +1508,7 @@ export async function opScreenshot(
           format: 'jpeg',
           quality: args.quality ?? 80,
           fullPage: args.fullPage,
-          scale: 0.75,
+          scale: effectiveScale !== undefined ? Math.min(effectiveScale, 0.75) : 0.75,
           ...fallbackWait,
         }),
         fallbackWait,
@@ -1734,12 +1733,12 @@ export async function opActSteps(
       'textFile' in stepItem &&
       typeof stepItem.textFile === 'string'
     ) {
+      const textFile = stepItem.textFile;
       try {
-        const textWait = waitStep();
-        const content = await bounded(
-          session.readTextFile(stepItem.textFile),
-          textWait,
+        const content = await exec.boundedSignal(
+          (readSignal) => session.readTextFile(textFile, { signal: readSignal }),
           'Reading textFile',
+          signal,
         );
         preloadedTextFiles.set(i, content);
       } catch (textFileError) {
@@ -2053,7 +2052,7 @@ export async function opActSteps(
           timeout: expectWait.timeout ?? effectiveTimeout,
           signal: expectWait.signal!,
         },
-        { allowDownload, batchState },
+        { batchState },
       );
       refreshActSummary();
       if (ledger.dispatched) payload.dispatch = 'sent';
@@ -2139,7 +2138,6 @@ export async function opEvaluate(
     arg: unknown;
     world: 'isolated' | 'main';
     saveAs?: SaveArtifactOptions;
-    timeout: number;
     allowInline: boolean;
   },
   signal: AbortSignal,
@@ -2174,12 +2172,14 @@ export async function opEvaluate(
 
     exec.remaining(signal);
     if (args.scriptFile !== undefined) {
-      source = await exec.runBounded(
-        () =>
-          resolveScriptFile(config.scriptDir, args.scriptFile!, [
-            config.downloadDir,
-            config.stateDir,
-          ]),
+      source = await exec.boundedSignal(
+        (readSignal) =>
+          resolveScriptFile(
+            config.scriptDir,
+            args.scriptFile!,
+            [config.downloadDir, config.stateDir],
+            { signal: readSignal },
+          ),
         'Reading scriptFile',
         signal,
       );
@@ -2332,7 +2332,6 @@ export async function opDownloads(
     after?: number;
     filter?: string;
     id?: string;
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,
@@ -2359,6 +2358,11 @@ export async function opDownloads(
     });
   }
   if (args.action === 'get') {
+    if (args.tabId !== undefined) {
+      throw new TypeError(
+        'downloads action="get" does not accept tabId; download lookup by id is global',
+      );
+    }
     if (!args.id) throw new TypeError('downloads action="get" requires id (guid or sequence)');
     const entry = session.getDownload(args.id);
     if (!entry) throw new Error(`Unknown download: ${args.id}`);
@@ -2422,7 +2426,7 @@ export async function opNetworkRead(
 
 export async function opNetworkBody(
   ops: McpOpsContext,
-  args: { tabId?: string; requestId: string; maxBytes?: number; timeout: number },
+  args: { tabId?: string; requestId: string; maxBytes?: number },
   signal: AbortSignal,
   exec: ToolExecution,
 ): Promise<CallToolResult> {
@@ -2476,11 +2480,16 @@ export async function opCapture(
     action: 'start' | 'stop' | 'clear';
     tabId?: string;
     includeRuntime?: boolean;
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,
 ): Promise<CallToolResult> {
+  if (
+    args.includeRuntime !== undefined &&
+    (args.channel !== 'console' || args.action !== 'start')
+  ) {
+    throw new TypeError('includeRuntime is only supported for channel="console" action="start"');
+  }
   const tab = await exec.boundedSignal(
     (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),
     'Resolving active tab',
@@ -2547,7 +2556,6 @@ export async function opEnvironment(
     fontSelectors?: string[];
     network?: boolean;
     geoip?: { address: string; fields: Array<'timezone' | 'geolocation'> };
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,
@@ -2662,7 +2670,6 @@ export async function opStorageState(
       | 'cacheStorage'
       | 'serviceWorkers'
     >;
-    timeout: number;
   },
   signal: AbortSignal,
   exec: ToolExecution,

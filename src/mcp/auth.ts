@@ -1,6 +1,9 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { LaunchOptions } from '../browser/launcher.ts';
+import { isProxyProtocol } from '../optional/proxy.ts';
 import { MAX_TIMEOUT, positiveInt } from '../utils.ts';
+
+export const DEFAULT_OPERATION_TIMEOUT_MS = 30_000;
 
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const STATE_NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;
@@ -63,6 +66,55 @@ export function positiveMs(value: number, label: string): number {
   const ms = positiveInt(value, label);
   if (ms > MAX_TIMEOUT) throw new RangeError(`${label} must not exceed ${MAX_TIMEOUT} ms`);
   return ms;
+}
+
+/** Validates and computes the effective socket write timeout from `operationTimeout` or an explicit override. */
+export function resolveDerivedSocketWriteTimeout(
+  operationTimeout: number,
+  explicit?: number,
+): number {
+  return positiveMs(explicit ?? Math.max(60000, operationTimeout + 10000), 'writeTimeout');
+}
+
+/** Validates and computes effective HTTP request/stream timeouts from `operationTimeout` or explicit overrides. */
+export function resolveDerivedHttpTimeouts(
+  operationTimeout: number,
+  requestTimeout?: number,
+  streamTimeout?: number,
+): { requestTimeout: number; streamTimeout: number } {
+  return {
+    requestTimeout: positiveMs(
+      requestTimeout ?? Math.max(35000, operationTimeout + 5000),
+      'request timeout',
+    ),
+    streamTimeout: positiveMs(
+      streamTimeout ?? Math.max(60000, operationTimeout + 10000),
+      'stream timeout',
+    ),
+  };
+}
+
+/** Validates MCP proxy URL protocol and compatibility with `--endpoint` / persistent `userDataDir`. */
+export function validateMcpProxyOption(options: {
+  proxy?: string;
+  connect?: unknown;
+  launch?: { userDataDir?: string };
+}): void {
+  if (!options.proxy) return;
+  let proxy: URL;
+  try {
+    proxy = new URL(options.proxy);
+  } catch {
+    throw new TypeError('Unsupported proxy protocol');
+  }
+  if (!isProxyProtocol(proxy.protocol)) throw new TypeError('Unsupported proxy protocol');
+  if (options.connect) throw new TypeError('A proxy cannot be applied to a connected browser');
+  const exclusive = Boolean(options.connect || options.launch?.userDataDir);
+  if ((proxy.username || proxy.password) && exclusive) {
+    throw new TypeError(
+      'Authenticated proxies need per-lease contexts; omit userDataDir or use an unauthenticated proxy',
+    );
+  }
 }
 
 /** Unified default browser launch options shared by MCP CLI, pool, and standalone sessions. */

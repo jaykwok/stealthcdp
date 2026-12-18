@@ -1,10 +1,18 @@
+import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
+import { Client } from '@modelcontextprotocol/client';
+import { InMemoryTransport } from '@modelcontextprotocol/server';
 import type { Protocol } from 'devtools-protocol';
 import { expect } from '../fixtures/expect.ts';
+import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
+import { buildAgentMcpInstructions } from '../../src/mcp/agent-tools.ts';
+import { prepareBatch } from '../../src/mcp/operations.ts';
 import { OperationQueue } from '../../src/mcp/queue.ts';
+import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { buildSingleStepSchema } from '../../src/mcp/step-executor.ts';
 import { decodePng, encodePng, MAX_PIXELS } from '../../src/mcp/png.ts';
 import { drawMarks, markedScreenshot } from '../../src/mcp/marks.ts';
 import { parseDOMSnapshot } from '../../src/dom/snapshot.ts';
@@ -396,4 +404,167 @@ test('diffSnapshots formats old->new values instead of repeating the old value',
   };
   const diff = diffSnapshots(base as any, next as any);
   expect(diff.changed[0]?.changes).toContain('value:"old@example.test"->"new@example.test"');
+});
+
+test('marks screenshots enforce PNG, large PNG fallback preserves maxWidth, and REF_FRAME_EXAMPLES validate cleanly', async (t) => {
+  await using chrome = await ScriptedChrome.start();
+  const page = chrome.addPage({ url: 'https://example.test/' });
+  chrome.handle('Page.getLayoutMetrics', () => layoutMetrics(1000, 800, 1));
+  chrome.handle('Accessibility.getFullAXTree', () => ({ nodes: [makeAxButton('1', 1, 'Go')] }));
+  chrome.handle('DOMSnapshot.captureSnapshot', () => makeLayoutSnapshot([page], [[1]]));
+  const captureParams: Array<Record<string, unknown>> = [];
+  chrome.handle('Page.captureScreenshot', (params) => {
+    const p = (params ?? {}) as Record<string, unknown>;
+    captureParams.push(p);
+    if (p.format === 'png') {
+      // > 4.5 MB PNG triggers automatic JPEG fallback.
+      return { data: Buffer.alloc(4_600_000, 0x41).toString('base64') };
+    }
+    return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') };
+  });
+
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  const server = createBrowserMcpServer({
+    connect: { endpoint: chrome.endpoint },
+    exposeExistingTabs: true,
+    extensions: ['admin'],
+  });
+  const client = new Client({ name: 'shot-meta-test', version: '1.0.0' });
+  t.after(async () => {
+    await client.close();
+    await server.close();
+  });
+  await server.connect(serverTransport);
+  await client.connect(clientTransport);
+  await client.callTool({ name: 'browser_navigate', arguments: { action: 'open' } });
+
+  // 1. marks + jpeg is rejected cleanly instead of returning image/png.
+  const badMarks = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { marks: 'interactive', format: 'jpeg', quality: 70 },
+  });
+  assert.equal(badMarks.isError, true);
+  assert.match(
+    (badMarks.content as Array<{ text?: string }>)[0]?.text ?? '',
+    /\\"marks\\" screenshots only support format: \\"png\\"/,
+  );
+
+  // 2. Oversized PNG with maxWidth: 400 (effectiveScale = 0.4) preserves scale 0.4 (< 0.75) on JPEG fallback.
+  captureParams.length = 0;
+  const downscaled = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { format: 'png', maxWidth: 400 },
+  });
+  assert.equal(downscaled.isError, undefined);
+  const jpegCall = captureParams.find((p) => p.format === 'jpeg');
+  assert.ok(jpegCall);
+  assert.equal((jpegCall.clip as { scale?: number })?.scale, 0.4);
+
+  // 3. Oversized PNG with no maxWidth/scale (effectiveScale === undefined) falls back cleanly to 0.75.
+  captureParams.length = 0;
+  const fallbackDefault = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { format: 'png' },
+  });
+  assert.equal(fallbackDefault.isError, undefined);
+  const jpegDefault = captureParams.find((p) => p.format === 'jpeg');
+  assert.ok(jpegDefault);
+  assert.equal((jpegDefault.clip as { scale?: number })?.scale, 0.75);
+
+  // 3b. Element screenshot forwards explicit `scale` (e.g. shot --ref e1 --scale 0.5).
+  chrome.handle('DOM.scrollIntoViewIfNeeded', () => {});
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 7 }));
+  chrome.handle('DOM.resolveNode', () => ({ object: { objectId: 'obj-1', type: 'object' } }));
+  chrome.handle('Runtime.callFunctionOn', () => ({ result: { type: 'boolean', value: true } }));
+  chrome.handle('Runtime.releaseObject', () => {});
+  chrome.handle('DOM.getBoxModel', () => ({
+    model: {
+      border: [10, 10, 90, 10, 90, 40, 10, 40],
+      content: [10, 10, 90, 10, 90, 40, 10, 40],
+      padding: [10, 10, 90, 10, 90, 40, 10, 40],
+      margin: [10, 10, 90, 10, 90, 40, 10, 40],
+      width: 80,
+      height: 30,
+    },
+  }));
+  const snapRes = await client.callTool({ name: 'browser_snapshot', arguments: {} });
+  const ref = (
+    (snapRes.structuredContent as { nodes?: Array<{ ref?: string }> } | undefined)?.nodes ?? []
+  ).find((n) => n.ref)?.ref;
+  assert.ok(ref, 'snapshot must assign a ref to the button');
+  captureParams.length = 0;
+  const refScaled = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { ref, format: 'jpeg', scale: 0.5 },
+  });
+  assert.equal(refScaled.isError, undefined);
+  assert.equal((captureParams[0]?.clip as { scale?: number })?.scale, 0.5);
+
+  // 4. browser_act.timeout schema describes both default and chunked timeout defaults.
+  const listed = await client.listTools();
+  const actTool = listed.tools.find((item) => item.name === 'browser_act');
+  const timeoutDesc =
+    (actTool?.inputSchema.properties as Record<string, { description?: string }> | undefined)
+      ?.timeout?.description ?? '';
+  assert.match(timeoutDesc, /defaults to 10000 \(30000 for multi-step batches or chunked fill\)/);
+
+  // 5. buildAgentMcpInstructions keys "read-only workflow" on effectiveReadOnly, not disabled navigate/act.
+  const writableSubset = buildAgentMcpInstructions(
+    ['browser_tabs', 'browser_dialog', 'browser_close_tab', 'browser_evaluate'],
+    false,
+  );
+  assert.doesNotMatch(writableSubset, /read-only workflow/);
+  const inspectInstructions = buildAgentMcpInstructions(['browser_tabs', 'browser_snapshot'], true);
+  assert.match(inspectInstructions, /read-only workflow/);
+
+  // 6. browser_close_tab and browser_admin queue timeout labels reflect their real tool names.
+  const tabsBefore = (
+    (await client.callTool({ name: 'browser_tabs', arguments: {} })).structuredContent as {
+      tabs: Array<{ tabId: string }>;
+    }
+  ).tabs;
+  const blocker = client.callTool({ name: 'browser_wait', arguments: { ms: 200 } });
+  const [closeTimedOut, adminTimedOut] = await Promise.all([
+    client.callTool({
+      name: 'browser_close_tab',
+      arguments: { tabId: tabsBefore[0]!.tabId, timeout: 25 },
+    }),
+    client.callTool({
+      name: 'browser_admin',
+      arguments: { command: { action: 'close_browser' }, timeout: 25 },
+    }),
+  ]);
+  await blocker;
+  assert.equal(closeTimedOut.isError, true);
+  assert.match(
+    (closeTimedOut.content as Array<{ text?: string }>)[0]?.text ?? '',
+    /browser_close_tab/,
+  );
+  assert.equal(adminTimedOut.isError, true);
+  assert.match(
+    (adminTimedOut.content as Array<{ text?: string }>)[0]?.text ?? '',
+    /browser_admin \(close_browser\)/,
+  );
+
+  // 7. All four action-complete REF_FRAME_EXAMPLES in ref+frame errors parse under real schema & prepareBatch.
+  const stepSchema = buildSingleStepSchema(true);
+  for (const step of [
+    { action: 'click', ref: 'e1', frame: { name: 'checkout' } },
+    { action: 'fill', ref: 'e1', text: 'hi', frame: { name: 'checkout' } },
+    { action: 'select', ref: 'e1', values: ['US'], frame: { name: 'checkout' } },
+    { action: 'check', ref: 'e1', checked: true, frame: { name: 'checkout' } },
+  ] as const) {
+    const prep = prepareBatch([step as never]);
+    assert.equal(prep.ok, false);
+    const rawContent = (prep.error.content[0] as { text?: string } | undefined)?.text ?? '{}';
+    const errMessage = (JSON.parse(rawContent) as { message?: string }).message ?? '';
+    const match = errMessage.match(/\(e\.g\. (\{.+?\}) or (\{.+\})\)/);
+    assert.ok(match, `expected two JSON examples in error for ${step.action}: ${errMessage}`);
+    for (const rawEx of [match[1]!, match[2]!]) {
+      const parsed = stepSchema.parse(JSON.parse(rawEx));
+      const valid = prepareBatch([parsed]);
+      assert.equal(valid.ok, true, `example for ${step.action} must pass prepareBatch`);
+    }
+  }
+  assert.ok(page);
 });

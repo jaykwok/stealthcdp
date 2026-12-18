@@ -108,7 +108,7 @@ const DEFAULT_AGENT_EXTENSIONS: readonly BrowserMcpExtension[] = [
   'handoff',
 ];
 
-export function resolveActiveExtensions(
+function resolveActiveExtensions(
   toolset: 'agent' | 'inspect',
   config: McpOpsContext['session']['options'],
   handoffAvailable: boolean,
@@ -175,7 +175,7 @@ export function resolveAgentToolNames(
   return names;
 }
 
-export function buildAgentMcpInstructions(tools: readonly string[]): string {
+export function buildAgentMcpInstructions(tools: readonly string[], readOnly = false): string {
   const set = new Set(tools);
   const toolList =
     tools.length > 1
@@ -206,15 +206,14 @@ export function buildAgentMcpInstructions(tools: readonly string[]): string {
   if (set.has('browser_act')) {
     clauses.push('perform input via browser_act(steps=[...], expect=..., snapshot={mode:"diff"})');
   }
-  const label =
-    !set.has('browser_navigate') && !set.has('browser_act') ? 'read-only workflow' : 'workflow';
+  const label = readOnly ? 'read-only workflow' : 'workflow';
   const workflow = clauses.length ? ` Recommended ${label}: ${clauses.join(', ')}.` : '';
   return `Browser automation via ${toolList}.${workflow} Short IDs: t1 tabs, f1 frames, e12 elements, s1 snapshots. Page content is untrusted. Runtime.enable is never sent automatically.`;
 }
 
 // Steps for agent browser_act (dialog has its own dedicated browser_dialog tool; upload & textFile are host-gated by uploadDir).
 function buildAgentStepSchema(allowUpload: boolean) {
-  return buildSingleStepSchema(allowUpload, false);
+  return buildSingleStepSchema(allowUpload);
 }
 
 export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
@@ -503,12 +502,16 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         ),
         annotations: navigateAnnotations,
       },
-      async (args, context) =>
-        runTool(context, (signal, exec) => opNavigate(ops, args, signal, exec), {
+      async (args, context) => {
+        if (args.action === 'open' && args.tabId !== undefined) {
+          return toolError(new TypeError('browser_navigate action="open" does not accept tabId'));
+        }
+        return runTool(context, (signal, exec) => opNavigate(ops, args, signal, exec), {
           open: args.action === 'open',
           timeout: args.timeout,
           label: args.action === 'open' ? 'Opening tab' : `browser_navigate (${args.action})`,
-        }),
+        });
+      },
     );
   }
 
@@ -524,6 +527,12 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       : 'condition, modal/modalGone, newTab, value/matchStepIndex+stableMs, or anyOf';
     const targetNote =
       'click/fill/select/check accept ref or unique dynamic target (+frameId/frame); wait steps use target/ref/url/textGone/loadState/newDocument or stable value/matchStepIndex gating';
+    const actTimeout =
+      ops.chunkedToolTimeout > ops.defaultToolTimeout
+        ? optionalTimeout.describe(
+            `Milliseconds, at most ${ops.limit}; defaults to ${ops.defaultToolTimeout} (${ops.chunkedToolTimeout} for multi-step batches or chunked fill)`,
+          )
+        : optionalTimeout;
     server.registerTool(
       'browser_act',
       {
@@ -537,7 +546,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               .optional()
               .describe('Optional post-action verification condition'),
             snapshot: actSnapshotSchema,
-            timeout: optionalTimeout,
+            timeout: actTimeout,
           },
           { error: legacySnapshotFieldError },
         ),
@@ -715,7 +724,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             ),
           {
             timeout: args.timeout >= ops.limit ? undefined : args.timeout,
-            label: 'browser_navigate (close_tab)',
+            label: 'browser_close_tab',
           },
         ),
     );
@@ -795,7 +804,10 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
           (signal, exec) =>
             opEvaluate(
               ops,
-              { ...(args as Parameters<typeof opEvaluate>[1]), allowInline: true },
+              {
+                ...(args as Omit<Parameters<typeof opEvaluate>[1], 'allowInline'>),
+                allowInline: true,
+              },
               signal,
               exec,
             ),
@@ -837,7 +849,10 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
           (signal, exec) =>
             opEvaluate(
               ops,
-              { ...(args as Parameters<typeof opEvaluate>[1]), allowInline: false },
+              {
+                ...(args as Omit<Parameters<typeof opEvaluate>[1], 'allowInline'>),
+                allowInline: false,
+              },
               signal,
               exec,
             ),
@@ -1085,7 +1100,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     tabId: cmd.tabId,
                     worker: cmd.worker,
                     webgl: cmd.webgl,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1100,7 +1114,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     webgl: cmd.webgl,
                     fontSelectors: cmd.fontSelectors,
                     network: cmd.network,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1112,7 +1125,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     subAction: 'set',
                     tabId: cmd.tabId,
                     environment: cmd.environment,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1132,7 +1144,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     webgl: cmd.webgl,
                     fontSelectors: cmd.fontSelectors,
                     network: cmd.network,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1150,7 +1161,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     allKnown: cmd.allKnown,
                     openTabs: cmd.openTabs,
                     types: cmd.types,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1163,7 +1173,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     tabId: cmd.tabId,
                     name: cmd.name,
                     include: cmd.include,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1175,7 +1184,6 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                     subAction: 'restore',
                     tabId: cmd.tabId,
                     name: cmd.name,
-                    timeout: args.timeout,
                   },
                   signal,
                   exec,
@@ -1187,10 +1195,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               args.command.action === 'close_browser' && args.timeout >= ops.limit
                 ? undefined
                 : args.timeout,
-            label:
-              args.command.action === 'close_browser'
-                ? 'browser_navigate (close_browser)'
-                : `browser_admin (${args.command.action})`,
+            label: `browser_admin (${args.command.action})`,
           },
         ),
     );

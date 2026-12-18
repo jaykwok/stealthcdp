@@ -45,7 +45,7 @@ export type PageLoadState =
   'interactive' | 'complete' | 'domcontentloaded' | 'load' | 'networkidle';
 
 const waitStateSchema = z.enum(['attached', 'visible', 'enabled', 'hidden', 'detached']);
-const loadStateSchema = z.enum([
+export const loadStateSchema = z.enum([
   'interactive',
   'complete',
   'domcontentloaded',
@@ -277,7 +277,7 @@ export type NavigationBaseline =
   | { readonly kind: 'not-dispatched'; readonly reason: string }
   | { readonly kind: 'unavailable' };
 
-export function captureCommitBaseline(tab: Tab): Map<string, FrameCommitBaseline> {
+function captureCommitBaseline(tab: Tab): Map<string, FrameCommitBaseline> {
   return new Map(tab.frames.map((f) => [f.id, { frame: f, documentCommit: f.documentCommit }]));
 }
 
@@ -303,7 +303,7 @@ function requireDispatchedBaseline(
 ): Map<string, FrameCommitBaseline> {
   if (!baseline || baseline.kind === 'unavailable') {
     throw new ActionabilityError(
-      'newDocument wait requires a preceding input step that dispatched an action',
+      'newDocument wait requires a preceding input step that dispatched an action (e.g. click/fill followed by {"action":"wait","newDocument":true,"target":{"css":"#done"}})',
     );
   }
   if (baseline.kind === 'not-dispatched') {
@@ -333,7 +333,7 @@ export interface BatchExecutionState {
 }
 
 /** Validates that `matchStepIndex` references an earlier `fill` or `type(replace:true)` step targeting an element. */
-export function validateMatchStepReference(
+function validateMatchStepReference(
   steps: readonly MatchStepCandidate[],
   matchStepIndex: number,
   currentIndex: number,
@@ -356,7 +356,7 @@ export function validateMatchStepReference(
       (prior.ref !== undefined || prior.target !== undefined));
   if (!isReplaceEdit) {
     throw new TypeError(
-      `${label} (${matchStepIndex}) must reference an earlier "fill" or "type" (with replace: true and ref) step`,
+      `${label} (${matchStepIndex}) must reference an earlier "fill" or "type" (with replace: true and ref) step (e.g. {"action":"wait","matchStepIndex":0,"stableMs":300})`,
     );
   }
   if (explicitRef !== undefined && typeof prior.ref === 'string' && prior.ref !== explicitRef) {
@@ -504,7 +504,7 @@ export function normalizeWaitStep(
       hasFrame
     ) {
       throw new TypeError(
-        `Value stability check ("value"/"matchStepIndex"/"stableMs") cannot be combined with other wait fields in ${label}`,
+        `Value stability check ("value"/"matchStepIndex"/"stableMs") cannot be combined with other wait fields in ${label} (put "frame" on the referenced fill step, then use {"action":"wait","matchStepIndex":0,"stableMs":300})`,
       );
     }
     const stableMs = input.stableMs ?? 300;
@@ -539,7 +539,7 @@ export function normalizeWaitStep(
       .some((prior) => prior.action !== 'wait');
     if (!hasPrecedingAction) {
       throw new TypeError(
-        `"newDocument" in ${label} requires at least one preceding non-wait step that triggers navigation`,
+        `"newDocument" in ${label} requires at least one preceding non-wait step that triggers navigation (e.g. click/fill followed by {"action":"wait","newDocument":true,"target":{"css":"#done"}})`,
       );
     }
     if (hasRef) {
@@ -1935,7 +1935,7 @@ async function pollConditions(
       }
     }
     const frameHint = missingFrameIds.size
-      ? `; frameId ${[...missingFrameIds].map((id) => JSON.stringify(id)).join(', ')} did not match any live frame (frameId no longer falls back to iframe.name — use frame: { name } to match by iframe name)`
+      ? `; frameId ${[...missingFrameIds].map((id) => JSON.stringify(id)).join(', ')} did not match any live frame (frameId no longer falls back to iframe.name — use frame: { name } to match by iframe name, e.g. {"frame":{"name":"checkout"}})`
       : '';
     throw new TimeoutError(
       `Timed out after ${waitOptions.timeout}ms waiting for ${desc}${frameHint}`,
@@ -2077,22 +2077,15 @@ export async function executeNormalizedWaitStep(
   );
 }
 
-/** Verifies a post-action `browser_act.expect` (normalized once during preflight, or inline for direct callers). */
+/** Verifies a post-action `browser_act.expect` (pre-normalized by `normalizeActExpect`). */
 export async function verifyExpectation(
   session: BrowserMcpSession,
   tab: Tab,
-  expectInput: ActExpectInput | NormalizedActExpect,
+  expect: NormalizedActExpect,
   armed: ArmedExpectation,
   waitOptions: { timeout: number; signal: AbortSignal },
-  options?: { allowDownload?: boolean; batchState?: BatchExecutionState },
+  options?: { batchState?: BatchExecutionState },
 ): Promise<ExpectationVerification> {
-  const expect =
-    'kind' in expectInput
-      ? expectInput
-      : normalizeActExpect(expectInput, {
-          allowDownload: options?.allowDownload ?? true,
-          steps: options?.batchState?.steps,
-        });
   const tabAlias = session.tabAlias(tab.id);
 
   if (expect.kind === 'value' || expect.kind === 'matchStep') {

@@ -91,7 +91,7 @@ export function observeStream(
 }
 
 /** Tie a web body reader to a deadline without leaving a locked stream behind. */
-export function cancellableBody(
+function cancellableBody(
   body: ReadableStream<Uint8Array> | null,
   signal: AbortSignal,
 ): ReadableStream<Uint8Array> | null {

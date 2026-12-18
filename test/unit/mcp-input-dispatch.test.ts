@@ -13,7 +13,7 @@ import { ActionabilityError, ProtocolError, TimeoutError } from '../../src/error
 import { InputActionError, InputBlockedError } from '../../src/input/behavior.ts';
 import { Keyboard } from '../../src/input/input.ts';
 import { Frame } from '../../src/page/frames.ts';
-import { runCliSubcommand } from '../../src/mcp/cli-client.ts';
+import { runCliSubcommand } from '../../src/cli/index.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,
@@ -198,7 +198,7 @@ test('scrollReceipt reports honest noMoveReason only when scroll position does n
 });
 
 test('CLI validation, submit unknown, click wait timeout, probe fallback, InputBlockedError, activeDialog, and waitForTab', async (t) => {
-  // 1. CLI rejects `type --replace` without ref and invalid UTF-8 on `batch --stdin`.
+  // 1. CLI rejects `type --replace` without ref and invalid UTF-8 on `act --stdin`.
   await assert.rejects(
     runCliSubcommand(['type', 'new', '--replace', '--json'], {
       path: 'unused',
@@ -210,11 +210,7 @@ test('CLI validation, submit unknown, click wait timeout, probe fallback, InputB
     yield Buffer.from([0xff, 0xfe]);
   }
   await assert.rejects(
-    runCliSubcommand(
-      ['batch', '--stdin', '--json'],
-      { path: 'unused', token: 'unused' },
-      badUtf8(),
-    ),
+    runCliSubcommand(['act', '--stdin', '--json'], { path: 'unused', token: 'unused' }, badUtf8()),
     TypeError,
   );
 
@@ -1049,7 +1045,7 @@ test('dynamic target aborts on doc change between resolve and input, and CLI sna
   );
 
   // Verify CLI snap --exclude-readonly maps directly to browser_snapshot({ excludeReadonly: true }).
-  const { runCliSubcommand } = await import('../../src/mcp/cli-client.ts');
+  const { runCliSubcommand } = await import('../../src/cli/index.ts');
   const { startBrowserMcpSocketServer } = await import('../../src/mcp/socket.ts');
   const tok = 'tok-v040-0123456789abcdef0123456789abcdef';
   const srv = await startBrowserMcpSocketServer({

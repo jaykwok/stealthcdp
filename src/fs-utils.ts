@@ -97,3 +97,64 @@ export async function removeIfUnchanged(path: string, expected: string): Promise
     return false;
   }
 }
+
+const BOUNDED_READ_CHUNK_BYTES = 64 * 1024;
+
+interface BoundedFileOptions {
+  maxBytes: number;
+  signal?: AbortSignal;
+  onNotRegular: () => Error;
+  onExceed: (bytes: number) => Error;
+  onAbort?: (signal: AbortSignal) => Error;
+}
+
+/**
+ * @internal Opens, validates, and reads a regular file bounded to `maxBytes` bytes in 64 KiB
+ * chunks. Pre-allocates `stat.size + 1` bytes (zero copy on normal files) and expands at most
+ * once to `maxBytes + 1` bytes if the file grows concurrently during reading. Always closes the
+ * file handle in `finally`.
+ */
+export async function readBoundedRegularFile(
+  path: string,
+  options: BoundedFileOptions,
+): Promise<Buffer> {
+  const { maxBytes, signal, onNotRegular, onExceed, onAbort } = options;
+  const checkAbort = () => {
+    if (!signal?.aborted) return;
+    if (onAbort) throw onAbort(signal);
+    signal.throwIfAborted();
+  };
+
+  checkAbort();
+  const handle = await open(path, 'r');
+  try {
+    checkAbort();
+    const info = await handle.stat();
+    checkAbort();
+    if (!info.isFile()) throw onNotRegular();
+    if (info.size > maxBytes) throw onExceed(info.size);
+
+    const initialSize = Number.isSafeInteger(info.size) && info.size >= 0 ? info.size : 0;
+    const initialCapacity = Math.min(initialSize + 1, maxBytes + 1);
+    let buffer = Buffer.allocUnsafe(initialCapacity);
+    let total = 0;
+
+    while (true) {
+      checkAbort();
+      const length = Math.min(BOUNDED_READ_CHUNK_BYTES, buffer.length - total);
+      const { bytesRead } = await handle.read(buffer, total, length, total);
+      checkAbort();
+      if (bytesRead === 0) break;
+      total += bytesRead;
+      if (total > maxBytes) throw onExceed(total);
+      if (total === buffer.length) {
+        const grown = Buffer.allocUnsafe(maxBytes + 1);
+        buffer.copy(grown, 0, 0, total);
+        buffer = grown;
+      }
+    }
+    return buffer.subarray(0, total);
+  } finally {
+    await handle.close().catch(() => {});
+  }
+}
