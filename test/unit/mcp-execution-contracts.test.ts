@@ -885,7 +885,9 @@ test('Contract C4 & C6: atomic state file write aborts before rename and notifie
 });
 
 test('writeFileAtomic retries on EEXIST and preserves foreign staging files; saveAs & screenshot honor abort before commit', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-contract-atomic-'));
+  const dir = await fsPromises.realpath(
+    await mkdtemp(join(tmpdir(), 'stealthcdp-contract-atomic-')),
+  );
   t.after(() => rm(dir, { recursive: true, force: true }));
 
   // 1. Full-UUID EEXIST collision retries 3 times and never deletes a preexisting foreign staging file.

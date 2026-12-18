@@ -1051,15 +1051,8 @@ test('dynamic target aborts on doc change between resolve and input, and CLI sna
   // Verify CLI snap --exclude-readonly maps directly to browser_snapshot({ excludeReadonly: true }).
   const { runCliSubcommand } = await import('../../src/mcp/cli-client.ts');
   const { startBrowserMcpSocketServer } = await import('../../src/mcp/socket.ts');
-  const sockDir = await mkdtemp(join(tmpdir(), 'stealthcdp-v040-cli-'));
-  t.after(() => rm(sockDir, { recursive: true, force: true }));
-  const sockPath =
-    process.platform === 'win32'
-      ? `\\\\.\\pipe\\stealthcdp-v040-${process.pid}-${Date.now()}`
-      : join(sockDir, 'cli.sock');
   const tok = 'tok-v040-0123456789abcdef0123456789abcdef';
   const srv = await startBrowserMcpSocketServer({
-    path: sockPath,
     tokens: { [tok]: f.principal },
     manager: f.manager,
   });
@@ -1083,7 +1076,7 @@ test('dynamic target aborts on doc change between resolve and input, and CLI sna
   ]);
   const leaseId = f.leaseId;
   const cliOut = await runCliSubcommand(['snap', '--tab', tabId, '--exclude-readonly', '--json'], {
-    path: sockPath,
+    path: srv.path,
     token: tok,
     leaseId,
   });

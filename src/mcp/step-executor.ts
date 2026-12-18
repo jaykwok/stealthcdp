@@ -1811,18 +1811,27 @@ export async function executeInteractionStep(options: {
           recordNoOpBaseline(batchState, 'Preceding scroll step did not dispatch wheel events');
         }
         if (!before) return finishScroll(undefined, input);
-        let frameWait: WaitOptions | undefined;
-        try {
-          frameWait = stepBudget();
-        } catch {}
-        if (frameWait) {
-          await waitForFrame(targetSession, {
-            frameId: waitFrameId,
-            timeout: Math.min(250, frameWait.timeout ?? 250),
-            signal: frameWait.signal,
-          }).catch(() => {});
+        const waitCommitFrame = async () => {
+          try {
+            const frameWait = stepBudget();
+            await waitForFrame(targetSession, {
+              frameId: waitFrameId,
+              timeout: Math.min(250, frameWait.timeout ?? 250),
+              signal: frameWait.signal,
+            }).catch(() => {});
+          } catch {}
+        };
+        await waitCommitFrame();
+        let after = await readAfter();
+        if (
+          after &&
+          after.scrollTop === before.scrollTop &&
+          after.scrollLeft === before.scrollLeft
+        ) {
+          await waitCommitFrame();
+          after = await readAfter();
         }
-        return finishScroll(await readAfter(), input);
+        return finishScroll(after, input);
       }
 
       case 'upload': {
