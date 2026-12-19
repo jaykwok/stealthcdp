@@ -1,7 +1,12 @@
 import type { CallToolResult, McpServer } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { ToolExecution } from './execution.ts';
-import { AGENT_MCP_TOOLS, INSPECT_MCP_TOOLS, type BrowserMcpExtension } from './session.ts';
+import {
+  AGENT_MCP_TOOLS,
+  INSPECT_MCP_TOOLS,
+  type BrowserMcpExtension,
+  type RunBrowserOptions,
+} from './session.ts';
 import { buildActExpectSchema, conditionSchema } from './conditions.ts';
 import { frameIdSchema, frameLocatorSchema, locatorSchema, refSchema } from './targets.ts';
 import {
@@ -27,7 +32,6 @@ import {
   opNetworkBody,
   opNetworkRead,
   opRead,
-  opScreenshot,
   opSnapshot,
   opStorageState,
   opTabs,
@@ -38,6 +42,7 @@ import {
   saveAsArtifactSchema,
   scriptArgSchema,
   scriptFileSchema,
+  validateNavigateArgs,
   scriptSourceSchema,
   snapshotModeEnum,
   storageNameSchema,
@@ -50,6 +55,7 @@ import {
   type McpOpsContext,
 } from './operations.ts';
 import { buildSingleStepSchema, executeInteractionStep } from './step-executor.ts';
+import { opScreenshot } from './screenshot.ts';
 import type { Tab } from '../page/tab.ts';
 
 export interface AgentToolReqContext {
@@ -82,7 +88,7 @@ export interface AgentToolsetRegistrationContext {
     context: AgentToolReqContext,
     task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
     opts?: {
-      open?: boolean;
+      open?: boolean | RunBrowserOptions;
       interrupt?: boolean;
       timeout?: number;
       label?: string;
@@ -415,25 +421,31 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
   if (has('browser_screenshot')) {
     const shotShape = {
       tabId: optionalTabId,
-      ref: refSchema.optional().describe('Capture only this element'),
+      preset: z
+        .enum(['preview', 'original'])
+        .default('preview')
+        .describe('preview: jpeg q80 maxWidth 1280; original: lossless png full-res'),
+      ref: refSchema.optional().describe('Capture element ref'),
+      target: locatorSchema.optional().describe('Capture unique visible element by locator'),
+      frameId: frameIdSchema,
+      frame: frameLocatorSchema.optional(),
       fullPage: z.boolean().default(false),
       marks: z
         .enum(['interactive', 'all'])
         .optional()
-        .describe('Overlay element ref labels (Set-of-Marks)'),
-      includeFrames: z.boolean().default(false).describe('Include iframe elements in Set-of-Marks'),
-      format: z.enum(['png', 'jpeg', 'webp']).default('png'),
-      quality: z.number().int().min(0).max(100).optional(),
+        .describe('Set-of-Marks ref overlay (png only)'),
+      includeFrames: z.boolean().default(false).describe('Include iframe refs in marks'),
+      format: z.enum(['png', 'jpeg', 'webp']).optional().describe('Overrides preset format'),
+      quality: z.number().int().min(0).max(100).optional().describe('0-100 (jpeg/webp)'),
       scale: z.number().min(0.1).max(4).optional(),
-      maxWidth: z.number().int().min(32).max(16384).optional(),
+      maxWidth: z.number().int().min(32).max(16384).optional().describe('Max width in px'),
       ...(canSaveArtifacts
         ? {
-            saveAs: z
-              .string()
-              .min(1)
-              .max(500)
-              .optional()
-              .describe('Save screenshot inside downloadDir'),
+            saveAs: z.string().min(1).max(500).optional().describe('Save inside downloadDir'),
+            returnImage: z
+              .boolean()
+              .default(true)
+              .describe('Return base64 image (false with saveAs saves disk-only)'),
           }
         : {}),
       timeout,
@@ -442,7 +454,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       'browser_screenshot',
       {
         description:
-          'Capture a viewport, element ref, fullPage, or Set-of-Marks (marks="interactive"|"all") screenshot.',
+          'Capture viewport, fullPage, element (ref or target+frame), or Set-of-Marks (marks, png only). Defaults to preset="preview" (jpeg q80, maxWidth 1280); use preset="original" for lossless full-res PNG and saveAs + returnImage=false to save without returning image bytes.',
         inputSchema: z.strictObject(shotShape),
         annotations: canSaveArtifacts
           ? {
@@ -503,14 +515,48 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         annotations: navigateAnnotations,
       },
       async (args, context) => {
-        if (args.action === 'open' && args.tabId !== undefined) {
-          return toolError(new TypeError('browser_navigate action="open" does not accept tabId'));
+        try {
+          validateNavigateArgs(args);
+        } catch (error) {
+          return toolError(error);
         }
-        return runTool(context, (signal, exec) => opNavigate(ops, args, signal, exec), {
-          open: args.action === 'open',
-          timeout: args.timeout,
-          label: args.action === 'open' ? 'Opening tab' : `browser_navigate (${args.action})`,
-        });
+        let openGuarded = false;
+        let browserRecovered = false;
+        return runTool(
+          context,
+          (signal, exec) =>
+            opNavigate(
+              ops,
+              args,
+              signal,
+              exec,
+              args.action === 'open' ? { openGuarded, browserRecovered } : undefined,
+            ),
+          {
+            open:
+              args.action === 'open'
+                ? {
+                    open: true,
+                    recoverExitedBrowser: true,
+                    beforeOpen: (guardSignal) =>
+                      guardAction({ action: 'open', args, signal: guardSignal }),
+                    onOpenGuarded: () => {
+                      openGuarded = true;
+                    },
+                    onRecovered: () => {
+                      browserRecovered = true;
+                    },
+                  }
+                : false,
+            timeout: args.timeout,
+            label: args.action === 'open' ? 'Opening tab' : `browser_navigate (${args.action})`,
+            onError: (error) =>
+              toolError(
+                error,
+                args.action === 'open' && browserRecovered ? { browserRecovered: true } : undefined,
+              ),
+          },
+        );
       },
     );
   }

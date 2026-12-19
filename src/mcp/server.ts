@@ -37,6 +37,7 @@ import {
   BrowserMcpSession,
   resolveToolsetPolicy,
   type BrowserActionContext,
+  type RunBrowserOptions,
 } from './session.ts';
 export {
   AGENT_EXTENSION_TOOLS,
@@ -451,7 +452,7 @@ function createBrowserMcpServerInternal(
   const runQueued = <T>(
     context: AgentToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
-    open = false,
+    open: boolean | RunBrowserOptions = false,
     setupSignal?: AbortSignal,
   ): Promise<T> =>
     runWithProgress(context, (progress) =>
@@ -480,7 +481,7 @@ function createBrowserMcpServerInternal(
     context: AgentToolReqContext,
     task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
     opts?: {
-      open?: boolean;
+      open?: boolean | RunBrowserOptions;
       interrupt?: boolean;
       timeout?: number;
       label?: string;

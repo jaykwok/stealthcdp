@@ -2,22 +2,24 @@
 
 [English](../api.md)
 
-`stealthcdp` 基于 CDP 提供高层 Chrome/Chromium 自动化封装，默认路径不调用 `Runtime.enable` 或 `DOM.getDocument`。面向底层协议编排的原语（`attach: 'none'`、`TargetSession`、`IsolatedWorld`、`InputScope`、`parseDOMSnapshot`）拆分在独立的 [`stealthcdp/raw`](./raw-sessions.md) 子入口中。
+通过 `stealthcdp` 在 Node.js 中基于 CDP 自动化操控 Chrome、Chromium 与 Edge，常规路径不发送 `Runtime.enable` 或 `DOM.getDocument`。所有高层句柄均支持 `await using`（`Symbol.asyncDispose`）自动回收资源。
 
 ## 包入口一览
 
-| 子路径                  | 用途                                                                                                                                                                                                                                                                               |
-| ----------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stealthcdp`            | 高层 `Browser`、`BrowserContext`、`Tab`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download`、状态加密与错误类型                                                                                                                                                         |
-| `stealthcdp/raw`        | 原始 CDP `Connection`、`Session`、`TargetSession`、`ObjectGroupScope`、`IsolatedWorld`、`IsolatedWorldPool`、`InputScope`、`Composition`、`PresentationLease`、`parseDOMSnapshot`、`hitTestPoint`、`getNodeEventListeners`、`waitForFrame`、`setWindowState`、`createCommandGuard` |
-| `stealthcdp/testing`    | 无需启动真实浏览器的确定性离线测试桩 `ScriptedChrome`                                                                                                                                                                                                                              |
-| `stealthcdp/mcp`        | `createBrowserMcpServer`、`BrowserSessionManager`、`BrowserMcpSession`、`serveBrowserMcpStdio`                                                                                                                                                                                     |
-| `stealthcdp/mcp/http`   | `startBrowserMcpHttpServer`（带鉴权的多租约 Streamable HTTP 与远程人工接管服务）                                                                                                                                                                                                   |
-| `stealthcdp/mcp/socket` | `startBrowserMcpSocketServer` 与 `BrowserMcpSocketClientTransport`（本地 UNIX 套接字 / Windows 命名管道）                                                                                                                                                                          |
+| 子路径                  | 适用场景                                                                                                                                         |
+| ----------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `stealthcdp`            | 日常高层自动化：`Browser`、`BrowserContext`、`Tab`、`TabScope`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download` 与状态加密         |
+| `stealthcdp/raw`        | 底层协议精细控制（`attach: 'none'`）：`Connection`、`Session`、`TargetSession`、`IsolatedWorldPool`、`InputScope`、`parseDOMSnapshot` 与命令守卫 |
+| `stealthcdp/testing`    | 零真实浏览器的确定性离线单元测试桩：`ScriptedChrome`、`NO_REPLY`、`createInputReport`                                                            |
+| `stealthcdp/mcp`        | 嵌入式 MCP 服务：`createBrowserMcpServer`、`BrowserSessionManager`、`BrowserMcpSession`、`serveBrowserMcpStdio`                                  |
+| `stealthcdp/mcp/http`   | 多租约鉴权 Streamable HTTP MCP 服务（`startBrowserMcpHttpServer`）                                                                               |
+| `stealthcdp/mcp/socket` | 本地 UNIX Socket / Windows 命名管道 MCP 传输（`startBrowserMcpSocketServer`、`BrowserMcpSocketClientTransport`）                                 |
 
-## 浏览器生命周期
+## 启动、连接与配置文件
 
-使用 `Browser.launch(options)` 启动受管 Chrome/Edge 进程，或使用 `Browser.connect(options)` 连接已有 DevTools 端点。两者均支持 `await using`（`Symbol.asyncDispose`）。
+### 启动自有浏览器
+
+`Browser.launch()` 默认通过 `transport: 'pipe'` 启动（不监听本地 TCP 调试端口），使用临时配置目录并在 `close()` 时自动清理：
 
 ```ts
 import { Browser, findExecutable } from 'stealthcdp';
@@ -25,24 +27,55 @@ import { Browser, findExecutable } from 'stealthcdp';
 const executablePath = await findExecutable({ prefer: ['chrome', 'chromium', 'edge'] });
 await using browser = await Browser.launch({
   executablePath,
-  headless: false,
+  headless: true,
   transport: 'pipe', // 'pipe' | 'websocket'
-  preset: 'agent', // 启用 AGENT_ARGS 后台渲染保活参数
+  preset: 'agent', // 应用 AGENT_ARGS 后台渲染防节流参数
 });
 
 const tab = await browser.newTab('https://example.com');
 console.log(await tab.evaluate<string>('document.title'), browser.version.product);
 ```
 
-`Browser` 关键能力：
+### 连接已有 Chrome 或复用持久配置目录
 
-- **`Browser.launch(options)`**：支持一次性临时配置目录（`close()` 时自动清理）或由 `acquireProfileLock`（`.stealthcdp.lock`，支持同机失效 PID 自动回收）保护的持久化 `userDataDir`。启动前可通过 `updateProfileSettings`（需在无浏览器占用且单调用方串行下调用）修改首选项，启动异常可通过 `getStartupDiagnostics`（`StartupDiagnostics`、`ReleaseUncertainError`）读取诊断信息。
-- **`Browser.connect({ endpoint, attach })`**：连接 `http://127.0.0.1:9222` 或 `ws://...`。释放连接或调用 `close()` / `disconnect()` 对外部浏览器仅断开控制而不终止进程。`attach` 支持 `'all'`（默认）、`'created'` 或 `'none'`（配合 [`stealthcdp/raw`](./raw-sessions.md) 使用）。
-- **`browser.release()`**：解除当前进程对持久化浏览器的所有权，使浏览器在 Node.js 退出后继续运行。
+- **持久配置目录（`userDataDir`）**：由 `acquireProfileLock`（`.stealthcdp.lock`，自动回收同机已退出死 PID）保护。启动前可串行调用 `updateProfileSettings` 修改 Chrome `Preferences`；若希望 Node.js 退出后保留浏览器窗口，调用 `browser.release()` 移交进程所有权。
+- **外部浏览器（`Browser.connect`）**：连接 `http://127.0.0.1:9222` 或 `ws://...`，关闭或释放时仅断开连接而不终止外部 Chrome。`attach` 支持 `'all'`（默认）、`'created'` 或 `'none'`（详见[原始 CDP 会话](./raw-sessions.md)）。
+- **启动诊断**：使用 `getStartupDiagnostics` 排查启动异常（`StartupDiagnostics`、`ReleaseUncertainError`）。
 
-## 上下文、标签页作用域与存储状态
+```ts
+import { Browser, updateProfileSettings, getStartupDiagnostics } from 'stealthcdp';
 
-`BrowserContext` 隔离 Cookie、缓存、Web Storage（`storageState({ path })` 以 `0o600` 权限原子替换写入）、代理及下载目录。`TabScope` 用于限定单次 Agent 任务打开的标签页集合，并在退出作用域时统一关闭。
+// 启动前写入持久配置目录的 Chrome Preferences
+await updateProfileSettings('./my-profile', {
+  preferences: {
+    download: { default_directory: './downloads', prompt_for_download: false },
+  },
+});
+
+try {
+  await using persistent = await Browser.launch({
+    userDataDir: './my-profile',
+    headless: false,
+  });
+  console.log(persistent.tabs.length);
+} catch (error) {
+  console.error(getStartupDiagnostics(error));
+  throw error;
+}
+
+// 或附着到已有 Chrome（不接管其进程生命周期）
+await using attached = await Browser.connect({
+  endpoint: 'http://127.0.0.1:9222',
+  attach: 'created',
+});
+console.log(attached.tabs.length);
+```
+
+## 上下文、标签页作用域与加密存储状态
+
+- **`BrowserContext`**：隔离 Cookie、存储、缓存、代理、`inputPolicy` 与下载目录；`storageState({ path })` 以 `0o600` 权限原子落盘。
+- **`TabScope`**：约束单次任务新开的标签页与弹窗，离开 `await using` 作用域时统一关闭。
+- **状态加密**：使用 32 字节密钥通过 AES-256-GCM 加密与还原存储快照（`encryptState`、`decryptState`、`isEncryptedState`）。
 
 ```ts
 import { Browser, encryptState, decryptState, isEncryptedState } from 'stealthcdp';
@@ -56,6 +89,7 @@ await using context = await browser.newContext({
 await using scope = context.tabScope();
 const tab = await scope.newTab('https://example.com');
 
+// 导出、加密并还原 Cookie + IndexedDB + sessionStorage
 const state = await context.storageState({ include: ['indexedDB', 'sessionStorage'] });
 const key = Buffer.alloc(32, 1);
 const sealed = await encryptState(state, key);
@@ -67,9 +101,14 @@ if (isEncryptedState(sealed)) {
 await context.clearSiteData({ allKnown: true, openTabs: 'blank' });
 ```
 
-## 标签页、Frame、导航与脚本执行
+## 导航、子帧、求值与截图
 
-每个 `Tab` 维护完整的 Frame 树（`tab.mainFrame`、`tab.frames`），通过精准收窄的 `Target.setAutoAttach` 自动跟踪跨域与嵌套 A->B->A OOPIF。
+### 导航、脚本求值与捕获
+
+- `tab.goto(url, { waitUntil, timeout })` 支持 `'commit'`、`'domcontentloaded'`、`'load'` 与 `'networkidle'`。
+- `tab.evaluate` 默认在隔离世界执行（对页面脚本不可见）；如需访问页面全局变量可传 `{ world: 'main' }`，需要保留远程对象引用时用 `evaluateHandle`（`JSHandle`）。
+- `tab.fetch(url, options)` 在标签页同源上下文中发起带凭证的 `fetch()`。
+- `tab.screenshot()` 支持 `format`（`'png' | 'jpeg' | 'webp'`）、`quality`、`fullPage`、`clip`（与 `fullPage` 互斥）、`scale`、`maxWidth`（正有限物理像素宽度，与 `scale` 互斥）、`captureBeyondViewport` 与 `path`；`tab.pdf()` 用于导出 PDF。
 
 ```ts
 const tab = await browser.newTab();
@@ -77,59 +116,87 @@ await tab.goto('https://example.com', { waitUntil: 'networkidle', timeout: 15_00
 await tab.reload({ waitUntil: 'load' });
 await tab.go(-1);
 
-// 隔离世界求值（不污染页面主世界全局变量）与主世界求值
 const title = await tab.evaluate<string>('document.title');
-const isoValue = await tab.mainFrame.evaluate(
+const url = await tab.mainFrame.evaluate(
   (prefix: string) => `${prefix}: ${document.location.href}`,
   'URL',
   { world: 'isolated' },
 );
+const body = await tab.mainFrame.evaluateHandle('document.body');
+console.log(title, url, await body.jsonValue());
+await body.dispose();
 
-const bodyHandle = await tab.mainFrame.evaluateHandle('document.body');
-console.log(title, isoValue, await bodyHandle.jsonValue());
-await bodyHandle.dispose();
+// 整页 JPEG 截图与 PDF 导出
+await tab.screenshot({ path: 'page.jpg', format: 'jpeg', quality: 80, fullPage: true });
+await tab.pdf({ path: 'page.pdf', printBackground: true });
 ```
 
-可使用 `isContextGone(error)` 与 `isFrameGone(error)` 判断导航引起的上下文失效，使用 `JSHandle`（`evaluateHandle`）持有远端对象引用。`tab.fetch(url, options)` 在标签页源站上下文中发起携带凭据的 `fetch()` 请求。
+### 操作子 iframe 与跨进程 OOPIF
 
-## DOM 查询、Shadow 穿透、元素与定位器
-
-查询无需调用 `DOM.getDocument` 即可穿透 open 与 closed Shadow DOM，避免触发 Chrome 渲染器全量 DOM 变更推送开销。支持的 `Selector` 形态：
-
-- 普通字符串：自动识别 CSS 与 XPath（`/...`、`(//...`）
-- `{ css: 'my-app >>> custom-card >>> button.primary' }`：使用 `>>>` 组合符逐层穿透 open/closed Shadow Root
-- `{ xpath: '//button[@type="submit"]' }`
-- `{ text: 'Sign in', exact: true }`
-- `{ role: 'button', name: 'Continue', exact: false }`：基于 Chrome 原生无障碍树（`Accessibility.queryAXTree`）按 ARIA 角色与名称检索
+同进程与跨源 OOPIF 通过收窄范围的 `Target.setAutoAttach` 自动附着。直接从 `tab.frames` 取出目标 `Frame`，沿用与 `tab.mainFrame` 完全一致的查询与交互 API：
 
 ```ts
-const button = await tab.waitForSelector(
+const checkout = tab.frames.find((f) => f.name === 'checkout' || f.url.includes('/checkout'));
+if (checkout) {
+  const pay = await checkout.waitForSelector({ role: 'button', name: 'Pay now' });
+  await pay.screenshot({ path: 'pay-button.png', maxWidth: 800 });
+  await pay.click();
+}
+```
+
+## 查询、Shadow DOM、元素与定位器
+
+全部选择器均穿透 **open 与 closed Shadow DOM**，且不发送 `DOM.getDocument`：
+
+| 选择器写法                                           | 行为说明                                                |
+| ---------------------------------------------------- | ------------------------------------------------------- |
+| `'#email'` 或 `'//button[@type="submit"]'`           | 纯字符串自动区分 CSS 与 XPath（`/...`、`(//...`）       |
+| `{ css: 'my-app >>> custom-card >>> button' }`       | `>>>` 组合符逐层穿透 open / closed Shadow Root          |
+| `{ xpath: '//button[@type="submit"]' }`              | XPath 表达式查询                                        |
+| `{ text: 'Sign in', exact: true }`                   | 可见文本匹配（默认子串匹配，可开启 `exact: true`）      |
+| `{ role: 'button', name: 'Continue', exact: false }` | 原生 Chrome 无障碍树查询（`Accessibility.queryAXTree`） |
+
+动态页面优先使用 `tab.locator(...)`（`Locator`）：每次操作自动重新解析最新元素，支持链式调用（`locator()`、`filter({ visible, enabled, hasText, has })`、`first()`、`nth(i)`、`all()`、`count()`、`waitFor({ state })`）。
+
+```ts
+// ARIA 角色查询 + 可见且可用等待
+const submit = await tab.waitForSelector(
   { role: 'button', name: 'Submit' },
   { visible: true, enabled: true },
 );
-await button.click();
+await submit.click();
 
+// 穿透闭合 Shadow DOM + 分块填写 + 值回读
 const email = tab.locator('form >>> input[name="email"]').filter({ visible: true });
 await email.fill('agent@example.com', { cadence: 'chunked' });
 
+// 复选框、<select> 下拉框、文件上传与 HTML5/指针拖拽
 const agree = await tab.query('input[type="checkbox"]');
 if (agree) {
   await agree.setChecked(true);
   console.log(await agree.readControlValue()); // true
 }
+const country = await tab.query('select[name="country"]');
+if (country) await country.select('US');
+const fileInput = await tab.query('input[type="file"]');
+if (fileInput) await fileInput.upload(['./invoice.pdf']);
 
-const source = await tab.waitForSelector('#card-1');
-const target = await tab.waitForSelector('#drop-zone');
-await source.dragTo(target, { mode: 'auto' }); // 自动识别 HTML5 draggable 与指针拖拽
+const card = await tab.waitForSelector('#card-1');
+const dropZone = await tab.waitForSelector('#drop-zone');
+await card.dragTo(dropZone, { mode: 'auto' });
 ```
 
-`Element` 提供 `click`、`hover`、`dragTo`、`fill`、`type`、`select`、`setChecked`、`readControlValue`、`upload`、`focus`、`scrollIntoView`、`clickablePoint`、`text`、`html`、`attribute`、`isVisible`、`isEnabled`、`isChecked`、`describe`、`query`、`queryAll`、`screenshot`、`evaluate` 与 `withObject`。`Locator` 在每次动作前重新解析最新节点（支持 `first()`、`nth(i)`、`all()`、`count()`、`waitFor({ state })`）。
+常用 `Element` 方法速查：
 
-## 网络拦截与下载管理
+| 分类   | 方法                                                                                                                 |
+| ------ | -------------------------------------------------------------------------------------------------------------------- |
+| 交互   | `click`、`hover`、`dragTo`、`fill`、`type`、`select`、`setChecked`、`upload`、`focus`、`scrollIntoView`              |
+| 读取   | `text`、`html`、`attribute`、`readControlValue`、`isVisible`、`isEnabled`、`isChecked`、`describe`、`clickablePoint` |
+| 子操作 | `query`、`queryAll`、`screenshot`（默认 `captureBeyondViewport: true`，支持 `maxWidth`）、`evaluate`、`withObject`   |
 
-`tab.network` 提供请求监听与路由改写（仅在注册路由或认证回调时按需启用 `Fetch.enable`；调用 `tab.network.disable()` 可释放显式 `enable()` 持有权，在无剩余监听器、内部采集、额外请求头、禁缓存或离线覆盖时发送 `Network.disable`）。`context.setDownloadDirectory(dir)` 通过 CDP `allowAndName` 启用静默下载，并在完成后于 `dir` 内按清洗后的原始文件名落盘（重名时自动追加 ` (1)`、` (2)` 等后缀），通过 `Download`（`filename`、`path()`、`saveAs()`）访问。
+## 网络拦截与文件下载
 
-如果下载开始时标签页尚未附着或弹窗已经关闭，StealthCDP 仍可根据目标所属上下文的下载目录恢复文件名。若目标信息已丢失，只有在活跃上下文已配置的下载目录去重后仅有一个时才会恢复文件名。此类下载不触发 `tab.downloads` 事件，也不会使 `tab.waitForDownload()` 返回。
+`tab.network` 仅在注册路由或鉴权处理器时才惰性开启 `Fetch.enable`。调用返回的 `remove()` 卸载路由，调用 `tab.network.disable()` 释放显式 `enable()`。
 
 ```ts
 const remove = await tab.network.route(/\/api\/items/, async (route) => {
@@ -144,28 +211,46 @@ const remove = await tab.network.route(/\/api\/items/, async (route) => {
   }
 });
 
-// 按需移除路由：
+// 清理拦截器：
 await remove();
 ```
 
-## 错误体系与离线测试桩（`stealthcdp/testing`）
-
-所有领域错误均继承自 `StealthCdpError`：
-
-- `ProtocolError`、`DisconnectedError`、`SessionEndedError`、`CommandBlockedError`、`TimeoutError`、`UnsupportedError`
-- `EvaluationError`、`FetchCancelledError`、`StaleElementError`
-- `ActionabilityError`、`InputActionError`、`InputBlockedError`、`ActionBlockedError`
-- `ClearSiteDataError`、`ProfileInUseError`、`HandoffActiveError`、`ReleaseUncertainError`
-
-编写无需真实 Chrome 的离线单测时，可从 `stealthcdp/testing` 导入 `ScriptedChrome`、`NO_REPLY` 与 `createInputReport`：
+通过 `context.setDownloadDirectory(dir)` 开启上下文静默下载（同名冲突自动追加 ` (1)`、` (2)` 后缀），再通过 `tab.waitForDownload()` 接收 `Download`（`filename`、`path()`、`saveAs()`）：
 
 ```ts
-import { ScriptedChrome } from 'stealthcdp/testing';
+await browser.defaultContext.setDownloadDirectory('./downloads');
+const pending = tab.waitForDownload({ timeout: 15_000 });
+await tab.locator({ role: 'button', name: 'Export CSV' }).click();
+const download = await pending;
+console.log(download.filename, await download.path());
+await download.saveAs('./reports/latest.csv');
+```
+
+> 说明：在标签页尚未附着或瞬态弹窗关闭后触发的下载，只要存活上下文仅配置了单一明确的下载目录，仍会自动恢复清洗后的文件名；但此类下载不会触发 `tab.downloads` 事件，也不会命中 `tab.waitForDownload()`。
+
+## 错误体系与离线测试（`stealthcdp/testing`）
+
+所有领域异常均继承自 `StealthCdpError`。使用 `isContextGone(error)` 与 `isFrameGone(error)` 区分正常的导航竞态与真实故障：
+
+| 错误类型                                                                                                       | 典型含义                                                       |
+| -------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------- |
+| `ProtocolError`、`DisconnectedError`、`SessionEndedError`、`CommandBlockedError`                               | CDP 传输/协议错误、连接或会话关闭、`beforeSend` 拦截           |
+| `TimeoutError`、`UnsupportedError`、`EvaluationError`、`FetchCancelledError`                                   | 超时、目标不支持、页面脚本抛出异常或请求取消                   |
+| `StaleElementError`、`ActionabilityError`、`InputActionError`、`InputBlockedError`                             | 节点脱离文档、控件不可见/被遮挡、部分输入失败或输入锁死        |
+| `ActionBlockedError`、`HandoffActiveError`、`ProfileInUseError`、`ClearSiteDataError`、`ReleaseUncertainError` | 宿主策略拒绝、人工接管中、配置锁占用、清理失败或移交结果不确定 |
+
+无需启动真实浏览器即可编写快速、确定性的单元测试——从 `stealthcdp/testing` 导入 `ScriptedChrome`、`NO_REPLY` 与 `createInputReport`：
+
+```ts
+import { ScriptedChrome, NO_REPLY, createInputReport } from 'stealthcdp/testing';
 import { Browser } from 'stealthcdp';
 
 await using fake = await ScriptedChrome.start({
   pages: [{ url: 'https://example.test/', title: 'Fake Page' }],
 });
+fake.handleNavigation();
+fake.handle('Page.captureScreenshot', () => ({ data: Buffer.from('fake').toString('base64') }));
+
 await using browser = await Browser.connect({ endpoint: fake.endpoint });
-console.log(browser.tabs[0]?.url);
+console.log(browser.tabs[0]?.url, typeof NO_REPLY, createInputReport().status);
 ```

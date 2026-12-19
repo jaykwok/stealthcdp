@@ -4,7 +4,7 @@ import { sessionRoot } from '../dom/element.ts';
 import { hitTestPoint, inspectScrollContext, type ScrollContextInfo } from '../dom/hit-test.ts';
 import { parseDOMSnapshot } from '../dom/snapshot.ts';
 import { TimeoutError } from '../errors.ts';
-import { budget, normalizeText, type WaitOptions } from '../utils.ts';
+import { budget, deviceScaleFactorFromMetrics, normalizeText, type WaitOptions } from '../utils.ts';
 
 export interface SnapshotOptions {
   frameId?: string;
@@ -1277,39 +1277,6 @@ export async function hitsFrameOwners(
     if (!hit || hit.backendNodeId !== owner.backendNodeId) return false;
   }
   return root === frame.tab.mainFrame;
-}
-
-type ViewportWidthMetrics = {
-  cssVisualViewport?: { clientWidth: number };
-  cssLayoutViewport?: { clientWidth: number };
-  layoutViewport?: { clientWidth: number };
-};
-
-/** @internal Derives physical-pixels-per-CSS-pixel scale from `Page.getLayoutMetrics`. */
-function deviceScaleFactorFromMetrics(
-  metrics: ViewportWidthMetrics | undefined,
-  preferVisual = false,
-): number {
-  const cssW = preferVisual
-    ? (metrics?.cssVisualViewport?.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth)
-    : metrics?.cssLayoutViewport?.clientWidth;
-  const rawW = metrics?.layoutViewport?.clientWidth;
-  return cssW && rawW && cssW > 0 && rawW > 0 && Number.isFinite(rawW / cssW) ? rawW / cssW : 1;
-}
-
-/** @internal Returns a screenshot scale factor capping width to `maxWidth` physical pixels, or undefined when already within budget. */
-export function scaleForMaxWidth(
-  cssWidth: number,
-  metricsOrDpr: ViewportWidthMetrics | number | undefined,
-  maxWidth: number,
-  preferVisual = false,
-): number | undefined {
-  const dpr =
-    typeof metricsOrDpr === 'number'
-      ? metricsOrDpr
-      : deviceScaleFactorFromMetrics(metricsOrDpr, preferVisual);
-  const naturalWidth = cssWidth * dpr;
-  return cssWidth > 0 && naturalWidth > maxWidth ? maxWidth / naturalWidth : undefined;
 }
 
 export async function frameGeometry(

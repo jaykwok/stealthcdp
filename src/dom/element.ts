@@ -44,6 +44,8 @@ import {
   GRAPHEME_SEGMENTER,
   narrower,
   poll,
+  scaleForMaxWidth,
+  validateMaxWidth,
   type WaitOptions,
 } from '../utils.ts';
 import {
@@ -1032,8 +1034,13 @@ export class Element {
       format?: 'png' | 'jpeg' | 'webp';
       quality?: number;
       scale?: number;
+      maxWidth?: number;
     } = {},
   ): Promise<Buffer> {
+    if (options.scale !== undefined && options.maxWidth !== undefined) {
+      throw new TypeError('"maxWidth" cannot be combined with "scale"');
+    }
+    if (options.maxWidth !== undefined) validateMaxWidth(options.maxWidth);
     return this.read('screenshot', options, async () => {
       this.assertValid();
       await this.scrollNodeIntoView();
@@ -1080,17 +1087,26 @@ export class Element {
       const metrics = await this.send(this.frame.tab.session, 'Page.getLayoutMetrics');
       const topLeft = viewportPointToPage(metrics, minX, minY);
       const bottomRight = viewportPointToPage(metrics, maxX, maxY);
+      const width = bottomRight.pageX - topLeft.pageX;
+      const height = bottomRight.pageY - topLeft.pageY;
+      const scale =
+        options.scale ??
+        (options.maxWidth !== undefined
+          ? scaleForMaxWidth(width, metrics, options.maxWidth, true)
+          : undefined) ??
+        1;
       return this.frame.tab.screenshot({
         ...this.step(),
         path: options.path,
         format: options.format,
         quality: options.quality,
+        captureBeyondViewport: true,
         clip: {
           x: topLeft.pageX,
           y: topLeft.pageY,
-          width: bottomRight.pageX - topLeft.pageX,
-          height: bottomRight.pageY - topLeft.pageY,
-          scale: options.scale ?? 1,
+          width,
+          height,
+          scale,
         },
       });
     });

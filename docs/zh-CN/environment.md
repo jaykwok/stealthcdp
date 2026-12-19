@@ -2,23 +2,22 @@
 
 [English](../environment.md)
 
-`stealthcdp` 通过严格的 CDP 协议约束消除不必要的调试副作用，并在显式配置环境模拟时保持文档主线程、HTTP Client Hints 与各类 Worker 环境的一致性。
+`stealthcdp` 在默认路径上保持静默纯净的 CDP 协议行为，并在显式启用环境模拟时同步对齐页面、HTTP Client Hints 与各类 Worker。
 
-## 协议卫生约定
+## 常见场景速查
 
-在默认自动化路径上，`stealthcdp` 不启用会产生页面可观测副作用或高频事件推送的 CDP 域：
+| 目标需求                          | 推荐用法                                                                                            |
+| --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| 无头模式隐藏 Headless UA 特征     | `Browser.launch({ headless: true, maskHeadless: true })`                                            |
+| 设置自定义视口且保留原生 HiDPI    | `tab.setEnvironment({ viewport: { width: 1440, height: 900 } })`（省略 `deviceScaleFactor`）        |
+| 代理出口时区、语言与地理位置对齐  | `ProxyForwarder` + 启动级 `nativeEnvironment` + `tab.alignEnvironment(..., geoip)`                  |
+| 无显示器 Linux 服务器运行有头模式 | `XvfbSession.start()` + `Browser.launch({ headless: false, env: { ...process.env, ...xvfb.env } })` |
+| 防止后台 Agent 标签页定时器被节流 | `Browser.launch({ preset: 'agent' })`（附加 `AGENT_ARGS`）                                          |
+| 审计页面、Worker 与 WebGL 一致性  | `tab.inspectEnvironment()` / `tab.diagnoseEnvironment()`                                            |
 
-- **零 `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**：主世界与隔离世界求值统一通过 `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld` 完成（MCP `browser_evaluate` 组合 `world: 'main'` 与 `ref` 时直接经 `Runtime.callFunctionOn` 绑定 `el`，零 `globalThis` 写入）。
-- **零 `DOM.getDocument`**：CSS、`>>>` Shadow 穿透、XPath、文本与 ARIA 角色查询均基于 `DOM.describeNode` 与 `Accessibility.queryAXTree` 解析节点，不触发渲染器全文档节点追踪与变更推送。
-- **收窄的 `Target.setAutoAttach`**：Frame 会话在精准跟踪跨域 OOPIF 与 Dedicated Worker 的同时显式排除 `browser`、`tab`、`page`、`shared_worker` 与 `service_worker`（`waitForDebuggerOnStart: true` 下保留 Dedicated Worker 附着以确保 Chromium 发出事件并及时放行）；浏览器根级 Shared/Service Worker 自动附着仅在配置 `maskHeadless` 或 `setEnvironment` 时按需启用。
-- **干净的启动参数**：启动默认添加 `--disable-blink-features=AutomationControlled`。选用 `preset: 'agent'` 时，`AGENT_ARGS` 启用 `--disable-background-timer-throttling`、`--disable-backgrounding-occluded-windows` 与 `--disable-renderer-backgrounding`，防止后台标签页冻结 `requestAnimationFrame` 或定时器。
+## 无头伪装与标签页级环境模拟
 
-## 标签页环境模拟与三类 Worker 统一对齐
-
-`tab.setEnvironment(env)` 在主 Frame、跨域子 OOPIF 与 Worker 目标上同步应用 CDP 覆盖（`Emulation.setDeviceMetricsOverride`、`Emulation.setUserAgentOverride`、`Emulation.setTimezoneOverride`、`Emulation.setLocaleOverride`、`Emulation.setGeolocationOverride`）：
-
-- **保留原生 HiDPI 缩放比**：未显式指定 `viewport.deviceScaleFactor` 时，`stealthcdp` 向 `Emulation.setDeviceMetricsOverride` 传递 `0`，保持宿主显示器原生 `window.devicePixelRatio`，避免被强制重置为 `1`。
-- **Dedicated / Shared / Service Worker 环境对齐**：在 `Browser.launch({ maskHeadless: true })`（在一次性独立隐身 `BrowserContext` 中采样原生 Client Hints，不会向持久化配置目录写入 `chrome://version` 浏览历史）或调用 `tab.setEnvironment(...)` 时，自动在浏览器根会话与页面会话启用 Worker 暂停挂载（`waitingForDebugger: true`），准确匹配默认上下文与独立 `BrowserContext`，在 Worker 脚本首行执行前应用 `Emulation.setUserAgentOverride`（含结构化 `UserAgentMetadata` Client Hints）与 `Emulation.setTimezoneOverride`。在 Chromium 中，`Emulation.setLocaleOverride` 属于渲染进程共享 ICU 状态，统一在页面根会话应用（对同进程 Worker 重复下发会返回 `Another locale override is already in effect`）；若需保证 `SharedWorker` / `ServiceWorker` 的 `navigator.userAgent` 一致，需在启动时配置 `userAgent`（`--user-agent`）或 `nativeEnvironment`。调用方手动发起的 `browser.attachSession(workerTargetId)`（`waitingForDebugger: false`）不会被误分离。
+`maskHeadless: true` 在一次性独立隐身 `BrowserContext` 中采样原生 Client Hints（绝不在持久配置目录的历史记录中留下 `chrome://version`）。`tab.setEnvironment(env)` 在主帧、跨进程 OOPIF 与暂停启动的 Worker 上统一应用 `Emulation.setDeviceMetricsOverride`、`Emulation.setUserAgentOverride`、`Emulation.setTimezoneOverride`、`Emulation.setLocaleOverride` 与 `Emulation.setGeolocationOverride`：
 
 ```ts
 import { Browser } from 'stealthcdp';
@@ -26,7 +25,7 @@ import { Browser } from 'stealthcdp';
 await using browser = await Browser.launch({ headless: true, maskHeadless: true });
 const tab = await browser.newTab();
 await tab.setEnvironment({
-  viewport: { width: 1440, height: 900 }, // 省略 deviceScaleFactor 时保留系统原生 DPR
+  viewport: { width: 1440, height: 900 }, // 省略 deviceScaleFactor 时传 0，保留宿主原生 devicePixelRatio
   timezone: 'America/New_York',
   locale: 'en-US',
   acceptLanguage: 'en-US,en;q=0.9',
@@ -34,14 +33,13 @@ await tab.setEnvironment({
 await tab.goto('https://example.com');
 ```
 
-## 代理转发、原生进程环境与 Xvfb
+## 代理转发、原生启动环境与 Linux Xvfb
 
-通过上游 HTTP/SOCKS 代理出网时，`ProxyForwarder` 负责本地无感认证转发；启动前自行解析代理出口时区并传入 `nativeEnvironment`，运行时可用 `tab.alignEnvironment` 配合调用方提供的 `GeoIPResolver` 将时区、语言与地理位置对齐至出口 IP：
+使用带认证的上游 HTTP/SOCKS 代理时，可通过 `ProxyForwarder` 建立本地转发。搭配启动级 `nativeEnvironment`（保障进程级 ICU 与 SharedWorker/ServiceWorker 一致性），在无显示器 Linux 服务器上可配合 `XvfbSession` 启动有头浏览器：
 
 ```ts
 import { Browser, XvfbSession } from 'stealthcdp';
 
-// Linux 无显示器服务器上可按需启动虚拟 X11 显示器运行有头渲染
 await using xvfb =
   process.platform === 'linux' ? await XvfbSession.start({ screen: '1920x1080x24' }) : undefined;
 
@@ -55,9 +53,21 @@ await using browser = await Browser.launch({
 });
 ```
 
-## 环境快照检查与一致性诊断
+## 结合 GeoIP 对齐并验证环境
 
-审计页面环境时可显式调用 `tab.inspectEnvironment`、`tab.diagnoseEnvironment` 与 `tab.alignEnvironment`（常规浏览操作绝不自动运行 Worker 或 WebGL 探测）：
+向 `tab.alignEnvironment()` 传入调用方提供的 `GeoIPResolver` 与目标 `Environment`，可自动对齐时区、语言与地理位置，并通过 `EnvironmentVerification` 核验所有请求字段是否生效：
+
+```ts
+const aligned = await tab.alignEnvironment({
+  environment: { timezone: 'America/New_York', locale: 'en-US' },
+  inspect: { worker: true },
+});
+console.log(aligned.verification.every((item) => item.status === 'match'));
+```
+
+## 环境检查与差异诊断（`inspectEnvironment` 与 `diagnoseEnvironment`）
+
+常规操作绝不会自动注入 Worker 或 WebGL 探测；需要环境审计时按需显式调用：
 
 ```ts
 const report = await tab.inspectEnvironment({ worker: true, webgl: true });
@@ -65,6 +75,15 @@ const diagnostics = await tab.diagnoseEnvironment({ worker: true, webgl: true })
 console.log(report.document.timezone, report.differences, diagnostics.frames.length);
 ```
 
-- `inspectEnvironment`：采集 `EnvironmentReport`（`NavigatorSnapshot`、包含屏幕/视口、纯事实 `window` 几何、`visibilityState` 与 `hasFocus` 的 `DocumentEnvironment`、可选 Dedicated Worker 快照及 WebGL 渲染器信息）。
-- `diagnoseEnvironment`：交叉核对文档主线程与 Worker 的 UA/语言/时区、Client Hints 品牌列表、视口/DPR 不变量及可选 `fontSelectors` 字体排版指标（`EnvironmentDiagnostics`）。
-- `alignEnvironment`：应用 `Environment` 覆盖（可结合 `GeoIPResolver`）并返回 `EnvironmentVerification` 验证各项指标已生效。
+- `inspectEnvironment`：返回 `EnvironmentReport`（包含 `NavigatorSnapshot`、含屏幕/视口/焦点指标的 `DocumentEnvironment`、可选 Dedicated Worker 快照与 WebGL 渲染器信息）。
+- `diagnoseEnvironment`：交叉校验主文档与 Worker 的 UA/语言/时区、Client Hints 品牌列表、视口/DPR 不变量与可选 `fontSelectors` 字体指标（`EnvironmentDiagnostics`）。
+
+## 协议纪律与 Worker 作用域说明
+
+| 机制                               | 默认路径行为                                                                                                                                                                                                    |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Runtime` / `Console` / `Debugger` | 永不默认启用（通过 `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld` 执行；MCP `world: 'main'` + `ref` 直接绑定 `el` 而不写入 `globalThis`）                       |
+| `DOM.getDocument`                  | 永不调用；CSS、`>>>`、XPath、文本与 ARIA 查询均避免全文档 DOM 变更推送开销                                                                                                                                      |
+| `Target.setAutoAttach`             | 跟踪 OOPIF 与 Dedicated Worker（`waitForDebuggerOnStart: true`）；浏览器根 Shared/Service Worker 自动附着保持惰性，仅在配置 `maskHeadless` 或 `setEnvironment` 时启用（绝不干扰手动 `browser.attachSession()`） |
+| 语言与 Shared/Service Worker       | `Emulation.setLocaleOverride` 作为渲染进程共享 ICU 状态在页面根应用一次；对齐 `SharedWorker`/`ServiceWorker` 的 `navigator.userAgent` 需使用启动级 `userAgent`（`--user-agent`）或 `nativeEnvironment`          |
+| 启动参数                           | 自动附加 `--disable-blink-features=AutomationControlled`；`preset: 'agent'` 追加 `AGENT_ARGS` 避免后台标签页定时器与动画帧节流                                                                                  |

@@ -1,24 +1,23 @@
-# Protocol Hygiene, Environment Consistency, and Workers (`stealthcdp`)
+# Protocol Hygiene, Environment Consistency & Workers (`stealthcdp`)
 
 [简体中文](./zh-CN/environment.md)
 
-`stealthcdp` minimizes unnecessary DevTools side effects through clean protocol discipline and keeps document, HTTP Client Hints, and Worker environments internally consistent when emulation is explicitly configured.
+`stealthcdp` keeps default CDP traffic quiet and ensures document, HTTP Client Hints, and Worker environments stay consistent whenever emulation is enabled.
 
-## Protocol Discipline
+## Quick Recipe Matrix
 
-On default automation paths, `stealthcdp` avoids enabling leaky or noisy CDP domains:
+| Goal                                      | Recommended Configuration                                                                           |
+| ----------------------------------------- | --------------------------------------------------------------------------------------------------- |
+| Headless Chrome without Headless UA leaks | `Browser.launch({ headless: true, maskHeadless: true })`                                            |
+| Custom viewport preserving native HiDPI   | `tab.setEnvironment({ viewport: { width: 1440, height: 900 } })` (omit `deviceScaleFactor`)         |
+| Match upstream proxy timezone & locale    | `ProxyForwarder` + launch `nativeEnvironment` + `tab.alignEnvironment(..., geoip)`                  |
+| Headed browser on a headless Linux server | `XvfbSession.start()` + `Browser.launch({ headless: false, env: { ...process.env, ...xvfb.env } })` |
+| Prevent background-tab timer throttling   | `Browser.launch({ preset: 'agent' })` (applies `AGENT_ARGS`)                                        |
+| Audit document vs Worker vs WebGL state   | `tab.inspectEnvironment()` / `tab.diagnoseEnvironment()`                                            |
 
-- **Zero `Runtime.enable` / `Runtime.addBinding` / `Console.enable` / `Debugger.enable`**: Main-world and isolated-world evaluations run via `DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld` (MCP `browser_evaluate` with `world: 'main'` and `ref` binds `el` directly through `Runtime.callFunctionOn` with zero `globalThis` writes).
-- **Zero `DOM.getDocument`**: CSS, `>>>` shadow-piercing, XPath, text, and ARIA role queries resolve nodes via `DOM.describeNode` and `Accessibility.queryAXTree`, avoiding Chrome's whole-document node tracking and mutation events.
-- **Scoped `Target.setAutoAttach`**: Frame sessions exclude `browser`, `tab`, `page`, `shared_worker`, and `service_worker` targets while tracking OOPIFs and Dedicated Workers cleanly (Dedicated Workers remain included under `waitForDebuggerOnStart: true` so Chromium always emits `Target.attachedToTarget` for immediate resumption); browser-root Shared/Service Worker auto-attach remains lazy until `maskHeadless` or `setEnvironment` is configured.
-- **Clean launch flags**: Launch adds `--disable-blink-features=AutomationControlled`. When `preset: 'agent'` is selected, `AGENT_ARGS` adds `--disable-background-timer-throttling`, `--disable-backgrounding-occluded-windows`, and `--disable-renderer-backgrounding` so background agent tabs do not stall `requestAnimationFrame` or timers.
+## Headless Masking & Per-Tab Emulation
 
-## Per-Tab Environment Emulation and Worker Consistency
-
-`tab.setEnvironment(env)` applies CDP emulation overrides (`Emulation.setDeviceMetricsOverride`, `Emulation.setUserAgentOverride`, `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`, `Emulation.setGeolocationOverride`) across the main frame, child OOPIFs, and Worker targets:
-
-- **HiDPI preservation**: When `viewport.deviceScaleFactor` is omitted, `stealthcdp` passes `0` to `Emulation.setDeviceMetricsOverride` so Chrome preserves the host display's native `window.devicePixelRatio` instead of forcing `1`.
-- **Dedicated, Shared, and Service Worker alignment**: Enabling `maskHeadless: true` on `Browser.launch()` (which samples native Client Hints in a disposable ephemeral `BrowserContext` so persistent profiles never record `chrome://version` in history) or calling `tab.setEnvironment(...)` automatically enables browser-root and page-level Worker auto-attach (`waitingForDebugger: true`), matching both the default browser context and isolated `BrowserContext`s to apply `Emulation.setUserAgentOverride` (with structured `UserAgentMetadata` Client Hints) and `Emulation.setTimezoneOverride` before Worker script evaluation begins. In Chromium, `Emulation.setLocaleOverride` is shared renderer-process ICU state applied at the page root (calling it again on same-process Workers fails with `Another locale override is already in effect`), and aligning `SharedWorker` / `ServiceWorker` `navigator.userAgent` across runtime sessions requires launch-level `userAgent` (`--user-agent`) or `nativeEnvironment`. Manual `browser.attachSession(workerTargetId)` calls (`waitingForDebugger: false`) are never disturbed.
+`maskHeadless: true` probes native Client Hints inside a disposable ephemeral `BrowserContext` (never polluting persistent profile history with `chrome://version`). `tab.setEnvironment(env)` applies `Emulation.setDeviceMetricsOverride`, `Emulation.setUserAgentOverride`, `Emulation.setTimezoneOverride`, `Emulation.setLocaleOverride`, and `Emulation.setGeolocationOverride` across the main frame, OOPIFs, and paused Workers:
 
 ```ts
 import { Browser } from 'stealthcdp';
@@ -26,7 +25,7 @@ import { Browser } from 'stealthcdp';
 await using browser = await Browser.launch({ headless: true, maskHeadless: true });
 const tab = await browser.newTab();
 await tab.setEnvironment({
-  viewport: { width: 1440, height: 900 }, // preserves native DPR when deviceScaleFactor is omitted
+  viewport: { width: 1440, height: 900 }, // sends 0 so Chrome preserves native devicePixelRatio
   timezone: 'America/New_York',
   locale: 'en-US',
   acceptLanguage: 'en-US,en;q=0.9',
@@ -34,14 +33,13 @@ await tab.setEnvironment({
 await tab.goto('https://example.com');
 ```
 
-## Proxy Alignment, Native Environment, and Xvfb
+## Proxy, Native Environment & Linux Xvfb
 
-When routing traffic through an upstream HTTP/SOCKS proxy, `ProxyForwarder` handles authenticated upstream forwarding; resolve the proxy timezone beforehand into `nativeEnvironment`, and use `tab.alignEnvironment` to align timezone, locale, and geolocation with the egress IP using a caller-supplied `GeoIPResolver`:
+For authenticated upstream HTTP/SOCKS proxies, `ProxyForwarder` handles local forwarding. Combine launch-level `nativeEnvironment` (needed for process-wide ICU/SharedWorker/ServiceWorker consistency) with `XvfbSession` on Linux when headed rendering is required without a physical display:
 
 ```ts
 import { Browser, XvfbSession } from 'stealthcdp';
 
-// Optional virtual X11 display on Linux servers for headed rendering without physical monitors
 await using xvfb =
   process.platform === 'linux' ? await XvfbSession.start({ screen: '1920x1080x24' }) : undefined;
 
@@ -55,9 +53,21 @@ await using browser = await Browser.launch({
 });
 ```
 
-## Environment Inspection and Diagnostics
+## Aligning & Verifying with GeoIP
 
-Use `tab.inspectEnvironment`, `tab.diagnoseEnvironment`, and `tab.alignEnvironment` explicitly when auditing an environment (normal operations never run Worker or WebGL probes automatically):
+Pass a caller-supplied `GeoIPResolver` to `tab.alignEnvironment()` to align timezone, locale, and geolocation against egress IP metadata and verify every requested field (`EnvironmentVerification`):
+
+```ts
+const aligned = await tab.alignEnvironment({
+  environment: { timezone: 'America/New_York', locale: 'en-US' },
+  inspect: { worker: true },
+});
+console.log(aligned.verification.every((item) => item.status === 'match'));
+```
+
+## Auditing an Environment (`inspectEnvironment` & `diagnoseEnvironment`)
+
+Normal automation never runs Worker or WebGL probes automatically. Call these explicitly when auditing consistency:
 
 ```ts
 const report = await tab.inspectEnvironment({ worker: true, webgl: true });
@@ -65,6 +75,15 @@ const diagnostics = await tab.diagnoseEnvironment({ worker: true, webgl: true })
 console.log(report.document.timezone, report.differences, diagnostics.frames.length);
 ```
 
-- `inspectEnvironment`: Captures `EnvironmentReport` (`NavigatorSnapshot`, `DocumentEnvironment` including screen/viewport metrics, factual `window` geometry, `visibilityState`, and `hasFocus`, optional Dedicated Worker snapshot, and optional WebGL renderer info).
-- `diagnoseEnvironment`: Cross-checks main document vs Worker UA/languages/timezone, Client Hints brands, viewport/DPR invariants, and optional `fontSelectors` metrics (`EnvironmentDiagnostics`).
-- `alignEnvironment`: Applies `Environment` overrides (and optional `GeoIPResolver` lookup) and returns `EnvironmentVerification` confirming all requested fields took effect.
+- `inspectEnvironment`: returns `EnvironmentReport` (`NavigatorSnapshot`, `DocumentEnvironment` including screen/viewport/focus metrics, optional Dedicated Worker snapshot, and WebGL renderer info).
+- `diagnoseEnvironment`: cross-checks main document vs Worker UA/languages/timezone, Client Hints brands, viewport/DPR invariants, and optional `fontSelectors` (`EnvironmentDiagnostics`).
+
+## Protocol Discipline & Worker Scope
+
+| Mechanism                          | Default Path Behavior                                                                                                                                                                                                                                       |
+| ---------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `Runtime` / `Console` / `Debugger` | Never enabled (`DOM.describeNode` + `DOM.resolveNode` + `Runtime.callFunctionOn` + `Page.createIsolatedWorld`; MCP `world: 'main'` + `ref` binds `el` without touching `globalThis`)                                                                        |
+| `DOM.getDocument`                  | Never called; CSS, `>>>`, XPath, text, and ARIA queries avoid whole-document DOM mutation push overhead                                                                                                                                                     |
+| `Target.setAutoAttach`             | Tracks OOPIFs & Dedicated Workers (`waitForDebuggerOnStart: true`); browser-root Shared/Service Worker auto-attach stays lazy until `maskHeadless` or `setEnvironment` runs (never disturbing manual `browser.attachSession()`)                             |
+| Locale & Shared/Service Workers    | `Emulation.setLocaleOverride` applies once at the page root as shared renderer ICU state; aligning `SharedWorker` / `ServiceWorker` `navigator.userAgent` across runtime sessions requires launch-level `userAgent` (`--user-agent`) or `nativeEnvironment` |
+| Launch flags                       | Adds `--disable-blink-features=AutomationControlled`; `preset: 'agent'` adds `AGENT_ARGS` to prevent background timer/rAF throttling                                                                                                                        |

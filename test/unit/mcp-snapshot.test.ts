@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { crc32, deflateSync } from 'node:zlib';
 import { Client } from '@modelcontextprotocol/client';
@@ -6,6 +9,8 @@ import { InMemoryTransport } from '@modelcontextprotocol/server';
 import type { Protocol } from 'devtools-protocol';
 import { expect } from '../fixtures/expect.ts';
 import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
+import { Browser } from '../../src/browser/browser.ts';
+import { Element } from '../../src/dom/element.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { buildAgentMcpInstructions } from '../../src/mcp/agent-tools.ts';
 import { prepareBatch } from '../../src/mcp/operations.ts';
@@ -14,6 +19,11 @@ import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { buildSingleStepSchema } from '../../src/mcp/step-executor.ts';
 import { decodePng, encodePng, MAX_PIXELS } from '../../src/mcp/png.ts';
+import {
+  MAX_INLINE_SCREENSHOT_BYTES,
+  parseImageDimensions,
+  resolveScreenshotOptions,
+} from '../../src/mcp/screenshot.ts';
 import { drawMarks, markedScreenshot } from '../../src/mcp/marks.ts';
 import { parseDOMSnapshot } from '../../src/dom/snapshot.ts';
 import {
@@ -109,14 +119,44 @@ test('marks outline a box and draw its label on a tag above it', () => {
     ...image.data.subarray((y * 60 + x) * 4, (y * 60 + x) * 4 + 4),
   ];
   const red = [220, 38, 38, 255];
+  const border = [15, 23, 42, 255];
   expect(at(10, 20)).toEqual(red);
   expect(at(39, 34)).toEqual(red);
   expect(at(25, 27)).toEqual([0, 0, 0, 0]);
-  // The tag is 5 * 2 + 2 * 2 = 14 pixels high, directly above the box.
-  expect(at(10, 6)).toEqual(red);
-  expect(at(10, 5)).toEqual([0, 0, 0, 0]);
-  // The first glyph row of "e" is set: white at the padding offset.
-  expect(at(12, 8)).toEqual([255, 255, 255, 255]);
+  // The 5x7 tag at scale=1 is 7 * 2 + 2 * (1 border + 1 pad) = 18 pixels high, directly above the box (y=2..20).
+  expect(at(10, 2)).toEqual(border);
+  expect(at(11, 3)).toEqual(red);
+  expect(at(10, 1)).toEqual([0, 0, 0, 0]);
+  // Lowercase "e" has its top curve on row 2 (y = 2 + 2 + 2*2 = 8), column 1 (x = 10 + 2 + 1*2 = 14).
+  expect(at(14, 8)).toEqual([255, 255, 255, 255]);
+});
+
+test('marks collision avoidance separates overlapping badges on tightly stacked boxes', () => {
+  const image = { width: 120, height: 80, data: new Uint8Array(120 * 80 * 4) };
+  // Two identical-position/stacked boxes whose default above-box badges would collide completely.
+  drawMarks(
+    image,
+    [
+      { label: 'e1', box: { x: 10, y: 24, width: 40, height: 18 } },
+      { label: 'e2', box: { x: 10, y: 24, width: 40, height: 18 } },
+    ],
+    1,
+  );
+  const countColor = ([r, g, b]: [number, number, number]) => {
+    let n = 0;
+    for (let i = 0; i < image.data.length; i += 4) {
+      if (image.data[i] === r && image.data[i + 1] === g && image.data[i + 2] === b) n++;
+    }
+    return n;
+  };
+  assert.ok(
+    countColor([220, 38, 38]) > 150,
+    'first badge red fill must remain visible after second badge placement',
+  );
+  assert.ok(
+    countColor([37, 99, 235]) > 150,
+    'second badge blue fill must be placed without colliding over the first badge',
+  );
 });
 
 test('layout boxes move by the frame origin and the document scroll', () => {
@@ -406,7 +446,7 @@ test('diffSnapshots formats old->new values instead of repeating the old value',
   expect(diff.changed[0]?.changes).toContain('value:"old@example.test"->"new@example.test"');
 });
 
-test('marks screenshots enforce PNG, large PNG fallback preserves maxWidth, and REF_FRAME_EXAMPLES validate cleanly', async (t) => {
+test('marks screenshots enforce PNG, reject oversized PNG without JPEG fallback, and validate REF_FRAME_EXAMPLES', async (t) => {
   await using chrome = await ScriptedChrome.start();
   const page = chrome.addPage({ url: 'https://example.test/' });
   chrome.handle('Page.getLayoutMetrics', () => layoutMetrics(1000, 800, 1));
@@ -417,7 +457,7 @@ test('marks screenshots enforce PNG, large PNG fallback preserves maxWidth, and 
     const p = (params ?? {}) as Record<string, unknown>;
     captureParams.push(p);
     if (p.format === 'png') {
-      // > 4.5 MB PNG triggers automatic JPEG fallback.
+      // > 4.5 MB PNG fails inline return with RangeError instead of silently falling back to JPEG.
       return { data: Buffer.alloc(4_600_000, 0x41).toString('base64') };
     }
     return { data: Buffer.from([0xff, 0xd8, 0xff, 0xd9]).toString('base64') };
@@ -436,7 +476,11 @@ test('marks screenshots enforce PNG, large PNG fallback preserves maxWidth, and 
   });
   await server.connect(serverTransport);
   await client.connect(clientTransport);
-  await client.callTool({ name: 'browser_navigate', arguments: { action: 'open' } });
+  const openRes = await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open' },
+  });
+  assert.equal(openRes.isError, undefined, JSON.stringify(openRes.content));
 
   // 1. marks + jpeg is rejected cleanly instead of returning image/png.
   const badMarks = await client.callTool({
@@ -449,27 +493,32 @@ test('marks screenshots enforce PNG, large PNG fallback preserves maxWidth, and 
     /\\"marks\\" screenshots only support format: \\"png\\"/,
   );
 
-  // 2. Oversized PNG with maxWidth: 400 (effectiveScale = 0.4) preserves scale 0.4 (< 0.75) on JPEG fallback.
+  // 2. Oversized PNG with explicit format:'png' NEVER silently degrades to JPEG; fails cleanly with RangeError in 1 capture.
   captureParams.length = 0;
-  const downscaled = await client.callTool({
+  const oversizedPng = await client.callTool({
     name: 'browser_screenshot',
     arguments: { format: 'png', maxWidth: 400 },
   });
-  assert.equal(downscaled.isError, undefined);
-  const jpegCall = captureParams.find((p) => p.format === 'jpeg');
-  assert.ok(jpegCall);
-  assert.equal((jpegCall.clip as { scale?: number })?.scale, 0.4);
+  assert.equal(oversizedPng.isError, true);
+  assert.equal(captureParams.length, 1, 'must never silently re-shoot as JPEG');
+  assert.equal(captureParams[0]!.format, 'png');
+  assert.equal((captureParams[0]!.clip as { scale?: number })?.scale, 0.4);
+  assert.equal((oversizedPng.structuredContent as { error?: string })?.error, 'RangeError');
+  assert.match(
+    String((oversizedPng.structuredContent as { message?: string })?.message ?? ''),
+    /returnImage: false/,
+  );
 
-  // 3. Oversized PNG with no maxWidth/scale (effectiveScale === undefined) falls back cleanly to 0.75.
+  // 3. Default preset:'preview' uses JPEG q80 and maxWidth 1280 without triggering oversized PNG path.
   captureParams.length = 0;
-  const fallbackDefault = await client.callTool({
+  const previewDefault = await client.callTool({
     name: 'browser_screenshot',
-    arguments: { format: 'png' },
+    arguments: {},
   });
-  assert.equal(fallbackDefault.isError, undefined);
-  const jpegDefault = captureParams.find((p) => p.format === 'jpeg');
-  assert.ok(jpegDefault);
-  assert.equal((jpegDefault.clip as { scale?: number })?.scale, 0.75);
+  assert.equal(previewDefault.isError, undefined, JSON.stringify(previewDefault.content));
+  assert.equal(captureParams.length, 1);
+  assert.equal(captureParams[0]!.format, 'jpeg');
+  assert.equal(captureParams[0]!.quality, 80);
 
   // 3b. Element screenshot forwards explicit `scale` (e.g. shot --ref e1 --scale 0.5).
   chrome.handle('DOM.scrollIntoViewIfNeeded', () => {});
@@ -567,4 +616,388 @@ test('marks screenshots enforce PNG, large PNG fallback preserves maxWidth, and 
     }
   }
   assert.ok(page);
+});
+
+test('browser_screenshot supports presets, fullPage+maxWidth, captureBeyondViewport elements, dynamic target, saveAs+returnImage:false, dimensions, and uniform inline cap', async (t) => {
+  // 0. Pure header parser unit checks (PNG, JPEG SOF0, WebP VP8/VP8L/VP8X).
+  const png4x6 = encodePng({ width: 4, height: 6, data: new Uint8Array(4 * 6 * 4).fill(200) });
+  assert.deepEqual(parseImageDimensions(png4x6, 'image/png'), { width: 4, height: 6 });
+  const fakeJpeg = Buffer.from([
+    0xff, 0xd8, 0xff, 0xe0, 0x00, 0x04, 0x00, 0x00, 0xff, 0xc0, 0x00, 0x0b, 0x08, 0x02, 0x58, 0x03,
+    0x20, 0x01, 0x01, 0x11, 0x00, 0xff, 0xd9,
+  ]);
+  assert.deepEqual(parseImageDimensions(fakeJpeg, 'image/jpeg'), { width: 800, height: 600 });
+  const fakeWebpVp8x = Buffer.alloc(30);
+  fakeWebpVp8x.write('RIFF', 0, 'ascii');
+  fakeWebpVp8x.write('WEBP', 8, 'ascii');
+  fakeWebpVp8x.write('VP8X', 12, 'ascii');
+  fakeWebpVp8x[24] = 0xff;
+  fakeWebpVp8x[25] = 0x04;
+  fakeWebpVp8x[26] = 0x00;
+  fakeWebpVp8x[27] = 0xcf;
+  fakeWebpVp8x[28] = 0x02;
+  fakeWebpVp8x[29] = 0x00;
+  assert.deepEqual(parseImageDimensions(fakeWebpVp8x, 'image/webp'), { width: 1280, height: 720 });
+  assert.equal(parseImageDimensions(Buffer.from('not-an-image'), 'image/png'), undefined);
+
+  // Preset resolution unit checks: preview+png keeps maxWidth 1280 without quality; original disables defaults.
+  const previewPng = resolveScreenshotOptions({
+    preset: 'preview',
+    format: 'png',
+    fullPage: false,
+    includeFrames: false,
+  });
+  assert.equal(previewPng.format, 'png');
+  assert.equal(previewPng.quality, undefined);
+  assert.equal(previewPng.maxWidth, 1280);
+  const originalDefault = resolveScreenshotOptions({
+    preset: 'original',
+    fullPage: false,
+    includeFrames: false,
+  });
+  assert.equal(originalDefault.format, 'png');
+  assert.equal(originalDefault.maxWidth, undefined);
+
+  await using chrome = await ScriptedChrome.start();
+  const page = chrome.addPage({ url: 'https://example.test/' });
+  const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-shot-v052-'));
+  const smallPng = encodePng({ width: 4, height: 4, data: new Uint8Array(4 * 4 * 4).fill(200) });
+  const captureCalls: Array<Record<string, unknown>> = [];
+  let nextCaptureBytes: Buffer | undefined;
+
+  let layoutCalls = 0;
+  let failNextLayout = false;
+  chrome.handle('Browser.setDownloadBehavior', () => {});
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Page.getLayoutMetrics', () => {
+    layoutCalls++;
+    if (failNextLayout) {
+      failNextLayout = false;
+      throw new Error('Layout metrics unavailable');
+    }
+    // Dynamic width: call 1 returns 1600, subsequent call would return 3200 if queried twice.
+    const contentW = layoutCalls === 1 ? 1600 : 3200;
+    return {
+      ...layoutMetrics(800, 600, 1),
+      cssContentSize: { x: 0, y: 0, width: contentW, height: 3200 },
+      contentSize: { x: 0, y: 0, width: contentW, height: 3200 },
+    };
+  });
+  chrome.handle('Page.captureScreenshot', (params) => {
+    const p = (params ?? {}) as Record<string, unknown>;
+    captureCalls.push(p);
+    if (nextCaptureBytes) {
+      const b = nextCaptureBytes;
+      nextCaptureBytes = undefined;
+      return { data: b.toString('base64') };
+    }
+    return {
+      data: (p.format === 'jpeg' ? fakeJpeg : smallPng).toString('base64'),
+    };
+  });
+  chrome.handle('DOM.describeNode', (params) => {
+    const backendNodeId = (params as { backendNodeId?: number }).backendNodeId ?? 77;
+    return {
+      node: {
+        nodeId: backendNodeId,
+        backendNodeId,
+        nodeType: 1,
+        nodeName: 'DIV',
+        localName: 'div',
+        nodeValue: '',
+        attributes: ['id', 'invoice'],
+      },
+    };
+  });
+  chrome.handle('DOM.resolveNode', (params) => ({
+    object: {
+      objectId: `obj-${(params as { backendNodeId?: number }).backendNodeId ?? 77}`,
+      type: 'object',
+    },
+  }));
+  chrome.handle('DOM.scrollIntoViewIfNeeded', () => {});
+  chrome.handle('DOM.getContentQuads', () => ({
+    // Element taller than the 600 px viewport (height 900 px).
+    quads: [[10, 20, 310, 20, 310, 920, 10, 920]],
+  }));
+  chrome.handle('Runtime.evaluate', () => ({
+    result: { type: 'object', objectId: 'arr-1', subtype: 'array' },
+  }));
+  chrome.handle('Runtime.callFunctionOn', (params) => {
+    const fn = String((params as { functionDeclaration?: string }).functionDeclaration ?? '');
+    if (fn.includes('querySelectorAll')) {
+      return {
+        result: {
+          type: 'object',
+          objectId: 'arr-1',
+          subtype: 'array',
+        },
+      };
+    }
+    return { result: { type: 'boolean', value: true } };
+  });
+  chrome.handle('Runtime.getProperties', () => ({
+    result: [
+      {
+        name: '0',
+        value: { type: 'object', objectId: 'obj-77' },
+        configurable: true,
+        enumerable: true,
+      },
+    ],
+  }));
+  chrome.handle('Runtime.releaseObject', () => {});
+  chrome.handle('Runtime.releaseObjectGroup', () => {});
+
+  const server = createBrowserMcpServer({
+    connect: { endpoint: chrome.endpoint },
+    downloadDir: dlDir,
+    exposeExistingTabs: true,
+  });
+  const client = new Client({ name: 'shot-v052', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => {
+    await client.close().catch(() => {});
+    await server.close().catch(() => {});
+    await rm(dlDir, { recursive: true, force: true });
+  });
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+
+  const openRes = await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open' },
+  });
+  assert.equal(openRes.isError, undefined, JSON.stringify(openRes.content));
+
+  // 1. fullPage + maxWidth queries Page.getLayoutMetrics ONCE so clip.width * clip.scale === 800
+  // even on dynamic pages, and propagates layout errors instead of silently ignoring maxWidth.
+  captureCalls.length = 0;
+  layoutCalls = 0;
+  const fullScaled = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { fullPage: true, maxWidth: 800, format: 'jpeg', quality: 80 },
+  });
+  assert.equal(fullScaled.isError, undefined, JSON.stringify(fullScaled.content));
+  assert.equal(layoutCalls, 1, 'fullPage + maxWidth must use a single Page.getLayoutMetrics call');
+  assert.equal(captureCalls.length, 1);
+  assert.equal(captureCalls[0]!.captureBeyondViewport, true);
+  assert.equal(captureCalls[0]!.format, 'jpeg');
+  assert.equal(captureCalls[0]!.quality, 80);
+  const fullClip = captureCalls[0]!.clip as { width?: number; scale?: number };
+  assert.equal(fullClip.width, 1600);
+  assert.equal(fullClip.scale, 0.5);
+  assert.equal((fullScaled.structuredContent as { width?: number })?.width, 800);
+  assert.equal((fullScaled.structuredContent as { height?: number })?.height, 600);
+
+  captureCalls.length = 0;
+  failNextLayout = true;
+  const layoutFailed = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { maxWidth: 800, format: 'jpeg' },
+  });
+  assert.equal(
+    layoutFailed.isError,
+    true,
+    'layout query error must not be swallowed when maxWidth is set',
+  );
+  assert.equal(captureCalls.length, 0);
+
+  // 2. Dynamic target element capture sets captureBeyondViewport: true, returns ref + frameId + dimensions,
+  // and supports saveAs + returnImage: false (writes disk file, omits base64 image block).
+  captureCalls.length = 0;
+  const targetShot = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: {
+      target: { css: '#invoice' },
+      format: 'jpeg',
+      quality: 85,
+      saveAs: 'invoice.jpg',
+      returnImage: false,
+    },
+  });
+  assert.equal(targetShot.isError, undefined, JSON.stringify(targetShot.content));
+  assert.equal(captureCalls.length, 1);
+  assert.equal(captureCalls[0]!.captureBeyondViewport, true);
+  assert.equal((captureCalls[0]!.clip as { height?: number })?.height, 900);
+  const contentBlocks = targetShot.content as Array<{ type: string }>;
+  assert.equal(
+    contentBlocks.some((c) => c.type === 'image'),
+    false,
+    'returnImage:false must omit base64 image block',
+  );
+  const meta = targetShot.structuredContent as Record<string, unknown>;
+  assert.equal(meta.savedAs, 'invoice.jpg');
+  assert.equal(meta.returnImage, false);
+  assert.equal(meta.width, 800);
+  assert.equal(meta.height, 600);
+  assert.match(String(meta.ref), /^e\d+$/);
+  assert.match(String(meta.frameId), /^f\d+$/);
+  const savedBytes = await readFile(join(dlDir, 'invoice.jpg'));
+  assert.deepEqual(savedBytes, fakeJpeg);
+
+  // 2b. Set-of-Marks also supports saveAs + returnImage: false (writes PNG to disk, returns legend text only).
+  chrome.handle('Accessibility.getFullAXTree', () => ({ nodes: [makeAxButton('1', 77, 'Pay')] }));
+  chrome.handle('DOMSnapshot.captureSnapshot', () => makeLayoutSnapshot([page], [[77]]));
+  const marksDiskOnly = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { marks: 'interactive', saveAs: 'marks.png', returnImage: false },
+  });
+  assert.equal(marksDiskOnly.isError, undefined, JSON.stringify(marksDiskOnly.content));
+  const marksBlocks = marksDiskOnly.content as Array<{ type: string; text?: string }>;
+  assert.equal(
+    marksBlocks.some((c) => c.type === 'image'),
+    false,
+    'marks + returnImage:false must omit base64 image block',
+  );
+  assert.match(marksBlocks[0]?.text ?? '', /marks/);
+  assert.equal((marksDiskOnly.structuredContent as Record<string, unknown>).savedAs, 'marks.png');
+  assert.equal((marksDiskOnly.structuredContent as Record<string, unknown>).returnImage, false);
+  assert.equal((marksDiskOnly.structuredContent as Record<string, unknown>).width, 4);
+  const savedMarks = await readFile(join(dlDir, 'marks.png'));
+  assert.equal(savedMarks[0], 0x89); // valid PNG magic byte
+
+  // 2c. 6.4 MB archive succeeds with preset:'original' + saveAs + returnImage:false (bypasses 4.5 MB inline cap),
+  // whereas inline (returnImage:true) enforces MAX_INLINE_SCREENSHOT_BYTES uniformly across jpeg & explicit scale.
+  const hugeBytes = Buffer.alloc(6_400_000, 0x42);
+  smallPng.copy(hugeBytes, 0);
+  nextCaptureBytes = hugeBytes;
+  const archiveBig = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { preset: 'original', saveAs: 'archive.png', returnImage: false },
+  });
+  assert.equal(archiveBig.isError, undefined, JSON.stringify(archiveBig.content));
+  assert.equal((archiveBig.structuredContent as { bytes?: number })?.bytes, 6_400_000);
+  assert.equal((archiveBig.structuredContent as { mimeType?: string })?.mimeType, 'image/png');
+  assert.equal((await readFile(join(dlDir, 'archive.png'))).byteLength, 6_400_000);
+
+  nextCaptureBytes = Buffer.alloc(MAX_INLINE_SCREENSHOT_BYTES + 1, 0x42);
+  const hugeInlineJpeg = await client.callTool({
+    name: 'browser_screenshot',
+    arguments: { format: 'jpeg', scale: 1 },
+  });
+  assert.equal(hugeInlineJpeg.isError, true);
+  assert.equal((hugeInlineJpeg.structuredContent as { error?: string })?.error, 'RangeError');
+
+  // 3. Invalid combinations fail fast with TypeError.
+  for (const [label, args, pattern] of [
+    [
+      'returnImage:false without saveAs',
+      { returnImage: false },
+      /"returnImage: false" requires "saveAs"/,
+    ],
+    ['ref + target', { ref: 'e1', target: { css: '#a' } }, /either "ref" or "target"/],
+    ['frame without target', { frame: { name: 'billing' } }, /apply only with "target"/],
+    [
+      'target + fullPage',
+      { target: { css: '#a' }, fullPage: true },
+      /"fullPage" with "ref" or "target"/,
+    ],
+    [
+      'target + marks',
+      { target: { css: '#a' }, marks: 'interactive' },
+      /"marks" cannot be combined/,
+    ],
+    ['scale + maxWidth', { scale: 0.5, maxWidth: 800 }, /"maxWidth" cannot be combined/],
+    ['quality + png', { format: 'png', quality: 80 }, /"quality" applies only/],
+    [
+      'saveAs extension mismatch',
+      { format: 'jpeg', saveAs: 'archive.png' },
+      /conflicts with format "jpeg"/,
+    ],
+    [
+      'marks + .jpg extension',
+      { marks: 'interactive', saveAs: 'marks.jpg' },
+      /conflicts with "marks"/,
+    ],
+  ] as const) {
+    const res = await client.callTool({
+      name: 'browser_screenshot',
+      arguments: { ...args },
+    });
+    assert.equal(res.isError, true, `${label} must fail`);
+    assert.match(
+      String((res.structuredContent as { message?: string } | undefined)?.message ?? ''),
+      pattern,
+      `${label} error mismatch`,
+    );
+  }
+});
+
+test('Tab.screenshot and Element.screenshot validate maxWidth, clip+fullPage, and clip+maxWidth scaling', async () => {
+  await using chrome = await ScriptedChrome.start();
+  chrome.addPage({ url: 'https://example.test/' });
+  let dpr = 1;
+  const capturedClips: Array<Protocol.Page.Viewport | undefined> = [];
+  chrome.handle('Page.getLayoutMetrics', () => {
+    const base = layoutMetrics(1200, 800, 1200);
+    return {
+      ...base,
+      layoutViewport: { ...base.layoutViewport, clientWidth: 1200 * dpr, clientHeight: 800 * dpr },
+    };
+  });
+  chrome.handle('Page.captureScreenshot', (params) => {
+    capturedClips.push((params as { clip?: Protocol.Page.Viewport } | undefined)?.clip);
+    return { data: Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString('base64') };
+  });
+
+  await using browser = await Browser.connect({ endpoint: chrome.endpoint });
+  const tab = browser.tabs[0]!;
+  const cmdCountBefore = chrome.commands.length;
+
+  // Invalid Node API option combinations fail fast before any CDP command.
+  await assert.rejects(
+    () => tab.screenshot({ maxWidth: 0 }),
+    /RangeError|"maxWidth" must be a positive finite number/,
+  );
+  await assert.rejects(
+    () => tab.screenshot({ maxWidth: -100 }),
+    /"maxWidth" must be a positive finite number/,
+  );
+  await assert.rejects(
+    () => tab.screenshot({ maxWidth: Number.NaN }),
+    /"maxWidth" must be a positive finite number/,
+  );
+  await assert.rejects(
+    () =>
+      tab.screenshot({
+        fullPage: true,
+        clip: { x: 0, y: 0, width: 100, height: 100, scale: 1 },
+      }),
+    /"fullPage" cannot be combined with "clip"/,
+  );
+  const el = new Element(tab.mainFrame, 1, 0, tab.session);
+  await assert.rejects(
+    () => el.screenshot({ maxWidth: 0 }),
+    /"maxWidth" must be a positive finite number/,
+  );
+  await assert.rejects(
+    () => el.screenshot({ scale: 0.5, maxWidth: 800 }),
+    /"maxWidth" cannot be combined with "scale"/,
+  );
+  assert.equal(
+    chrome.commands.length,
+    cmdCountBefore,
+    'invalid screenshot options must reject before sending CDP commands',
+  );
+
+  // clip + maxWidth caps output physical width at dpr=1, dpr=2, and custom clip.scale > 1.
+  await tab.screenshot({
+    clip: { x: 10, y: 20, width: 1600, height: 900, scale: 1 },
+    maxWidth: 800,
+  });
+  assert.equal(capturedClips.at(-1)?.scale, 0.5);
+
+  dpr = 2;
+  await tab.screenshot({
+    clip: { x: 10, y: 20, width: 1600, height: 900, scale: 1 },
+    maxWidth: 800,
+  });
+  assert.equal(capturedClips.at(-1)?.scale, 0.25);
+
+  dpr = 1;
+  await tab.screenshot({
+    clip: { x: 0, y: 0, width: 600, height: 400, scale: 2 },
+    maxWidth: 800,
+  });
+  assert.ok(Math.abs((capturedClips.at(-1)?.scale ?? 0) - 800 / 600) < 1e-9);
 });

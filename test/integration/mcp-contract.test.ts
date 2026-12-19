@@ -147,8 +147,21 @@ async function browserContract(client: Client, base: string) {
       '统一契约 中文😀',
     );
   }
-  const screenshot = (await client.callTool({ name: 'browser_screenshot', arguments: { tabId } }))
+  const previewShot = (await client.callTool({ name: 'browser_screenshot', arguments: { tabId } }))
     .content[0]!;
+  expect(previewShot.type).toBe('image');
+  if (previewShot.type === 'image') {
+    const bytes = Buffer.from(previewShot.data, 'base64');
+    expect(previewShot.mimeType).toBe('image/jpeg');
+    expect(bytes[0]).toBe(0xff);
+    expect(bytes[1]).toBe(0xd8);
+  }
+  const screenshot = (
+    await client.callTool({
+      name: 'browser_screenshot',
+      arguments: { tabId, preset: 'original' },
+    })
+  ).content[0]!;
   expect(screenshot.type).toBe('image');
   if (screenshot.type === 'image')
     expect(Buffer.from(screenshot.data, 'base64').subarray(1, 4).toString()).toBe('PNG');

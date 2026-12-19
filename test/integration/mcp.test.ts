@@ -195,9 +195,21 @@ for (const mode of ['websocket', 'pipe'] as const) {
           })
         ).element.ref,
       ).toEqual(expect.any(String));
-      const shot = await client.callTool({
+      const previewShot = await client.callTool({
         name: 'browser_screenshot',
         arguments: { tabId },
+      });
+      const previewImage = previewShot.content[0]!;
+      expect(previewImage.type).toBe('image');
+      if (previewImage.type === 'image') {
+        expect(previewImage.mimeType).toBe('image/jpeg');
+        const bytes = Buffer.from(previewImage.data, 'base64');
+        expect(bytes[0]).toBe(0xff);
+        expect(bytes[1]).toBe(0xd8);
+      }
+      const shot = await client.callTool({
+        name: 'browser_screenshot',
+        arguments: { tabId, preset: 'original' },
       });
       const image = shot.content[0]!;
       expect(image.type).toBe('image');

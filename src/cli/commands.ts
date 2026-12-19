@@ -5,6 +5,7 @@ import {
   waitForEnum,
   waitUntilSchema,
 } from '../mcp/operations.ts';
+import { expectedFormatForExtension } from '../mcp/screenshot.ts';
 import { validateScriptFilePath } from '../mcp/scripts.ts';
 import type { CliConnectionFlags, CliConnectionOverride } from './daemon.ts';
 import {
@@ -334,29 +335,44 @@ export const COMMAND_SPECS: readonly CommandHelpSpec[] = [
   {
     name: 'shot',
     group: 'observation',
-    summary: 'Capture a viewport, element, full-page, or Set-of-Marks screenshot',
+    summary: 'Capture a viewport, element (ref or locator), full-page, or Set-of-Marks screenshot',
     usage:
-      'stealthcdp shot [local-file.png] [--save-as <name>] [--ref e12] [--full-page] [--marks interactive|all] [--include-frames] [--format png|jpeg|webp] [--quality N] [--scale N] [--max-width N]',
+      'stealthcdp shot [local-file.png] [--save-as <name>] [--preview|--original] [--ref e12 | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x>] [--frame...] [--full-page] [--marks interactive|all] [--include-frames] [--format png|jpeg|webp] [--quality N] [--scale N] [--max-width N]',
     options: [
-      '[local-file.png]              save image locally (mutually exclusive with --save-as)',
-      '--save-as <name>              save inside server downloadDir (mutually exclusive with local path)',
-      '--ref <e12>                   capture a single element',
-      '--full-page                   capture full scrollable page',
-      '--marks interactive|all       overlay Set-of-Marks ref labels (png only)',
+      '[local-file.png]              save image locally (mutually exclusive with --save-as; defaults to full-res original)',
+      '--save-as <name>              save inside server downloadDir (automatically sets returnImage=false)',
+      '--preview                     compact visual preview preset (jpeg q80, max-width 1280)',
+      '--original                    lossless full-resolution preset (png unless format/extension overrides)',
+      '--ref <e12>                   capture a single element by ref',
+      '--css / --role / --text / --xpath   capture a unique visible element by dynamic locator',
+      '--frame / --frame-name / --frame-url  child frame scope (with dynamic locator only)',
+      '--full-page                   capture full scrollable page (supports --max-width)',
+      '--marks interactive|all       overlay Set-of-Marks ref labels (png only, default max-width 1280)',
       '--include-frames              include child iframe elements in Set-of-Marks',
-      '--format png|jpeg|webp        image format (default png; marks requires png)',
-      '--quality <0-100>             compression quality (jpeg/webp)',
-      '--scale <0.1-4>               capture scale factor',
+      '--format png|jpeg|webp        image format (overrides preset/extension; marks requires png)',
+      '--quality <0-100>             compression quality (jpeg/webp only)',
+      '--scale <0.1-4>               explicit capture scale factor (mutually exclusive with --max-width)',
       '--max-width <32-16384>        downscale maximum width in px',
     ],
     examples: [
-      ['shot', 'preview.png', '--marks', 'interactive', '--include-frames', '--max-width', '1280'],
-      ['shot', '--save-as', 'report.jpg', '--format', 'jpeg', '--quality', '85'],
+      ['shot', 'preview.jpg', '--preview'],
+      ['shot', 'marks.png', '--marks', 'interactive', '--include-frames', '--max-width', '1280'],
+      ['shot', 'invoice.png', '--css', '#invoice'],
+      ['shot', '--save-as', 'report.png'],
     ],
-    boolFlags: [...CONN_BOOL, '--full-page', '--include-frames'],
+    boolFlags: [
+      ...CONN_BOOL,
+      ...LOCATOR_BOOL,
+      '--full-page',
+      '--include-frames',
+      '--preview',
+      '--original',
+    ],
     valueFlags: [
       ...CONN_VALUE,
       ...TAB_TIMEOUT_VALUE,
+      ...LOCATOR_VALUE,
+      ...FRAME_VALUE,
       '--ref',
       '--marks',
       '--format',
@@ -1362,7 +1378,17 @@ export async function buildCliPlan(
           'Specify either a local file path or server-side --save-as in stealthcdp shot, not both',
         );
       }
-      if (serverSaveAs !== undefined) toolArgs.saveAs = serverSaveAs;
+      const preview = takeBoolFlag(flags, '--preview');
+      const original = takeBoolFlag(flags, '--original');
+      if (preview && original) {
+        throw new TypeError('Specify either --preview or --original in stealthcdp shot, not both');
+      }
+      if (serverSaveAs !== undefined) {
+        toolArgs.saveAs = serverSaveAs;
+        toolArgs.returnImage = false;
+      }
+      const frameOpts = takeFrameFlags(flags);
+      const loc = takeLocatorFlags(flags, 'shot');
       pickFlags(flags, toolArgs, {
         '--full-page': ['fullPage', 'bool'],
         '--include-frames': ['includeFrames', 'bool'],
@@ -1373,12 +1399,77 @@ export async function buildCliPlan(
         '--scale': ['scale', 'number'],
         '--max-width': ['maxWidth', 'number'],
       });
-      if (
-        toolArgs.marks !== undefined &&
-        toolArgs.format !== undefined &&
-        toolArgs.format !== 'png'
-      ) {
-        throw new TypeError('"marks" screenshots only support format: "png"');
+      if (preview) {
+        toolArgs.preset = 'preview';
+      } else if (original) {
+        toolArgs.preset = 'original';
+      } else if (toolArgs.marks === undefined) {
+        // Local file and server-side archive CLI shots preserve full resolution by default unless --preview is given.
+        toolArgs.preset = 'original';
+      }
+      if (loc.target && toolArgs.ref !== undefined) {
+        throw new TypeError('Specify either --ref or locator flags in stealthcdp shot, not both');
+      }
+      if (hasAnyFrameTarget(frameOpts) && !loc.target) {
+        throw new TypeError(
+          'stealthcdp shot requires a dynamic locator (--css, --role, --text, or --xpath) with --frame/--frame-name/--frame-url',
+        );
+      }
+      if (loc.target) {
+        toolArgs.target = loc.target;
+        Object.assign(toolArgs, frameOpts);
+      }
+      if (toolArgs.includeFrames === true && toolArgs.marks === undefined) {
+        throw new TypeError('"includeFrames" applies only when "marks" is set');
+      }
+      if (toolArgs.maxWidth !== undefined && toolArgs.scale !== undefined) {
+        throw new TypeError('"maxWidth" cannot be combined with "scale"');
+      }
+      const targetFileName = shotOutputPath ?? serverSaveAs;
+      const extFormat = targetFileName ? expectedFormatForExtension(targetFileName) : undefined;
+      if (toolArgs.marks !== undefined) {
+        if (
+          toolArgs.ref !== undefined ||
+          toolArgs.target !== undefined ||
+          toolArgs.fullPage === true
+        ) {
+          throw new TypeError('"marks" cannot be combined with "ref", "target", or "fullPage"');
+        }
+        if (toolArgs.format !== undefined && toolArgs.format !== 'png') {
+          throw new TypeError('"marks" screenshots only support format: "png"');
+        }
+        if (extFormat !== undefined && extFormat !== 'png') {
+          throw new TypeError(
+            `Output file extension for "${targetFileName}" conflicts with --marks (which requires format: "png")`,
+          );
+        }
+      } else {
+        if (
+          toolArgs.fullPage === true &&
+          (toolArgs.ref !== undefined || toolArgs.target !== undefined)
+        ) {
+          throw new TypeError('Cannot combine "fullPage" with "ref" or "target"');
+        }
+        if (toolArgs.format !== undefined) {
+          if (extFormat !== undefined && extFormat !== toolArgs.format) {
+            throw new TypeError(
+              `Output file extension for "${targetFileName}" conflicts with --format ${String(toolArgs.format)}`,
+            );
+          }
+        } else if (shotOutputPath !== undefined && extFormat !== undefined) {
+          // Match local output filename extension when --format is omitted.
+          const defaultFmt = toolArgs.preset === 'preview' ? 'jpeg' : 'png';
+          if (extFormat !== defaultFmt) toolArgs.format = extFormat;
+        }
+      }
+      const effectiveFormat =
+        toolArgs.marks !== undefined
+          ? 'png'
+          : ((toolArgs.format as string | undefined) ??
+            extFormat ??
+            (toolArgs.preset === 'preview' ? 'jpeg' : 'png'));
+      if (toolArgs.quality !== undefined && effectiveFormat === 'png') {
+        throw new TypeError('"quality" applies only to "jpeg" and "webp" screenshots');
       }
       break;
     }

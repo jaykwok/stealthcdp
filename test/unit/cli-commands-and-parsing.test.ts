@@ -108,11 +108,50 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
       'browser_wait',
       { condition: { target: { css: '#ready' }, state: 'attached', frameId: 'f2' } },
     ],
+    [['shot', 'report.png'], 'browser_screenshot', { preset: 'original' }, 'report.png'],
     [
-      ['shot', 'out.png', '--full-page', '--marks', 'interactive', '--format', 'png'],
+      ['shot', 'preview.jpg', '--preview'],
       'browser_screenshot',
-      { fullPage: true, marks: 'interactive', format: 'png' },
-      'out.png',
+      { preset: 'preview' },
+      'preview.jpg',
+    ],
+    [
+      [
+        'shot',
+        'out.jpg',
+        '--full-page',
+        '--format',
+        'jpeg',
+        '--quality',
+        '80',
+        '--max-width',
+        '1280',
+      ],
+      'browser_screenshot',
+      { preset: 'original', fullPage: true, format: 'jpeg', quality: 80, maxWidth: 1280 },
+      'out.jpg',
+    ],
+    [
+      ['shot', 'marks.png', '--marks', 'interactive', '--include-frames', '--format', 'png'],
+      'browser_screenshot',
+      { marks: 'interactive', includeFrames: true, format: 'png' },
+      'marks.png',
+    ],
+    [
+      ['shot', 'card.png', '--css', '#invoice', '--frame-name', 'billing'],
+      'browser_screenshot',
+      { preset: 'original', target: { css: '#invoice' }, frame: { name: 'billing' } },
+      'card.png',
+    ],
+    [
+      ['shot', '--save-as', 'report.png'],
+      'browser_screenshot',
+      { preset: 'original', saveAs: 'report.png', returnImage: false },
+    ],
+    [
+      ['shot', '--save-as', 'preview.jpg', '--preview'],
+      'browser_screenshot',
+      { preset: 'preview', saveAs: 'preview.jpg', returnImage: false },
     ],
     [
       ['click', 'e1', '--right', '--double'],
@@ -258,6 +297,46 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   await assert.rejects(
     () => buildCliPlan(['shot', 'local.png', '--save-as', 'remote.png'], ''),
     /not both/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--preview', '--original'], ''),
+    /either --preview or --original/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--ref', 'e1', '--css', '#a'], ''),
+    /either --ref or locator flags/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--frame-name', 'billing'], ''),
+    /requires a dynamic locator/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--save-as', 'a.png', '--return-image'], ''),
+    /Unknown option: --return-image/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--marks', 'interactive', '--full-page'], ''),
+    /"marks" cannot be combined/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--scale', '0.5', '--max-width', '800'], ''),
+    /"maxWidth" cannot be combined/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', 'report.png', '--format', 'jpeg'], ''),
+    /conflicts with --format jpeg/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', '--save-as', 'report.png', '--format', 'jpeg'], ''),
+    /conflicts with --format jpeg/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', 'marks.jpg', '--marks', 'interactive'], ''),
+    /conflicts with --marks/i,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['shot', 'report.png', '--quality', '80'], ''),
+    /"quality" applies only/i,
   );
 
   // 4. Per-command help via main() prints targeted help to stdout (never global wall or stderr) and never connects.

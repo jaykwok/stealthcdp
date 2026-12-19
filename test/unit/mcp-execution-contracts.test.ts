@@ -16,6 +16,7 @@ import {
   createAgentFixture,
   makeAxButton,
   mkFrame,
+  mockLayoutMetrics,
   mockSnapshotSurface,
   reported,
   tick,
@@ -943,6 +944,7 @@ test('writeFileAtomic retries on EEXIST and preserves foreign staging files; sav
   // 3. Screenshot saveAs honors ToolExecution deadline: pre-commit timeout stays retryable:true,
   //    while post-commit-start timeout reports retryable:false and holds the queue.
   const f = await createAgentFixture(t, { downloadDir: dir });
+  mockLayoutMetrics(f.chrome);
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
   const shotPath = join(dir, 'shot.png');
   await writeFile(shotPath, 'OLD-PNG', 'utf8');

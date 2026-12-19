@@ -442,9 +442,12 @@ export class Browser {
   get owned(): boolean {
     return !!this.process && !this.process.released;
   }
-  /** @internal True while the CDP connection or owned browser process still needs close() to finish. */
+  /** @internal True while the CDP connection or owned browser process/lock still needs close() to finish. */
   get needsClose(): boolean {
-    return !this.closed || (this.owned && !this.process?.diagnostics.exited);
+    return (
+      !this.closed ||
+      (this.owned && (this.process?.needsClose ?? !this.process?.diagnostics.exited))
+    );
   }
   /** @internal */
   reportError(error: unknown): void {

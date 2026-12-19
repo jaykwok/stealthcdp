@@ -1,14 +1,10 @@
 import { createHash } from 'node:crypto';
-import { mkdir, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { Frame } from '../page/frames.ts';
 import type { Environment, Tab } from '../page/tab.ts';
 import type { Element } from '../dom/element.ts';
 import { query, type Selector } from '../dom/query.ts';
-import { sanitizeDownloadFilename } from '../browser/download.ts';
-import { writeFileAtomic } from '../fs-utils.ts';
 import {
   ActionBlockedError,
   ActionabilityError,
@@ -40,7 +36,6 @@ import {
   renderNetworkEntries,
   renderReadItems,
 } from './format.ts';
-import { markedScreenshot, renderMarksLegend } from './marks.ts';
 import {
   ArtifactSaveError,
   MAX_STREAM_ARTIFACT_BYTES,
@@ -61,7 +56,6 @@ import {
   type SnapshotOptions,
   type WindowOpenEntry,
 } from './session.ts';
-import { scaleForMaxWidth } from './snapshot.ts';
 import { readState, writeState } from './state.ts';
 import {
   delayPairSchema,
@@ -103,8 +97,6 @@ import {
 } from './conditions.ts';
 
 export type SnapshotMode = 'interactive' | 'viewport' | 'full' | 'diff';
-
-const MAX_SCREENSHOT_BYTES = 4_500_000;
 
 export const readAnnotations: ToolAnnotations = {
   readOnlyHint: true,
@@ -535,43 +527,6 @@ export function toolError(
   return { ...result(data), isError: true };
 }
 
-async function saveScreenshotFile(
-  dir: string | undefined,
-  readOnly: boolean | undefined,
-  name: string,
-  bytes: Buffer,
-  commit?: {
-    signal?: AbortSignal;
-    onCommitStart?: (commit: Promise<void>) => void;
-  },
-): Promise<string> {
-  if (!dir || readOnly)
-    throw new Error('Saving screenshots requires downloadDir and non-readOnly mode');
-  if (!name || sanitizeDownloadFilename(name, '') !== name)
-    throw new TypeError('saveAs must be a plain file name');
-  commit?.signal?.throwIfAborted();
-  const resolvedDir = resolve(dir);
-  await mkdir(resolvedDir, { recursive: true });
-  commit?.signal?.throwIfAborted();
-  const realDir = await realpath(resolvedDir);
-  commit?.signal?.throwIfAborted();
-  const dest = resolve(realDir, name);
-  const rel = relative(realDir, dest);
-  if (
-    !rel ||
-    rel === '.' ||
-    rel === '..' ||
-    rel.includes('/') ||
-    rel.includes('\\') ||
-    rel.includes(sep) ||
-    isAbsolute(rel)
-  ) {
-    throw new TypeError('saveAs must be a plain file name');
-  }
-  await writeFileAtomic(dest, bytes, 0o600, commit);
-  return name;
-}
-
 function snapshotOptionsForMode(
   mode: SnapshotMode,
   targetFrameId: string | undefined,
@@ -872,6 +827,30 @@ const isStorageMutation = (method: string): boolean =>
   method === 'Page.navigate' ||
   method === 'Runtime.callFunctionOn';
 
+export function validateNavigateArgs(args: {
+  action: 'open' | 'goto' | 'back' | 'forward' | 'reload' | 'close_tab' | 'close_browser';
+  tabId?: string;
+  background?: boolean;
+  expect?: ConditionInput;
+  snapshot?: SnapshotArg;
+}): {
+  normalizedExpect?: NormalizedDocumentCondition;
+  snapReq: ReturnType<typeof normalizeSnapshotArg>;
+} {
+  if (args.action === 'open' && args.tabId !== undefined) {
+    throw new TypeError('browser_navigate action="open" does not accept tabId');
+  }
+  if (args.background !== undefined && args.action !== 'open') {
+    throw new TypeError('background is only supported with action="open"');
+  }
+  return {
+    normalizedExpect: args.expect
+      ? normalizeCondition(args.expect, 'browser_navigate.expect')
+      : undefined,
+    snapReq: normalizeSnapshotArg(args.snapshot, 'browser_navigate.snapshot'),
+  };
+}
+
 export async function opNavigate(
   ops: McpOpsContext,
   args: {
@@ -887,17 +866,12 @@ export async function opNavigate(
   },
   signal: AbortSignal,
   exec: ToolExecution,
+  options?: { openGuarded?: boolean; browserRecovered?: boolean },
 ): Promise<CallToolResult> {
   const { session, guardAction, limit } = ops;
   const navAction = args.action;
-  if (args.background !== undefined && navAction !== 'open') {
-    throw new TypeError('background is only supported with action="open"');
-  }
   // Statically validate expect and unified snapshot BEFORE any navigation occurs.
-  const normalizedExpect: NormalizedDocumentCondition | undefined = args.expect
-    ? normalizeCondition(args.expect, 'browser_navigate.expect')
-    : undefined;
-  const snapReq = normalizeSnapshotArg(args.snapshot, 'browser_navigate.snapshot');
+  const { normalizedExpect, snapReq } = validateNavigateArgs(args);
   const navTimeout =
     (navAction === 'close_tab' || navAction === 'close_browser') && args.timeout >= limit
       ? undefined
@@ -995,7 +969,7 @@ export async function opNavigate(
         throw new TypeError('browser_navigate action="open" does not accept tabId');
       }
       const targetUrl = args.url ?? 'about:blank';
-      await guardNav({ action: 'open', args });
+      if (!options?.openGuarded) await guardNav({ action: 'open', args });
       const tab = await runNav(undefined, (navWait) =>
         session.newTab(signal, targetUrl, {
           waitUntil: args.waitUntil,
@@ -1005,7 +979,11 @@ export async function opNavigate(
         }),
       );
       // Creating the tab itself is the requested action for open (including about:blank).
-      return await finishWithExpect(tab, {}, true);
+      return await finishWithExpect(
+        tab,
+        options?.browserRecovered ? { browserRecovered: true } : {},
+        true,
+      );
     }
     case 'goto': {
       if (!args.url) throw new TypeError('browser_navigate action="goto" requires url');
@@ -1372,166 +1350,6 @@ export async function opWaitStructured(
       signal: condStep.signal!,
     }),
   );
-}
-
-export async function opScreenshot(
-  ops: McpOpsContext,
-  args: {
-    tabId?: string;
-    ref?: string;
-    fullPage: boolean;
-    marks?: 'interactive' | 'all';
-    includeFrames: boolean;
-    format: 'png' | 'jpeg' | 'webp';
-    quality?: number;
-    scale?: number;
-    maxWidth?: number;
-    saveAs?: string;
-  },
-  signal: AbortSignal,
-  exec: ToolExecution,
-): Promise<CallToolResult> {
-  const { session } = ops;
-  const config = session.options;
-  const tab = await exec.boundedSignal(
-    (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
-    'Resolving active tab',
-    signal,
-  );
-  const tabAlias = session.tabAlias(tab.id);
-  const waitStep = exec.step(signal);
-  const saveShot = async (image: Buffer): Promise<string | undefined> => {
-    if (!args.saveAs) return undefined;
-    let commitStarted = false;
-    try {
-      return await exec.boundedSignal(
-        (saveSignal) =>
-          saveScreenshotFile(config.downloadDir, ops.effectiveReadOnly, args.saveAs!, image, {
-            signal: saveSignal,
-            onCommitStart: (commit) => {
-              commitStarted = true;
-              session.holdQueue(commit);
-            },
-          }),
-        'Saving screenshot',
-        signal,
-      );
-    } catch (saveError) {
-      if (commitStarted) {
-        throw new EnrichedStepError(saveError, {
-          retryable: false,
-          hint: 'Screenshot file commit already started; inspect the target file before retrying.',
-        });
-      }
-      throw saveError;
-    }
-  };
-  if (args.includeFrames && !args.marks)
-    throw new TypeError('"includeFrames" applies only when "marks" is set');
-  if (args.maxWidth !== undefined && (args.fullPage || args.ref || args.scale !== undefined))
-    throw new TypeError('"maxWidth" cannot be combined with "fullPage", "ref", or "scale"');
-  if (args.marks) {
-    if (args.ref || args.fullPage)
-      throw new TypeError('"marks" cannot be combined with "ref" or "fullPage"');
-    if (args.format !== 'png')
-      throw new TypeError('"marks" screenshots only support format: "png"');
-    const marksWait = waitStep();
-    const marked = await bounded(
-      markedScreenshot(
-        session,
-        tabAlias,
-        args.marks,
-        {
-          scale: args.scale,
-          maxWidth: args.maxWidth,
-          includeFrames: args.includeFrames,
-        },
-        marksWait.signal!,
-      ),
-      marksWait,
-      'Screenshot',
-    );
-    const savedFile = await saveShot(marked.image);
-    const meta = {
-      tabId: tabAlias,
-      marks: marked.legend,
-      truncated: marked.truncated,
-      ...(savedFile ? { savedAs: savedFile } : {}),
-    };
-    return {
-      content: [
-        { type: 'image', data: marked.image.toString('base64'), mimeType: 'image/png' },
-        { type: 'text', text: renderMarksLegend(tabAlias, marked.legend, marked.truncated) },
-      ],
-      structuredContent: meta,
-    };
-  }
-
-  let format = args.format;
-  let bytes: Buffer;
-  if (args.ref) {
-    if (args.fullPage) throw new TypeError('Cannot combine "ref" and "fullPage"');
-    const el = session.element(tabAlias, args.ref);
-    const shotWait = waitStep();
-    bytes = await bounded(
-      el.screenshot({ format, quality: args.quality, scale: args.scale, ...shotWait }),
-      shotWait,
-      'Element screenshot',
-    );
-  } else {
-    let effectiveScale = args.scale;
-    if (effectiveScale === undefined && args.maxWidth !== undefined) {
-      const metrics = await tab.session
-        .sendWith('Page.getLayoutMetrics', waitStep())
-        .catch(() => undefined);
-      const cssW =
-        metrics?.cssVisualViewport?.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth ?? 0;
-      effectiveScale = scaleForMaxWidth(cssW, metrics, args.maxWidth, true);
-    }
-    const tabShotWait = waitStep();
-    bytes = await bounded(
-      tab.screenshot({
-        format,
-        quality: args.quality,
-        fullPage: args.fullPage,
-        scale: effectiveScale,
-        ...tabShotWait,
-      }),
-      tabShotWait,
-      'Screenshot',
-    );
-    if (bytes.byteLength > MAX_SCREENSHOT_BYTES && format === 'png' && args.scale === undefined) {
-      format = 'jpeg';
-      const fallbackWait = waitStep();
-      bytes = await bounded(
-        tab.screenshot({
-          format: 'jpeg',
-          quality: args.quality ?? 80,
-          fullPage: args.fullPage,
-          scale: effectiveScale !== undefined ? Math.min(effectiveScale, 0.75) : 0.75,
-          ...fallbackWait,
-        }),
-        fallbackWait,
-        'Screenshot',
-      );
-    }
-  }
-  const savedFile = await saveShot(bytes);
-  const mimeType =
-    format === 'jpeg' ? 'image/jpeg' : format === 'webp' ? 'image/webp' : 'image/png';
-  const meta = {
-    tabId: tabAlias,
-    mimeType,
-    bytes: bytes.byteLength,
-    ...(savedFile ? { savedAs: savedFile } : {}),
-  };
-  return {
-    content: [
-      { type: 'image', data: bytes.toString('base64'), mimeType },
-      { type: 'text', text: JSON.stringify(meta) },
-    ],
-    structuredContent: meta,
-  };
 }
 
 function stepTargetRef(step: ExecutableStep): string | undefined {

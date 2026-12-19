@@ -420,6 +420,8 @@ export class BrowserProcess {
   /** Chrome runs on an Xvfb server of its own, here or under the guardian. */
   readonly virtualDisplay: boolean;
   private lock?: FileHandle;
+  private lockFilePending: boolean;
+  private cleanedUp = false;
   private readonly guardian?: Guardian;
   private readonly display?: XvfbSession;
   private constructor(
@@ -439,6 +441,7 @@ export class BrowserProcess {
     this.detached = detached;
     this.virtualDisplay = virtualDisplay;
     this.lock = lock;
+    this.lockFilePending = Boolean(lock);
     this.guardian = guardian;
     if (guardian) return;
     child.stderr?.setEncoding('utf8');
@@ -805,14 +808,14 @@ export class BrowserProcess {
       throw e;
     }
   }
-  waitForExit(ms: number): Promise<boolean> {
+  waitForExit(ms: number, signal?: AbortSignal): Promise<boolean> {
     return poll(
       async () => (this.diagnostics.exited ? true : undefined),
-      { timeout: Math.max(0, ms) },
+      { timeout: Math.max(0, ms), ...(signal ? { signal } : {}) },
       'Chrome exit',
       25,
     ).catch((error: unknown) => {
-      if (error instanceof TimeoutError) return this.diagnostics.exited;
+      if (error instanceof TimeoutError && !signal?.aborted) return this.diagnostics.exited;
       throw error;
     });
   }
@@ -835,6 +838,10 @@ export class BrowserProcess {
   }
   get released(): boolean {
     return this.handedOff;
+  }
+  /** @internal True until owned process exit, profile lock unlink, and profile cleanup all finish. */
+  get needsClose(): boolean {
+    return !this.handedOff && (!this.diagnostics.exited || this.lockFilePending || !this.cleanedUp);
   }
   /** @internal Throws if this process is not eligible to be handed off via `release()`. */
   assertReleasable(): void {
@@ -886,10 +893,13 @@ export class BrowserProcess {
     }
   }
   private async unlock(): Promise<void> {
-    if (!this.lock) return;
+    if (!this.lock && !this.lockFilePending) return;
     await releaseLock(this.profile, this.lock, {
       onClosed: () => {
         this.lock = undefined;
+      },
+      onRemoved: () => {
+        this.lockFilePending = false;
       },
     });
   }
@@ -962,9 +972,16 @@ export class BrowserProcess {
         throw new DisconnectedError(`Owned Chrome PID ${this.pid} did not exit`);
     }
     await this.display?.stop();
-    await this.unlock();
-    if (this.temporary) await removeTree(this.profile);
-    else await rm(join(this.profile, 'DevToolsActivePort'), { force: true });
+    if (this.temporary) {
+      await this.unlock();
+      await removeTree(this.profile);
+    } else {
+      // Remove DevToolsActivePort before unlocking so a retry after lock release can never delete
+      // a newer owner's endpoint file.
+      if (this.lock) await rm(join(this.profile, 'DevToolsActivePort'), { force: true });
+      await this.unlock();
+    }
+    this.cleanedUp = true;
   }
 }
 
@@ -1057,13 +1074,40 @@ function inspectLockOwner(contents: string): {
 }
 async function releaseLock(
   profile: string,
-  lock: FileHandle,
-  options: { bestEffort?: boolean; onClosed?: () => void } = {},
+  lock: FileHandle | undefined,
+  options: { bestEffort?: boolean; onClosed?: () => void; onRemoved?: () => void } = {},
 ): Promise<void> {
-  await (options.bestEffort ? lock.close().catch(() => {}) : lock.close());
-  options.onClosed?.();
-  const remove = rm(join(profile, LOCK), { force: true });
-  await (options.bestEffort ? remove.catch(() => {}) : remove);
+  if (lock) {
+    await (options.bestEffort ? lock.close().catch(() => {}) : lock.close());
+    options.onClosed?.();
+  }
+  const lockPath = join(profile, LOCK);
+  if (!lock) {
+    // Retrying unlink after our handle closed: verify we still own the lock file before removing it.
+    try {
+      const content = await readFile(lockPath, 'utf8');
+      const [pid, host = '', instance = ''] = content.split('\n');
+      if (Number(pid) !== process.pid || host !== hostname() || instance !== INSTANCE) {
+        options.onRemoved?.();
+        return;
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+        options.onRemoved?.();
+        return;
+      }
+      if (!options.bestEffort) throw error;
+      return;
+    }
+  }
+  const remove = rm(lockPath, { force: true });
+  if (options.bestEffort) {
+    await remove.catch(() => {});
+    options.onRemoved?.();
+  } else {
+    await remove;
+    options.onRemoved?.();
+  }
 }
 /**
  * Exclusive profile lock containing "pid\nhostname\nstart time". A lock left by a dead local

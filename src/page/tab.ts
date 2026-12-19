@@ -27,7 +27,9 @@ import {
   EventHub,
   httpOrigin,
   poll,
+  scaleForMaxWidth,
   timeoutValue,
+  validateMaxWidth,
   type WaitOptions,
 } from '../utils.ts';
 import type { Download } from '../browser/download.ts';
@@ -521,26 +523,54 @@ export class Tab {
       quality?: number;
       fullPage?: boolean;
       clip?: Protocol.Page.Viewport;
-      /** Output scale; applies to the clip, full page or current viewport. */
+      /** Output scale; applies to the clip, full page or current viewport. Mutually exclusive with `maxWidth`. */
       scale?: number;
+      /** Cap output image width in physical pixels when `scale` is omitted. */
+      maxWidth?: number;
+      /** Capture regions outside the current viewport (defaults to `fullPage ?? false`). */
+      captureBeyondViewport?: boolean;
     } = {},
   ): Promise<Buffer> {
+    if (options.scale !== undefined && options.maxWidth !== undefined) {
+      throw new TypeError('"maxWidth" cannot be combined with "scale"');
+    }
+    if (options.fullPage && options.clip) {
+      throw new TypeError('"fullPage" cannot be combined with "clip"');
+    }
+    if (options.maxWidth !== undefined) validateMaxWidth(options.maxWidth);
     const step = budget(options, 'Screenshot');
     let clip = options.clip;
-    if (options.fullPage || (!clip && options.scale !== undefined)) {
+    let effectiveScale = options.scale;
+    if (
+      options.fullPage ||
+      options.maxWidth !== undefined ||
+      (!clip && options.scale !== undefined)
+    ) {
       const metrics = await this.session.sendWith('Page.getLayoutMetrics', step());
       this.mouse.noteLayoutMetrics(metrics);
-      const { cssContentSize, cssVisualViewport: v } = metrics;
-      clip = options.fullPage
-        ? { x: 0, y: 0, width: cssContentSize.width, height: cssContentSize.height, scale: 1 }
-        : { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: 1 };
+      const { cssContentSize, cssVisualViewport: v, cssLayoutViewport: lv } = metrics;
+      if (effectiveScale === undefined && options.maxWidth !== undefined) {
+        const cssW = clip
+          ? clip.width
+          : options.fullPage
+            ? (cssContentSize?.width ?? v?.clientWidth ?? lv?.clientWidth ?? 0)
+            : (v?.clientWidth ?? lv?.clientWidth ?? 0);
+        const baseScale = clip && Number.isFinite(clip.scale) && clip.scale > 0 ? clip.scale : 1;
+        const capScale = scaleForMaxWidth(cssW * baseScale, metrics, options.maxWidth, true);
+        if (capScale !== undefined) effectiveScale = capScale * baseScale;
+      }
+      if (!clip && (options.fullPage || effectiveScale !== undefined)) {
+        clip = options.fullPage
+          ? { x: 0, y: 0, width: cssContentSize.width, height: cssContentSize.height, scale: 1 }
+          : { x: v.pageX, y: v.pageY, width: v.clientWidth, height: v.clientHeight, scale: 1 };
+      }
     }
-    if (clip && options.scale !== undefined) clip = { ...clip, scale: options.scale };
+    if (clip && effectiveScale !== undefined) clip = { ...clip, scale: effectiveScale };
     const { data } = await this.session.sendWith('Page.captureScreenshot', step(), {
       format: options.format ?? 'png',
       quality: options.quality,
       clip,
-      captureBeyondViewport: options.fullPage ?? false,
+      captureBeyondViewport: options.captureBeyondViewport ?? options.fullPage ?? false,
     });
     const bytes = Buffer.from(data, 'base64');
     if (options.path) await writeFile(options.path, bytes);

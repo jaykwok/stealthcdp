@@ -30,12 +30,17 @@ export class OperationQueue {
     void settled.then(() => this.holds.delete(settled));
   }
   /** `released` runs once the operation neither waits for nor holds the queue. */
-  run<T>(signal: AbortSignal, task: () => Promise<T>, released?: () => void): Promise<T> {
+  run<T>(
+    signal: AbortSignal,
+    task: () => Promise<T>,
+    released?: () => void,
+    options?: { bypassLimit?: boolean },
+  ): Promise<T> {
     if (signal.aborted) {
       released?.();
       return Promise.reject(abortReason(signal));
     }
-    if (this.waiting.length >= this.limit) {
+    if (!options?.bypassLimit && this.waiting.length >= this.limit) {
       released?.();
       return Promise.reject(new Error('Operation queue limit reached'));
     }

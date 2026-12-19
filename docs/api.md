@@ -2,22 +2,24 @@
 
 [简体中文](./zh-CN/api.md)
 
-`stealthcdp` provides high-level Chrome/Chromium automation over CDP without calling `Runtime.enable` or `DOM.getDocument` on normal paths. Low-level raw-session primitives (`attach: 'none'`, `TargetSession`, `IsolatedWorld`, `InputScope`, `parseDOMSnapshot`) live in the dedicated [`stealthcdp/raw`](./raw-sessions.md) entry point.
+Use `stealthcdp` to automate Chrome, Chromium, and Edge from Node.js over CDP without sending `Runtime.enable` or `DOM.getDocument` on normal paths. Every high-level handle supports `await using` (`Symbol.asyncDispose`) for leak-free teardown.
 
 ## Entry Points
 
-| Subpath                 | Purpose                                                                                                                                                                                                                                                                           |
-| ----------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `stealthcdp`            | High-level `Browser`, `BrowserContext`, `Tab`, `Frame`, `Element`, `Locator`, `Network`, `Route`, `Download`, storage encryption, and errors                                                                                                                                      |
-| `stealthcdp/raw`        | Raw CDP `Connection`, `Session`, `TargetSession`, `ObjectGroupScope`, `IsolatedWorld`, `IsolatedWorldPool`, `InputScope`, `Composition`, `PresentationLease`, `parseDOMSnapshot`, `hitTestPoint`, `getNodeEventListeners`, `waitForFrame`, `setWindowState`, `createCommandGuard` |
-| `stealthcdp/testing`    | Deterministic offline `ScriptedChrome` harness for unit testing without launching a real browser                                                                                                                                                                                  |
-| `stealthcdp/mcp`        | `createBrowserMcpServer`, `BrowserSessionManager`, `BrowserMcpSession`, `serveBrowserMcpStdio`                                                                                                                                                                                    |
-| `stealthcdp/mcp/http`   | `startBrowserMcpHttpServer` (authenticated multi-lease Streamable HTTP + remote handoff service)                                                                                                                                                                                  |
-| `stealthcdp/mcp/socket` | `startBrowserMcpSocketServer` and `BrowserMcpSocketClientTransport` (local UNIX socket / Windows named pipe)                                                                                                                                                                      |
+| Subpath                 | When to Use It                                                                                                                                     |
+| ----------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `stealthcdp`            | Day-to-day automation: `Browser`, `BrowserContext`, `Tab`, `TabScope`, `Frame`, `Element`, `Locator`, `Network`, `Route`, `Download`, state crypto |
+| `stealthcdp/raw`        | Protocol-level control (`attach: 'none'`): `Connection`, `Session`, `TargetSession`, `IsolatedWorldPool`, `InputScope`, `parseDOMSnapshot`, guards |
+| `stealthcdp/testing`    | Deterministic offline unit tests with `ScriptedChrome`, `NO_REPLY`, and `createInputReport` (zero browser launch)                                  |
+| `stealthcdp/mcp`        | Embedded MCP server: `createBrowserMcpServer`, `BrowserSessionManager`, `BrowserMcpSession`, `serveBrowserMcpStdio`                                |
+| `stealthcdp/mcp/http`   | Multi-lease Streamable HTTP MCP server (`startBrowserMcpHttpServer`)                                                                               |
+| `stealthcdp/mcp/socket` | Local UNIX socket / Windows named pipe MCP transport (`startBrowserMcpSocketServer`, `BrowserMcpSocketClientTransport`)                            |
 
-## Browser Lifecycle
+## Launch, Connect & Profiles
 
-Use `Browser.launch(options)` to start an owned Chrome/Edge process or `Browser.connect(options)` to attach to an existing DevTools endpoint. Both support `await using` (`Symbol.asyncDispose`).
+### Launch an Owned Browser
+
+`Browser.launch()` starts Chrome over `transport: 'pipe'` by default (no open TCP debugging port) with an ephemeral profile that is deleted on `close()`:
 
 ```ts
 import { Browser, findExecutable } from 'stealthcdp';
@@ -25,7 +27,7 @@ import { Browser, findExecutable } from 'stealthcdp';
 const executablePath = await findExecutable({ prefer: ['chrome', 'chromium', 'edge'] });
 await using browser = await Browser.launch({
   executablePath,
-  headless: false,
+  headless: true,
   transport: 'pipe', // 'pipe' | 'websocket'
   preset: 'agent', // applies AGENT_ARGS background-rendering flags
 });
@@ -34,15 +36,46 @@ const tab = await browser.newTab('https://example.com');
 console.log(await tab.evaluate<string>('document.title'), browser.version.product);
 ```
 
-Key `Browser` capabilities:
+### Connect to an Existing Chrome or Reuse a Persistent Profile
 
-- **`Browser.launch(options)`**: Launches Chrome with an ephemeral temporary profile (deleted on `close()`) or a persistent `userDataDir` protected by `acquireProfileLock` (`.stealthcdp.lock`, with automatic dead-PID recovery on the same host). Use `updateProfileSettings` (serially, while no browser is using the profile) to configure Chrome preferences before launch and `getStartupDiagnostics` to inspect startup failures (`StartupDiagnostics`, `ReleaseUncertainError`).
-- **`Browser.connect({ endpoint, attach })`**: Connects to `http://127.0.0.1:9222` or `ws://...`. Disposing or calling `close()` / `disconnect()` on an external browser detaches without killing the Chrome process. `attach` accepts `'all'` (default), `'created'`, or `'none'` (for [`stealthcdp/raw`](./raw-sessions.md)).
-- **`browser.release()`**: Releases ownership of a launched persistent browser so it remains open after Node.js exits.
+- **Persistent profile (`userDataDir`)**: Protected by `acquireProfileLock` (`.stealthcdp.lock`, auto-reclaiming dead same-host PIDs). Call `updateProfileSettings` serially before launch to tweak Chrome `Preferences`, and call `browser.release()` if you want the launched browser to stay open after Node.js exits.
+- **External Chrome (`Browser.connect`)**: Attach to `http://127.0.0.1:9222` or `ws://...`. Closing or disposing detaches cleanly without killing the external Chrome process. `attach` accepts `'all'` (default), `'created'`, or `'none'` (for [`stealthcdp/raw`](./raw-sessions.md)).
+- **Startup diagnostics**: Inspect launch failures via `getStartupDiagnostics` (`StartupDiagnostics`, `ReleaseUncertainError`).
 
-## Contexts, Tab Scopes, and Storage State
+```ts
+import { Browser, updateProfileSettings, getStartupDiagnostics } from 'stealthcdp';
 
-`BrowserContext` isolates cookies, cache, storage (with `storageState({ path })` written atomically at mode `0o600`), proxy settings, and download directories. `TabScope` bounds the tabs opened by a single agent task and closes them cleanly on disposal.
+// Pre-configure Chrome Preferences on a persistent profile before launching
+await updateProfileSettings('./my-profile', {
+  preferences: {
+    download: { default_directory: './downloads', prompt_for_download: false },
+  },
+});
+
+try {
+  await using persistent = await Browser.launch({
+    userDataDir: './my-profile',
+    headless: false,
+  });
+  console.log(persistent.tabs.length);
+} catch (error) {
+  console.error(getStartupDiagnostics(error));
+  throw error;
+}
+
+// Or attach to an already-running Chrome without taking process ownership
+await using attached = await Browser.connect({
+  endpoint: 'http://127.0.0.1:9222',
+  attach: 'created',
+});
+console.log(attached.tabs.length);
+```
+
+## Contexts, Tab Scopes & Encrypted Storage State
+
+- **`BrowserContext`**: Isolates cookies, storage, cache, proxy settings, `inputPolicy`, and downloads. `storageState({ path })` writes atomically at mode `0o600`.
+- **`TabScope`**: Bounds tabs (and popups) opened during a single task and closes them cleanly on `await using` exit.
+- **State encryption**: Seal storage snapshots at rest with AES-256-GCM (`encryptState`, `decryptState`, `isEncryptedState`) using a 32-byte key.
 
 ```ts
 import { Browser, encryptState, decryptState, isEncryptedState } from 'stealthcdp';
@@ -56,6 +89,7 @@ await using context = await browser.newContext({
 await using scope = context.tabScope();
 const tab = await scope.newTab('https://example.com');
 
+// Capture, encrypt, and restore cookies + IndexedDB + sessionStorage
 const state = await context.storageState({ include: ['indexedDB', 'sessionStorage'] });
 const key = Buffer.alloc(32, 1);
 const sealed = await encryptState(state, key);
@@ -67,9 +101,14 @@ if (isEncryptedState(sealed)) {
 await context.clearSiteData({ allKnown: true, openTabs: 'blank' });
 ```
 
-## Tabs, Frames, Navigation, and Evaluation
+## Navigation, Frames, Evaluation & Screenshots
 
-Each `Tab` manages its frame tree (`tab.mainFrame`, `tab.frames`), including cross-origin and nested A->B->A OOPIFs via scoped `Target.setAutoAttach`.
+### Navigate, Evaluate & Capture
+
+- `tab.goto(url, { waitUntil, timeout })` supports `'commit'`, `'domcontentloaded'`, `'load'`, and `'networkidle'`.
+- `tab.evaluate` defaults to the isolated world (invisible to page scripts); pass `{ world: 'main' }` when page globals are needed, or use `evaluateHandle` (`JSHandle`) for live remote references.
+- `tab.fetch(url, options)` performs credentialed `fetch()` inside the tab's origin.
+- `tab.screenshot()` supports `format` (`'png' | 'jpeg' | 'webp'`), `quality`, `fullPage`, `clip` (mutually exclusive with `fullPage`), `scale`, `maxWidth` (positive finite physical pixels; mutually exclusive with `scale`), `captureBeyondViewport`, and `path`; `tab.pdf()` exports PDFs.
 
 ```ts
 const tab = await browser.newTab();
@@ -77,59 +116,87 @@ await tab.goto('https://example.com', { waitUntil: 'networkidle', timeout: 15_00
 await tab.reload({ waitUntil: 'load' });
 await tab.go(-1);
 
-// Isolated world evaluation (invisible to page globals) vs main world
 const title = await tab.evaluate<string>('document.title');
-const isoValue = await tab.mainFrame.evaluate(
+const url = await tab.mainFrame.evaluate(
   (prefix: string) => `${prefix}: ${document.location.href}`,
   'URL',
   { world: 'isolated' },
 );
+const body = await tab.mainFrame.evaluateHandle('document.body');
+console.log(title, url, await body.jsonValue());
+await body.dispose();
 
-const bodyHandle = await tab.mainFrame.evaluateHandle('document.body');
-console.log(title, isoValue, await bodyHandle.jsonValue());
-await bodyHandle.dispose();
+// Full-page JPEG screenshot + PDF export
+await tab.screenshot({ path: 'page.jpg', format: 'jpeg', quality: 80, fullPage: true });
+await tab.pdf({ path: 'page.pdf', printBackground: true });
 ```
 
-Use `isContextGone(error)` and `isFrameGone(error)` to classify expected navigation races, and `JSHandle` (`evaluateHandle`) for live remote object references. `tab.fetch(url, options)` executes credentialed `fetch()` calls inside the tab's origin context.
+### Work with Child Iframes & OOPIFs
 
-## DOM Queries, Shadow Piercing, Elements, and Locators
-
-Queries pierce open and closed Shadow DOM without calling `DOM.getDocument` (keeping Chrome's renderer free of document-wide DOM mutation push overhead). Supported `Selector` shapes:
-
-- Plain string: auto-detects CSS vs XPath (`/...`, `(//...`)
-- `{ css: 'my-app >>> custom-card >>> button.primary' }`: `>>>` explicitly pierces open/closed shadow roots at each boundary
-- `{ xpath: '//button[@type="submit"]' }`
-- `{ text: 'Sign in', exact: true }`
-- `{ role: 'button', name: 'Continue', exact: false }`: queries Chrome's native Accessibility tree (`Accessibility.queryAXTree`)
+Same-process and cross-origin out-of-process iframes (OOPIFs) automatically attach via scoped `Target.setAutoAttach`. Query any `Frame` from `tab.frames` with the exact same API as `tab.mainFrame`:
 
 ```ts
-const button = await tab.waitForSelector(
+const checkout = tab.frames.find((f) => f.name === 'checkout' || f.url.includes('/checkout'));
+if (checkout) {
+  const pay = await checkout.waitForSelector({ role: 'button', name: 'Pay now' });
+  await pay.screenshot({ path: 'pay-button.png', maxWidth: 800 });
+  await pay.click();
+}
+```
+
+## Queries, Shadow DOM, Elements & Locators
+
+All selectors pierce **both open and closed Shadow DOM** without calling `DOM.getDocument`:
+
+| Selector Form                                        | Behavior                                                               |
+| ---------------------------------------------------- | ---------------------------------------------------------------------- |
+| `'#email'` or `'//button[@type="submit"]'`           | Plain string auto-detects CSS vs XPath (`/...`, `(//...`)              |
+| `{ css: 'my-app >>> custom-card >>> button' }`       | `>>>` explicitly pierces open/closed shadow roots across each boundary |
+| `{ xpath: '//button[@type="submit"]' }`              | XPath expression                                                       |
+| `{ text: 'Sign in', exact: true }`                   | Visible text match (substring by default, or exact)                    |
+| `{ role: 'button', name: 'Continue', exact: false }` | Native Chrome Accessibility query (`Accessibility.queryAXTree`)        |
+
+Prefer `tab.locator(...)` (`Locator`) for dynamic pages: it re-resolves fresh elements on every action and supports chaining (`locator()`, `filter({ visible, enabled, hasText, has })`, `first()`, `nth(i)`, `all()`, `count()`, `waitFor({ state })`).
+
+```ts
+// Role query + visibility/enabled wait
+const submit = await tab.waitForSelector(
   { role: 'button', name: 'Submit' },
   { visible: true, enabled: true },
 );
-await button.click();
+await submit.click();
 
+// Closed Shadow DOM piercing + chunked fill + readback
 const email = tab.locator('form >>> input[name="email"]').filter({ visible: true });
 await email.fill('agent@example.com', { cadence: 'chunked' });
 
+// Checkbox, <select>, file upload, and HTML5/pointer drag
 const agree = await tab.query('input[type="checkbox"]');
 if (agree) {
   await agree.setChecked(true);
   console.log(await agree.readControlValue()); // true
 }
+const country = await tab.query('select[name="country"]');
+if (country) await country.select('US');
+const fileInput = await tab.query('input[type="file"]');
+if (fileInput) await fileInput.upload(['./invoice.pdf']);
 
-const source = await tab.waitForSelector('#card-1');
-const target = await tab.waitForSelector('#drop-zone');
-await source.dragTo(target, { mode: 'auto' }); // auto-detects HTML5 draggable vs pointer drag
+const card = await tab.waitForSelector('#card-1');
+const dropZone = await tab.waitForSelector('#drop-zone');
+await card.dragTo(dropZone, { mode: 'auto' });
 ```
 
-`Element` methods include `click`, `hover`, `dragTo`, `fill`, `type`, `select`, `setChecked`, `readControlValue`, `upload`, `focus`, `scrollIntoView`, `clickablePoint`, `text`, `html`, `attribute`, `isVisible`, `isEnabled`, `isChecked`, `describe`, `query`, `queryAll`, `screenshot`, `evaluate`, and `withObject`. `Locator` re-resolves fresh elements on every action (`first()`, `nth(i)`, `all()`, `count()`, `waitFor({ state })`).
+Common `Element` methods:
 
-## Network Interception and Downloads
+| Category    | Methods                                                                                                                |
+| ----------- | ---------------------------------------------------------------------------------------------------------------------- |
+| Actions     | `click`, `hover`, `dragTo`, `fill`, `type`, `select`, `setChecked`, `upload`, `focus`, `scrollIntoView`                |
+| Reading     | `text`, `html`, `attribute`, `readControlValue`, `isVisible`, `isEnabled`, `isChecked`, `describe`, `clickablePoint`   |
+| Sub-queries | `query`, `queryAll`, `screenshot` (with `captureBeyondViewport: true` & optional `maxWidth`), `evaluate`, `withObject` |
 
-`tab.network` enables request observation and interception (`Fetch.enable` is activated lazily only when routes or auth handlers are installed; `tab.network.disable()` releases an explicit `enable()` call and sends `Network.disable` once no listeners, internal captures, extra headers, cache-disable, or offline overrides remain). `context.setDownloadDirectory(dir)` configures silent downloads (via CDP `allowAndName`) and materializes completed files under sanitized original filenames inside `dir` (appending ` (1)`, ` (2)`, ... on collision), exposed through `Download` (`filename`, `path()`, `saveAs()`).
+## Network Interception & Downloads
 
-If a download starts before a tab attaches or after a popup closes, StealthCDP can still restore the suggested filename using the target's configured directory. With no target information, it only does so when the live contexts have a single distinct configured directory. These downloads do not emit a `tab.downloads` event or satisfy `tab.waitForDownload()`.
+`tab.network` activates `Fetch.enable` lazily only when routes or auth handlers are installed. Call `remove()` to uninstall a route and `tab.network.disable()` to release an explicit `enable()` call.
 
 ```ts
 const remove = await tab.network.route(/\/api\/items/, async (route) => {
@@ -148,24 +215,42 @@ const remove = await tab.network.route(/\/api\/items/, async (route) => {
 await remove();
 ```
 
-## Error Hierarchy and Offline Testing (`stealthcdp/testing`)
-
-All domain errors extend `StealthCdpError`:
-
-- `ProtocolError`, `DisconnectedError`, `SessionEndedError`, `CommandBlockedError`, `TimeoutError`, `UnsupportedError`
-- `EvaluationError`, `FetchCancelledError`, `StaleElementError`
-- `ActionabilityError`, `InputActionError`, `InputBlockedError`, `ActionBlockedError`
-- `ClearSiteDataError`, `ProfileInUseError`, `HandoffActiveError`, `ReleaseUncertainError`
-
-For fast, deterministic unit tests without launching Chrome, import `ScriptedChrome`, `NO_REPLY`, and `createInputReport` from `stealthcdp/testing`:
+Configure silent downloads per `BrowserContext` via `context.setDownloadDirectory(dir)` (deduplicating colliding filenames as ` (1)`, ` (2)`, ...), then await `tab.waitForDownload()` (`Download`: `filename`, `path()`, `saveAs()`):
 
 ```ts
-import { ScriptedChrome } from 'stealthcdp/testing';
+await browser.defaultContext.setDownloadDirectory('./downloads');
+const pending = tab.waitForDownload({ timeout: 15_000 });
+await tab.locator({ role: 'button', name: 'Export CSV' }).click();
+const download = await pending;
+console.log(download.filename, await download.path());
+await download.saveAs('./reports/latest.csv');
+```
+
+> Note: Downloads triggered before a tab attaches or after a popup closes still materialize under sanitized filenames when a single unambiguous download directory exists across live contexts, but do not fire `tab.downloads` or satisfy `tab.waitForDownload()`.
+
+## Error Hierarchy and Offline Testing (`stealthcdp/testing`)
+
+All domain errors extend `StealthCdpError`. Use `isContextGone(error)` and `isFrameGone(error)` to distinguish normal navigation races from real bugs:
+
+| Error Class                                                                                                    | Meaning                                                                                       |
+| -------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
+| `ProtocolError`, `DisconnectedError`, `SessionEndedError`, `CommandBlockedError`                               | CDP transport, protocol failure, closed session, or `beforeSend` guard rejection              |
+| `TimeoutError`, `UnsupportedError`, `EvaluationError`, `FetchCancelledError`                                   | Deadline expiry, unsupported target capability, JS exception, or aborted fetch                |
+| `StaleElementError`, `ActionabilityError`, `InputActionError`, `InputBlockedError`                             | Detached DOM node, hidden/obscured control, partial input failure, or blocked input           |
+| `ActionBlockedError`, `HandoffActiveError`, `ProfileInUseError`, `ClearSiteDataError`, `ReleaseUncertainError` | Host policy denial, active human handoff, locked profile, clear failure, or uncertain release |
+
+For fast, deterministic unit tests without launching Chrome, use `ScriptedChrome`, `NO_REPLY`, and `createInputReport` from `stealthcdp/testing`:
+
+```ts
+import { ScriptedChrome, NO_REPLY, createInputReport } from 'stealthcdp/testing';
 import { Browser } from 'stealthcdp';
 
 await using fake = await ScriptedChrome.start({
   pages: [{ url: 'https://example.test/', title: 'Fake Page' }],
 });
+fake.handleNavigation();
+fake.handle('Page.captureScreenshot', () => ({ data: Buffer.from('fake').toString('base64') }));
+
 await using browser = await Browser.connect({ endpoint: fake.endpoint });
-console.log(browser.tabs[0]?.url);
+console.log(browser.tabs[0]?.url, typeof NO_REPLY, createInputReport().status);
 ```

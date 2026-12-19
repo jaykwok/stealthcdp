@@ -4744,7 +4744,14 @@ test('browser_navigate open enforces one deadline across initial browser connect
   const dlDir = await mkdtemp(join(tmpdir(), 'stealthcdp-open-dl-'));
   t.after(() => rm(dlDir, { recursive: true, force: true }));
 
-  for (const phase of ['control', 'lateContext', 'earlyContext', 'connect', 'split'] as const) {
+  for (const phase of [
+    'control',
+    'denied',
+    'lateContext',
+    'earlyContext',
+    'connect',
+    'split',
+  ] as const) {
     let createdTargets = 0;
     let navigated = 0;
     let approvalCalls = 0;
@@ -4756,6 +4763,7 @@ test('browser_navigate open enforces one deadline across initial browser connect
         beforeAction: async (ctx) => {
           if (ctx.action !== 'open') return;
           approvalCalls++;
+          if (phase === 'denied') throw new Error('denied open');
           if (phase === 'split') await tick(110);
         },
       },
@@ -4786,14 +4794,19 @@ test('browser_navigate open enforces one deadline across initial browser connect
       assert.equal(res.isError, undefined, evidence);
       assert.equal(createdTargets, 1, evidence);
       assert.equal(navigated, 1, evidence);
+    } else if (phase === 'denied') {
+      assert.equal(res.isError, true, evidence);
+      assert.equal(r.error, 'Error', evidence);
+      assert.match(String(r.message ?? ''), /denied open/, evidence);
+      assert.equal(approvalCalls, 1, evidence);
+      assert.equal(f.chrome.commands.length, 0, 'denied first open must not connect/launch Chrome');
     } else {
       assert.equal(res.isError, true, evidence);
       assert.equal(r.error, 'TimeoutError', evidence);
       assert.equal(r.retryable, true, evidence);
       assert.equal(createdTargets, 0, evidence);
       assert.equal(navigated, 0, evidence);
-      if (phase === 'earlyContext' || phase === 'connect') assert.equal(approvalCalls, 0, evidence);
-      if (phase === 'lateContext' || phase === 'split') assert.equal(approvalCalls, 1, evidence);
+      assert.equal(approvalCalls, 1, evidence);
     }
   }
 });

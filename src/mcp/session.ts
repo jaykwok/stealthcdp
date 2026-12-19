@@ -537,10 +537,32 @@ export class DownloadWaitTimeoutError extends TimeoutError {
   }
 }
 
+/** Controls browser acquisition and controlled recovery for queued session tasks. */
+export interface RunBrowserOptions {
+  /** Ensure a browser exists before running the task. */
+  open?: boolean;
+  /**
+   * When true, allow controlled auto-recovery if the current owned browser's CDP connection closed
+   * and its Chrome process has exited (or exits within a brief bounded wait).
+   */
+  recoverExitedBrowser?: boolean;
+  /** Optional approval hook executed inside the session queue before any recovery cleanup/relaunch. */
+  beforeOpen?: (signal: AbortSignal) => Promise<void>;
+  /** Invoked once `beforeOpen` succeeded so the caller can avoid running `beforeAction` twice. */
+  onOpenGuarded?: () => void;
+  /** Invoked only after an exited owned browser was released and a replacement browser was acquired. */
+  onRecovered?: () => void;
+}
+
+const EXITED_BROWSER_WAIT_MS = 2_000;
+
 /** One browser and short-ref registry per MCP connection or lease. */
 export class BrowserMcpSession {
   private browser?: Browser;
   private opening?: Promise<Browser>;
+  private releasing?: Promise<void>;
+  /** True while an exited owned browser has begun recovery teardown and has not yet acquired a replacement. */
+  private pendingRecovery = false;
   private queue: OperationQueue;
   private tasks = new Set<Promise<unknown>>();
   private allocation?: BrowserAllocation;
@@ -657,7 +679,11 @@ export class BrowserMcpSession {
     return { events: [...this.events], latestSequence: this.sequence, capacity: 64 };
   }
 
-  run<T>(signal: AbortSignal, task: (signal: AbortSignal) => Promise<T>, open = false): Promise<T> {
+  run<T>(
+    signal: AbortSignal,
+    task: (signal: AbortSignal) => Promise<T>,
+    open: boolean | RunBrowserOptions = false,
+  ): Promise<T> {
     return this.runWithDeadline(signal, undefined, task, open);
   }
 
@@ -666,8 +692,9 @@ export class BrowserMcpSession {
     signal: AbortSignal,
     setupSignal: AbortSignal | undefined,
     task: (signal: AbortSignal) => Promise<T>,
-    open = false,
+    open: boolean | RunBrowserOptions = false,
   ): Promise<T> {
+    const openOpts = typeof open === 'boolean' ? (open ? { open: true } : undefined) : open;
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(new TimeoutError('Browser operation deadline exceeded')),
@@ -682,7 +709,21 @@ export class BrowserMcpSession {
       queueSignal,
       async () => {
         queueSignal.throwIfAborted();
-        if (open) await this.getBrowser(queueSignal);
+        if (openOpts?.open) {
+          this.assertNoRemoteHandoff();
+          if (openOpts.beforeOpen) {
+            await openOpts.beforeOpen(queueSignal);
+            openOpts.onOpenGuarded?.();
+          }
+          queueSignal.throwIfAborted();
+          this.assertNoRemoteHandoff();
+          if (openOpts.recoverExitedBrowser && (this.browser?.closed || this.pendingRecovery)) {
+            const recovered = await this.recoverExitedBrowser(queueSignal);
+            if (recovered) openOpts.onRecovered?.();
+          } else {
+            await this.getBrowser(queueSignal);
+          }
+        }
         const invoke = () => task(cancelSignal);
         return this.allocation ? this.allocation.queue.run(queueSignal, invoke) : invoke();
       },
@@ -693,6 +734,68 @@ export class BrowserMcpSession {
     );
     this.changes.emit();
     return this.track(result);
+  }
+
+  private async recoverExitedBrowser(signal: AbortSignal): Promise<boolean> {
+    signal.throwIfAborted();
+    if (this.opening) {
+      await this.getBrowser(signal);
+      if (this.pendingRecovery) {
+        this.pendingRecovery = false;
+        return true;
+      }
+      return false;
+    }
+    const existing = this.browser;
+    if (!existing) {
+      if (!this.pendingRecovery) {
+        await this.getBrowser(signal);
+        return false;
+      }
+      if (this.effectiveReadOnly || this.effectiveToolset === 'inspect') {
+        throw new DisconnectedError(
+          'Browser disconnected; restart the read-only MCP session to reconnect',
+        );
+      }
+      await this.getBrowser(signal);
+      this.pendingRecovery = false;
+      return true;
+    }
+    if (!existing.closed) {
+      this.pendingRecovery = false;
+      return false;
+    }
+    if (this.effectiveReadOnly || this.effectiveToolset === 'inspect') {
+      await this.getBrowser(signal);
+      return false;
+    }
+    const proc = existing.owned ? existing.process : undefined;
+    if (!proc) {
+      throw new DisconnectedError(
+        'Browser disconnected; close or reset the browser session before reopening',
+      );
+    }
+    if (!proc.diagnostics.exited) {
+      await proc.waitForExit(EXITED_BROWSER_WAIT_MS, signal);
+      signal.throwIfAborted();
+    }
+    if (!proc.diagnostics.exited) {
+      throw new DisconnectedError(
+        'Browser disconnected while its Chrome process is still running; close or reset the browser session before reopening',
+      );
+    }
+    // Mark recovery pending before teardown so an interrupted/timed-out release preserves
+    // recovery semantics (and browserRecovered: true) for the next open.
+    this.pendingRecovery = true;
+    // Bound caller wait by `signal` while holding the session queue until teardown settles so
+    // no subsequent queued operation can bypass unfinished release cleanup.
+    const releasing = this.releaseInternal(true);
+    this.holdQueue(releasing);
+    await bounded(releasing, { signal }, 'Releasing exited browser');
+    signal.throwIfAborted();
+    await this.getBrowser(signal);
+    this.pendingRecovery = false;
+    return true;
   }
 
   interrupt<T>(signal: AbortSignal, task: (signal: AbortSignal) => Promise<T>): Promise<T> {
@@ -2625,26 +2728,42 @@ export class BrowserMcpSession {
     return pool;
   }
 
-  async release(): Promise<void> {
-    await this.remote?.end('released');
-    this.registry.clear();
-    for (const pool of this.worldPools.values()) pool.dispose();
-    this.worldPools.clear();
-    this.lastActiveTabId = undefined;
-    this.downloadCursors.clear();
-    this.dialogs.clear();
-    this.dialogFrames.clear();
-    this.unwatch?.();
-    this.unwatch = undefined;
-    this.handoffs.clear();
-    await this.devtools.clear();
-    const browser = this.browser;
-    this.browser = undefined;
-    const allocation = this.allocation;
-    this.allocation = undefined;
-    if (allocation) await allocation.release();
-    else await browser?.close();
-    this.changed('released');
+  release(): Promise<void> {
+    return this.releaseInternal(false);
+  }
+
+  private releaseInternal(preservePendingRecovery: boolean): Promise<void> {
+    if (!preservePendingRecovery) this.pendingRecovery = false;
+    return (this.releasing ??= (async () => {
+      try {
+        await this.remote?.end('released');
+        this.registry.clear();
+        for (const pool of this.worldPools.values()) pool.dispose();
+        this.worldPools.clear();
+        this.lastActiveTabId = undefined;
+        this.downloadCursors.clear();
+        this.dialogs.clear();
+        this.dialogFrames.clear();
+        this.unwatch?.();
+        this.unwatch = undefined;
+        this.handoffs.clear();
+        await this.devtools.clear();
+        const browser = this.browser;
+        this.browser = undefined;
+        const allocation = this.allocation;
+        this.allocation = undefined;
+        try {
+          if (allocation) await allocation.release();
+          else await browser?.close();
+        } catch (error) {
+          if (!allocation && browser?.needsClose) this.browser = browser;
+          throw error;
+        }
+        this.changed('released');
+      } finally {
+        this.releasing = undefined;
+      }
+    })());
   }
 
   dispose(): Promise<void> {

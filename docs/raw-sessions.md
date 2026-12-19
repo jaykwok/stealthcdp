@@ -1,12 +1,21 @@
-# Raw CDP Sessions and Low-Level Primitives (`stealthcdp/raw`)
+# Raw CDP Sessions & Low-Level Primitives (`stealthcdp/raw`)
 
 [简体中文](./zh-CN/raw-sessions.md)
 
-`stealthcdp/raw` exposes low-level CDP session management, isolated-world pools, closed Shadow DOM discovery, DOMSnapshot columnar parsing, hit-testing, and scoped input for advanced callers who control exactly which CDP domains are enabled.
+Use `stealthcdp/raw` when you want full control over which CDP domains are enabled on a target (`attach: 'none'`), while keeping StealthCDP's isolated-world pools, closed Shadow DOM discovery, DOMSnapshot parser, hit-testing, command guards, and scoped input.
 
-## Attaching Raw Sessions (`attach: 'none'` and `TargetSession`)
+## When to Use `stealthcdp/raw` vs `stealthcdp`
 
-When connecting with `Browser.connect({ endpoint, attach: 'none' })` or launching with `Browser.launch({ attach: 'none' })`, `stealthcdp` does **not** automatically enable `Page`, `DOM`, `Network`, `Fetch`, or `Runtime` on targets. You attach a `TargetSession` explicitly via `browser.attachSession(targetId)` and decide which commands to send.
+| Need                                                 | Entry Point      | Why                                                                           |
+| ---------------------------------------------------- | ---------------- | ----------------------------------------------------------------------------- |
+| Normal automation (navigate, click, forms, network)  | `stealthcdp`     | Manages `Tab`, `Frame`, OOPIFs, and retries automatically                     |
+| Zero auto-enabled domains (`attach: 'none'`)         | `stealthcdp/raw` | Sends zero `Page`/`DOM`/`Network`/`Fetch`/`Runtime` enables unless you do     |
+| Strict CDP allowlist/blocklist (`beforeSend` guard)  | `stealthcdp/raw` | `createCommandGuard` blocks commands before any wire frame is written         |
+| Custom DevTools/inspector tooling or raw CDP drivers | `stealthcdp/raw` | Direct `TargetSession`, `IsolatedWorldPool`, `parseDOMSnapshot`, `InputScope` |
+
+## 1. Zero-Domain Attach, Command Guards & Window Control
+
+Launch or connect with `attach: 'none'`, attach a `TargetSession` via `browser.attachSession(targetId)`, and guard outbound CDP commands with `createCommandGuard` + `composeBeforeSend`:
 
 ```ts
 import { Browser } from 'stealthcdp';
@@ -40,16 +49,11 @@ try {
 }
 ```
 
-## Transports, Connection Draining, and Command Guards
+> Tip: For a strict default-deny allowlist, pass `createCommandGuard({ blocked: ['*'], allow: ['Browser.getVersion', 'Target.getTargets'] })`. `createCommandGuard` supports `{ allow, blocked, extraBlocked, onBlocked }`.
 
-`stealthcdp/raw` exports `Connection`, `Session`, `TargetSession`, `PipeTransport`, `PipeDecoder`, and `WebSocketTransport`:
+## 2. Isolated Worlds & Closed Shadow DOM
 
-- `connection.drain(options)`: Waits for in-flight CDP requests on a connection or session to settle cleanly (`DrainOptions`).
-- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` & `composeBeforeSend(...)`: Blocks matching CDP commands before any frame leaves the transport (`blocked` defaults to `READ_ONLY_BLOCKED_COMMANDS`; `allow` exempts commands from `blocked`/`extraBlocked`—for a default-deny allowlist, pass `{ blocked: ['*'], allow: ['Browser.getVersion'] }`).
-
-## Isolated Worlds and Closed Shadow DOM
-
-`IsolatedWorld`, `IsolatedWorldPool`, `ObjectGroupScope`, `evaluateIsolated`, and `invalidateIsolatedWorlds` manage reusable isolated execution worlds verified via `'guard'` (default, non-enumerable per-world guard token) or `'none'`—without `Runtime.enable`:
+`IsolatedWorldPool`, `IsolatedWorld`, `ObjectGroupScope`, `evaluateIsolated`, and `invalidateIsolatedWorlds` manage reusable isolated worlds verified via `'guard'` (default, non-enumerable per-world guard token) or `'none'` — without `Runtime.enable`:
 
 ```ts
 import { IsolatedWorldPool } from 'stealthcdp/raw';
@@ -58,7 +62,7 @@ const pool = new IsolatedWorldPool(session);
 try {
   const title = await pool.evaluate(frameId, () => document.title);
 
-  // Pierce closed Shadow DOM roots via CDP backendNodeId inspection (zero Element.prototype patching)
+  // Discover and query closed Shadow DOM via CDP backendNodeId (zero Element.prototype patching)
   const world = pool.world(frameId);
   const discovery = await world.discoverClosedShadowRoots();
   const text = await world.withClosedShadowRoots(
@@ -78,13 +82,13 @@ try {
 }
 ```
 
-## DOMSnapshot Views, Hit-Testing, and Event Listeners
+## 3. DOMSnapshot Views, Hit-Testing & Event Listeners
 
-For layout-aware inspection on raw sessions without mutating page state:
+Inspect layout geometry, scroll containers, and attached listeners without mutating page state:
 
-- **`parseDOMSnapshot(snapshot, options)`**: Wraps `DOMSnapshot.captureSnapshot` columnar arrays in zero-copy `DOMSnapshotView`, `DOMSnapshotDocumentView`, and `DOMSnapshotNodeView` helpers with CSS/device-pixel scaling.
-- **`hitTestPoint(session, x, y, options)` & `inspectScrollContext(session, target, options)`**: Performs pointer hit-testing and scroll-container inspection (`HitTestResult`, `ScrollContextInfo`) across open and closed Shadow DOM.
-- **`getNodeEventListeners(session, target, options)`**: Wraps `DOMDebugger.getEventListeners` with isolated-world node resolution (`NodeEventListener`).
+- **`parseDOMSnapshot(snapshot, options)`**: wraps `DOMSnapshot.captureSnapshot` columnar arrays in zero-copy `DOMSnapshotView`, `DOMSnapshotDocumentView`, and `DOMSnapshotNodeView` helpers with CSS/device-pixel scaling.
+- **`hitTestPoint(session, x, y, options)`** & **`inspectScrollContext(session, target, options)`**: pierce open and closed Shadow DOM (`HitTestResult`, `ScrollContextInfo`).
+- **`getNodeEventListeners(session, target, options)`**: wraps `DOMDebugger.getEventListeners` with isolated-world resolution (`NodeEventListener`).
 
 ```ts
 import {
@@ -109,9 +113,9 @@ if (hit) {
 }
 ```
 
-## Scoped Raw Input and IME Composition
+## 4. Scoped Raw Input, IME & `PresentationLease`
 
-Use `createInputScope` (`InputScope`), `Composition`, and `PresentationLease` to drive `Mouse`, `Keyboard`, and IME composition directly against a raw `Session` or `TargetSession` without constructing a `Tab` (an unconfirmed `Composition` cancellation escalates to connection-wide `InputBlockedError`):
+Drive `Mouse`, `Keyboard`, and `Composition` directly on a raw `Session` or `TargetSession` with `createInputScope` (`InputScope`) and `PresentationLease` (an unconfirmed `Composition` cancellation escalates to connection-wide `InputBlockedError`):
 
 ```ts
 import { createInputScope, PresentationLease } from 'stealthcdp/raw';
@@ -135,3 +139,11 @@ try {
   console.log(report.reason);
 }
 ```
+
+## 5. Transports & Clean Draining
+
+| Export                                               | Role                                                                            |
+| ---------------------------------------------------- | ------------------------------------------------------------------------------- |
+| `Connection`, `Session`, `TargetSession`             | Multiplexed CDP protocol connection, domain session, and explicit target handle |
+| `PipeTransport`, `PipeDecoder`, `WebSocketTransport` | Low-level pipe and WebSocket wire transports                                    |
+| `connection.drain(options)` (`DrainOptions`)         | Waits for in-flight CDP requests on a connection or session to settle cleanly   |

@@ -86,10 +86,23 @@ for (const version of ['2026-07-28']) {
       expect(JSON.stringify(await call(current, 'browser_snapshot', { tabId }))).toContain(
         'socket 中文😀',
       );
-      const png = (
+      const preview = (
         await current.callTool({
           name: 'browser_screenshot',
           arguments: { tabId },
+        })
+      ).content[0]!;
+      expect(preview.type).toBe('image');
+      if (preview.type === 'image') {
+        expect(preview.mimeType).toBe('image/jpeg');
+        const bytes = Buffer.from(preview.data, 'base64');
+        expect(bytes[0]).toBe(0xff);
+        expect(bytes[1]).toBe(0xd8);
+      }
+      const png = (
+        await current.callTool({
+          name: 'browser_screenshot',
+          arguments: { tabId, preset: 'original' },
         })
       ).content[0]!;
       expect(png.type).toBe('image');

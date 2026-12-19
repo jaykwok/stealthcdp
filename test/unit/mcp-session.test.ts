@@ -17,9 +17,9 @@ import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
-import { BrowserProcess } from '../../src/browser/launcher.ts';
+import { acquireProfileLock, BrowserProcess } from '../../src/browser/launcher.ts';
 import { Element } from '../../src/dom/element.ts';
-import { TimeoutError } from '../../src/errors.ts';
+import { ActionBlockedError, ProfileInUseError, TimeoutError } from '../../src/errors.ts';
 import { InputActionError, InputBlockedError } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
 import { BrowserPool } from '../../src/mcp/pool.ts';
@@ -611,8 +611,8 @@ test('tools refuse invalid or conflicting arguments cleanly', async (t) => {
     ['browser_wait', { tabId }],
     ['browser_screenshot', { tabId, ref: 'e1', fullPage: true }],
     ['browser_screenshot', { tabId, includeFrames: true }],
-    ['browser_screenshot', { tabId, fullPage: true, maxWidth: 800 }],
-    ['browser_screenshot', { tabId, ref: 'e1', maxWidth: 800 }],
+    ['browser_screenshot', { tabId, scale: 0.5, maxWidth: 800 }],
+    ['browser_screenshot', { tabId, format: 'png', quality: 80 }],
     ['browser_screenshot', { tabId, marks: 'interactive', scale: 1, maxWidth: 800 }],
     ['browser_admin', { command: { action: 'storage_clear_site_data', tabId } }],
   ] as const) {
@@ -1455,4 +1455,822 @@ test('download cursors clear on tab close and session release, and readTextFile 
   assert.equal(cursors.size, 1);
   await session.release();
   assert.equal(cursors.size, 0);
+});
+
+test('browser_navigate(open) performs controlled auto-recovery for exited owned browsers and enforces safety boundaries', async (t) => {
+  await using chrome = await ScriptedChrome.start();
+  chrome.handle('Browser.close', () => {});
+  chrome.handleNavigation();
+
+  interface MockProcHandle {
+    transport: WebSocketTransport;
+    released: boolean;
+    diagnostics: { exited: boolean };
+    closeCalls: number;
+    waitCalls: number;
+    failNextClose?: Error;
+    closeGate?: ReturnType<typeof deferred<void>>;
+    exitDelayMs?: number;
+  }
+
+  const launched: MockProcHandle[] = [];
+  let nextExitDelayMs: number | undefined;
+  let nextFailClose: Error | undefined;
+  let nextCloseGate: ReturnType<typeof deferred<void>> | undefined;
+
+  t.mock.method(BrowserProcess, 'start', async () => {
+    const transport = await WebSocketTransport.connect(chrome.endpoint);
+    const entry: MockProcHandle = {
+      transport,
+      released: false,
+      diagnostics: { exited: false },
+      closeCalls: 0,
+      waitCalls: 0,
+      failNextClose: nextFailClose,
+      closeGate: nextCloseGate,
+      exitDelayMs: nextExitDelayMs,
+    };
+    nextFailClose = undefined;
+    nextCloseGate = undefined;
+    nextExitDelayMs = undefined;
+    launched.push(entry);
+    return {
+      endpoint: chrome.endpoint,
+      transport,
+      process: {
+        get released() {
+          return entry.released;
+        },
+        set released(v: boolean) {
+          entry.released = v;
+        },
+        diagnostics: entry.diagnostics,
+        captureDiagnostics: async () => {},
+        waitForExit: async (ms: number, signal?: AbortSignal) => {
+          entry.waitCalls++;
+          if (entry.diagnostics.exited) return true;
+          const deadline = Date.now() + ms;
+          if (entry.exitDelayMs !== undefined) {
+            const delayMs = entry.exitDelayMs;
+            setTimeout(() => {
+              entry.diagnostics.exited = true;
+            }, delayMs);
+          }
+          while (!entry.diagnostics.exited && Date.now() < deadline) {
+            if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+            await sleep(10);
+          }
+          if (signal?.aborted) throw signal.reason ?? new Error('aborted');
+          return entry.diagnostics.exited;
+        },
+        close: async () => {
+          entry.closeCalls++;
+          if (entry.closeGate) await entry.closeGate.promise;
+          if (entry.failNextClose) {
+            const err = entry.failNextClose;
+            entry.failNextClose = undefined;
+            throw err;
+          }
+          entry.diagnostics.exited = true;
+        },
+      },
+    };
+  });
+
+  // 1. Minimal run_script-only config (no admin/close_browser): first open has no browserRecovered;
+  // after owned Chrome exits, non-open tools fail with DisconnectedError while open recovers cleanly.
+  const scriptDir = await mkdtemp(join(tmpdir(), 'stealthcdp-recover-scripts-'));
+  await writeFile(join(scriptDir, 'ok.js'), 'return 1;');
+  const beforeActionCalls: string[] = [];
+  let denyOpen = false;
+  const manager = new BrowserSessionManager({
+    launch: { headless: true },
+    scriptDir,
+    extensions: ['run_script'],
+    beforeAction: async (ctx) => {
+      beforeActionCalls.push(ctx.action);
+      if (denyOpen && ctx.action === 'open') {
+        throw new ActionBlockedError('open blocked by host policy', { action: 'open' });
+      }
+    },
+  });
+  const lease = manager.create('alice');
+  const server = createBrowserMcpServer(
+    {},
+    {
+      manager,
+      principal: 'alice',
+      leaseId: lease.id,
+    },
+  );
+  const client = new Client({ name: 'recover-test', version: '1.0.0' });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  t.after(async () => {
+    await client.close().catch(() => {});
+    await server.close().catch(() => {});
+    await manager.close().catch(() => {});
+    await rm(scriptDir, { recursive: true, force: true });
+  });
+  await Promise.all([client.connect(clientTransport), server.connect(serverTransport)]);
+
+  const open1 = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/one' },
+  })) as CallToolResult;
+  assert.equal(open1.isError, undefined, JSON.stringify(open1.content));
+  const open1Data = open1.structuredContent as Record<string, unknown>;
+  assert.equal('browserRecovered' in open1Data, false);
+  assert.equal(launched.length, 1);
+
+  // Simulate user closing Chrome: process exits and CDP transport disconnects.
+  launched[0]!.diagnostics.exited = true;
+  await launched[0]!.transport.close();
+  await sleep(20);
+
+  // Non-open tools MUST continue returning DisconnectedError without recovering.
+  for (const [name, args] of [
+    ['browser_navigate', { action: 'goto', url: 'https://example.test/two' }],
+    ['browser_snapshot', {}],
+    ['browser_act', { steps: [{ action: 'press_key', key: 'Enter' }] }],
+    ['browser_run_script', { scriptFile: 'ok.js' }],
+  ] as const) {
+    const res = (await client.callTool({ name, arguments: { ...args } })) as CallToolResult;
+    assert.equal(res.isError, true, `${name} must fail after browser exit`);
+    assert.equal(
+      (res.structuredContent as { error?: string }).error,
+      'DisconnectedError',
+      `${name} should return DisconnectedError`,
+    );
+  }
+  assert.equal(launched.length, 1, 'non-open tools must never relaunch Chrome');
+
+  // beforeAction denial happens BEFORE any release() or Browser.launch().
+  const closeCallsBeforeDeny = launched[0]!.closeCalls;
+  denyOpen = true;
+  const denied = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/blocked' },
+  })) as CallToolResult;
+  denyOpen = false;
+  assert.equal(denied.isError, true);
+  assert.equal((denied.structuredContent as { error?: string }).error, 'ActionBlockedError');
+  assert.equal(launched[0]!.closeCalls, closeCallsBeforeDeny, 'denied open must not release');
+  assert.equal(launched.length, 1, 'denied open must not launch');
+
+  // Allowed open auto-recovers exited owned Chrome on the same lease even without admin tool.
+  const open2 = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/two' },
+  })) as CallToolResult;
+  assert.equal(open2.isError, undefined, JSON.stringify(open2.content));
+  const open2Data = open2.structuredContent as Record<string, unknown>;
+  assert.equal(open2Data.browserRecovered, true);
+  assert.equal(launched.length, 2);
+
+  // 2. Mid-exit brief wait: process disconnects first, exits 40 ms later -> recovers cleanly.
+  launched[1]!.exitDelayMs = 40;
+  await launched[1]!.transport.close();
+  await sleep(10);
+  assert.equal(launched[1]!.diagnostics.exited, false);
+
+  const open3 = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/three' },
+  })) as CallToolResult;
+  assert.equal(open3.isError, undefined, JSON.stringify(open3.content));
+  assert.equal((open3.structuredContent as Record<string, unknown>).browserRecovered, true);
+  assert.equal(launched.length, 3);
+  assert.ok(launched[1]!.waitCalls >= 1);
+
+  // 3. Concurrent two open calls after exit recover ONCE and open TWO distinct tabs.
+  launched[2]!.diagnostics.exited = true;
+  await launched[2]!.transport.close();
+  await sleep(20);
+  const [concA, concB] = (await Promise.all([
+    client.callTool({
+      name: 'browser_navigate',
+      arguments: { action: 'open', url: 'https://example.test/c1' },
+    }),
+    client.callTool({
+      name: 'browser_navigate',
+      arguments: { action: 'open', url: 'https://example.test/c2' },
+    }),
+  ])) as [CallToolResult, CallToolResult];
+  assert.equal(concA.isError, undefined, JSON.stringify(concA.content));
+  assert.equal(concB.isError, undefined, JSON.stringify(concB.content));
+  assert.equal(launched.length, 4, 'concurrent opens must trigger at most one recovery');
+  const recCount = [concA, concB].filter(
+    (r) => (r.structuredContent as Record<string, unknown>).browserRecovered === true,
+  ).length;
+  assert.equal(recCount, 1);
+  assert.notEqual(
+    (concA.structuredContent as { tabId?: string }).tabId,
+    (concB.structuredContent as { tabId?: string }).tabId,
+  );
+
+  // 4. Post-recovery expect failure STILL carries browserRecovered: true.
+  launched[3]!.diagnostics.exited = true;
+  await launched[3]!.transport.close();
+  await sleep(20);
+  const failedExpect = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: {
+      action: 'open',
+      url: 'https://example.test/expect-fail',
+      expect: { url: '*never-matches*' },
+      timeout: 120,
+    },
+  })) as CallToolResult;
+  assert.equal(failedExpect.isError, true);
+  assert.equal((failedExpect.structuredContent as Record<string, unknown>).browserRecovered, true);
+  assert.equal(launched.length, 5);
+
+  // 5. CDP disconnects while Chrome process is STILL running -> refuses recovery and does NOT close/kill process.
+  await launched[4]!.transport.close();
+  await sleep(20);
+  assert.equal(launched[4]!.diagnostics.exited, false);
+  const stillAliveRes = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/alive', timeout: 80 },
+  })) as CallToolResult;
+  assert.equal(stillAliveRes.isError, true);
+  assert.equal(launched[4]!.closeCalls, 0, 'must never terminate still-running Chrome process');
+  assert.equal(launched.length, 5);
+
+  // 6. Handed-off browser (process.released = true -> !browser.owned) refuses auto-recovery even if exited.
+  launched[4]!.released = true;
+  launched[4]!.diagnostics.exited = true;
+  const handedOffRes = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/handed-off' },
+  })) as CallToolResult;
+  assert.equal(handedOffRes.isError, true);
+  assert.equal((handedOffRes.structuredContent as { error?: string }).error, 'DisconnectedError');
+  assert.equal(launched.length, 5);
+
+  // Restore ownership so we can test cleanup failure & abort-during-release cleanly.
+  launched[4]!.released = false;
+  launched[4]!.failNextClose = new Error('Simulated teardown lock failure');
+  const failedCleanup = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/cleanup-fail' },
+  })) as CallToolResult;
+  assert.equal(failedCleanup.isError, true);
+  assert.match(JSON.stringify(failedCleanup.content), /Simulated teardown lock failure/);
+  assert.equal(launched.length, 5, 'failed release() must prevent relaunch');
+
+  // 7. Abort/timeout during release() returns promptly on deadline (while holding the queue until
+  // cleanup completes), never late-launches a new browser, enforces beforeAction on retry, and
+  // preserves browserRecovered: true once recovery completes.
+  const recoveredForAbort = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/pre-abort' },
+  })) as CallToolResult;
+  assert.equal(recoveredForAbort.isError, undefined, JSON.stringify(recoveredForAbort.content));
+  assert.equal(
+    (recoveredForAbort.structuredContent as Record<string, unknown>).browserRecovered,
+    true,
+  );
+  assert.equal(launched.length, 6);
+
+  const releaseGate = deferred<void>();
+  launched[5]!.closeGate = releaseGate;
+  launched[5]!.diagnostics.exited = true;
+  await launched[5]!.transport.close();
+  await sleep(20);
+
+  const tStart = performance.now();
+  const abortedRes = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/aborted', timeout: 60 },
+  })) as CallToolResult;
+  const elapsedMs = performance.now() - tStart;
+  assert.equal(abortedRes.isError, true);
+  assert.equal((abortedRes.structuredContent as { error?: string }).error, 'TimeoutError');
+  assert.ok(
+    elapsedMs < 300,
+    `timeout during slow release() must return promptly without waiting for cleanup (took ${Math.round(elapsedMs)}ms)`,
+  );
+  assert.equal(launched.length, 6, 'timeout during release() must not late-launch a new browser');
+
+  // While releaseGate is still held, queue holds back subsequent open until cleanup settles;
+  // once cleanup finishes, a denied open STILL blocks BEFORE launching any replacement browser.
+  denyOpen = true;
+  const deniedRetryPromise = client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/denied-after-timeout' },
+  }) as Promise<CallToolResult>;
+  await sleep(40);
+  releaseGate.resolve();
+  const deniedRetry = await deniedRetryPromise;
+  denyOpen = false;
+  assert.equal(deniedRetry.isError, true);
+  assert.equal((deniedRetry.structuredContent as { error?: string }).error, 'ActionBlockedError');
+  assert.equal(
+    launched.length,
+    6,
+    'denied retry after interrupted recovery must NOT launch a replacement browser',
+  );
+
+  // Subsequent allowed open finishes pending recovery and STILL reports browserRecovered: true.
+  const freshOpen = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/live-blocked' },
+  })) as CallToolResult;
+  assert.equal(freshOpen.isError, undefined, JSON.stringify(freshOpen.content));
+  assert.equal((freshOpen.structuredContent as Record<string, unknown>).browserRecovered, true);
+  assert.equal(launched.length, 7);
+
+  // 8. Live browser with input.blocked must NOT trigger auto-recovery.
+  const liveSession = manager.session('alice', lease.id);
+  const liveBrowser = await liveSession.getBrowser(free);
+  liveBrowser.input.block(new Error('blocked-test'));
+  const openWhileBlocked = (await client.callTool({
+    name: 'browser_navigate',
+    arguments: { action: 'open', url: 'https://example.test/live-blocked-2' },
+  })) as CallToolResult;
+  assert.equal(openWhileBlocked.isError, undefined);
+  assert.equal(
+    'browserRecovered' in (openWhileBlocked.structuredContent as Record<string, unknown>),
+    false,
+  );
+  assert.equal(launched.length, 7);
+
+  // 9. External --endpoint (!browser.owned) refuses auto-recovery.
+  await using extChrome = await ScriptedChrome.start();
+  const extSession = new BrowserMcpSession({
+    connect: { endpoint: extChrome.endpoint },
+    acquire: async (signal) => {
+      const browser = await Browser.connect({ endpoint: extChrome.endpoint, signal });
+      return {
+        browser,
+        queue: new OperationQueue(8),
+        release: async () => browser.close(),
+      };
+    },
+  });
+  t.after(() => extSession.dispose());
+  const extBrowser = await extSession.getBrowser(free);
+  await extBrowser.connection.close();
+  await assert.rejects(
+    extSession.run(free, async () => 'nope', { open: true, recoverExitedBrowser: true }),
+    /Browser disconnected/,
+  );
+});
+
+test('BrowserPool serializes exclusive release teardown against concurrent acquire and isolates healthy shared leases', async (t) => {
+  // 1. Exclusive pool (persistent userDataDir): concurrent acquire waits until old browser.close() finishes.
+  let launchCount = 0;
+  let firstCloseDone = false;
+  let secondLaunchedBeforeFirstClosed = false;
+  const closeGate = deferred<void>();
+
+  const makeMockBrowser = (idx: number, gate?: ReturnType<typeof deferred<void>>) => {
+    let closed = false;
+    return {
+      idx,
+      get closed() {
+        return closed;
+      },
+      get needsClose() {
+        return !closed;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `ctx-${idx}`, async close() {} };
+      },
+      async close() {
+        if (gate) await gate.promise;
+        closed = true;
+        if (idx === 1) firstCloseDone = true;
+      },
+    };
+  };
+
+  t.mock.method(Browser, 'launch', async () => {
+    launchCount++;
+    if (launchCount === 2 && !firstCloseDone) secondLaunchedBeforeFirstClosed = true;
+    return makeMockBrowser(launchCount, launchCount === 1 ? closeGate : undefined) as never;
+  });
+
+  const exclusivePool = new BrowserPool({ launch: { userDataDir: '/tmp/fake-profile' } }, 1, 1, 16);
+  const alloc1 = await exclusivePool.acquire(free);
+  const releasing = alloc1.release();
+  await tick();
+  const acquiring2 = exclusivePool.acquire(free);
+  await sleep(30);
+  assert.equal(launchCount, 1, 'second lease must wait for exclusive close() before launching');
+  closeGate.resolve();
+  const [, alloc2] = await Promise.all([releasing, acquiring2]);
+  assert.equal(firstCloseDone, true);
+  assert.equal(secondLaunchedBeforeFirstClosed, false);
+  assert.equal(launchCount, 2);
+  await alloc2.release();
+  await exclusivePool.close();
+
+  // 2. Shared pool: releasing a dead browser on lease 1 leaves lease 2's healthy browser untouched.
+  let sharedLaunches = 0;
+  const sharedBrowsers: Array<{ closed: boolean; closeCalls: number }> = [];
+  t.mock.method(Browser, 'launch', async () => {
+    sharedLaunches++;
+    const state = { closed: false, closeCalls: 0 };
+    sharedBrowsers.push(state);
+    return {
+      get closed() {
+        return state.closed;
+      },
+      get needsClose() {
+        return !state.closed;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `shared-ctx-${sharedLaunches}`, async close() {} };
+      },
+      async close() {
+        state.closeCalls++;
+        state.closed = true;
+      },
+    } as never;
+  });
+
+  const sharedPool = new BrowserPool({}, 2, 1, 16);
+  const sAlloc1 = await sharedPool.acquire(free);
+  const sAlloc2 = await sharedPool.acquire(free);
+  assert.equal(sharedLaunches, 2);
+  sharedBrowsers[0]!.closed = true;
+  await sAlloc1.release();
+  assert.equal(sharedBrowsers[1]!.closed, false, 'healthy lease 2 browser must remain open');
+  assert.equal(sharedBrowsers[1]!.closeCalls, 0);
+  await sAlloc2.release();
+  await sharedPool.close();
+
+  // 3. Saturated pool gate (128+ waiting acquires) must never reject release() or leak allocations.
+  const launchBlock = deferred<void>();
+  let gatedLaunches = 0;
+  t.mock.method(Browser, 'launch', async () => {
+    gatedLaunches++;
+    if (gatedLaunches === 2) await launchBlock.promise;
+    let closed = false;
+    return {
+      get closed() {
+        return closed;
+      },
+      get needsClose() {
+        return !closed;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `ctx-gate-${gatedLaunches}`, async close() {} };
+      },
+      async close() {
+        closed = true;
+      },
+    } as never;
+  });
+
+  const busyPool = new BrowserPool({}, 2, 1, 16);
+  const firstAlloc = await busyPool.acquire(free);
+  // Hold the gate with one in-flight acquire, then fill all 128 waiting slots on the gate.
+  const inFlight = busyPool.acquire(free);
+  await tick();
+  const abortAll = new AbortController();
+  const waiters = Array.from({ length: 128 }, () =>
+    busyPool.acquire(abortAll.signal).catch(() => undefined),
+  );
+  // Confirm normal acquire hits the 128 waiting limit.
+  await assert.rejects(() => busyPool.acquire(free), /Operation queue limit reached/);
+  // Releasing firstAlloc MUST still enqueue without hitting the queue limit!
+  const releaseDone = firstAlloc.release();
+  abortAll.abort();
+  launchBlock.resolve();
+  await Promise.all([releaseDone, ...waiters]);
+  const secondAlloc = await inFlight;
+  await secondAlloc.release();
+  assert.equal(
+    busyPool.stats().allocations,
+    0,
+    'pool allocations must not leak under gate saturation',
+  );
+  await busyPool.close();
+});
+
+test('BrowserProcess removes DevToolsActivePort under persistent lock and retries lock unlink without touching a newer owner', async (t) => {
+  const profileDir = await mkdtemp(join(tmpdir(), 'stealthcdp-lock-ebusy-'));
+  t.after(() => removeTree(profileDir));
+  const lockHandle = await acquireProfileLock(profileDir);
+  const activePortPath = join(profileDir, 'DevToolsActivePort');
+  await writeFile(activePortPath, '9222\n/devtools/browser/old\n', 'utf8');
+  const fakeChild = {
+    pid: undefined,
+    stderr: null,
+    on() {},
+    once() {},
+    off() {},
+    kill() {},
+    unref() {},
+  };
+  // Construct a real BrowserProcess instance via its private constructor for deterministic lock/port cleanup testing.
+  const ProcessCtor = BrowserProcess as unknown as new (
+    child: unknown,
+    profile: string,
+    temporary: boolean,
+    detached: boolean,
+    virtualDisplay: boolean,
+    lock?: unknown,
+  ) => BrowserProcess;
+  const proc = new ProcessCtor(fakeChild, profileDir, false, false, false, lockHandle);
+  (proc as unknown as { exited: boolean }).exited = true;
+
+  // Attempt 1: fail rm(DevToolsActivePort) with EBUSY. The persistent lock must STILL be held so
+  // no new owner can take the profile before DevToolsActivePort is removed.
+  // Attempt 2: DevToolsActivePort succeeds, then fail rm(.stealthcdp.lock) with EBUSY.
+  let portRmAttempts = 0;
+  let lockRmAttempts = 0;
+  const origRm = fsPromises.rm;
+  fsPromises.rm = (async (p: Parameters<typeof origRm>[0], opts?: Parameters<typeof origRm>[1]) => {
+    const target = String(p);
+    if (target.endsWith('DevToolsActivePort')) {
+      portRmAttempts++;
+      if (portRmAttempts === 1) {
+        throw Object.assign(new Error('EBUSY: port file busy'), { code: 'EBUSY' });
+      }
+    }
+    if (target.endsWith('.stealthcdp.lock')) {
+      lockRmAttempts++;
+      if (lockRmAttempts === 1) {
+        throw Object.assign(new Error('EBUSY: lock file busy'), { code: 'EBUSY' });
+      }
+    }
+    return origRm(p, opts);
+  }) as typeof origRm;
+  syncBuiltinESMExports();
+  try {
+    await assert.rejects(() => proc.close(), /EBUSY: port file busy/);
+    assert.equal(portRmAttempts, 1);
+    assert.equal(lockRmAttempts, 0, 'must not unlock before DevToolsActivePort is removed');
+    assert.equal(proc.needsClose, true);
+    await assert.rejects(
+      () => acquireProfileLock(profileDir),
+      ProfileInUseError,
+      'profile lock must remain held after failed DevToolsActivePort removal',
+    );
+
+    // Attempt 2: DevToolsActivePort is removed under lock, handle closes, lock unlink hits EBUSY.
+    await assert.rejects(() => proc.close(), /EBUSY: lock file busy/);
+    assert.equal(portRmAttempts, 2);
+    assert.equal(lockRmAttempts, 1);
+    assert.equal(
+      proc.needsClose,
+      true,
+      'needsClose must remain true while lock file unlink is pending',
+    );
+
+    // Even if a fresh DevToolsActivePort appeared after the lock handle closed, retry #3 must
+    // only unlink our pending lock file and never touch DevToolsActivePort again.
+    await writeFile(activePortPath, '9333\n/devtools/browser/new\n', 'utf8');
+    await proc.close();
+    assert.equal(portRmAttempts, 2, 'retry after unlock must not delete DevToolsActivePort');
+    assert.equal(lockRmAttempts, 2);
+    assert.equal(proc.needsClose, false);
+    assert.equal(await readFile(activePortPath, 'utf8'), '9333\n/devtools/browser/new\n');
+
+    // Profile lock can now be acquired cleanly without ProfileInUseError.
+    const reacquired = await acquireProfileLock(profileDir);
+    await reacquired.close();
+  } finally {
+    fsPromises.rm = origRm;
+    syncBuiltinESMExports();
+  }
+});
+
+test('BrowserPool bounds pendingClose retry by caller signal and keeps shared healthy leases unblocked', async (t) => {
+  // 1. Exclusive pool: pendingClose retry obeys caller timeout while holding pool gate until settled.
+  let exclusiveLaunches = 0;
+  let firstCloseAttempts = 0;
+  const slowRetryGate = deferred<void>();
+  let slowRetryStarted = false;
+  let slowRetryFinished = false;
+  t.mock.method(Browser, 'launch', async () => {
+    exclusiveLaunches++;
+    const idx = exclusiveLaunches;
+    let closed = false;
+    return {
+      idx,
+      get closed() {
+        return closed;
+      },
+      get needsClose() {
+        return !closed;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `ex-ctx-${idx}`, async close() {} };
+      },
+      async close() {
+        if (idx === 1) {
+          firstCloseAttempts++;
+          if (firstCloseAttempts === 1) throw new Error('transient exclusive close failure');
+          slowRetryStarted = true;
+          await slowRetryGate.promise;
+          slowRetryFinished = true;
+        }
+        closed = true;
+      },
+    } as never;
+  });
+
+  const exclusivePool = new BrowserPool({ launch: { userDataDir: '/tmp/ex-profile' } }, 1, 1, 16);
+  const firstAlloc = await exclusivePool.acquire(free);
+  await assert.rejects(() => firstAlloc.release(), /transient exclusive close failure/);
+  // Browser 1 is now in pendingClose. Acquire with 50ms timeout while retry close hangs.
+  const timedOutStart = performance.now();
+  await assert.rejects(
+    () => exclusivePool.acquire(AbortSignal.timeout(50)),
+    (err: unknown) => err instanceof Error && /TimeoutError|AbortError|aborted/i.test(err.name),
+  );
+  const elapsed = performance.now() - timedOutStart;
+  assert.ok(elapsed < 280, `pendingClose retry must honor caller deadline, got ${elapsed}ms`);
+  assert.equal(slowRetryStarted, true);
+  assert.equal(slowRetryFinished, false);
+  assert.equal(exclusiveLaunches, 1, 'pool gate must prevent launching a second exclusive browser');
+
+  // Even a concurrent acquire with short timeout during held gate must time out without launching.
+  await assert.rejects(
+    () => exclusivePool.acquire(AbortSignal.timeout(30)),
+    (err: unknown) => err instanceof Error && /TimeoutError|AbortError|aborted/i.test(err.name),
+  );
+  assert.equal(exclusiveLaunches, 1);
+
+  // Once the held retry finishes, a subsequent acquire succeeds and launches browser 2.
+  slowRetryGate.resolve();
+  await tick();
+  const secondAlloc = await exclusivePool.acquire(free);
+  assert.equal(slowRetryFinished, true);
+  assert.equal(exclusiveLaunches, 2);
+  await secondAlloc.release();
+  await exclusivePool.close();
+
+  // 2. Shared pool: a browser stuck in pendingClose does not block reusing a healthy browser,
+  //    yet still counts toward maxBrowsers when a new browser is needed.
+  let sharedLaunches = 0;
+  let failBrowserAClose = true;
+  const sharedStates: Array<{
+    idx: number;
+    closed: boolean;
+    needsClose: boolean;
+    closeCalls: number;
+  }> = [];
+  t.mock.method(Browser, 'launch', async () => {
+    sharedLaunches++;
+    const state = { idx: sharedLaunches, closed: false, needsClose: true, closeCalls: 0 };
+    sharedStates.push(state);
+    return {
+      idx: state.idx,
+      get closed() {
+        return state.closed;
+      },
+      get needsClose() {
+        return state.needsClose;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `sh-ctx-${state.idx}`, async close() {} };
+      },
+      async close() {
+        state.closeCalls++;
+        if (state.idx === 1 && failBrowserAClose) {
+          throw new Error('profile cleanup still busy');
+        }
+        state.closed = true;
+        state.needsClose = false;
+      },
+    } as never;
+  });
+
+  const sharedPool = new BrowserPool({}, 2, 2, 16);
+  const a1 = await sharedPool.acquire(free);
+  const a2 = await sharedPool.acquire(free);
+  const b1 = await sharedPool.acquire(free);
+  assert.equal(sharedLaunches, 2);
+  // Browser A dies and its close fails continuously -> moves into pendingClose.
+  sharedStates[0]!.closed = true;
+  await assert.rejects(() => a1.release(), /profile cleanup still busy/);
+  await assert.rejects(() => a2.release(), /profile cleanup still busy/);
+
+  // New lease reuses healthy Browser B immediately without hitting Browser A's failing close!
+  const closeCallsBeforeReuse = sharedStates[0]!.closeCalls;
+  const b2 = await sharedPool.acquire(free);
+  assert.equal((b2.browser as unknown as { idx: number }).idx, 2);
+  assert.equal(sharedStates[0]!.closeCalls, closeCallsBeforeReuse);
+  assert.equal(sharedStates[1]!.closed, false);
+
+  // Browser B is now full (2/2 contexts) and Browser A still occupies the 2nd browser slot in
+  // pendingClose -> acquiring a 3rd lease must retry A and fail rather than exceeding maxBrowsers.
+  await assert.rejects(() => sharedPool.acquire(free), /profile cleanup still busy/);
+  assert.equal(sharedLaunches, 2);
+
+  // Clean shutdown once A's close recovers.
+  failBrowserAClose = false;
+  await b1.release();
+  await b2.release();
+  await sharedPool.close();
+
+  // 3. Shared pool Scenario A: spare capacity still launches when a dead idle browser fails
+  //    to close and moves to pendingClose.
+  let scenALaunches = 0;
+  let scenA1Fail = true;
+  const scenAStates: Array<{ idx: number; closed: boolean; needsClose: boolean; closes: number }> =
+    [];
+  t.mock.method(Browser, 'launch', async () => {
+    scenALaunches++;
+    const state = { idx: scenALaunches, closed: false, needsClose: true, closes: 0 };
+    scenAStates.push(state);
+    return {
+      idx: state.idx,
+      get closed() {
+        return state.closed;
+      },
+      get needsClose() {
+        return state.needsClose;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `sa-ctx-${state.idx}`, async close() {} };
+      },
+      async close() {
+        state.closes++;
+        if (state.idx === 1 && scenA1Fail) throw new Error('first failed');
+        state.closed = true;
+        state.needsClose = false;
+      },
+    } as never;
+  });
+
+  const scenAPool = new BrowserPool({}, 2, 1, 16);
+  const sa1 = await scenAPool.acquire(free);
+  await sa1.release();
+  // Browser 1 is idle in entries, then exits unexpectedly.
+  scenAStates[0]!.closed = true;
+  // Next acquire moves Browser 1 into pendingClose (1/2 capacity) and immediately launches Browser 2.
+  const sa2 = await scenAPool.acquire(free);
+  assert.equal((sa2.browser as unknown as { idx: number }).idx, 2);
+  assert.equal(scenAStates[0]!.closes, 1, 'should not retry just-failed idle entry twice');
+  assert.equal(scenALaunches, 2);
+  scenA1Fail = false;
+  await sa2.release();
+  await scenAPool.close();
+
+  // 4. Shared pool Scenario B: when 2 browsers are in pendingClose (maxBrowsers=2), freeing 1 slot
+  //    stops retrying immediately instead of waiting on a slow 2nd pendingClose.
+  let scenBLaunches = 0;
+  const scenB2SlowClose = deferred<void>();
+  let scenB2RetryStarted = false;
+  let scenBFailInitial = true;
+  const scenBStates: Array<{ idx: number; closed: boolean; needsClose: boolean }> = [];
+  t.mock.method(Browser, 'launch', async () => {
+    scenBLaunches++;
+    const state = { idx: scenBLaunches, closed: false, needsClose: true };
+    scenBStates.push(state);
+    return {
+      idx: state.idx,
+      get closed() {
+        return state.closed;
+      },
+      get needsClose() {
+        return state.needsClose;
+      },
+      input: { blocked: false },
+      async newContext() {
+        return { id: `sb-ctx-${state.idx}`, async close() {} };
+      },
+      async close() {
+        if (scenBFailInitial && state.idx <= 2) throw new Error(`initial close fail ${state.idx}`);
+        if (state.idx === 2) {
+          scenB2RetryStarted = true;
+          await scenB2SlowClose.promise;
+        }
+        state.closed = true;
+        state.needsClose = false;
+      },
+    } as never;
+  });
+
+  const scenBPool = new BrowserPool({}, 2, 1, 16);
+  const sb1 = await scenBPool.acquire(free);
+  const sb2 = await scenBPool.acquire(free);
+  scenBStates[0]!.closed = true;
+  scenBStates[1]!.closed = true;
+  await assert.rejects(() => sb1.release(), /initial close fail 1/);
+  await assert.rejects(() => sb2.release(), /initial close fail 2/);
+  scenBFailInitial = false;
+
+  // Browser 1 closes fast -> frees 1 slot -> must stop without starting slow Browser 2 retry!
+  const sb3Start = performance.now();
+  const sb3 = await scenBPool.acquire(AbortSignal.timeout(80));
+  assert.ok(performance.now() - sb3Start < 80);
+  assert.equal((sb3.browser as unknown as { idx: number }).idx, 3);
+  assert.equal(scenB2RetryStarted, false, 'must stop retrying pendingClose once a slot frees up');
+  scenB2SlowClose.resolve();
+  await sb3.release();
+  await scenBPool.close();
 });

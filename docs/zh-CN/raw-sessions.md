@@ -2,11 +2,20 @@
 
 [English](../raw-sessions.md)
 
-`stealthcdp/raw` 面向自行掌控 CDP 域启用边界的进阶调用方，导出原始会话管理、隔离世界池、闭合 Shadow DOM 发现、`DOMSnapshot` 列式视图解析、命中测试与作用域化输入原语。
+当你需要完全自行决定启用哪些 CDP 域（`attach: 'none'`），同时复用 StealthCDP 的隔离世界池、闭合 Shadow DOM 发现、DOMSnapshot 解析器、命中测试、命令守卫与作用域输入时，请使用 `stealthcdp/raw`。
 
-## 挂载原始会话（`attach: 'none'` 与 `TargetSession`）
+## 何时选择 `stealthcdp/raw` 与 `stealthcdp`
 
-通过 `Browser.connect({ endpoint, attach: 'none' })` 或 `Browser.launch({ attach: 'none' })` 建立连接时，`stealthcdp` **不会**在目标上自动启用 `Page`、`DOM`、`Network`、`Fetch` 或 `Runtime`。调用方通过 `browser.attachSession(targetId)` 显式获取 `TargetSession`，完全自主决定发送哪些 CDP 命令。
+| 需求场景                                    | 推荐入口         | 原因                                                                            |
+| ------------------------------------------- | ---------------- | ------------------------------------------------------------------------------- |
+| 常规业务自动化（导航、点击、表单、网络）    | `stealthcdp`     | 自动管理 `Tab`、`Frame`、OOPIF 与常规重试                                       |
+| 零自动启用域（`attach: 'none'`）            | `stealthcdp/raw` | 除非调用方显式发送，绝不自动启用 `Page`/`DOM`/`Network`/`Fetch`/`Runtime`       |
+| 严格 CDP 白名单/黑名单（`beforeSend` 守卫） | `stealthcdp/raw` | `createCommandGuard` 在任何帧离开传输层前即拦截                                 |
+| 自研 DevTools 工具或自定义协议驱动          | `stealthcdp/raw` | 直接复用 `TargetSession`、`IsolatedWorldPool`、`parseDOMSnapshot`、`InputScope` |
+
+## 1. 零自动启用附着、命令守卫与窗口控制
+
+使用 `attach: 'none'` 启动或连接浏览器，通过 `browser.attachSession(targetId)` 显式附着 `TargetSession`，并用 `createCommandGuard` + `composeBeforeSend` 拦截出站命令：
 
 ```ts
 import { Browser } from 'stealthcdp';
@@ -40,16 +49,11 @@ try {
 }
 ```
 
-## 传输层、连接排空与协议命令守卫
+> 提示：如需默认拒绝白名单，可传 `createCommandGuard({ blocked: ['*'], allow: ['Browser.getVersion', 'Target.getTargets'] })`。`createCommandGuard` 支持 `{ allow, blocked, extraBlocked, onBlocked }`。
 
-`stealthcdp/raw` 导出 `Connection`、`Session`、`TargetSession`、`PipeTransport`、`PipeDecoder` 与 `WebSocketTransport`：
+## 2. 隔离世界与闭合 Shadow DOM
 
-- `connection.drain(options)`：等待连接或会话上所有在途 CDP 请求安全排空（`DrainOptions`）。
-- `createCommandGuard({ allow, blocked, extraBlocked, onBlocked })` 与 `composeBeforeSend(...)`：在消息进入传输层前拦截命中的 CDP 命令（`blocked` 默认为 `READ_ONLY_BLOCKED_COMMANDS`；`allow` 仅作为已命中阻止规则时的例外——如需默认拒绝的白名单模式，请显式传入 `{ blocked: ['*'], allow: ['Browser.getVersion'] }`）。
-
-## 隔离世界池与闭合 Shadow DOM 穿透
-
-`IsolatedWorld`、`IsolatedWorldPool`、`ObjectGroupScope`、`evaluateIsolated` 与 `invalidateIsolatedWorlds` 通过 `'guard'`（默认，隔离世界内不可枚举校验令牌）或 `'none'` 校验并复用隔离执行世界，全程无需 `Runtime.enable`：
+`IsolatedWorldPool`、`IsolatedWorld`、`ObjectGroupScope`、`evaluateIsolated` 与 `invalidateIsolatedWorlds` 在不发送 `Runtime.enable` 的前提下管理可复用隔离世界，支持 `'guard'`（默认，不可枚举世界守卫令牌）或 `'none'` 校验模式：
 
 ```ts
 import { IsolatedWorldPool } from 'stealthcdp/raw';
@@ -58,7 +62,7 @@ const pool = new IsolatedWorldPool(session);
 try {
   const title = await pool.evaluate(frameId, () => document.title);
 
-  // 通过 CDP backendNodeId 检查穿透 closed Shadow DOM（绝不篡改页面 Element.prototype）
+  // 通过 CDP backendNodeId 探测并查询闭合 Shadow DOM（零 Element.prototype 篡改）
   const world = pool.world(frameId);
   const discovery = await world.discoverClosedShadowRoots();
   const text = await world.withClosedShadowRoots(
@@ -78,13 +82,13 @@ try {
 }
 ```
 
-## `DOMSnapshot` 视图、命中测试与事件监听器查询
+## 3. DOMSnapshot 视图、命中测试与事件监听器
 
-在原始会话上进行无副作用的布局与交互检查：
+在不修改页面 DOM 状态的前提下完成布局、滚动容器与事件监听器分析：
 
-- **`parseDOMSnapshot(snapshot, options)`**：将 `DOMSnapshot.captureSnapshot` 的列式数组封装为零拷贝 `DOMSnapshotView`、`DOMSnapshotDocumentView` 与 `DOMSnapshotNodeView`，支持 CSS 像素与物理像素换算。
-- **`hitTestPoint(session, x, y, options)` 与 `inspectScrollContext(session, target, options)`**：跨 open 与 closed Shadow DOM 执行坐标命中测试与滚动容器层级分析（`HitTestResult`、`ScrollContextInfo`）。
-- **`getNodeEventListeners(session, target, options)`**：结合隔离世界节点解析封装 `DOMDebugger.getEventListeners`（`NodeEventListener`）。
+- **`parseDOMSnapshot(snapshot, options)`**：将 `DOMSnapshot.captureSnapshot` 列式数组零拷贝封装为 `DOMSnapshotView`、`DOMSnapshotDocumentView` 与 `DOMSnapshotNodeView`，支持 CSS/设备像素换算。
+- **`hitTestPoint(session, x, y, options)`** 与 **`inspectScrollContext(session, target, options)`**：跨 open 与 closed Shadow DOM 执行坐标命中与滚动容器查询（`HitTestResult`、`ScrollContextInfo`）。
+- **`getNodeEventListeners(session, target, options)`**：基于隔离世界解析封装 `DOMDebugger.getEventListeners`（`NodeEventListener`）。
 
 ```ts
 import {
@@ -109,9 +113,9 @@ if (hit) {
 }
 ```
 
-## 作用域化原始输入与输入法合成
+## 4. 作用域原始输入、IME 与 `PresentationLease`
 
-使用 `createInputScope`（`InputScope`）、`Composition` 与 `PresentationLease` 无需实例化 `Tab`，即可在原始 `Session` 或 `TargetSession` 上安全驱动 `Mouse`、`Keyboard` 与输入法预编辑（未确认的 `Composition` 取消会升级为连接级 `InputBlockedError`）：
+通过 `createInputScope`（`InputScope`）与 `PresentationLease`，无需构造 `Tab` 即可直接在原始 `Session` / `TargetSession` 上驱动 `Mouse`、`Keyboard` 与 `Composition`（若 `Composition` 取消未获确认，将升级为连接级 `InputBlockedError`）：
 
 ```ts
 import { createInputScope, PresentationLease } from 'stealthcdp/raw';
@@ -135,3 +139,11 @@ try {
   console.log(report.reason);
 }
 ```
+
+## 5. 传输层与优雅排空
+
+| 导出符号                                             | 用途说明                                    |
+| ---------------------------------------------------- | ------------------------------------------- |
+| `Connection`、`Session`、`TargetSession`             | 多路复用 CDP 协议连接、域会话与显式目标句柄 |
+| `PipeTransport`、`PipeDecoder`、`WebSocketTransport` | 底层 Pipe 与 WebSocket 传输实现             |
+| `connection.drain(options)`（`DrainOptions`）        | 等待连接或会话上的在途 CDP 请求全部干净落定 |

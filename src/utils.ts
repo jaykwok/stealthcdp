@@ -331,3 +331,43 @@ export async function removeTree(path: string, timeout = 10_000): Promise<void> 
     }
   }
 }
+
+type ViewportWidthMetrics = {
+  cssVisualViewport?: { clientWidth: number };
+  cssLayoutViewport?: { clientWidth: number };
+  layoutViewport?: { clientWidth: number };
+};
+
+/** @internal Derives physical-pixels-per-CSS-pixel scale from `Page.getLayoutMetrics`. */
+export function deviceScaleFactorFromMetrics(
+  metrics: ViewportWidthMetrics | undefined,
+  preferVisual = false,
+): number {
+  const cssW = preferVisual
+    ? (metrics?.cssVisualViewport?.clientWidth ?? metrics?.cssLayoutViewport?.clientWidth)
+    : metrics?.cssLayoutViewport?.clientWidth;
+  const rawW = metrics?.layoutViewport?.clientWidth;
+  return cssW && rawW && cssW > 0 && rawW > 0 && Number.isFinite(rawW / cssW) ? rawW / cssW : 1;
+}
+
+/** @internal Validates a public screenshot `maxWidth` option (positive finite number). */
+export function validateMaxWidth(maxWidth: number): void {
+  if (!Number.isFinite(maxWidth) || maxWidth <= 0) {
+    throw new RangeError('"maxWidth" must be a positive finite number');
+  }
+}
+
+/** @internal Returns a screenshot scale factor capping width to `maxWidth` physical pixels, or undefined when already within budget. */
+export function scaleForMaxWidth(
+  cssWidth: number,
+  metricsOrDpr: ViewportWidthMetrics | number | undefined,
+  maxWidth: number,
+  preferVisual = false,
+): number | undefined {
+  const dpr =
+    typeof metricsOrDpr === 'number'
+      ? metricsOrDpr
+      : deviceScaleFactorFromMetrics(metricsOrDpr, preferVisual);
+  const naturalWidth = cssWidth * dpr;
+  return cssWidth > 0 && naturalWidth > maxWidth ? maxWidth / naturalWidth : undefined;
+}

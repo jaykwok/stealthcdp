@@ -2,6 +2,37 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.5.2 — 2026-12-19
+
+### Breaking Changes
+
+- **Refactored `browser_screenshot` defaults, presets, and size limits (`src/mcp/screenshot.ts`, `src/mcp/agent-tools.ts`, `src/cli/commands.ts`)**:
+  - MCP `browser_screenshot` now defaults to `preset: "preview"` (`format: "jpeg"`, `quality: 80`, `maxWidth: 1280` across viewport, `fullPage`, and elements; `marks` stays `png` capped at `1280` px) instead of raw full-resolution PNG. Pass `preset: "original"` for lossless full-resolution PNG (passing `format: "png"` alone keeps `preview`'s `1280` px `maxWidth`, and passing `scale` alone still defaults to `jpeg`):
+    - Before (lossless full-res PNG): `browser_screenshot({ tabId })`
+    - After (lossless full-res PNG): `browser_screenshot({ tabId, preset: "original" })`
+  - Removed silent PNG→JPEG re-capture fallback on >4.5 MB (`4,500,000`-byte) PNGs. Explicit `format` and known image extensions (`.png`, `.jpg`/`.jpeg`, `.webp`) are strictly enforced (rejecting extension/format mismatches and `quality` with `format: "png"` before capture).
+  - Enforced a uniform 4.5 MB (`4,500,000`-byte) raw byte inline limit (`MAX_INLINE_SCREENSHOT_BYTES`) across **all** `returnImage: true` capture paths (including `marks`, elements, explicit `scale`, `jpeg`, and `webp`) to prevent exceeding Socket's 8 MiB output buffer; disk-only saves (`saveAs` + `returnImage: false`) bypass the inline limit up to a 32 MB (`32,000,000`-byte) archive ceiling.
+  - CLI `stealthcdp shot --save-as <name>` now sends `returnImage: false` automatically (zero base64 image transfer back to CLI), while local `stealthcdp shot <file>` defaults to `preset: "original"` (matching local file extension) and `--preview` selects the compact preview preset. Restart any pre-0.5.2 local daemon (`stealthcdp daemon stop`) after upgrading so it exposes the updated `browser_screenshot` schema.
+  - All writable `browser_navigate({ action: "open" })` calls now run `beforeAction` approval before browser connection/launch or recovery teardown so denied approvals cause zero browser launches.
+  - `Tab.screenshot()` now rejects combining `fullPage: true` with `clip` (`TypeError`) instead of silently preferring `fullPage`, and validates positive finite `maxWidth` (`RangeError`) across `Tab.screenshot()` and `Element.screenshot()`.
+
+### Added
+
+- **Controlled `open` auto-recovery for exited owned browsers (`src/mcp/session.ts`, `src/mcp/agent-tools.ts`, `src/mcp/operations.ts`, `src/mcp/server.ts`, `src/browser/launcher.ts`)**: When a StealthCDP-launched Chrome process exits (e.g., manual window close or crash), writable `browser_navigate({ action: "open" })` (including `stealthcdp open`) now runs `beforeAction` approval first, confirms `browser.owned && browser.process` has exited (with a brief bounded wait sharing the tool deadline), releases stale session state within the caller's deadline while holding the session queue until teardown completes, tracks pending recovery across interrupted retries, acquires a fresh browser, and reports `browserRecovered: true` in both success receipts and post-recovery navigation/`expect` error receipts (omitted on normal opens). Still-running Chrome processes after a transient CDP drop, external `--endpoint` or handed-off browsers (`!browser.owned`), `input.blocked` live sessions, read-only/`inspect` mode, and all non-`open` tools (`click`, `snap`, `goto`, `act`, `eval`, etc.) continue refusing auto-recovery cleanly.
+- **Modular screenshot pipeline, `preset`/`returnImage`, single-layout `maxWidth`, dynamic locators, image dimensions, and 5×7 `marks` (`src/mcp/screenshot.ts`, `src/mcp/marks.ts`, `src/page/tab.ts`, `src/dom/element.ts`, `src/utils.ts`, `src/cli/commands.ts`)**:
+  - Extracted screenshot resolution, capture, atomic save, zero-dep PNG/JPEG/WebP dimension parsing (`width`, `height`), and response assembly into `src/mcp/screenshot.ts`.
+  - Pushed `maxWidth` directly into `Tab.screenshot()` and converged `Element.screenshot()` onto the shared `scaleForMaxWidth()` helper so `fullPage` + `maxWidth` computes clip and scale from a single `Page.getLayoutMetrics` call without swallowing layout errors.
+  - Added `preset: "preview" | "original"` (CLI `--preview` / `--original`), `returnImage: false` with `saveAs` (CLI `--save-as` auto-omits inline image), dynamic `target` + `frameId`/`frame` element screenshots (returning resolved `ref`/`frameId`; CLI `--css`/`--role`/`--name`/`--text`/`--xpath`/`--exact` + `--frame*`), and upgraded Set-of-Marks (`drawMarks`) to high-contrast bordered 5×7 glyphs with greedy label collision avoidance.
+
+### Fixed
+
+- **Exclusive `BrowserPool` teardown serialization, bounded cleanup retries, shared-pool isolation, and safe persistent profile lock cleanup (`src/mcp/pool.ts`, `src/mcp/queue.ts`, `src/browser/launcher.ts`, `src/browser/browser.ts`)**: Serialized `allocation.release()`, `reap()`, and `close()` through an unbounded teardown path on the pool gate (preventing permanent slot leaks when `acquire()` saturates the gate limit), deduplicated concurrent `closeBrowser()` calls, bounded `pendingClose` retries by caller `AbortSignal` while holding the pool gate, isolated healthy shared-pool reuse and spare-capacity launches from unrelated `pendingClose` failures while still counting pending closes toward `maxBrowsers`, removed persistent `DevToolsActivePort` before releasing `.stealthcdp.lock` so retries can never delete a newer owner's endpoint file, and separated `.stealthcdp.lock` handle closure from ownership-checked lock-file unlinking with `BrowserProcess.needsClose` tracking so transient Windows `EBUSY` unlink failures recover cleanly on retry.
+- **Tall element screenshot clipping (`src/page/tab.ts`, `src/dom/element.ts`)**: Added optional `captureBeyondViewport` to `Tab.screenshot()` and passed `captureBeyondViewport: true` from `Element.screenshot()` so elements taller than the viewport are captured intact.
+
+### Docs
+
+- **Full bilingual usage documentation overhaul (`README.md`, `README.zh-CN.md`, `docs/{api,input,environment,raw-sessions,mcp,benchmarks}.md`, `docs/zh-CN/*.md`)**: Rewrote both READMEs and all 6 bilingual public guides from a usage-first perspective with Quick Start workflows, copy-pasteable Node/MCP/CLI/raw-session recipes, scannable parameter & method tables, `browser_screenshot` presets/disk-only archival examples, and `open` controlled auto-recovery semantics.
+
 ## 0.5.1 — 2026-12-19
 
 ### Added
