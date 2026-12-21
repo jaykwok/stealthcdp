@@ -65,6 +65,7 @@ const INT_LIMITS: Record<string, keyof BrowserSessionManagerOptions> = {
   '--max-browsers': 'maxBrowsers',
   '--contexts-per-browser': 'contextsPerBrowser',
   '--max-leases': 'maxLeases',
+  '--max-concurrent-tabs': 'maxConcurrentTabs',
   '--queue-limit': 'queueLimit',
 };
 

@@ -223,8 +223,9 @@ export class Tab {
       async (action) => {
         action.watch(this.session, this.mainFrame.id);
         if (this.inputBehavior.policy.activateTab !== 'never' && this.browser.frontTab !== this) {
+          const epoch = this.browser.beginFrontTab();
           await action.send(this.session, 'Page.bringToFront');
-          this.browser.frontTab = this;
+          this.browser.commitFrontTab(this, epoch);
         }
       },
     );
@@ -422,8 +423,9 @@ export class Tab {
     return this.mainFrame.waitForLoadState(state, options);
   }
   async bringToFront(): Promise<void> {
+    const epoch = this.browser.beginFrontTab();
     await this.session.send('Page.bringToFront');
-    this.browser.frontTab = this;
+    this.browser.commitFrontTab(this, epoch);
   }
   /**
    * Brings the tab to front only when another tab may be in front and `activateTab` is not

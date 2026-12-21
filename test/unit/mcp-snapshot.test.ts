@@ -14,7 +14,7 @@ import { Element } from '../../src/dom/element.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { buildAgentMcpInstructions } from '../../src/mcp/agent-tools.ts';
 import { prepareBatch } from '../../src/mcp/operations.ts';
-import { OperationQueue } from '../../src/mcp/queue.ts';
+import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { buildSingleStepSchema } from '../../src/mcp/step-executor.ts';
@@ -332,7 +332,7 @@ async function scriptedSession() {
   );
   await received;
   const session = new BrowserMcpSession({
-    acquire: async () => ({ browser, queue: new OperationQueue(), release: async () => {} }),
+    acquire: async () => ({ browser, scheduler: new BrowserScheduler(), release: async () => {} }),
   });
   await session.run(new AbortController().signal, async () => {}, true);
   return {
@@ -572,7 +572,10 @@ test('marks screenshots enforce PNG, reject oversized PNG without JPEG fallback,
       tabs: Array<{ tabId: string }>;
     }
   ).tabs;
-  const blocker = client.callTool({ name: 'browser_wait', arguments: { ms: 200 } });
+  const blocker = client.callTool({
+    name: 'browser_wait',
+    arguments: { tabId: tabsBefore[0]!.tabId, ms: 200 },
+  });
   const [closeTimedOut, adminTimedOut] = await Promise.all([
     client.callTool({
       name: 'browser_close_tab',

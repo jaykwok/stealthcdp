@@ -3,6 +3,7 @@ import { checkedInputPolicy } from '../input/behavior.ts';
 import { EventHub, positiveInt } from '../utils.ts';
 import { BrowserMcpSession, resolveToolsetPolicy, type BrowserMcpOptions } from './session.ts';
 import { BrowserPool } from './pool.ts';
+import { DEFAULT_MAX_CONCURRENT_TABS } from './scheduler.ts';
 import { HandoffRegistry } from './handoff.ts';
 import { LEASE_NAME_RE, positiveMs, UUID_RE } from './auth.ts';
 
@@ -10,6 +11,7 @@ export interface BrowserSessionManagerOptions extends BrowserMcpOptions {
   maxLeases?: number;
   maxBrowsers?: number;
   contextsPerBrowser?: number;
+  maxConcurrentTabs?: number;
   queueLimit?: number;
   operationTimeout?: number;
   leaseIdleMs?: number;
@@ -62,6 +64,10 @@ export class BrowserSessionManager {
     if (options.defaultTimeout !== undefined) positiveMs(options.defaultTimeout, 'defaultTimeout');
     this.limits = {
       maxLeases: positiveInt(options.maxLeases ?? 16, 'maxLeases'),
+      maxConcurrentTabs: positiveInt(
+        options.maxConcurrentTabs ?? DEFAULT_MAX_CONCURRENT_TABS,
+        'maxConcurrentTabs',
+      ),
       queueLimit: positiveInt(options.queueLimit ?? 32, 'queueLimit'),
       operationTimeout: positiveMs(options.operationTimeout ?? 30000, 'operationTimeout'),
       leaseIdleMs: positiveMs(options.leaseIdleMs ?? 1_800_000, 'leaseIdleMs'),
@@ -72,6 +78,7 @@ export class BrowserSessionManager {
       positiveInt(options.maxBrowsers ?? 2, 'maxBrowsers'),
       positiveInt(options.contextsPerBrowser ?? 4, 'contextsPerBrowser'),
       this.limits.queueLimit,
+      this.limits.maxConcurrentTabs,
     );
     this.timer = setInterval(
       () => {
@@ -97,6 +104,7 @@ export class BrowserSessionManager {
     const session = new BrowserMcpSession({
       ...this.options,
       acquire: (signal) => this.pool.acquire(signal),
+      maxConcurrentTabs: this.limits.maxConcurrentTabs,
       queueLimit: this.limits.queueLimit,
       operationTimeout: this.limits.operationTimeout,
     });

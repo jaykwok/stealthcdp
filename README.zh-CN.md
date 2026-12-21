@@ -63,7 +63,7 @@ stealthcdp daemon stop
 - **默认静默 CDP。** 默认使用 `transport: 'pipe'` 启动（不暴露本地 TCP 调试端口），禁用 `AutomationControlled`，默认路径绝不发送 `Runtime.enable`、`Runtime.addBinding`、`Console.enable`、`Debugger.enable` 或 `DOM.getDocument`。
 - **完整 iframe 与闭合 Shadow DOM 穿透。** 同进程与跨进程 `<iframe>`（OOPIF）路由至独立 CDP 会话；CSS（含 `>>>` 穿透组合符）、XPath、文本与原生 ARIA `{ role, name }` 查询均支持穿透 open 与 closed Shadow DOM。
 - **可信且拟人的交互输入。** 每次操作前校验可见性、稳定性与命中测试，已发出的输入绝不重放。可选 32 位 Mulberry32 种子驱动的 `human` 模式，提供可复现的 Fitts/最小加加速度曲线、微颤、HTML5/指针拖拽与字素级打字。
-- **精简 MCP 工具集 + 零 Token CLI。** 默认 10 工具 `agent` 核心加按需扩展，严格只读的 6 工具 `--read-only` `inspect` 模式，以及三层 CLI（`open`/`snap`/`click`/`shot` 高频快捷命令、完整 `act --stdin`、通用 `tools`/`describe`/`call`/`resource`）。
+- **精简 MCP 工具集 + 零 Token CLI + 原生多标签页并发。** 默认 10 工具 `agent` 核心加按需扩展，严格只读的 6 工具 `--read-only` `inspect` 模式，三层 CLI（`open`/`snap`/`click`/`shot` 高频快捷命令、完整 `act --stdin`、通用 `tools`/`describe`/`call`/`resource`），以及默认开启的有界多标签页并行调度（`--max-concurrent-tabs`，默认 `4`）：不同标签页并发执行，同标签页严格 FIFO，键鼠输入共享连接级互斥锁。
 
 ```mermaid
 flowchart TD

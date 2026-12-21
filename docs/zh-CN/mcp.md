@@ -75,7 +75,7 @@ stealthcdp daemon stop
 | `browser_screenshot`    | 观察   | 截取视口、`fullPage`、单元素（`ref`/`target`+`frame`）或 Set-of-Marks（`marks`）；默认 `preset: 'preview'`，支持 `original` 与 `returnImage: false`。 |
 | `browser_navigate`      | 核心写 | `open`（支持 `background` 与已退出浏览器自恢复）、`goto`（`reloadIfSameDocument`）、`back`、`forward`、`reload`。                                     |
 | `browser_act`           | 核心写 | 顺序执行、遇错即停的 1–20 步 `steps`（`click`/`fill`/`type`/`select`/`check`/`drag`/`scroll`/`upload`/`wait`）+ `expect` + `snapshot`。               |
-| `browser_dialog`        | 核心写 | 走插队队列应答原生 JS 弹窗，支持可选后置 `snapshot`。                                                                                                 |
+| `browser_dialog`        | 核心写 | 走中断通道应答原生 JS 弹窗，支持可选后置 `snapshot`。                                                                                                 |
 | `browser_close_tab`     | 核心写 | 关闭显式指定的 `tabId`（拒绝 `"active"` 防止误关）。                                                                                                  |
 | `browser_downloads`     | 扩展   | `list` / `wait` / `get` 下载记录，返回 `path`/`sizeBytes`/`sha256` 与 `wait_start`/`in_progress` 超时诊断。                                           |
 | `browser_evaluate`      | 扩展   | 执行内联 JS 或 `--script-dir` 沙箱 `scriptFile`（支持 `frameId`/`frame`、`arg`、`saveAs` 与 `minBytes`/`expectedBytes`）。                            |
@@ -163,6 +163,15 @@ stealthcdp shot --save-as preview.jpg --preview    # 压缩预览仅在服务端
 
 ## 执行、等待与自恢复语义
 
+### 原生多标签页并发（`maxConcurrentTabs`）
+
+自 `v0.6.0` 起，MCP 与 CLI 服务端默认通过严格的五层锁模型（`Session LifecycleBarrier` → `Browser LifecycleBarrier` → 按 `targetId` 的单标签页 FIFO `OperationQueue` → Browser 并发额度闸门 `ConcurrencyGate` → 连接级 `InputCoordinator`）**并行执行不同标签页上的操作**；Node.js SDK（`Browser`、`Tab`）与 `stealthcdp/raw` 继续保持既有自由异步语义：
+
+- **同标签页严格 FIFO，不同标签页有界并行**：针对不同 `tabId`（`t1`、`t2`、`t3`）的导航、等待、快照、截图与脚本默认并发执行，上限由 `maxConcurrentTabs` 控制（默认 `4`，可通过 `--max-concurrent-tabs <n>` 或 `BrowserMcpOptions` / `BrowserSessionManagerOptions` 调整）。同一标签页上的排队请求只在该标签页 FIFO 内等待，不抢占其他标签页的并发额度；会话与浏览器调度队列的整体等待数受 `queueLimit`（默认 `32`）统一约束。将 `maxConcurrentTabs` 设为 `1` 可恢复普通页面操作的单并发执行，但仍保留 v0.6.0 的中断通道、`active` 单次绑定与 `newTabs` 归属规则。
+- **共享输入锁与 `open` 并发控制**：托管键鼠输入与标签页激活继续复用连接级 `InputCoordinator` 串行互斥（避免多标签页交错键鼠或争抢焦点，并通过单调 `frontTab` 激活代际防止迟到 `Page.bringToFront` 回包污染焦点缓存）。`browser_navigate({ action: "open" })` 即使在连续创建超时时也通过 `holdPermit` 严守 `maxConcurrentTabs` 上限，在 `Target.createTarget` 返回并同步预占新标签页 FIFO 槽位前不暴露早到的 `about:blank` 目标，关闭超时后的迟到孤儿页（若关闭被拒则自动恢复该显式目标至可见以便 `browser_tabs` 处置），并在发送前台 `Target.createTarget` 前协调 `browser.input`、调用方超时即释放输入锁（`background: true` 跳过输入锁）。
+- **分级生命周期屏障与中断穿透**：写优先读写屏障防止释放/关闭操作饥饿（涵盖 `session.release()`、`close_browser`、`handoff`、`storage_*`、`recoverExitedBrowser` 及池内浏览器销毁），并将租约级独占隔离在当前 Session 内，不阻塞共享同一浏览器的其他健康租约。中断通道（`browser_dialog`、`browser_downloads`、`browser_tabs`、`browser_handoff` 应答）在存在活跃读操作时可穿过等待中的销毁型写锁以解除弹窗阻塞，活跃读操作清零后则让位给等待中的销毁写锁以防饥饿，且在等待活跃销毁期间严格遵守工具超时截止时间。超时后的后台清理通过操作级 `holdCurrent` 仅锁定所属标签页及读锁，不阻塞兄弟标签页；`close_tab` 超时后则通过 `holdTab` 仅保持目标标签页的 Level-3 FIFO 队列而不持有生命周期读锁（已通过 Level 1 准入的其他排队请求仍会在其截止时间内延迟优雅释放 `session.release()`，而 `session.dispose()` 会立即主动取消并回收）。
+- **目标绑定、队列回收与 `newTabs` 归属**：并发操控多个标签页时应显式传入 `tabId`（`t1`、`t2`）。省略 `tabId` 或传入 `"active"` 会在入队前解析并绑定一次具体 CDP `targetId`（排队期间目标关闭则直接报 `DisconnectedError`，绝不漂移至其他标签页；存在先后依赖的调用如先 `open` 再操作新页须等待前一步完成）。关闭标签页会立即回收其队列并拒绝尚未开始的排队任务。`session.act`、`browser_act` 与 `expect.newTab` 统一通过 `attributedNewTabs()` 判定归属：有明确 CDP `openerId` 时严格按来源匹配；无 `openerId`（如 `rel="noopener"`）仅在整个观测窗口内未发生过任何竞争操作或并发 `open` 时回退差集，避免并发误认领。
+
 ### `open` 对已退出自有浏览器的受控自恢复
 
 当用户手动关闭 StealthCDP 启动的 Chrome 窗口或 Chrome 进程崩溃后，CDP 连接会断开；现有常规命令（`click`、`snap`、`goto`、`act`、`eval` 等）仍保持快速报 `DisconnectedError`，避免静默掩盖已丢失的页面状态。
@@ -195,14 +204,14 @@ stealthcdp shot --save-as preview.jpg --preview    # 压缩预览仅在服务端
 2. **完整 `act` 请求**：通过内联参数、`--stdin` 或 `--file <path>` 提交完整 `browser_act` JSON，支持 `--tab`、`--timeout`、`--snap`、`--diff`（与顶层 JSON 字段冲突时在连接前报错）。
 3. **通用 MCP 入口**：`tools`、`describe <tool>`、`call <tool>`、`resource list|read <uri>` 直接访问守护进程暴露的全部工具与未来字段。`call` 仅接受 `--stdin`、`--file`、`--lease`、`--socket-path`、`--token-env`、`--json` 并原样透传 JSON。（`browser_handoff` 需交互式 elicitation 或 HTTP 远程客户端，本地 CLI 会直接快速失败。）
 
-| 类别       | 命令                                                                                                      | 常用参数                                                                                                           |
-| ---------- | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| 守护进程   | `daemon start\|status\|stop`                                                                              | `start` 支持服务端参数（`--headful`、`--user-data-dir`、`--script-dir`、`--upload-dir`、`--extensions`）           |
-| 导航       | `open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close <tabId\|browser>`                             | `--wait-until`、`--background`、`--reload-if-same`、`--expect`、`--snap`、`--diff`、`--verbose`                    |
-| 观察       | `snap`、`find`、`read`、`wait`、`shot`                                                                    | `--frame`/`--frame-name`/`--frame-url`、`--since`、`--marks`、`--preview`/`--original`、`--save-as`、`--max-width` |
-| 交互       | `click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`act` | 动态 `--css`/`--role`/`--name`/`--text`/`--xpath`、`--text-file`、`--wait-for`、`--expect`、`--stdin`、`--file`    |
-| 脚本与诊断 | `eval`、`run`、`downloads`、`net`、`console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`、`--save-as`、`--min-bytes`、`--expected-bytes`、`--resource-types`、`--levels` |
-| 通用 MCP   | `tools`、`describe <tool>`、`call <tool>`、`resource list\|read <uri>`                                    | `--stdin`、`--file`、`--json`、`--lease`、`--socket-path`、`--token-env`                                           |
+| 类别       | 命令                                                                                                      | 常用参数                                                                                                                          |
+| ---------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| 守护进程   | `daemon start\|status\|stop`                                                                              | `start` 支持服务端参数（`--headful`、`--user-data-dir`、`--script-dir`、`--upload-dir`、`--extensions`、`--max-concurrent-tabs`） |
+| 导航       | `open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close <tabId\|browser>`                             | `--wait-until`、`--background`、`--reload-if-same`、`--expect`、`--snap`、`--diff`、`--verbose`                                   |
+| 观察       | `snap`、`find`、`read`、`wait`、`shot`                                                                    | `--frame`/`--frame-name`/`--frame-url`、`--since`、`--marks`、`--preview`/`--original`、`--save-as`、`--max-width`                |
+| 交互       | `click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`act` | 动态 `--css`/`--role`/`--name`/`--text`/`--xpath`、`--text-file`、`--wait-for`、`--expect`、`--stdin`、`--file`                   |
+| 脚本与诊断 | `eval`、`run`、`downloads`、`net`、`console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`、`--save-as`、`--min-bytes`、`--expected-bytes`、`--resource-types`、`--levels`                |
+| 通用 MCP   | `tools`、`describe <tool>`、`call <tool>`、`resource list\|read <uri>`                                    | `--stdin`、`--file`、`--json`、`--lease`、`--socket-path`、`--token-env`                                                          |
 
 核心行为约定：
 
@@ -252,7 +261,11 @@ import {
   serveBrowserMcpStdio,
 } from 'stealthcdp/mcp';
 
-const manager = new BrowserSessionManager({ maxBrowsers: 2, contextsPerBrowser: 4 });
+const manager = new BrowserSessionManager({
+  maxBrowsers: 2,
+  contextsPerBrowser: 4,
+  maxConcurrentTabs: 4,
+});
 const httpService = await startBrowserMcpHttpServer({
   manager,
   tokens: { [process.env.STEALTHCDP_MCP_TOKEN!]: 'agent-worker' },

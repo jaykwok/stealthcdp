@@ -75,7 +75,7 @@ stealthcdp daemon stop
 | `browser_screenshot`    | Observation | Captures viewport, `fullPage`, element (`ref`/`target`+`frame`), or Set-of-Marks (`marks`); defaults to `preset: 'preview'`, supports `original` & `returnImage: false`. |
 | `browser_navigate`      | Core write  | `open` (supports `background` and exited-browser auto-recovery), `goto` (`reloadIfSameDocument`), `back`, `forward`, `reload`.                                           |
 | `browser_act`           | Core write  | Sequential, fail-fast 1–20 `steps` (`click`, `fill`, `type`, `select`, `check`, `drag`, `scroll`, `upload`, `wait`) + `expect` + `snapshot`.                             |
-| `browser_dialog`        | Core write  | Accepts or dismisses native JS dialogs via the interrupt queue, with optional post-dialog `snapshot`.                                                                    |
+| `browser_dialog`        | Core write  | Accepts or dismisses native JS dialogs on the interrupt lane, with optional post-dialog `snapshot`.                                                                      |
 | `browser_close_tab`     | Core write  | Closes an explicit `tabId` (rejects `"active"` to prevent closing the wrong tab).                                                                                        |
 | `browser_downloads`     | Extension   | `list` / `wait` / `get` downloads with `filter`, `path`, `sizeBytes`, `sha256`, and `wait_start`/`in_progress` diagnostics.                                              |
 | `browser_evaluate`      | Extension   | Runs inline JS or sandboxed `--script-dir` `scriptFile` (`frameId`/`frame`, `arg`, `saveAs` with `minBytes`/`expectedBytes`).                                            |
@@ -163,6 +163,15 @@ Enable `--script-dir ./scripts --extensions run_script` to expose curated script
 
 ## Execution, Waiting & Recovery Semantics
 
+### Native Multi-Tab Concurrency (`maxConcurrentTabs`)
+
+Starting in `v0.6.0`, MCP and CLI servers execute operations on **distinct tabs in parallel by default** using a strict 5-level lock hierarchy (`Session LifecycleBarrier` → `Browser LifecycleBarrier` → per-`targetId` FIFO `OperationQueue` → Browser `ConcurrencyGate` → connection-wide `InputCoordinator`), while the Node.js SDK (`Browser`, `Tab`) and `stealthcdp/raw` retain their existing free-async semantics:
+
+- **Per-tab FIFO, cross-tab parallel**: Concurrent calls targeting different `tabId`s (`t1`, `t2`, `t3`) run navigation, waits, snapshots, screenshots, and scripts simultaneously up to `maxConcurrentTabs` (default `4`; pass `--max-concurrent-tabs <n>` or `maxConcurrentTabs` in `BrowserMcpOptions` / `BrowserSessionManagerOptions`). Queued operations on a busy tab wait in that tab's FIFO queue without consuming concurrency permits needed by other tabs, and aggregate waiting across session and browser scheduler queues is bounded by `queueLimit` (default `32`). Setting `maxConcurrentTabs: 1` restores single-tab serial page execution while preserving v0.6.0 interrupt, `active`-binding, and `newTabs` attribution rules.
+- **Shared input & foreground `open` coordination**: Managed mouse/keyboard input and tab activation continue to serialize across the browser connection via `InputCoordinator` (so two tabs never interleave keystrokes or steal focus mid-input, and a monotonic `frontTab` activation epoch prevents stale `Page.bringToFront` replies from corrupting cached focus). `browser_navigate({ action: "open" })` counts against `maxConcurrentTabs` even across consecutive create timeouts (`holdPermit`), keeps early `about:blank` targets unrunnable until `Target.createTarget` replies and synchronously claims their FIFO slot, closes late replies (adopting surviving explicitly created targets if close is refused so `browser_tabs` can recover them), and coordinates foreground `Target.createTarget` with `browser.input` while releasing `browser.input` on caller timeout (`background: true` skips the input lock).
+- **Scoped lifecycle barriers & interrupt bypass**: Writer-preferring lifecycle barriers prevent starvation of teardown calls (`session.release()`, `close_browser`, `handoff`, `storage_*`, `recoverExitedBrowser`, and pooled browser teardown) and isolate single-lease release from sibling leases sharing a browser. Interrupt-lane operations (`browser_dialog`, `browser_downloads`, `browser_tabs`, and `browser_handoff` completion) bypass waiting destructive writers while active readers exist so dialog-stuck tabs can always be unblocked, queue behind waiting destructive writers once no readers remain to prevent teardown starvation, and honor tool deadlines when waiting behind active teardown. Post-return cleanup holds (`session.holdCurrent`) keep only the originating tab and its lifecycle read lock held without blocking sibling tabs; `close_tab` timeouts retain only that target's Level-3 FIFO queue (`holdTab`) without holding lifecycle read locks themselves (other requests already admitted past Level 1 still delay graceful `session.release()` until their deadline, whereas `session.dispose()` cancels immediately).
+- **Target binding, tab retirement & `newTabs` attribution**: Pass explicit `tabId` (`t1`, `t2`) when driving multiple tabs concurrently. Omitting `tabId` or passing `"active"` resolves and binds a single CDP `targetId` once before queuing (failing with `DisconnectedError` if that tab closes while queued rather than drifting to another tab; sequential calls that depend on an earlier `open` must await it first). Closing a tab immediately retires its queue and rejects unstarted queued calls. Across `session.act`, `browser_act`, and `expect.newTab`, newly opened tabs with an explicit CDP `openerId` attribute strictly to their opener; no-opener tabs (such as `rel="noopener"`) fall back to set-difference only when no competing tab mutation or `open` overlapped at any point during the observation window.
+
 ### Controlled Browser Recovery on `open`
 
 When a user manually closes a StealthCDP-launched Chrome window or Chrome crashes, the CDP connection closes and existing commands (`click`, `snap`, `goto`, `act`, `eval`, etc.) continue to fail fast with `DisconnectedError` so stale page state is never masked.
@@ -195,14 +204,14 @@ The local CLI runs over a persistent authenticated socket daemon using three lay
 2. **Full `act` requests** accepting a complete `browser_act` JSON object via inline argument, `--stdin`, or `--file <path>`, plus `--tab`, `--timeout`, `--snap`, and `--diff` (rejecting any overlap with top-level JSON keys before connecting).
 3. **Universal MCP access** (`tools`, `describe <tool>`, `call <tool>`, `resource list|read <uri>`) exposing every tool and future field without waiting for dedicated CLI flags. `call` accepts only `--stdin`, `--file`, `--lease`, `--socket-path`, `--token-env`, and `--json` and forwards the JSON object verbatim. (`browser_handoff` fails fast in the local CLI because it requires an interactive elicitation or HTTP client.)
 
-| Category           | Commands                                                                                                  | Key Options                                                                                                        |
-| ------------------ | --------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------ |
-| Daemon             | `daemon start\|status\|stop`                                                                              | Server flags on `start` (`--headful`, `--user-data-dir`, `--script-dir`, `--upload-dir`, `--extensions`)           |
-| Navigation         | `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close <tabId\|browser>`                             | `--wait-until`, `--background`, `--reload-if-same`, `--expect`, `--snap`, `--diff`, `--verbose`                    |
-| Observation        | `snap`, `find`, `read`, `wait`, `shot`                                                                    | `--frame`/`--frame-name`/`--frame-url`, `--since`, `--marks`, `--preview`/`--original`, `--save-as`, `--max-width` |
-| Interaction        | `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `upload`, `dialog`, `act` | Dynamic `--css`/`--role`/`--name`/`--text`/`--xpath`, `--text-file`, `--wait-for`, `--expect`, `--stdin`, `--file` |
-| Scripts & DevTools | `eval`, `run`, `downloads`, `net`, `console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`, `--save-as`, `--min-bytes`, `--expected-bytes`, `--resource-types`, `--levels` |
-| Generic MCP        | `tools`, `describe <tool>`, `call <tool>`, `resource list\|read <uri>`                                    | `--stdin`, `--file`, `--json`, `--lease`, `--socket-path`, `--token-env`                                           |
+| Category           | Commands                                                                                                  | Key Options                                                                                                                       |
+| ------------------ | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
+| Daemon             | `daemon start\|status\|stop`                                                                              | Server flags on `start` (`--headful`, `--user-data-dir`, `--script-dir`, `--upload-dir`, `--extensions`, `--max-concurrent-tabs`) |
+| Navigation         | `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `close <tabId\|browser>`                             | `--wait-until`, `--background`, `--reload-if-same`, `--expect`, `--snap`, `--diff`, `--verbose`                                   |
+| Observation        | `snap`, `find`, `read`, `wait`, `shot`                                                                    | `--frame`/`--frame-name`/`--frame-url`, `--since`, `--marks`, `--preview`/`--original`, `--save-as`, `--max-width`                |
+| Interaction        | `click`, `fill`, `type`, `press`, `select`, `check`, `hover`, `drag`, `scroll`, `upload`, `dialog`, `act` | Dynamic `--css`/`--role`/`--name`/`--text`/`--xpath`, `--text-file`, `--wait-for`, `--expect`, `--stdin`, `--file`                |
+| Scripts & DevTools | `eval`, `run`, `downloads`, `net`, `console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`, `--save-as`, `--min-bytes`, `--expected-bytes`, `--resource-types`, `--levels`                |
+| Generic MCP        | `tools`, `describe <tool>`, `call <tool>`, `resource list\|read <uri>`                                    | `--stdin`, `--file`, `--json`, `--lease`, `--socket-path`, `--token-env`                                                          |
 
 Key CLI behaviors:
 
@@ -252,7 +261,11 @@ import {
   serveBrowserMcpStdio,
 } from 'stealthcdp/mcp';
 
-const manager = new BrowserSessionManager({ maxBrowsers: 2, contextsPerBrowser: 4 });
+const manager = new BrowserSessionManager({
+  maxBrowsers: 2,
+  contextsPerBrowser: 4,
+  maxConcurrentTabs: 4,
+});
 const httpService = await startBrowserMcpHttpServer({
   manager,
   tokens: { [process.env.STEALTHCDP_MCP_TOKEN!]: 'agent-worker' },

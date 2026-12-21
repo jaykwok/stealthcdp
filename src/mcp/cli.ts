@@ -45,7 +45,7 @@ Server mode (when invoked without a subcommand):
   --remote-handoff | --remote-handoff-link-in-result | --allow-handoff
   --allow-network-body | --allow-console-runtime
   --max-browsers N --contexts-per-browser N --max-leases N --lease-idle-ms N
-  --queue-limit N --operation-timeout MS
+  --max-concurrent-tabs N (default 4; 1 for single-tab serial) --queue-limit N --operation-timeout MS
 
 ${formatCliSummaryHelp()}`;
 

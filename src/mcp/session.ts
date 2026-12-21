@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { lstat, realpath, stat } from 'node:fs/promises';
@@ -40,8 +41,16 @@ import {
 } from '../utils.ts';
 import { defaultMcpLaunchOptions } from './auth.ts';
 import { validateScriptDirIsolation } from './scripts.ts';
-import { OperationQueue } from './queue.ts';
 import type { BrowserAllocation } from './pool.ts';
+import {
+  BrowserScheduler,
+  DEFAULT_MAX_CONCURRENT_TABS,
+  LifecycleBarrier,
+  runWithOperationHold,
+  WaitBudget,
+  type OpenOperationHandle,
+} from './scheduler.ts';
+import { TabLifecycleTracker, type NewTabAttributionScope } from './tab-lifecycle.ts';
 import {
   cloneInputPolicy,
   InputActionError,
@@ -337,6 +346,8 @@ export interface BrowserMcpOptions {
   compatibleSchemas?: boolean;
   /** Default per-tool timeout in milliseconds when omitted. */
   defaultTimeout?: number;
+  /** Max tabs executing concurrently per browser in MCP/CLI mode (defaults to `4`; set `1` for single-tab serial page execution). */
+  maxConcurrentTabs?: number;
 }
 
 interface SessionOptions extends BrowserMcpOptions {
@@ -344,6 +355,8 @@ interface SessionOptions extends BrowserMcpOptions {
   queueLimit?: number;
   operationTimeout?: number;
 }
+
+export type { NewTabAttributionScope } from './tab-lifecycle.ts';
 
 export type WaitFor = 'none' | 'auto' | 'settle' | 'load';
 export type TabFrameInfo = {
@@ -537,7 +550,7 @@ export class DownloadWaitTimeoutError extends TimeoutError {
   }
 }
 
-/** Controls browser acquisition and controlled recovery for queued session tasks. */
+/** Controls browser acquisition and controlled recovery for scheduled session tasks. */
 export interface RunBrowserOptions {
   /** Ensure a browser exists before running the task. */
   open?: boolean;
@@ -546,7 +559,7 @@ export interface RunBrowserOptions {
    * and its Chrome process has exited (or exits within a brief bounded wait).
    */
   recoverExitedBrowser?: boolean;
-  /** Optional approval hook executed inside the session queue before any recovery cleanup/relaunch. */
+  /** Optional approval hook executed before any recovery cleanup/relaunch or browser launch. */
   beforeOpen?: (signal: AbortSignal) => Promise<void>;
   /** Invoked once `beforeOpen` succeeded so the caller can avoid running `beforeAction` twice. */
   onOpenGuarded?: () => void;
@@ -554,16 +567,57 @@ export interface RunBrowserOptions {
   onRecovered?: () => void;
 }
 
+/** Scheduling options for `BrowserMcpSession.run` / `runWithDeadline`. */
+export interface RunScheduleOptions extends RunBrowserOptions {
+  /**
+   * Execution lane:
+   * - `'tab'`: Level 1 read -> bind `tabId`/`active` -> Level 2 read -> Level 3 Tab FIFO -> Level 4 permit
+   * - `'open'`: approval -> recovery (Level 1 write if needed) -> Level 1 read -> Level 2 read -> Level 4 permit -> claimNewTab
+   * - `'read'`: Level 1 read -> Level 2 read (metadata queries such as `browser_tabs`)
+   * - `'interrupt'`: Level 1 interrupt -> Level 2 interrupt (bypasses Levels 3/4, and bypasses waiting destructive writers while active readers exist)
+   * - `'exclusive'`: Level 1 write (session lifecycle: `close_browser`, `handoff request`, `storage_*`, `release`)
+   */
+  mode?: 'tab' | 'open' | 'read' | 'interrupt' | 'exclusive';
+  /** Target tab alias, CDP targetId, or `'active'` for `mode: 'tab'`. */
+  tabId?: string;
+  /** Skip queue-limit checks (reserved for teardown/close). */
+  bypassLimit?: boolean;
+  /** For `mode: 'exclusive'`, also wait for and block interrupt-lane operations during destructive teardown. */
+  blockInterrupts?: boolean;
+}
+
+interface ScheduledOpContext {
+  readonly hold: (work: Promise<unknown>) => void;
+  readonly claimNewTab?: (targetId: string) => boolean;
+  readonly holdPermit?: (work: Promise<unknown>) => void;
+  readonly boundTab?: Tab;
+  readonly inSessionWrite?: boolean;
+}
+
+interface TrackedDownload {
+  readonly generation: number;
+  readonly rawTabId: string;
+  readonly entry: DownloadEntry;
+}
+
 const EXITED_BROWSER_WAIT_MS = 2_000;
 
 /** One browser and short-ref registry per MCP connection or lease. */
 export class BrowserMcpSession {
   private browser?: Browser;
+  private browserGeneration = 0;
   private opening?: Promise<Browser>;
   private releasing?: Promise<void>;
   /** True while an exited owned browser has begun recovery teardown and has not yet acquired a replacement. */
   private pendingRecovery = false;
-  private queue: OperationQueue;
+  private readonly lifecycle = new LifecycleBarrier();
+  private readonly waitBudget: WaitBudget;
+  private readonly standaloneScheduler: BrowserScheduler;
+  private readonly opContext = new AsyncLocalStorage<ScheduledOpContext>();
+  private activeOps = 0;
+  private readonly tabLifecycle = new TabLifecycleTracker((targetId) =>
+    this.changed('tab-opened', targetId),
+  );
   private tasks = new Set<Promise<unknown>>();
   private allocation?: BrowserAllocation;
   private lifetime = new AbortController();
@@ -587,7 +641,7 @@ export class BrowserMcpSession {
   /** While set, tools that could interfere with the user are refused. */
   remote?: RemoteHandoff;
   private handoffs = new Map<string, { tabId: string; expires: number; completed: boolean }>();
-  private downloads: DownloadEntry[] = [];
+  private downloads: TrackedDownload[] = [];
   private downloadSequence = 0;
   private downloadCursors = new Map<string, number>();
   private downloadContexts = new WeakMap<BrowserContext, Promise<void>>();
@@ -608,12 +662,23 @@ export class BrowserMcpSession {
       throw new TypeError('Choose launch or connect, not both');
     if (options.connect && !options.acquire)
       throw new TypeError('Connecting to a browser requires a browser pool');
-    this.queue = new OperationQueue(options.queueLimit ?? 32);
+    const queueLimit = options.queueLimit ?? 32;
+    const maxConcurrentTabs = options.maxConcurrentTabs ?? DEFAULT_MAX_CONCURRENT_TABS;
+    this.waitBudget = new WaitBudget(queueLimit, () => this.changes.emit());
+    this.standaloneScheduler = new BrowserScheduler({
+      maxConcurrentTabs,
+      queueLimit,
+      onChange: () => this.changes.emit(),
+    });
     this.devtools = new DevtoolsCaptureManager({
       readOnly: this.effectiveReadOnly,
       allowNetworkBody: this.effectiveReadOnly ? false : options.allowNetworkBody,
       allowConsoleRuntime: this.effectiveReadOnly ? false : options.allowConsoleRuntime,
     });
+  }
+
+  private browserScheduler(): BrowserScheduler {
+    return this.allocation?.scheduler ?? this.standaloneScheduler;
   }
 
   /** @internal Exposed for snapshot cache tests. */
@@ -682,19 +747,21 @@ export class BrowserMcpSession {
   run<T>(
     signal: AbortSignal,
     task: (signal: AbortSignal) => Promise<T>,
-    open: boolean | RunBrowserOptions = false,
+    options: boolean | RunBrowserOptions | RunScheduleOptions = false,
   ): Promise<T> {
-    return this.runWithDeadline(signal, undefined, task, open);
+    return this.runWithDeadline(signal, undefined, task, options);
   }
 
-  /** @internal Runs a queued task where `setupSignal` bounds queue wait and browser/context setup without aborting post-completion input cleanup. */
+  /** @internal Runs a scheduled task where `setupSignal` bounds queue/barrier/permit wait and setup without aborting post-return cleanup holds. */
   runWithDeadline<T>(
     signal: AbortSignal,
     setupSignal: AbortSignal | undefined,
     task: (signal: AbortSignal) => Promise<T>,
-    open: boolean | RunBrowserOptions = false,
+    options: boolean | RunBrowserOptions | RunScheduleOptions = false,
   ): Promise<T> {
-    const openOpts = typeof open === 'boolean' ? (open ? { open: true } : undefined) : open;
+    const normalized: RunScheduleOptions =
+      typeof options === 'boolean' ? (options ? { open: true } : {}) : options;
+    const mode = normalized.mode ?? (normalized.open ? 'open' : 'exclusive');
     const controller = new AbortController();
     const timer = setTimeout(
       () => controller.abort(new TimeoutError('Browser operation deadline exceeded')),
@@ -705,38 +772,279 @@ export class BrowserMcpSession {
       setupSignal && setupSignal !== signal
         ? AbortSignal.any([setupSignal, cancelSignal])
         : cancelSignal;
-    const result = this.queue.run(
-      queueSignal,
-      async () => {
-        queueSignal.throwIfAborted();
-        if (openOpts?.open) {
+
+    let timerCleared = false;
+    const clearOpTimer = () => {
+      if (timerCleared) return;
+      timerCleared = true;
+      clearTimeout(timer);
+    };
+    const markActive = () => {
+      this.activeOps++;
+      this.changes.emit();
+      let done = false;
+      return () => {
+        if (done) return;
+        done = true;
+        this.activeOps--;
+        clearOpTimer();
+        this.changes.emit();
+      };
+    };
+
+    let timerDelegated = false;
+    const withSessionHandoff = async (
+      releaseSession: () => void,
+      invoke: (hooks: { onStart: () => void; onDone: () => void }) => Promise<T>,
+    ): Promise<T> => {
+      let handedOff = false;
+      let endActive: (() => void) | undefined;
+      try {
+        return await invoke({
+          onStart: () => {
+            handedOff = true;
+            timerDelegated = true;
+            endActive = markActive();
+          },
+          onDone: () => {
+            endActive?.();
+            releaseSession();
+          },
+        });
+      } finally {
+        if (!handedOff) releaseSession();
+      }
+    };
+    const runPromise = (async (): Promise<T> => {
+      queueSignal.throwIfAborted();
+      switch (mode) {
+        case 'interrupt': {
+          const releaseSession = await this.lifecycle.acquireInterrupt(queueSignal);
+          return withSessionHandoff(releaseSession, (hooks) =>
+            this.browserScheduler().runInterrupt(
+              queueSignal,
+              (op) => this.opContext.run({ hold: op.hold }, () => task(cancelSignal)),
+              hooks,
+            ),
+          );
+        }
+
+        case 'exclusive': {
+          const runExclusiveBody = (releaseSession: () => void): Promise<T> => {
+            let delegated = false;
+            const startHeld = () => {
+              delegated = true;
+              timerDelegated = true;
+              const endActive = markActive();
+              const { result } = runWithOperationHold(
+                (hold) => ({ hold }),
+                (op) =>
+                  this.opContext.run({ hold: op.hold, inSessionWrite: true }, () =>
+                    task(cancelSignal),
+                  ),
+                () => {
+                  endActive();
+                  releaseSession();
+                },
+              );
+              return result;
+            };
+            try {
+              queueSignal.throwIfAborted();
+              if (normalized.open) {
+                return (async () => {
+                  try {
+                    this.assertNoRemoteHandoff();
+                    await this.getBrowser(queueSignal);
+                    return await startHeld();
+                  } finally {
+                    if (!delegated) releaseSession();
+                  }
+                })();
+              }
+              return startHeld();
+            } catch (error) {
+              if (!delegated) releaseSession();
+              return Promise.reject(error);
+            }
+          };
+          const immediateWrite = this.lifecycle.tryAcquireWrite(normalized.blockInterrupts);
+          if (immediateWrite) return runExclusiveBody(immediateWrite);
+          const releaseSession = await this.lifecycle.acquireWrite(queueSignal, {
+            waitBudgets: [this.waitBudget],
+            bypassLimit: normalized.bypassLimit,
+            blockInterrupts: normalized.blockInterrupts,
+          });
+          return runExclusiveBody(releaseSession);
+        }
+
+        case 'read': {
+          const releaseSession = await this.lifecycle.acquireRead(queueSignal, {
+            waitBudgets: [this.waitBudget],
+            bypassLimit: normalized.bypassLimit,
+          });
+          return withSessionHandoff(releaseSession, async (hooks) => {
+            queueSignal.throwIfAborted();
+            if (normalized.open) {
+              this.assertNoRemoteHandoff();
+              await this.getBrowser(queueSignal);
+            }
+            return this.browserScheduler().runRead(
+              queueSignal,
+              (op) => this.opContext.run({ hold: op.hold }, () => task(cancelSignal)),
+              {
+                sessionWaitBudget: this.waitBudget,
+                bypassLimit: normalized.bypassLimit,
+                ...hooks,
+              },
+            );
+          });
+        }
+
+        case 'open': {
           this.assertNoRemoteHandoff();
-          if (openOpts.beforeOpen) {
-            await openOpts.beforeOpen(queueSignal);
-            openOpts.onOpenGuarded?.();
+          if (normalized.beforeOpen) {
+            await normalized.beforeOpen(queueSignal);
+            normalized.onOpenGuarded?.();
           }
           queueSignal.throwIfAborted();
           this.assertNoRemoteHandoff();
-          if (openOpts.recoverExitedBrowser && (this.browser?.closed || this.pendingRecovery)) {
-            const recovered = await this.recoverExitedBrowser(queueSignal);
-            if (recovered) openOpts.onRecovered?.();
-          } else {
-            await this.getBrowser(queueSignal);
+          let recoveredReported = false;
+          for (let attempt = 0; attempt < 2; attempt++) {
+            if (normalized.recoverExitedBrowser && (this.browser?.closed || this.pendingRecovery)) {
+              const releaseWrite = await this.lifecycle.acquireWrite(queueSignal, {
+                waitBudgets: [this.waitBudget],
+                bypassLimit: normalized.bypassLimit,
+                blockInterrupts: true,
+              });
+              let writeDelegated = false;
+              try {
+                queueSignal.throwIfAborted();
+                if (this.browser?.closed || this.pendingRecovery) {
+                  writeDelegated = true;
+                  this.activeOps++;
+                  this.changes.emit();
+                  const { result: recResult } = runWithOperationHold(
+                    (hold) => ({ hold }),
+                    async (op) => {
+                      const didRecover = await this.recoverExitedBrowserUnderWrite(
+                        queueSignal,
+                        op.hold,
+                      );
+                      if (didRecover && !recoveredReported) {
+                        recoveredReported = true;
+                        normalized.onRecovered?.();
+                      }
+                    },
+                    () => {
+                      this.activeOps--;
+                      this.changes.emit();
+                      releaseWrite();
+                    },
+                  );
+                  await recResult;
+                }
+              } finally {
+                if (!writeDelegated) releaseWrite();
+              }
+            }
+
+            const releaseSession = await this.lifecycle.acquireRead(queueSignal, {
+              waitBudgets: [this.waitBudget],
+              bypassLimit: normalized.bypassLimit,
+            });
+            let retryRecovery = false;
+            const opened = await withSessionHandoff(releaseSession, async (hooks) => {
+              queueSignal.throwIfAborted();
+              this.assertNoRemoteHandoff();
+              if (
+                attempt === 0 &&
+                normalized.recoverExitedBrowser &&
+                (this.browser?.closed || this.pendingRecovery)
+              ) {
+                retryRecovery = true;
+                return undefined as T;
+              }
+              if (normalized.open !== false) await this.getBrowser(queueSignal);
+              return this.browserScheduler().runOpen(
+                queueSignal,
+                (op: OpenOperationHandle) =>
+                  this.opContext.run(
+                    { hold: op.hold, claimNewTab: op.claimNewTab, holdPermit: op.holdPermit },
+                    () => task(cancelSignal),
+                  ),
+                {
+                  sessionWaitBudget: this.waitBudget,
+                  bypassLimit: normalized.bypassLimit,
+                  ...hooks,
+                },
+              );
+            });
+            if (!retryRecovery) return opened;
           }
+          throw new DisconnectedError('Browser disconnected during open recovery');
         }
-        const invoke = () => task(cancelSignal);
-        return this.allocation ? this.allocation.queue.run(queueSignal, invoke) : invoke();
-      },
-      () => {
-        clearTimeout(timer);
-        this.changes.emit();
-      },
-    );
-    this.changes.emit();
-    return this.track(result);
+
+        case 'tab': {
+          const releaseSession = await this.lifecycle.acquireRead(queueSignal, {
+            waitBudgets: [this.waitBudget],
+            bypassLimit: normalized.bypassLimit,
+          });
+          return withSessionHandoff(releaseSession, async (hooks) => {
+            queueSignal.throwIfAborted();
+            if (normalized.open) {
+              this.assertNoRemoteHandoff();
+              await this.getBrowser(queueSignal);
+            }
+            const targetTab =
+              normalized.tabId === undefined ||
+              normalized.tabId === '' ||
+              normalized.tabId === 'active'
+                ? await this.resolveActiveTab(queueSignal)
+                : this.tab(normalized.tabId);
+            if (targetTab.closed) {
+              throw new DisconnectedError(`Tab "${normalized.tabId ?? 'active'}" is closed`);
+            }
+            return this.browserScheduler().runOnTab(
+              targetTab.id,
+              queueSignal,
+              async (op) => {
+                if (targetTab.closed || !this.tabs().includes(targetTab)) {
+                  throw new DisconnectedError(
+                    `Tab "${this.registry.peekTabAlias(targetTab.id) ?? targetTab.id}" closed before operation started`,
+                  );
+                }
+                if (targetTab.context) {
+                  await bounded(
+                    this.prepareContext(targetTab.context),
+                    { signal: queueSignal },
+                    'Preparing download context',
+                  );
+                }
+                return this.opContext.run({ hold: op.hold, boundTab: targetTab }, () =>
+                  task(cancelSignal),
+                );
+              },
+              {
+                sessionWaitBudget: this.waitBudget,
+                bypassLimit: normalized.bypassLimit,
+                ...hooks,
+              },
+            );
+          });
+        }
+      }
+    })().finally(() => {
+      if (!timerDelegated) clearOpTimer();
+    });
+
+    return this.track(runPromise);
   }
 
-  private async recoverExitedBrowser(signal: AbortSignal): Promise<boolean> {
+  private async recoverExitedBrowserUnderWrite(
+    signal: AbortSignal,
+    holdWrite: (work: Promise<unknown>) => void,
+  ): Promise<boolean> {
     signal.throwIfAborted();
     if (this.opening) {
       await this.getBrowser(signal);
@@ -787,10 +1095,17 @@ export class BrowserMcpSession {
     // Mark recovery pending before teardown so an interrupted/timed-out release preserves
     // recovery semantics (and browserRecovered: true) for the next open.
     this.pendingRecovery = true;
-    // Bound caller wait by `signal` while holding the session queue until teardown settles so
-    // no subsequent queued operation can bypass unfinished release cleanup.
+    // Bound caller wait by `signal` while holding the session write barrier until teardown settles
+    // so no subsequent operation can bypass unfinished release cleanup.
     const releasing = this.releaseInternal(true);
-    this.holdQueue(releasing);
+    holdWrite(
+      this.track(
+        releasing.then(
+          () => {},
+          () => {},
+        ),
+      ),
+    );
     await bounded(releasing, { signal }, 'Releasing exited browser');
     signal.throwIfAborted();
     await this.getBrowser(signal);
@@ -798,10 +1113,40 @@ export class BrowserMcpSession {
     return true;
   }
 
-  interrupt<T>(signal: AbortSignal, task: (signal: AbortSignal) => Promise<T>): Promise<T> {
-    const combined = AbortSignal.any([signal, this.lifetime.signal]);
-    combined.throwIfAborted();
-    return this.track(Promise.resolve().then(() => task(combined)));
+  interrupt<T>(
+    signal: AbortSignal,
+    task: (signal: AbortSignal) => Promise<T>,
+    setupSignal?: AbortSignal,
+  ): Promise<T> {
+    const cancelSignal = AbortSignal.any([signal, this.lifetime.signal]);
+    const waitSignal =
+      setupSignal && setupSignal !== signal
+        ? AbortSignal.any([setupSignal, cancelSignal])
+        : cancelSignal;
+    waitSignal.throwIfAborted();
+    return this.track(
+      (async () => {
+        const releaseSession = await this.lifecycle.acquireInterrupt(waitSignal);
+        let handedOff = false;
+        try {
+          const scheduler = this.browserScheduler();
+          return await scheduler.runInterrupt(
+            waitSignal,
+            (op) => this.opContext.run({ hold: op.hold }, () => task(cancelSignal)),
+            {
+              onStart: () => {
+                handedOff = true;
+              },
+              onDone: () => {
+                releaseSession();
+              },
+            },
+          );
+        } finally {
+          if (!handedOff) releaseSession();
+        }
+      })(),
+    );
   }
 
   /** True once a browser launch or external connection has been attached to this session. */
@@ -857,9 +1202,12 @@ export class BrowserMcpSession {
           if (combined.aborted) throw abortReason(combined);
         }
         const opened = browser;
+        const openedScheduler = allocation?.scheduler ?? this.standaloneScheduler;
+        const allocGen = ++this.browserGeneration;
         this.allocation = allocation;
         this.browser = opened;
         const watch = (tab: Tab) => {
+          if (this.browserGeneration !== allocGen) return;
           if (this.allocation?.context && tab.context !== this.allocation.context) return;
           this.tabAlias(tab.id);
           const info = opened.targetInfo?.get(tab.id);
@@ -869,9 +1217,11 @@ export class BrowserMcpSession {
             this.registry.openers.set(tab.id, info.openerId);
           }
           tab.framesManager.retired?.on((frame) => {
+            if (this.browserGeneration !== allocGen) return;
             this.registry.clearFrameSnapshots(tab.id, frame.id);
           });
           tab.framesManager.changes.on((event) => {
+            if (this.browserGeneration !== allocGen) return;
             if (event && !event.sameDocument && event.frame === tab.mainFrame)
               this.registry.titles.delete(tab.id);
             if (event && !event.sameDocument)
@@ -879,6 +1229,7 @@ export class BrowserMcpSession {
             this.changed('navigation', tab.id);
           });
           tab.session.on('Page.javascriptDialogOpening', (event) => {
+            if (this.browserGeneration !== allocGen) return;
             this.dialogs.set(tab.id, {
               type: event.type,
               message: event.message.slice(0, 2000),
@@ -889,12 +1240,16 @@ export class BrowserMcpSession {
             this.changed('dialog', tab.id);
           });
           tab.session.on('Page.javascriptDialogClosed', () => {
+            if (this.browserGeneration !== allocGen) return;
             this.dialogs.delete(tab.id);
             this.dialogFrames.delete(tab.id);
             this.changed('dialog-closed', tab.id);
           });
           tab.session.disconnected.on(() => {
+            openedScheduler.retireTab(tab.id, new DisconnectedError('Tab closed'));
+            if (this.browserGeneration !== allocGen) return;
             const closedAlias = this.registry.peekTabAlias(tab.id);
+            this.tabLifecycle.onTabClosed(tab.id);
             this.dialogs.delete(tab.id);
             this.dialogFrames.delete(tab.id);
             if (this.lastActiveTabId === tab.id) this.lastActiveTabId = undefined;
@@ -902,22 +1257,23 @@ export class BrowserMcpSession {
             this.registry.onTabClosed(
               tab.id,
               this.tabs().filter((t) => t.id !== tab.id),
-              this.downloads.map((d) => d.tabId),
+              this.downloads.filter((d) => d.generation === allocGen).map((d) => d.rawTabId),
             );
             this.devtools.onTabClosed(tab.id);
             this.recordEvent('tab-closed', closedAlias);
           });
           tab.downloads.on((download) => {
+            if (this.browserGeneration !== allocGen) return;
             const entry: DownloadEntry = {
               guid: download.guid,
               sequence: ++this.downloadSequence,
-              tabId: tab.id,
+              tabId: this.tabAlias(tab.id),
               url: download.url.slice(0, 2000),
               suggestedFilename: download.suggestedFilename.slice(0, 500),
               state: 'inProgress',
               file: download.filename,
             };
-            this.downloads.push(entry);
+            this.downloads.push({ generation: allocGen, rawTabId: tab.id, entry });
             if (this.downloads.length > 100) this.downloads.shift();
             const off = download.updates.on(() => {
               if (download.status === 'inProgress') return;
@@ -926,6 +1282,12 @@ export class BrowserMcpSession {
               const finalFile = download.filename;
               const fullPath = join(download.directory, finalFile);
               if (finalStatus === 'completed') {
+                if (this.browserGeneration !== allocGen) {
+                  entry.file = finalFile;
+                  entry.path = fullPath;
+                  entry.state = finalStatus;
+                  return;
+                }
                 void this.track(
                   measureDownloadFile(fullPath).then((stats) => {
                     entry.file = finalFile;
@@ -935,23 +1297,26 @@ export class BrowserMcpSession {
                       entry.sha256 = stats.sha256;
                     }
                     entry.state = finalStatus;
-                    this.changed('download', tab.id);
+                    if (this.browserGeneration === allocGen) this.changed('download', tab.id);
                   }),
                 );
                 return;
               }
               entry.state = finalStatus;
               entry.file = finalFile;
-              this.changed('download', tab.id);
+              if (this.browserGeneration === allocGen) this.changed('download', tab.id);
             });
             this.changed('download', tab.id);
           });
           if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
-          this.changed('tab-opened', tab.id);
+          if (this.tabLifecycle.onTabAttached(tab, this.rawOpenerId(tab))) {
+            this.changed('tab-opened', tab.id);
+          }
         };
         for (const tab of browser.tabs) watch(tab);
         const offCreated = browser.tabCreated.on(watch);
         const offTargetInfo = browser.cdp?.on?.('Target.targetInfoChanged', ({ targetInfo }) => {
+          if (this.browserGeneration !== allocGen) return;
           if (targetInfo.type !== 'page') return;
           // Strict ownership check: never track unowned tabs on a connected shared browser.
           if (!this.registry.hasTabAlias(targetInfo.targetId)) return;
@@ -961,9 +1326,14 @@ export class BrowserMcpSession {
           if (targetInfo.openerId && this.registry.hasTabAlias(targetInfo.openerId))
             this.registry.openers.set(targetInfo.targetId, targetInfo.openerId);
         });
+        const offTargetDestroyed = browser.cdp?.on?.('Target.targetDestroyed', ({ targetId }) => {
+          if (this.browserGeneration !== allocGen) return;
+          this.tabLifecycle.onTabClosed(targetId);
+        });
         this.unwatch = () => {
           offCreated();
           offTargetInfo?.();
+          offTargetDestroyed?.();
         };
         return browser;
       } catch (error) {
@@ -989,7 +1359,7 @@ export class BrowserMcpSession {
       owned: this.browser?.owned ?? false,
       inputBlocked: connected && Boolean(this.browser!.input.blocked),
       contextId: this.allocation?.context?.id ?? null,
-      queuedOperations: this.queue.size,
+      queuedOperations: this.activeOps + this.waitBudget.size,
       retainedRefs: this.registry.retainedRefs,
       retainedTabAliases: this.registry.retainedTabAliases,
       tabs: this.tabs().map((t) => this.tabInfo(t, detail)),
@@ -1096,6 +1466,22 @@ export class BrowserMcpSession {
   }
 
   async resolveTab(tabId: string | undefined, signal?: AbortSignal): Promise<Tab> {
+    const bound = this.opContext.getStore()?.boundTab;
+    if (bound) {
+      if (tabId === undefined || tabId === '' || tabId === 'active') {
+        if (bound.closed) throw new DisconnectedError('Tab is closed');
+        if (bound.context) await this.prepareContext(bound.context);
+        return bound;
+      }
+      if (this.resolveTabId(tabId) === bound.id) {
+        if (bound.closed) throw new DisconnectedError(`Tab "${tabId}" is closed`);
+        if (bound.context) await this.prepareContext(bound.context);
+        return bound;
+      }
+      throw new Error(
+        `Tab operation locked to "${this.tabAlias(bound.id)}" cannot target another tab "${tabId}"`,
+      );
+    }
     const tab =
       tabId === undefined || tabId === '' || tabId === 'active'
         ? await this.resolveActiveTab(signal)
@@ -1145,7 +1531,7 @@ export class BrowserMcpSession {
   }
 
   /**
-   * Serialized startup helper: connects or launches the browser inside the session operation queue,
+   * Exclusive startup helper: connects or launches the browser under the session lifecycle barrier,
    * enforces remote handoff exclusivity, opens an initial tab when none exist (unless
    * `options.ensureTab === false`), and returns status.
    */
@@ -1168,10 +1554,14 @@ export class BrowserMcpSession {
     );
   }
 
-  tabs(): Tab[] {
+  private ownedTabs(): Tab[] {
     return (this.browser?.tabs ?? []).filter(
       (t) => !this.allocation?.context || t.context === this.allocation.context,
     );
+  }
+
+  tabs(): Tab[] {
+    return this.ownedTabs().filter((t) => this.tabLifecycle.isVisible(t.id));
   }
 
   private prepareContext(context: BrowserContext): Promise<void> {
@@ -1207,7 +1597,20 @@ export class BrowserMcpSession {
     const prepareWait = step();
     await bounded(this.prepareContext(context), prepareWait, 'Preparing download context');
     const openWait = step();
-    const tab = await context.newTab(url, { ...options, ...openWait });
+    const scheduler = this.browserScheduler();
+    const opStore = this.opContext.getStore();
+    const tab = await this.tabLifecycle.createTab(
+      context,
+      url,
+      { ...options, ...openWait },
+      {
+        browser,
+        background: options.background === true,
+        claimNewTab: opStore?.claimNewTab,
+        holdPermit: opStore?.holdPermit,
+        holdTab: (targetId, closing) => scheduler.holdTab(targetId, closing),
+      },
+    );
     if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
     const hasLiveActive =
       this.lastActiveTabId !== undefined &&
@@ -2241,13 +2644,14 @@ export class BrowserMcpSession {
       options.watchFrame && !options.watchFrame.detached && options.watchFrame !== tab.mainFrame
         ? options.watchFrame
         : undefined;
+    const mutation = this.beginTabMutation(tab);
     const before = {
       tabAlias: this.tabAlias(tab.id),
       openerTabId: this.openerAlias(tab),
       url: tab.url,
       generation: tab.mainFrame.generation,
       frame: tab.mainFrame,
-      tabs: new Set(this.tabs().map((t) => t.id)),
+      newTabScope: mutation.scope,
       downloadSeq: this.downloadSequence,
     };
     let anyStarted = false,
@@ -2406,6 +2810,7 @@ export class BrowserMcpSession {
       }
       return { ...finished, summary };
     } finally {
+      mutation.end();
       for (const off of offs) off();
     }
   }
@@ -2470,19 +2875,41 @@ export class BrowserMcpSession {
         },
       ),
     );
-    this.holdQueue(settled);
+    this.holdCurrent(settled);
   }
 
-  /** @internal Keeps the active queue slot held until `work` finishes (for post-return cleanup isolation). */
-  holdQueue(work: Promise<unknown>): void {
+  /** @internal Keeps only the currently executing operation's locks held until `work` settles. */
+  holdCurrent(work: Promise<unknown>): void {
     const settled = this.track(
       work.then(
         () => {},
         () => {},
       ),
     );
-    this.queue.hold(settled);
-    this.allocation?.queue.hold(settled);
+    this.opContext.getStore()?.hold(settled);
+  }
+
+  /**
+   * @internal Keeps `tabId`'s Level-3 FIFO queue slot occupied until `work` settles without
+   * holding Level 1/2/4 locks itself (used when `close_tab` times out while `Target.closeTarget`
+   * is still in flight; already-admitted waiters still bound graceful `release()` by their
+   * deadline while `dispose()` cancels immediately).
+   */
+  holdTab(tabId: string, work: Promise<unknown>): void {
+    this.browserScheduler().holdTab(tabId, work);
+  }
+
+  /** @internal Begins a tracked tab-mutation observation window for concurrency-safe `newTabs` attribution. */
+  beginTabMutation(tab: Tab): { scope: NewTabAttributionScope; end: () => void } {
+    return this.tabLifecycle.beginMutation(
+      tab,
+      this.tabs().map((t) => t.id),
+    );
+  }
+
+  /** @internal Unified `newTabs` attribution shared across `session.act`, `browser_act`, and `expect.newTab`. */
+  attributedNewTabs(scope: NewTabAttributionScope): Tab[] {
+    return this.tabLifecycle.attributedNewTabs(scope, this.tabs(), (tab) => this.rawOpenerId(tab));
   }
 
   private summary(
@@ -2493,7 +2920,7 @@ export class BrowserMcpSession {
       url: string;
       generation: number;
       frame: Frame;
-      tabs: Set<string>;
+      newTabScope: NewTabAttributionScope;
       downloadSeq: number;
     },
     loading: boolean,
@@ -2503,8 +2930,13 @@ export class BrowserMcpSession {
     const openerTabId = this.openerAlias(tab) ?? before.openerTabId;
     const displayTabId = closed ? before.tabAlias : this.tabAlias(tab.id);
     const newDownloads = this.downloads
-      .filter((d) => d.sequence > before.downloadSeq && d.tabId === tab.id)
-      .map((d) => ({ ...d, tabId: d.tabId === tab.id ? displayTabId : this.tabAlias(d.tabId) }));
+      .filter(
+        (d) =>
+          d.generation === this.browserGeneration &&
+          d.entry.sequence > before.downloadSeq &&
+          d.rawTabId === tab.id,
+      )
+      .map((d) => ({ ...d.entry }));
     return {
       tabId: displayTabId,
       ...(openerTabId ? { openerTabId } : {}),
@@ -2516,9 +2948,10 @@ export class BrowserMcpSession {
           tab.mainFrame.generation !== before.generation),
       loading,
       tabClosed: closed,
-      newTabs: this.tabs()
-        .filter((t) => !before.tabs.has(t.id))
-        .map((t) => ({ tabId: this.tabAlias(t.id), url: t.url })),
+      newTabs: this.attributedNewTabs(before.newTabScope).map((t) => ({
+        tabId: this.tabAlias(t.id),
+        url: t.url,
+      })),
       ...(windowOpens.length ? { windowOpens: [...windowOpens] } : {}),
       ...(newDownloads.length ? { downloads: newDownloads } : {}),
       dialog: this.dialogs.get(tab.id) ?? null,
@@ -2601,26 +3034,32 @@ export class BrowserMcpSession {
     if (!this.options.downloadDir)
       throw new Error('Downloads are disabled; the host must configure a download directory');
     const tabs = new Set(this.tabs().map((t) => t.id));
+    const currentGen = this.browserGeneration;
     const rawFilterTab = options.tabId ? this.resolveTabId(options.tabId) : undefined;
     const filter = options.filter;
     return this.downloads
-      .filter((d) => tabs.has(d.tabId) || d.state !== 'inProgress')
-      .filter((d) => !rawFilterTab || d.tabId === rawFilterTab)
       .filter(
         (d) =>
-          !filter || matchesPattern(d.file, filter) || matchesPattern(d.suggestedFilename, filter),
+          (d.generation === currentGen && tabs.has(d.rawTabId)) || d.entry.state !== 'inProgress',
       )
-      .map((d) => ({ ...d, tabId: this.tabAlias(d.tabId) }));
+      .filter((d) => !rawFilterTab || (d.generation === currentGen && d.rawTabId === rawFilterTab))
+      .filter(
+        (d) =>
+          !filter ||
+          matchesPattern(d.entry.file, filter) ||
+          matchesPattern(d.entry.suggestedFilename, filter),
+      )
+      .map((d) => ({ ...d.entry }));
   }
 
   getDownload(id: string): DownloadEntry | undefined {
     if (!this.options.downloadDir)
       throw new Error('Downloads are disabled; the host must configure a download directory');
     const numeric = /^\d+$/.test(id) ? Number(id) : undefined;
-    const entry = this.downloads.find(
-      (d) => d.guid === id || (numeric !== undefined && d.sequence === numeric),
+    const tracked = this.downloads.find(
+      (d) => d.entry.guid === id || (numeric !== undefined && d.entry.sequence === numeric),
     );
-    return entry ? { ...entry, tabId: this.tabAlias(entry.tabId) } : undefined;
+    return tracked ? { ...tracked.entry } : undefined;
   }
 
   get latestDownload(): number {
@@ -2635,29 +3074,33 @@ export class BrowserMcpSession {
   ): Promise<DownloadEntry> {
     const tab = this.tab(tabId);
     const { browser, id: rawTabId } = tab;
+    const waitGen = this.browserGeneration;
     this.downloadList();
     const cursor = after ?? this.downloadCursors.get(rawTabId) ?? 0;
     const filter = options.filter;
-    const matches = (d: DownloadEntry) =>
-      d.tabId === rawTabId &&
-      d.sequence > cursor &&
-      (!filter || matchesPattern(d.file, filter) || matchesPattern(d.suggestedFilename, filter));
+    const matches = (d: TrackedDownload) =>
+      d.generation === waitGen &&
+      d.rawTabId === rawTabId &&
+      d.entry.sequence > cursor &&
+      (!filter ||
+        matchesPattern(d.entry.file, filter) ||
+        matchesPattern(d.entry.suggestedFilename, filter));
     const next = () => this.downloads.find(matches);
     const settled = () => {
-      const entry = next();
-      return entry && entry.state !== 'inProgress' ? entry : undefined;
+      const tracked = next();
+      return tracked && tracked.entry.state !== 'inProgress' ? tracked : undefined;
     };
-    let entry = settled();
-    if (!entry)
+    let tracked = settled();
+    if (!tracked)
       try {
-        await browser.waitEvent(this.changes, () => !!(entry = settled()), wait, 'download');
+        await browser.waitEvent(this.changes, () => !!(tracked = settled()), wait, 'download');
       } catch (error) {
         const pending = next();
         if (error instanceof TimeoutError && pending) {
           throw new DownloadWaitTimeoutError(
-            `Download ${pending.sequence} (${pending.guid}) is still in progress; retry wait to continue`,
+            `Download ${pending.entry.sequence} (${pending.entry.guid}) is still in progress; retry wait to continue`,
             'in_progress',
-            { ...pending, tabId: this.tabAlias(pending.tabId) },
+            { ...pending.entry },
             { cause: error },
           );
         }
@@ -2669,13 +3112,13 @@ export class BrowserMcpSession {
         throw error;
       }
     const shouldAdvance = options.advanceCursor ?? (after === undefined && !filter);
-    if (shouldAdvance && !tab.closed && !tab.session.closed && this.browser === browser) {
+    if (shouldAdvance && !tab.closed && !tab.session.closed && this.browserGeneration === waitGen) {
       this.downloadCursors.set(
         rawTabId,
-        Math.max(entry!.sequence, this.downloadCursors.get(rawTabId) ?? 0),
+        Math.max(tracked!.entry.sequence, this.downloadCursors.get(rawTabId) ?? 0),
       );
     }
-    return { ...entry!, tabId: this.tabAlias(entry!.tabId) };
+    return { ...tracked!.entry };
   }
 
   capture(tabId: string, action: 'start' | 'stop' | 'clear'): Promise<boolean> {
@@ -2728,8 +3171,19 @@ export class BrowserMcpSession {
     return pool;
   }
 
-  release(): Promise<void> {
-    return this.releaseInternal(false);
+  async release(): Promise<void> {
+    if (this.opContext.getStore()?.inSessionWrite) {
+      return this.releaseInternal(false);
+    }
+    const releaseWrite = await this.lifecycle.acquireWrite(new AbortController().signal, {
+      bypassLimit: true,
+      blockInterrupts: true,
+    });
+    try {
+      return await this.releaseInternal(false);
+    } finally {
+      releaseWrite();
+    }
   }
 
   private releaseInternal(preservePendingRecovery: boolean): Promise<void> {
@@ -2737,7 +3191,12 @@ export class BrowserMcpSession {
     return (this.releasing ??= (async () => {
       try {
         await this.remote?.end('released');
+        const scheduler = this.browserScheduler();
+        for (const tab of this.ownedTabs()) {
+          scheduler.retireTab(tab.id, new DisconnectedError('Browser session released'));
+        }
         this.registry.clear();
+        this.tabLifecycle.reset();
         for (const pool of this.worldPools.values()) pool.dispose();
         this.worldPools.clear();
         this.lastActiveTabId = undefined;
@@ -2749,12 +3208,19 @@ export class BrowserMcpSession {
         this.handoffs.clear();
         await this.devtools.clear();
         const browser = this.browser;
+        this.browserGeneration++;
         this.browser = undefined;
         const allocation = this.allocation;
         this.allocation = undefined;
         try {
           if (allocation) await allocation.release();
-          else await browser?.close();
+          else if (browser) {
+            await this.standaloneScheduler.runExclusive(
+              new AbortController().signal,
+              () => browser.close(),
+              { bypassLimit: true, blockInterrupts: true },
+            );
+          }
         } catch (error) {
           if (!allocation && browser?.needsClose) this.browser = browser;
           throw error;
@@ -2770,6 +3236,10 @@ export class BrowserMcpSession {
     return (this.closing ??= (async () => {
       this.lifetime.abort(new DisconnectedError('MCP session closed'));
       await this.opening?.catch(() => {});
+      const scheduler = this.browserScheduler();
+      for (const tab of this.ownedTabs()) {
+        scheduler.retireTab(tab.id, new DisconnectedError('MCP session closed'));
+      }
       await Promise.all([...this.tasks].map((t) => t.catch(() => {})));
       await this.release();
       this.changes.clear();

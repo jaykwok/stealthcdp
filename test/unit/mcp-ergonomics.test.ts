@@ -13,7 +13,7 @@ import { Element } from '../../src/dom/element.ts';
 import { ActionabilityError, StaleElementError, TimeoutError } from '../../src/errors.ts';
 import { InputActionError } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
-import { OperationQueue } from '../../src/mcp/queue.ts';
+import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { encodePng } from '../../src/mcp/png.ts';
@@ -334,7 +334,7 @@ test('snapshot password masking uses DOMSnapshot attributes when present and fai
     return { node: domNode(params?.backendNodeId ?? 1, 'INPUT', ['type', 'text']) };
   });
   const session = new BrowserMcpSession({
-    acquire: async () => ({ browser, queue: new OperationQueue(), release: async () => {} }),
+    acquire: async () => ({ browser, scheduler: new BrowserScheduler(), release: async () => {} }),
   });
   try {
     await session.run(new AbortController().signal, async () => {}, true);
@@ -396,24 +396,27 @@ test('browser_dialog with snapshot:true waits for pending queued action to settl
     };
   });
 
-  // Start an action that triggers a dialog and stays pending on the queue.
-  const pending = f.session.run(new AbortController().signal, (signal) =>
-    f.session.act(tab, { waitFor: 'none', timeout: 5000, signal }, () => {
-      queueMicrotask(() =>
-        f.chrome.emit(
-          'Page.javascriptDialogOpening',
-          {
-            frameId: tab.mainFrame.id,
-            url: 'about:blank',
-            message: 'Confirm?',
-            type: 'confirm',
-            hasBrowserHandler: true,
-          },
-          tab.session.id,
-        ),
-      );
-      return holdAction.promise;
-    }),
+  // Start an action that triggers a dialog and stays pending on the tab queue.
+  const pending = f.session.run(
+    new AbortController().signal,
+    (signal) =>
+      f.session.act(tab, { waitFor: 'none', timeout: 5000, signal }, () => {
+        queueMicrotask(() =>
+          f.chrome.emit(
+            'Page.javascriptDialogOpening',
+            {
+              frameId: tab.mainFrame.id,
+              url: 'about:blank',
+              message: 'Confirm?',
+              type: 'confirm',
+              hasBrowserHandler: true,
+            },
+            tab.session.id,
+          ),
+        );
+        return holdAction.promise;
+      }),
+    { mode: 'tab', tabId: tab.id },
   );
   const pendingResult = await pending;
   expect(pendingResult.summary.pending).toBe(true);

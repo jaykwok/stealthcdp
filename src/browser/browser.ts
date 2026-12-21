@@ -99,8 +99,28 @@ export class Browser {
   readonly tabNavigated: EventHub<TabNavigationEvent>;
   readonly errors = new EventHub<unknown>();
   readonly version: Protocol.Browser.GetVersionResponse;
+  private _frontTab?: Tab;
+  private frontEpoch = 0;
   /** Tab last brought to front by this client; cleared when another page may have taken focus. */
-  frontTab?: Tab;
+  get frontTab(): Tab | undefined {
+    return this._frontTab;
+  }
+  set frontTab(tab: Tab | undefined) {
+    this.frontEpoch++;
+    this._frontTab = tab;
+  }
+  /** @internal Begins an activation request, invalidating cached focus and returning a monotonic epoch. */
+  beginFrontTab(): number {
+    this.frontEpoch++;
+    this._frontTab = undefined;
+    return this.frontEpoch;
+  }
+  /** @internal Records `tab` as frontmost only if no newer activation or invalidation occurred since `epoch`. */
+  commitFrontTab(tab: Tab, epoch: number): void {
+    if (this.frontEpoch === epoch && !tab.closed) {
+      this._frontTab = tab;
+    }
+  }
   /** Environment applied to every page session before the tab's own overrides. */
   baseEnvironment: Environment = {};
   private defaultContextId?: string;
@@ -753,7 +773,9 @@ export class Browser {
     url: string,
     options: NewTabOptions,
     hooks: {
+      aroundCreate?: (fn: () => Promise<string>) => Promise<string>;
       onCreated?: (targetId: string) => void;
+      onClosing?: (targetId: string, closing: Promise<void>) => void;
       track?: (task: Promise<unknown>) => void;
       isCancelled?: () => boolean;
       cancelledError?: (cause: unknown) => Error;
@@ -764,12 +786,16 @@ export class Browser {
     const step = budget(options, 'Opening a tab');
     const wait = { timeout: this.connection.timeout, ...step() };
     let createSent = false;
-    const created = this.createPage(context, options.background === true, () => {
-      createSent = true;
-    }).then((targetId) => {
-      hooks.onCreated?.(targetId);
-      return targetId;
-    });
+    const runCreate = () =>
+      this.createPage(context, options.background === true, () => {
+        createSent = true;
+      });
+    const created = (hooks.aroundCreate ? hooks.aroundCreate(runCreate) : runCreate()).then(
+      (targetId) => {
+        hooks.onCreated?.(targetId);
+        return targetId;
+      },
+    );
     hooks.track?.(created);
     let targetId: string;
     try {
@@ -779,12 +805,12 @@ export class Browser {
       // close has not been confirmed before returning to the caller.
       if (createSent) options.onUnrecoveredClose?.();
       const late = created.then(
-        (id) =>
-          hooks.close
-            ? hooks.close(id)
-            : this.closeCreated(id).catch((failure: unknown) =>
-                this.reportCloseFailure(id, failure),
-              ),
+        (id) => {
+          if (hooks.close) return hooks.close(id);
+          const closing = this.closeCreated(id);
+          hooks.onClosing?.(id, closing);
+          return closing.catch((failure: unknown) => this.reportCloseFailure(id, failure));
+        },
         () => {},
       );
       if (hooks.track) hooks.track(late);
@@ -815,6 +841,7 @@ export class Browser {
         },
       );
       const report = (closeError: unknown) => this.reportCloseFailure(targetId, closeError);
+      hooks.onClosing?.(targetId, closing);
       await within(closing, step, report).catch(report);
       if (!closeSettled) options.onUnrecoveredClose?.();
     }

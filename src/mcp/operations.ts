@@ -830,6 +830,7 @@ const isStorageMutation = (method: string): boolean =>
 export function validateNavigateArgs(args: {
   action: 'open' | 'goto' | 'back' | 'forward' | 'reload' | 'close_tab' | 'close_browser';
   tabId?: string;
+  url?: string;
   background?: boolean;
   expect?: ConditionInput;
   snapshot?: SnapshotArg;
@@ -840,6 +841,12 @@ export function validateNavigateArgs(args: {
   if (args.action === 'open' && args.tabId !== undefined) {
     throw new TypeError('browser_navigate action="open" does not accept tabId');
   }
+  if (args.action === 'goto' && !args.url) {
+    throw new TypeError('browser_navigate action="goto" requires url');
+  }
+  if (args.action === 'close_tab' && (!args.tabId || args.tabId === 'active')) {
+    throw new TypeError('browser_close_tab requires an explicit tabId such as "t1", not "active"');
+  }
   if (args.background !== undefined && args.action !== 'open') {
     throw new TypeError('background is only supported with action="open"');
   }
@@ -849,6 +856,31 @@ export function validateNavigateArgs(args: {
       : undefined,
     snapReq: normalizeSnapshotArg(args.snapshot, 'browser_navigate.snapshot'),
   };
+}
+
+export function validateFindArgs(args: {
+  target: LocatorInput;
+  frameId?: string;
+  frame?: FrameLocator;
+  allFrames: boolean;
+}) {
+  const normalizedTarget = normalizeLocator(args.target, 'browser_find.target');
+  const frameTarget = validateFrameTarget(args.frameId, args.frame, 'browser_find.frame');
+  if (args.allFrames && (args.frameId !== undefined || args.frame !== undefined)) {
+    throw new TypeError('Give either "frameId"/"frame" or "allFrames", not both');
+  }
+  return { normalizedTarget, frameTarget };
+}
+
+export function validateWaitArgs(args: { condition?: ConditionInput; ms?: number }) {
+  if (args.condition === undefined && args.ms === undefined) {
+    throw new TypeError('browser_wait requires either "condition" or "ms"');
+  }
+  const normalizedCondition =
+    args.condition !== undefined
+      ? normalizeCondition(args.condition, 'browser_wait.condition')
+      : undefined;
+  return { normalizedCondition };
 }
 
 export async function opNavigate(
@@ -988,93 +1020,104 @@ export async function opNavigate(
     case 'goto': {
       if (!args.url) throw new TypeError('browser_navigate action="goto" requires url');
       const tab = await resolveNavTab();
-      await guardNav({
-        action: 'goto',
-        tabId: session.tabAlias(tab.id),
-        tab,
-        args,
-      });
-      const genBefore = tab.mainFrame.generation;
-      if (args.reloadIfSameDocument && isSameDocumentUrl(tab.url, args.url)) {
-        if (tab.url !== args.url) {
+      const navMutation = session.beginTabMutation(tab);
+      try {
+        await guardNav({
+          action: 'goto',
+          tabId: session.tabAlias(tab.id),
+          tab,
+          args,
+        });
+        const genBefore = tab.mainFrame.generation;
+        if (args.reloadIfSameDocument && isSameDocumentUrl(tab.url, args.url)) {
+          if (tab.url !== args.url) {
+            await runNav(tab, (navWait) =>
+              tab.goto(args.url!, { waitUntil: args.waitUntil, ...navWait }),
+            );
+          }
+          // Only reload when goto did NOT already trigger a full document replacement.
+          if (!tab.closed && tab.mainFrame.generation === genBefore) {
+            const expectedHref = canonicalHref(args.url);
+            try {
+              // Ensure the page actually settled on the requested destination (including hash)
+              // before requesting reload approval or sending Page.reload.
+              if (canonicalHref(tab.url) !== expectedHref) {
+                throw new StaleElementError(
+                  'Page URL drifted away from the requested destination before reload',
+                  { reason: 'context-gone' },
+                );
+              }
+              const reloadPin = captureDocumentPin(tab.mainFrame);
+              const reloadUrlBefore = tab.url;
+              await guardNav({
+                action: 'reload',
+                tabId: session.tabAlias(tab.id),
+                tab,
+                args,
+              });
+              assertDocumentStable(session, tab, reloadPin, 'reload', reloadUrlBefore);
+              if (canonicalHref(tab.url) !== expectedHref) {
+                throw new StaleElementError(
+                  'Page URL drifted away from the requested destination during reload approval',
+                  { reason: 'context-gone' },
+                );
+              }
+              await runNav(tab, (navWait) => tab.reload({ waitUntil: args.waitUntil, ...navWait }));
+            } catch (reloadError) {
+              if (ledger.retryForbidden && !(reloadError instanceof EnrichedStepError)) {
+                return toolError(reloadError, {
+                  ...ledger.errorFields({
+                    hint: 'Same-document navigation already ran before reload failed; inspect page state before retrying.',
+                  }),
+                  ...session.tabInfo(tab, 'compact'),
+                });
+              }
+              throw reloadError;
+            }
+          }
+        } else {
           await runNav(tab, (navWait) =>
             tab.goto(args.url!, { waitUntil: args.waitUntil, ...navWait }),
           );
         }
-        // Only reload when goto did NOT already trigger a full document replacement.
-        if (!tab.closed && tab.mainFrame.generation === genBefore) {
-          const expectedHref = canonicalHref(args.url);
-          try {
-            // Ensure the page actually settled on the requested destination (including hash)
-            // before requesting reload approval or sending Page.reload.
-            if (canonicalHref(tab.url) !== expectedHref) {
-              throw new StaleElementError(
-                'Page URL drifted away from the requested destination before reload',
-                { reason: 'context-gone' },
-              );
-            }
-            const reloadPin = captureDocumentPin(tab.mainFrame);
-            const reloadUrlBefore = tab.url;
-            await guardNav({
-              action: 'reload',
-              tabId: session.tabAlias(tab.id),
-              tab,
-              args,
-            });
-            assertDocumentStable(session, tab, reloadPin, 'reload', reloadUrlBefore);
-            if (canonicalHref(tab.url) !== expectedHref) {
-              throw new StaleElementError(
-                'Page URL drifted away from the requested destination during reload approval',
-                { reason: 'context-gone' },
-              );
-            }
-            await runNav(tab, (navWait) => tab.reload({ waitUntil: args.waitUntil, ...navWait }));
-          } catch (reloadError) {
-            if (ledger.retryForbidden && !(reloadError instanceof EnrichedStepError)) {
-              return toolError(reloadError, {
-                ...ledger.errorFields({
-                  hint: 'Same-document navigation already ran before reload failed; inspect page state before retrying.',
-                }),
-                ...session.tabInfo(tab, 'compact'),
-              });
-            }
-            throw reloadError;
-          }
-        }
-      } else {
-        await runNav(tab, (navWait) =>
-          tab.goto(args.url!, { waitUntil: args.waitUntil, ...navWait }),
-        );
+        return await finishWithExpect(tab, {}, true);
+      } finally {
+        navMutation.end();
       }
-      return await finishWithExpect(tab, {}, true);
     }
     case 'back':
     case 'forward':
     case 'reload': {
       const tab = await resolveNavTab();
-      // Pin main-document identity and URL after resolving target tab, before approval,
-      // and re-verify both after approval and immediately before dispatching navigation.
-      const navPin = captureDocumentPin(tab.mainFrame);
-      const navUrlBefore = tab.url;
-      await guardNav({
-        action: navAction,
-        tabId: session.tabAlias(tab.id),
-        tab,
-        args,
-      });
-      assertDocumentStable(session, tab, navPin, navAction, navUrlBefore);
-      const resultUrl = await runNav(tab, (navWait) => {
-        const navOpts = {
-          waitUntil: args.waitUntil,
-          beforeNavigate: () => assertDocumentStable(session, tab, navPin, navAction, navUrlBefore),
-          ...navWait,
-        };
-        return navAction === 'reload'
-          ? tab.reload(navOpts)
-          : tab.go(navAction === 'back' ? -1 : 1, navOpts);
-      });
-      const moved = resultUrl !== undefined;
-      return await finishWithExpect(tab, { moved }, navAction === 'reload' || moved);
+      const navMutation = session.beginTabMutation(tab);
+      try {
+        // Pin main-document identity and URL after resolving target tab, before approval,
+        // and re-verify both after approval and immediately before dispatching navigation.
+        const navPin = captureDocumentPin(tab.mainFrame);
+        const navUrlBefore = tab.url;
+        await guardNav({
+          action: navAction,
+          tabId: session.tabAlias(tab.id),
+          tab,
+          args,
+        });
+        assertDocumentStable(session, tab, navPin, navAction, navUrlBefore);
+        const resultUrl = await runNav(tab, (navWait) => {
+          const navOpts = {
+            waitUntil: args.waitUntil,
+            beforeNavigate: () =>
+              assertDocumentStable(session, tab, navPin, navAction, navUrlBefore),
+            ...navWait,
+          };
+          return navAction === 'reload'
+            ? tab.reload(navOpts)
+            : tab.go(navAction === 'back' ? -1 : 1, navOpts);
+        });
+        const moved = resultUrl !== undefined;
+        return await finishWithExpect(tab, { moved }, navAction === 'reload' || moved);
+      } finally {
+        navMutation.end();
+      }
     }
     case 'close_tab': {
       if (!args.tabId) {
@@ -1090,7 +1133,9 @@ export async function opNavigate(
       await guardNav({ action: 'close_tab', tabId: closed, tab, args });
       const closeWait = exec.remaining(signal);
       try {
-        await bounded(tab.close(), closeWait, 'Closing tab');
+        const closing = tab.close();
+        session.holdTab(tab.id, closing);
+        await bounded(closing, closeWait, 'Closing tab');
       } catch (closeError) {
         if (closeError instanceof TimeoutError) {
           return toolError(closeError, {
@@ -1209,10 +1254,7 @@ export async function opFind(
   signal: AbortSignal,
   exec: ToolExecution,
 ): Promise<CallToolResult> {
-  const normalizedTarget = normalizeLocator(args.target, 'browser_find.target');
-  const frameTarget = validateFrameTarget(args.frameId, args.frame, 'browser_find.frame');
-  if (args.allFrames && (args.frameId !== undefined || args.frame !== undefined))
-    throw new TypeError('Give either "frameId"/"frame" or "allFrames", not both');
+  const { normalizedTarget, frameTarget } = validateFindArgs(args);
   const { session } = ops;
   const tab = await exec.boundedSignal(
     (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
@@ -1310,13 +1352,7 @@ export async function opWaitStructured(
   signal: AbortSignal,
   exec: ToolExecution,
 ): Promise<CallToolResult> {
-  if (args.condition === undefined && args.ms === undefined) {
-    throw new TypeError('browser_wait requires either "condition" or "ms"');
-  }
-  const normalizedCondition =
-    args.condition !== undefined
-      ? normalizeCondition(args.condition, 'browser_wait.condition')
-      : undefined;
+  const { normalizedCondition } = validateWaitArgs(args);
   const tab = await exec.boundedSignal(
     (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),
     'Resolving active tab',
@@ -1459,6 +1495,13 @@ export function prepareBatch(
   };
 }
 
+export interface DeferredOpenerSnapshot {
+  opener: Tab;
+  payload: Record<string, unknown>;
+  snapshot: NormalizedSnapshotRequest;
+  remainingMs: number | undefined;
+}
+
 export async function opActSteps(
   ops: McpOpsContext,
   args: {
@@ -1467,6 +1510,7 @@ export async function opActSteps(
     waitFor?: 'none' | 'auto' | 'settle' | 'load';
     prepared: PreparedBatch;
     timeout?: number;
+    onDeferredOpenerSnapshot?: (req: DeferredOpenerSnapshot) => void;
   },
   signal: AbortSignal,
   exec: ToolExecution,
@@ -1601,347 +1645,368 @@ export async function opActSteps(
     }
   }
 
-  const batchBefore = {
-    tabAlias: session.tabAlias(tab.id),
-    url: tab.url,
-    frame: tab.mainFrame,
-    generation: tab.mainFrame.generation,
-    documentCommit: tab.mainFrame.documentCommit,
-    tabs: new Set(session.tabs().map((t) => t.id)),
-    downloadSeq: session.latestDownload,
-  };
-  const openerBefore = snapReq.enabled ? session.openerTab(tab) : undefined;
-  const armed = normalizedExpect ? armExpectation(session, tab, normalizedExpect) : undefined;
-  let lastPreferredFrame: Frame | undefined;
-  const ledger = new DispatchLedger();
-  const batchState: BatchExecutionState = {
-    steps: stepsToRun,
-    stepInputs: new Map(),
-    preloadedTextFiles,
-    ledger,
-    navigationBaseline: { kind: 'unavailable' },
-  };
+  const batchMutation = session.beginTabMutation(tab);
+  try {
+    const batchBefore = {
+      tabAlias: session.tabAlias(tab.id),
+      url: tab.url,
+      frame: tab.mainFrame,
+      generation: tab.mainFrame.generation,
+      documentCommit: tab.mainFrame.documentCommit,
+      newTabScope: batchMutation.scope,
+      downloadSeq: session.latestDownload,
+    };
+    const openerBefore = snapReq.enabled ? session.openerTab(tab) : undefined;
+    const armed = normalizedExpect
+      ? armExpectation(session, tab, normalizedExpect, batchMutation.scope)
+      : undefined;
+    let lastPreferredFrame: Frame | undefined;
+    const ledger = new DispatchLedger();
+    const batchState: BatchExecutionState = {
+      steps: stepsToRun,
+      stepInputs: new Map(),
+      preloadedTextFiles,
+      ledger,
+      navigationBaseline: { kind: 'unavailable' },
+    };
 
-  const defaultStepWaitFor = (stepItem: ExecutableStep) =>
-    stepItem.action === 'scroll' ||
-    stepItem.action === 'upload' ||
-    stepItem.action === 'wait' ||
-    ((stepItem.action === 'fill' || stepItem.action === 'type') && !stepItem.submit)
-      ? 'none'
-      : 'auto';
+    const defaultStepWaitFor = (stepItem: ExecutableStep) =>
+      stepItem.action === 'scroll' ||
+      stepItem.action === 'upload' ||
+      stepItem.action === 'wait' ||
+      ((stepItem.action === 'fill' || stepItem.action === 'type') && !stepItem.submit)
+        ? 'none'
+        : 'auto';
 
-  const stepResults: Array<Record<string, unknown>> = [];
-  const batchNewTabs = new Map<string, { tabId: string; url: string }>();
-  const batchDownloads = new Map<number, Record<string, unknown>>();
-  const batchWindowOpens: WindowOpenEntry[] = [];
-  const pushWindowOpens = (entries?: readonly WindowOpenEntry[]) => {
-    if (!entries?.length) return;
-    for (const entry of entries) {
-      if (batchWindowOpens.length < 20) batchWindowOpens.push(entry);
-    }
-  };
-  let stopReason: 'navigated' | 'dialog' | 'tabClosed' | undefined;
-  let partialStopped = false;
-  let finalSummary: Record<string, unknown> = {};
-  let initialGen = tab.mainFrame.generation;
-
-  for (let i = 0; i < stepsToRun.length; i++) {
-    const stepItem = stepsToRun[i]!;
-    const isLast = i === stepsToRun.length - 1;
-    try {
-      const stepWait = waitStep();
-      let watchFrame: Frame | undefined;
-      const targetRef = stepTargetRef(stepItem);
-      if (targetRef) {
-        try {
-          const f = session.lookupRef(tab.id, targetRef).element.frame;
-          if (f !== tab.mainFrame && !f.detached) watchFrame = f;
-        } catch {}
+    const stepResults: Array<Record<string, unknown>> = [];
+    const batchNewTabs = new Map<string, { tabId: string; url: string }>();
+    const batchDownloads = new Map<number, Record<string, unknown>>();
+    const batchWindowOpens: WindowOpenEntry[] = [];
+    const pushWindowOpens = (entries?: readonly WindowOpenEntry[]) => {
+      if (!entries?.length) return;
+      for (const entry of entries) {
+        if (batchWindowOpens.length < 20) batchWindowOpens.push(entry);
       }
-      let finalizeStep:
-        ((ctx: import('./session.ts').ActFinalizeContext) => Promise<void>) | undefined;
-      const { result: stepReceipt, summary } = await session.act(
-        tab,
-        {
-          waitFor: isLast ? (args.waitFor ?? defaultStepWaitFor(stepItem)) : 'none',
-          timeout: stepWait.timeout ?? effectiveTimeout,
-          signal: stepWait.signal!,
-          watchFrame,
-          finalize: async (ctx) => {
-            await finalizeStep?.(ctx);
-          },
-        },
-        async ({ watchFrame: registerWatchFrame }) => {
-          const out = await executeInteractionStep({
-            session,
-            tab,
-            step: stepItem,
-            preparedWait: preparedWaits.get(i),
-            exec,
+    };
+    let stopReason: 'navigated' | 'dialog' | 'tabClosed' | undefined;
+    let partialStopped = false;
+    let finalSummary: Record<string, unknown> = {};
+    let initialGen = tab.mainFrame.generation;
+
+    for (let i = 0; i < stepsToRun.length; i++) {
+      const stepItem = stepsToRun[i]!;
+      const isLast = i === stepsToRun.length - 1;
+      try {
+        const stepWait = waitStep();
+        let watchFrame: Frame | undefined;
+        const targetRef = stepTargetRef(stepItem);
+        if (targetRef) {
+          try {
+            const f = session.lookupRef(tab.id, targetRef).element.frame;
+            if (f !== tab.mainFrame && !f.detached) watchFrame = f;
+          } catch {}
+        }
+        let finalizeStep:
+          ((ctx: import('./session.ts').ActFinalizeContext) => Promise<void>) | undefined;
+        const { result: stepReceipt, summary } = await session.act(
+          tab,
+          {
+            waitFor: isLast ? (args.waitFor ?? defaultStepWaitFor(stepItem)) : 'none',
+            timeout: stepWait.timeout ?? effectiveTimeout,
             signal: stepWait.signal!,
-            guardAction,
-            registerFinalize: (fn) => {
-              finalizeStep = fn;
+            watchFrame,
+            finalize: async (ctx) => {
+              await finalizeStep?.(ctx);
             },
-            registerWatchFrame,
-            batch: { stepIndex: i, totalSteps: stepsToRun.length },
-            batchState,
-          });
-          if (out.preferredFrame) lastPreferredFrame = out.preferredFrame;
-          return out.receipt;
-        },
-      );
-      finalSummary = summary;
-      for (const openedTab of summary.newTabs) batchNewTabs.set(openedTab.tabId, openedTab);
-      if (summary.downloads) {
-        for (const dl of summary.downloads) batchDownloads.set(dl.sequence, dl);
-      }
-      pushWindowOpens(summary.windowOpens);
-      const partialStop = (
-        stepReceipt as { interruptedBy?: 'navigated' | 'dialog' | 'tabClosed' } | undefined
-      )?.interruptedBy;
-      const stepNavigated = Boolean(summary.navigated) || tab.mainFrame.generation !== initialGen;
-      const stepDialog =
-        Boolean(summary.dialog) || Boolean(summary.pending) || Boolean(session.dialog(tab.id));
-      const stepTabClosed = Boolean(summary.tabClosed) || tab.closed;
-      if (partialStop) {
-        stopReason = partialStop;
-        partialStopped = true;
-        const { interruptedBy: _, ...restReceipt } = stepReceipt as Record<string, unknown>;
-        finalSummary = { ...restReceipt, ...finalSummary };
-        break;
-      }
-      stepResults.push({
-        index: i,
-        ...(stepReceipt ?? {}),
-        ...(summary.pending ? { pending: true } : {}),
-      });
-      const acknowledgedMainNav =
-        stepItem.action === 'wait' &&
-        stepItem.newDocument === true &&
-        !stepItem.frame &&
-        !stepItem.frameId;
-      if (acknowledgedMainNav) {
-        // An explicit main-frame newDocument wait acknowledged this navigation; re-anchor guard.
-        initialGen = tab.mainFrame.generation;
-      }
-      if (!isLast) {
-        if (stepTabClosed) {
-          stopReason = 'tabClosed';
+          },
+          async ({ watchFrame: registerWatchFrame }) => {
+            const out = await executeInteractionStep({
+              session,
+              tab,
+              step: stepItem,
+              preparedWait: preparedWaits.get(i),
+              exec,
+              signal: stepWait.signal!,
+              guardAction,
+              registerFinalize: (fn) => {
+                finalizeStep = fn;
+              },
+              registerWatchFrame,
+              batch: { stepIndex: i, totalSteps: stepsToRun.length },
+              batchState,
+            });
+            if (out.preferredFrame) lastPreferredFrame = out.preferredFrame;
+            return out.receipt;
+          },
+        );
+        finalSummary = summary;
+        for (const openedTab of summary.newTabs) batchNewTabs.set(openedTab.tabId, openedTab);
+        if (summary.downloads) {
+          for (const dl of summary.downloads) batchDownloads.set(dl.sequence, dl);
+        }
+        pushWindowOpens(summary.windowOpens);
+        const partialStop = (
+          stepReceipt as { interruptedBy?: 'navigated' | 'dialog' | 'tabClosed' } | undefined
+        )?.interruptedBy;
+        const stepNavigated = Boolean(summary.navigated) || tab.mainFrame.generation !== initialGen;
+        const stepDialog =
+          Boolean(summary.dialog) || Boolean(summary.pending) || Boolean(session.dialog(tab.id));
+        const stepTabClosed = Boolean(summary.tabClosed) || tab.closed;
+        if (partialStop) {
+          stopReason = partialStop;
+          partialStopped = true;
+          const { interruptedBy: _, ...restReceipt } = stepReceipt as Record<string, unknown>;
+          finalSummary = { ...restReceipt, ...finalSummary };
           break;
         }
-        if (stepDialog) {
-          stopReason = 'dialog';
-          break;
+        stepResults.push({
+          index: i,
+          ...(stepReceipt ?? {}),
+          ...(summary.pending ? { pending: true } : {}),
+        });
+        const acknowledgedMainNav =
+          stepItem.action === 'wait' &&
+          stepItem.newDocument === true &&
+          !stepItem.frame &&
+          !stepItem.frameId;
+        if (acknowledgedMainNav) {
+          // An explicit main-frame newDocument wait acknowledged this navigation; re-anchor guard.
+          initialGen = tab.mainFrame.generation;
         }
-        const nextStep = stepsToRun[i + 1];
-        const nextExpectsMainNav =
-          nextStep?.action === 'wait' &&
-          nextStep.newDocument === true &&
-          !nextStep.frame &&
-          !nextStep.frameId;
-        if (stepNavigated && !acknowledgedMainNav && !nextExpectsMainNav) {
-          stopReason = 'navigated';
-          break;
+        if (!isLast) {
+          if (stepTabClosed) {
+            stopReason = 'tabClosed';
+            break;
+          }
+          if (stepDialog) {
+            stopReason = 'dialog';
+            break;
+          }
+          const nextStep = stepsToRun[i + 1];
+          const nextExpectsMainNav =
+            nextStep?.action === 'wait' &&
+            nextStep.newDocument === true &&
+            !nextStep.frame &&
+            !nextStep.frameId;
+          if (stepNavigated && !acknowledgedMainNav && !nextExpectsMainNav) {
+            stopReason = 'navigated';
+            break;
+          }
         }
+      } catch (stepError) {
+        const postWait =
+          stepError && typeof stepError === 'object' ? actWaitOutcomes.get(stepError) : undefined;
+        let postPartial: 'navigated' | 'dialog' | 'tabClosed' | undefined;
+        let postPartialFields: Record<string, unknown> | undefined;
+        if (postWait) {
+          for (const openedTab of postWait.summary.newTabs)
+            batchNewTabs.set(openedTab.tabId, openedTab);
+          if (postWait.summary.downloads) {
+            for (const dl of postWait.summary.downloads) batchDownloads.set(dl.sequence, dl);
+          }
+          pushWindowOpens(postWait.summary.windowOpens);
+          const postReceipt = postWait.result as Record<string, unknown> | undefined;
+          postPartial = postReceipt?.interruptedBy as
+            'navigated' | 'dialog' | 'tabClosed' | undefined;
+          if (postPartial) {
+            const { interruptedBy: _, ...restReceipt } = postReceipt!;
+            postPartialFields = restReceipt;
+          } else {
+            stepResults.push({
+              index: i,
+              ...(postReceipt ?? {}),
+            });
+          }
+        }
+        return toolError(stepError, {
+          ...(postPartialFields ?? {}),
+          ...ledger.errorFields(),
+          ...(postWait
+            ? {
+                actionCompleted: !postPartial,
+                failedPhase: 'wait',
+                ...(postPartial
+                  ? { stoppedEarly: true, stopReason: postPartial, retryable: false }
+                  : {}),
+              }
+            : {}),
+          failedStepIndex: i,
+          failedStepAction: stepItem.action,
+          completedSteps: stepResults.filter((r) => !r.pending).length,
+          stepResults,
+          ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
+          ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
+          ...(batchWindowOpens.length ? { windowOpens: batchWindowOpens } : {}),
+        });
       }
-    } catch (stepError) {
-      const postWait =
-        stepError && typeof stepError === 'object' ? actWaitOutcomes.get(stepError) : undefined;
-      let postPartial: 'navigated' | 'dialog' | 'tabClosed' | undefined;
-      let postPartialFields: Record<string, unknown> | undefined;
-      if (postWait) {
-        for (const openedTab of postWait.summary.newTabs)
-          batchNewTabs.set(openedTab.tabId, openedTab);
-        if (postWait.summary.downloads) {
-          for (const dl of postWait.summary.downloads) batchDownloads.set(dl.sequence, dl);
-        }
-        pushWindowOpens(postWait.summary.windowOpens);
-        const postReceipt = postWait.result as Record<string, unknown> | undefined;
-        postPartial = postReceipt?.interruptedBy as
-          'navigated' | 'dialog' | 'tabClosed' | undefined;
-        if (postPartial) {
-          const { interruptedBy: _, ...restReceipt } = postReceipt!;
-          postPartialFields = restReceipt;
-        } else {
-          stepResults.push({
-            index: i,
-            ...(postReceipt ?? {}),
-          });
-        }
-      }
-      return toolError(stepError, {
-        ...(postPartialFields ?? {}),
-        ...ledger.errorFields(),
-        ...(postWait
-          ? {
-              actionCompleted: !postPartial,
-              failedPhase: 'wait',
-              ...(postPartial
-                ? { stoppedEarly: true, stopReason: postPartial, retryable: false }
-                : {}),
-            }
-          : {}),
-        failedStepIndex: i,
-        failedStepAction: stepItem.action,
-        completedSteps: stepResults.filter((r) => !r.pending).length,
-        stepResults,
-        ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
-        ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
-        ...(batchWindowOpens.length ? { windowOpens: batchWindowOpens } : {}),
-      });
     }
-  }
 
-  const completedSteps = stepResults.filter((r) => !r.pending).length;
-  const pendingSteps = stepResults.length - completedSteps;
-  const remainingSteps = stopReason
-    ? Math.max(
-        0,
-        stepsToRun.length - (partialStopped ? stepResults.length + 1 : stepResults.length),
-      )
-    : 0;
-  const payload: Record<string, unknown> = {
-    completedSteps,
-    ...(pendingSteps > 0 ? { pendingSteps } : {}),
-    totalSteps: stepsToRun.length,
-    ...(stopReason
-      ? {
-          stoppedEarly: true,
-          stopReason,
-          remainingSteps,
-        }
-      : {}),
-    stepResults,
-    ...finalSummary,
-    ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
-    ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
-    ...(batchWindowOpens.length ? { windowOpens: batchWindowOpens } : {}),
-  };
+    const completedSteps = stepResults.filter((r) => !r.pending).length;
+    const pendingSteps = stepResults.length - completedSteps;
+    const remainingSteps = stopReason
+      ? Math.max(
+          0,
+          stepsToRun.length - (partialStopped ? stepResults.length + 1 : stepResults.length),
+        )
+      : 0;
+    const payload: Record<string, unknown> = {
+      completedSteps,
+      ...(pendingSteps > 0 ? { pendingSteps } : {}),
+      totalSteps: stepsToRun.length,
+      ...(stopReason
+        ? {
+            stoppedEarly: true,
+            stopReason,
+            remainingSteps,
+          }
+        : {}),
+      stepResults,
+      ...finalSummary,
+      ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
+      ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
+      ...(batchWindowOpens.length ? { windowOpens: batchWindowOpens } : {}),
+    };
 
-  let expectNavigated = false;
-  const refreshActSummary = () => {
-    const closed = tab.closed;
-    payload.tabClosed = closed;
-    payload.url = closed ? null : tab.url;
-    payload.loading = !closed && tab.mainFrame.loading;
-    payload.navigated =
-      !closed &&
-      (Boolean(payload.navigated) ||
-        expectNavigated ||
-        tab.url !== batchBefore.url ||
-        tab.mainFrame !== batchBefore.frame ||
-        tab.mainFrame.generation !== batchBefore.generation ||
-        tab.mainFrame.documentCommit !== batchBefore.documentCommit);
-    payload.dialog = session.dialog(tab.id) ?? null;
-    for (const liveTab of session.tabs()) {
-      if (!batchBefore.tabs.has(liveTab.id)) {
+    let expectNavigated = false;
+    const refreshActSummary = () => {
+      const closed = tab.closed;
+      payload.tabClosed = closed;
+      payload.url = closed ? null : tab.url;
+      payload.loading = !closed && tab.mainFrame.loading;
+      payload.navigated =
+        !closed &&
+        (Boolean(payload.navigated) ||
+          expectNavigated ||
+          tab.url !== batchBefore.url ||
+          tab.mainFrame !== batchBefore.frame ||
+          tab.mainFrame.generation !== batchBefore.generation ||
+          tab.mainFrame.documentCommit !== batchBefore.documentCommit);
+      payload.dialog = session.dialog(tab.id) ?? null;
+      for (const liveTab of session.attributedNewTabs(batchBefore.newTabScope)) {
         const alias = session.tabAlias(liveTab.id);
         batchNewTabs.set(alias, { tabId: alias, url: liveTab.url });
       }
-    }
-    if (batchNewTabs.size) payload.newTabs = [...batchNewTabs.values()];
-    if (allowDownload) {
-      for (const dl of session.downloadList({ tabId: batchBefore.tabAlias })) {
-        if (dl.sequence > batchBefore.downloadSeq) {
-          batchDownloads.set(dl.sequence, dl as unknown as Record<string, unknown>);
+      if (batchNewTabs.size) payload.newTabs = [...batchNewTabs.values()];
+      if (allowDownload) {
+        for (const dl of session.downloadList({ tabId: batchBefore.tabAlias })) {
+          if (dl.sequence > batchBefore.downloadSeq) {
+            batchDownloads.set(dl.sequence, dl as unknown as Record<string, unknown>);
+          }
         }
+        if (batchDownloads.size) payload.downloads = [...batchDownloads.values()];
       }
-      if (batchDownloads.size) payload.downloads = [...batchDownloads.values()];
-    }
-  };
+    };
 
-  let expectModal: { modal: import('./session.ts').SnapshotLandmark; frameId: string } | undefined;
-  let expectPreferredFrame: Frame | undefined;
-  if (normalizedExpect && armed && remainingSteps === 0 && pendingSteps === 0 && !partialStopped) {
-    ledger.phase = 'expect';
-    ledger.markActionCompleted();
-    const offExpectNav = tab.framesManager.changes.on(({ frame }) => {
-      if (frame === tab.mainFrame && !frame.detached) expectNavigated = true;
-    });
-    try {
-      const expectWait = waitStep();
-      const verification = await verifyExpectation(
-        session,
-        tab,
-        normalizedExpect,
-        armed,
-        {
-          timeout: expectWait.timeout ?? effectiveTimeout,
-          signal: expectWait.signal!,
-        },
-        { batchState },
-      );
-      refreshActSummary();
-      if (ledger.dispatched) payload.dispatch = 'sent';
-      payload.expectation = verification.matched ? 'met' : 'interrupted';
-      if (verification.matchedIndex !== undefined) {
-        payload.matchedIndex = verification.matchedIndex;
-      }
-      payload.verification = verification;
-      if (verification.download) payload.download = verification.download;
-      if (verification.modal) {
-        payload.activeDialog = verification.modal;
-        if (verification.frameId) {
-          expectModal = { modal: verification.modal, frameId: verification.frameId };
+    let expectModal:
+      { modal: import('./session.ts').SnapshotLandmark; frameId: string } | undefined;
+    let expectPreferredFrame: Frame | undefined;
+    if (
+      normalizedExpect &&
+      armed &&
+      remainingSteps === 0 &&
+      pendingSteps === 0 &&
+      !partialStopped
+    ) {
+      ledger.phase = 'expect';
+      ledger.markActionCompleted();
+      const offExpectNav = tab.framesManager.changes.on(({ frame }) => {
+        if (frame === tab.mainFrame && !frame.detached) expectNavigated = true;
+      });
+      try {
+        const expectWait = waitStep();
+        const verification = await verifyExpectation(
+          session,
+          tab,
+          normalizedExpect,
+          armed,
+          {
+            timeout: expectWait.timeout ?? effectiveTimeout,
+            signal: expectWait.signal!,
+          },
+          { batchState },
+        );
+        refreshActSummary();
+        if (ledger.dispatched) payload.dispatch = 'sent';
+        payload.expectation = verification.matched ? 'met' : 'interrupted';
+        if (verification.matchedIndex !== undefined) {
+          payload.matchedIndex = verification.matchedIndex;
+        }
+        payload.verification = verification;
+        if (verification.download) payload.download = verification.download;
+        if (verification.modal) {
+          payload.activeDialog = verification.modal;
+          if (verification.frameId) {
+            expectModal = { modal: verification.modal, frameId: verification.frameId };
+            try {
+              expectPreferredFrame = session.frame(tab.id, verification.frameId);
+            } catch {}
+          }
+        } else if (verification.frameId) {
           try {
-            expectPreferredFrame = session.frame(tab.id, verification.frameId);
+            const matchedFrame = session.frame(tab.id, verification.frameId);
+            if (!matchedFrame.detached && matchedFrame !== tab.mainFrame) {
+              expectPreferredFrame = matchedFrame;
+            }
           } catch {}
         }
-      } else if (verification.frameId) {
-        try {
-          const matchedFrame = session.frame(tab.id, verification.frameId);
-          if (!matchedFrame.detached && matchedFrame !== tab.mainFrame) {
-            expectPreferredFrame = matchedFrame;
-          }
-        } catch {}
+        if (verification.newTab) payload.newTab = verification.newTab;
+      } catch (expectError) {
+        refreshActSummary();
+        return toolError(expectError, {
+          ...payload,
+          ...ledger.errorFields({ includePhase: true }),
+          actionCompleted: pendingSteps === 0 && !partialStopped,
+          expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
+        });
+      } finally {
+        offExpectNav();
       }
-      if (verification.newTab) payload.newTab = verification.newTab;
-    } catch (expectError) {
-      refreshActSummary();
-      return toolError(expectError, {
-        ...payload,
-        ...ledger.errorFields({ includePhase: true }),
-        actionCompleted: pendingSteps === 0 && !partialStopped,
-        expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
-      });
-    } finally {
-      offExpectNav();
     }
-  }
 
-  if (payload.dialog) return result(payload);
-  if (payload.tabClosed) {
-    if (!snapReq.enabled) return result(payload);
-    // Explicit non-activeDialog root ref or frame belonged to the closed tab; never silently
-    // drop it and widen to a full-page snapshot of the opener tab.
-    if (
-      (snapReq.root && snapReq.root !== 'activeDialog') ||
-      snapReq.options?.frameId !== undefined ||
-      snapReq.options?.frame !== undefined
-    ) {
-      return result({
-        ...payload,
-        snapshotError:
-          'Closed tab invalidated explicit snapshot root/frame scope; run browser_snapshot on an open tab to observe the page',
+    if (payload.dialog) return result(payload);
+    if (payload.tabClosed) {
+      if (!snapReq.enabled) return result(payload);
+      // Explicit non-activeDialog root ref or frame belonged to the closed tab; never silently
+      // drop it and widen to a full-page snapshot of the opener tab.
+      if (
+        (snapReq.root && snapReq.root !== 'activeDialog') ||
+        snapReq.options?.frameId !== undefined ||
+        snapReq.options?.frame !== undefined
+      ) {
+        return result({
+          ...payload,
+          snapshotError:
+            'Closed tab invalidated explicit snapshot root/frame scope; run browser_snapshot on an open tab to observe the page',
+        });
+      }
+      const candidate = session.openerTab(tab) ?? openerBefore;
+      const opener = candidate && !candidate.closed ? candidate : undefined;
+      if (!opener || session.dialog(opener.id)) return result(payload);
+      if (args.onDeferredOpenerSnapshot) {
+        args.onDeferredOpenerSnapshot({
+          opener,
+          payload,
+          snapshot: snapReq,
+          remainingMs: exec.remainingMs(signal),
+        });
+        return result(payload);
+      }
+      return attachSnapshot(ops, opener, payload, {
+        snapshot: snapReq,
+        waitStep,
       });
     }
-    const candidate = session.openerTab(tab) ?? openerBefore;
-    const opener = candidate && !candidate.closed ? candidate : undefined;
-    if (!opener || session.dialog(opener.id)) return result(payload);
-    return attachSnapshot(ops, opener, payload, {
+    // Preserve explicit `snapReq.root` unconditionally so stale roots after navigation return
+    // `snapshotError` rather than silently expanding to a full-page snapshot.
+    return attachSnapshot(ops, tab, payload, {
       snapshot: snapReq,
+      preferredFrame: expectPreferredFrame ?? (payload.navigated ? undefined : lastPreferredFrame),
+      expectModal,
       waitStep,
     });
+  } finally {
+    batchMutation.end();
   }
-  // Preserve explicit `snapReq.root` unconditionally so stale roots after navigation return
-  // `snapshotError` rather than silently expanding to a full-page snapshot.
-  return attachSnapshot(ops, tab, payload, {
-    snapshot: snapReq,
-    preferredFrame: expectPreferredFrame ?? (payload.navigated ? undefined : lastPreferredFrame),
-    expectModal,
-    waitStep,
-  });
 }
 
 export async function opEvaluate(
@@ -2044,6 +2109,7 @@ export async function opEvaluate(
     });
   }
 
+  const evalMutation = session.beginTabMutation(tab);
   let evaluated;
   try {
     evaluated = await evaluateScript(frame, source, args.arg, {
@@ -2082,7 +2148,7 @@ export async function opEvaluate(
                         saveSignal.throwIfAborted();
                         assertCurrent();
                       },
-                      (commit) => session.holdQueue(commit),
+                      (commit) => session.holdCurrent(commit),
                     ),
                   'Saving streamed artifact',
                   signal,
@@ -2114,6 +2180,8 @@ export async function opEvaluate(
           }
         : {}),
     });
+  } finally {
+    evalMutation.end();
   }
 
   if (args.saveAs) {
@@ -2125,7 +2193,7 @@ export async function opEvaluate(
         (saveSignal) =>
           saveEvaluateArtifact(config.downloadDir, ops.effectiveReadOnly, evaluated, args.saveAs!, {
             signal: saveSignal,
-            onCommitStart: (commit) => session.holdQueue(commit),
+            onCommitStart: (commit) => session.holdCurrent(commit),
           }),
         'Saving evaluated artifact',
         signal,
@@ -2575,7 +2643,7 @@ export async function opStorageState(
             signal: writeSignal,
             onCommitStart: (commit) => {
               saveLedger.markDispatched();
-              session.holdQueue(commit);
+              session.holdCurrent(commit);
             },
           }),
         'Writing storage state',

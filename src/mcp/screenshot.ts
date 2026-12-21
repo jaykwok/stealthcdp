@@ -26,11 +26,11 @@ export type ScreenshotFormat = 'png' | 'jpeg' | 'webp';
 /** Maximum raw image bytes allowed for inline base64 tool responses (~6 MB base64, safely under 8 MiB socket cap). */
 export const MAX_INLINE_SCREENSHOT_BYTES = 4_500_000;
 /** Maximum raw image bytes allowed for disk-only (`returnImage: false`) archive screenshots. */
-export const MAX_ARCHIVE_SCREENSHOT_BYTES = 32_000_000;
+const MAX_ARCHIVE_SCREENSHOT_BYTES = 32_000_000;
 /** Default max width (in image pixels) applied by the `preview` preset when `scale`/`maxWidth` are omitted. */
-export const DEFAULT_PREVIEW_MAX_WIDTH = 1280;
+const DEFAULT_PREVIEW_MAX_WIDTH = 1280;
 /** Default compression quality applied to lossy (`jpeg`/`webp`) captures under the `preview` preset. */
-export const DEFAULT_PREVIEW_QUALITY = 80;
+const DEFAULT_PREVIEW_QUALITY = 80;
 
 export interface ScreenshotArgs {
   tabId?: string;
@@ -505,7 +505,7 @@ export async function opScreenshot(
               signal: saveSignal,
               onCommitStart: (commit) => {
                 commitStarted = true;
-                session.holdQueue(commit);
+                session.holdCurrent(commit);
               },
             },
           ),

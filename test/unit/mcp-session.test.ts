@@ -23,7 +23,7 @@ import { ActionBlockedError, ProfileInUseError, TimeoutError } from '../../src/e
 import { InputActionError, InputBlockedError } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
 import { BrowserPool } from '../../src/mcp/pool.ts';
-import { OperationQueue } from '../../src/mcp/queue.ts';
+import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
 import { McpRegistry } from '../../src/mcp/registry.ts';
 import { createBrowserMcpServer, toolError } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
@@ -101,10 +101,10 @@ async function opened(options: { operationTimeout?: number; uploadDir?: string }
   const browser = fakeBrowser();
   const fake = fakeTab(browser);
   browser.tabs.push(fake.tab);
-  const allocation = new OperationQueue();
+  const allocation = new BrowserScheduler();
   const session = new BrowserMcpSession({
     ...options,
-    acquire: async () => ({ browser, queue: allocation, release: async () => {} }),
+    acquire: async () => ({ browser, scheduler: allocation, release: async () => {} }),
   });
   await session.run(free, async () => {}, true);
   return { session, browser, allocation, ...fake };
@@ -115,27 +115,38 @@ const types = (session: BrowserMcpSession) => session.eventLog().events.map((eve
 test('an action interrupted by a dialog returns at once and keeps both queues until it settles', async () => {
   const { session, tab, emit, allocation, listeners } = await opened();
   const action = deferred<string>();
-  const reply = await session.run(free, (signal) =>
-    session.act(tab, { waitFor: 'auto', timeout: 5000, signal }, () => {
-      queueMicrotask(() => emit('Page.javascriptDialogOpening', dialog));
-      return action.promise;
-    }),
+  const reply = await session.run(
+    free,
+    (signal) =>
+      session.act(tab, { waitFor: 'auto', timeout: 5000, signal }, () => {
+        queueMicrotask(() => emit('Page.javascriptDialogOpening', dialog));
+        return action.promise;
+      }),
+    { mode: 'tab', tabId: tab.id },
   );
   expect(reply.result).toBeUndefined();
   expect(reply.summary).toMatchObject({ tabId: 't1', pending: true, dialog: { type: 'confirm' } });
   expect(listeners()).toBe(2); // The two dialog listeners stay installed between actions.
   expect(session.status().queuedOperations).toBe(1);
-  expect(allocation.size).toBe(1);
+  expect(allocation.activeTabs).toBe(1);
 
   const history: string[] = [];
-  const next = session.run(free, async () => {
-    history.push('next');
-  });
+  const next = session.run(
+    free,
+    async () => {
+      history.push('next');
+    },
+    { mode: 'tab', tabId: tab.id },
+  );
   // A waiting operation stays cancellable.
   const controller = new AbortController();
-  const cancelled = session.run(controller.signal, async () => {
-    history.push('cancelled');
-  });
+  const cancelled = session.run(
+    controller.signal,
+    async () => {
+      history.push('cancelled');
+    },
+    { mode: 'tab', tabId: tab.id },
+  );
   controller.abort(new Error('Client cancelled'));
   await expect(cancelled).rejects.toThrow('Client cancelled');
   // The interrupt path answers dialogs meanwhile.
@@ -151,7 +162,7 @@ test('an action interrupted by a dialog returns at once and keeps both queues un
   expect(types(session)).toContain('action-completed');
   await tick();
   expect(session.status().queuedOperations).toBe(0);
-  expect(allocation.size).toBe(0);
+  expect(allocation.activeTabs).toBe(0);
   await session.dispose();
 });
 
@@ -1063,7 +1074,7 @@ test('BrowserMcpSession configures downloadDir on pre-existing tabs and updates 
     exposeExistingTabs: true,
     acquire: async () => ({
       browser,
-      queue: new OperationQueue(16),
+      scheduler: new BrowserScheduler({ queueLimit: 16 }),
       release: async () => {},
     }),
   });
@@ -1162,7 +1173,7 @@ test('concurrent getBrowser() waits for prepareContext() and shares failure roll
     acquire: async () => ({
       browser: browser as unknown as Browser,
       context: context as unknown as Browser['defaultContext'],
-      queue: new OperationQueue(16),
+      scheduler: new BrowserScheduler({ queueLimit: 16 }),
       release: async () => {
         releases++;
       },
@@ -1206,7 +1217,7 @@ test('BrowserMcpSession does not eagerly configure defaultContext when no existi
     downloadDir: '/tmp/stealthcdp-dl',
     acquire: async () => ({
       browser: browser as unknown as Browser,
-      queue: new OperationQueue(16),
+      scheduler: new BrowserScheduler({ queueLimit: 16 }),
       release: async () => {},
     }),
   });
@@ -1804,7 +1815,7 @@ test('browser_navigate(open) performs controlled auto-recovery for exited owned 
       const browser = await Browser.connect({ endpoint: extChrome.endpoint, signal });
       return {
         browser,
-        queue: new OperationQueue(8),
+        scheduler: new BrowserScheduler({ queueLimit: 8 }),
         release: async () => browser.close(),
       };
     },

@@ -527,37 +527,40 @@ async function withModifiers<T>(
   activate: () => Promise<void>,
   modifierOptions: () => InputOptions,
   work: () => Promise<T>,
+  withInput: <R>(label: string, fn: () => Promise<R>) => Promise<R>,
 ): Promise<T> {
   if (!modifiers?.length) return work();
-  const unique = [...new Set(modifiers)];
-  const held: string[] = [];
-  let workDone = false;
-  try {
-    await activate();
-    for (const mod of unique) {
-      await tab.keyboard.down(mod, modifierOptions());
-      held.push(mod);
-    }
-    const res = await work();
-    workDone = true;
-    return res;
-  } finally {
-    let releaseErr: unknown;
-    for (const mod of held.reverse()) {
-      try {
-        await tab.keyboard.up(mod, { timeout: 2000 });
-      } catch (err) {
-        releaseErr ??= err;
+  return withInput('Applying modifier keys', async () => {
+    const unique = [...new Set(modifiers)];
+    const held: string[] = [];
+    let workDone = false;
+    try {
+      await activate();
+      for (const mod of unique) {
+        await tab.keyboard.down(mod, modifierOptions());
+        held.push(mod);
+      }
+      const res = await work();
+      workDone = true;
+      return res;
+    } finally {
+      let releaseErr: unknown;
+      for (const mod of held.reverse()) {
+        try {
+          await tab.keyboard.up(mod, { timeout: 2000 });
+        } catch (err) {
+          releaseErr ??= err;
+        }
+      }
+      if (releaseErr && !tab.closed) {
+        throw new ModifierReleaseError(
+          `Failed to release modifier key after ${workDone ? 'completed' : 'interrupted'} click`,
+          workDone,
+          releaseErr,
+        );
       }
     }
-    if (releaseErr && !tab.closed) {
-      throw new ModifierReleaseError(
-        `Failed to release modifier key after ${workDone ? 'completed' : 'interrupted'} click`,
-        workDone,
-        releaseErr,
-      );
-    }
-  }
+  });
 }
 
 async function enrichErrorWithDiagnostics(
@@ -675,6 +678,40 @@ export async function executeInteractionStep(options: {
       assertPins(pins);
     },
   });
+  const withBoundedInput = async <T>(label: string, fn: () => Promise<T>): Promise<T> => {
+    const wait = nextWait();
+    let acquired!: () => void;
+    let abandoned = false;
+    const entered = new Promise<void>((resolve) => {
+      acquired = resolve;
+    });
+    let resolveFn!: (value: T) => void;
+    let rejectFn!: (error: unknown) => void;
+    const fnResult = new Promise<T>((resolve, reject) => {
+      resolveFn = resolve;
+      rejectFn = reject;
+    });
+    const work = tab.withInput(async () => {
+      if (abandoned) return;
+      acquired();
+      try {
+        nextWait();
+        resolveFn(await fn());
+      } catch (error) {
+        rejectFn(error);
+        throw error;
+      }
+    });
+    work.catch(() => {});
+    try {
+      await bounded(Promise.race([entered, work]), wait, label);
+    } catch (error) {
+      abandoned = true;
+      fnResult.catch(() => {});
+      throw error;
+    }
+    return fnResult;
+  };
   const activateWithPins = async (...pins: DocumentPin[]) => {
     assertPins(pins);
     const slice = nextWait();
@@ -1100,6 +1137,7 @@ export async function executeInteractionStep(options: {
                   clickCount: step.clickCount ?? 1,
                   ...pinnedInputWait(...pins),
                 }),
+              withBoundedInput,
             );
           } catch (error) {
             await disarmProbe();
@@ -1137,19 +1175,22 @@ export async function executeInteractionStep(options: {
           ...pinnedInputWait(mainPin),
           onFirstDispatch: markDispatchedOnly,
         });
-        if (!step.modifiers?.length) await activateWithPins(mainPin);
-        await withModifiers(
-          tab,
-          step.modifiers,
-          () => activateWithPins(mainPin),
-          modifierWait,
-          () =>
-            tab.mouse.click(step.x, step.y, {
-              button: step.button ?? 'left',
-              clickCount: step.clickCount ?? 1,
-              ...pinnedInputWait(mainPin),
-            }),
-        );
+        await withBoundedInput('Clicking coordinates', async () => {
+          if (!step.modifiers?.length) await activateWithPins(mainPin);
+          await withModifiers(
+            tab,
+            step.modifiers,
+            () => activateWithPins(mainPin),
+            modifierWait,
+            () =>
+              tab.mouse.click(step.x, step.y, {
+                button: step.button ?? 'left',
+                clickCount: step.clickCount ?? 1,
+                ...pinnedInputWait(mainPin),
+              }),
+            withBoundedInput,
+          );
+        });
         return {
           receipt: { action: 'click_at', point: { x: step.x, y: step.y } },
           preferredFrame: tab.mainFrame,
@@ -1181,8 +1222,10 @@ export async function executeInteractionStep(options: {
         }
         const mainPin = captureDocumentPin(tab.mainFrame);
         await guard();
-        await activateWithPins(mainPin);
-        await tab.mouse.move(step.x!, step.y!, pinnedInputWait(mainPin));
+        await withBoundedInput('Moving pointer', async () => {
+          await activateWithPins(mainPin);
+          await tab.mouse.move(step.x!, step.y!, pinnedInputWait(mainPin));
+        });
         if (!baselineCaptured) {
           recordNoOpBaseline(batchState, 'Preceding hover step did not dispatch pointer movement');
         }
@@ -1236,8 +1279,10 @@ export async function executeInteractionStep(options: {
           const toPt = toResolved
             ? await toResolved.element.clickablePoint(nextWait())
             : (step.to as { x: number; y: number });
-          await activateWithPins(...pins);
-          await tab.mouse.drag(fromPt, toPt, step.steps, pinnedInputWait(...pins));
+          await withBoundedInput('Dragging pointer', async () => {
+            await activateWithPins(...pins);
+            await tab.mouse.drag(fromPt, toPt, step.steps, pinnedInputWait(...pins));
+          });
           return {
             receipt: { action: 'drag', from: fromPt, to: toPt, html5: false },
             preferredFrame: toResolved?.element.frame ?? tab.mainFrame,
@@ -1390,34 +1435,38 @@ export async function executeInteractionStep(options: {
                 fromFile,
               });
             }
-            await activateWithPins(preGuardPin);
             const noRefWait = pinnedInputWait(preGuardPin);
-            const finished = await finishTextEdit({
-              baseReceipt: { action: 'type', typed: true },
-              mainGenBefore,
-              submit: true,
-              submitWait: noRefWait,
-              writtenText: text,
-              fromFile,
+            const finished = await withBoundedInput('Submitting text', async () => {
+              await activateWithPins(preGuardPin);
+              return finishTextEdit({
+                baseReceipt: { action: 'type', typed: true },
+                mainGenBefore,
+                submit: true,
+                submitWait: noRefWait,
+                writtenText: text,
+                fromFile,
+              });
             });
             if (!baselineCaptured) {
               recordNoOpBaseline(batchState, 'Preceding empty type step did not dispatch input');
             }
             return finished;
           }
-          await activateWithPins(preGuardPin);
           const noRefWait = pinnedInputWait(preGuardPin);
-          await tab.keyboard.type(text, {
-            ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
-            ...noRefWait,
-          });
-          return finishTextEdit({
-            baseReceipt: { action: 'type', typed: true },
-            mainGenBefore,
-            submit: step.submit,
-            submitWait: noRefWait,
-            writtenText: text,
-            fromFile,
+          return withBoundedInput('Typing text', async () => {
+            await activateWithPins(preGuardPin);
+            await tab.keyboard.type(text, {
+              ...(step.keyDelay ? { keyDelay: step.keyDelay } : {}),
+              ...noRefWait,
+            });
+            return finishTextEdit({
+              baseReceipt: { action: 'type', typed: true },
+              mainGenBefore,
+              submit: step.submit,
+              submitWait: noRefWait,
+              writtenText: text,
+              fromFile,
+            });
           });
         });
       }
@@ -1425,43 +1474,45 @@ export async function executeInteractionStep(options: {
       case 'press_key': {
         const mainPin = captureDocumentPin(tab.mainFrame);
         await guard();
-        await activateWithPins(mainPin);
-        const repeat = step.repeat ?? 1;
-        const mainGenBefore = tab.mainFrame.generation;
-        let completedRepeats = 0;
-        try {
-          for (let i = 0; i < repeat; i++) {
-            const interrupted = i > 0 ? interruptionReason(mainGenBefore) : undefined;
-            if (interrupted) {
-              return {
-                receipt: {
-                  action: 'press_key',
-                  pressed: step.key,
-                  completedRepeats,
-                  interruptedBy: interrupted,
-                },
-              };
+        return withBoundedInput('Pressing key', async () => {
+          await activateWithPins(mainPin);
+          const repeat = step.repeat ?? 1;
+          const mainGenBefore = tab.mainFrame.generation;
+          let completedRepeats = 0;
+          try {
+            for (let i = 0; i < repeat; i++) {
+              const interrupted = i > 0 ? interruptionReason(mainGenBefore) : undefined;
+              if (interrupted) {
+                return {
+                  receipt: {
+                    action: 'press_key',
+                    pressed: step.key,
+                    completedRepeats,
+                    interruptedBy: interrupted,
+                  },
+                };
+              }
+              await tab.keyboard.press(step.key, pinnedInputWait(mainPin));
+              completedRepeats++;
             }
-            await tab.keyboard.press(step.key, pinnedInputWait(mainPin));
-            completedRepeats++;
+          } catch (error) {
+            if (completedRepeats > 0) {
+              throw new EnrichedStepError(error, {
+                completedRepeats,
+                requestedRepeats: repeat,
+                retryable: false,
+              });
+            }
+            throw error;
           }
-        } catch (error) {
-          if (completedRepeats > 0) {
-            throw new EnrichedStepError(error, {
-              completedRepeats,
-              requestedRepeats: repeat,
-              retryable: false,
-            });
-          }
-          throw error;
-        }
-        return {
-          receipt: {
-            action: 'press_key',
-            pressed: step.key,
-            ...(repeat > 1 ? { repeat, completedRepeats } : {}),
-          },
-        };
+          return {
+            receipt: {
+              action: 'press_key',
+              pressed: step.key,
+              ...(repeat > 1 ? { repeat, completedRepeats } : {}),
+            },
+          };
+        });
       }
 
       case 'select': {
@@ -1562,7 +1613,7 @@ export async function executeInteractionStep(options: {
             step.to === undefined);
         if (onlyIntoView) {
           if (!resolved) throw new TypeError('scroll to="intoView" requires ref');
-          await tab.withInput(async () => {
+          await withBoundedInput('Scrolling into view', async () => {
             const activateWait = stepBudget();
             await bounded(tab.activate(), activateWait, 'Activating tab');
             assertDocumentPin(session, tab, preGuardPin, step.action);
@@ -1698,7 +1749,7 @@ export async function executeInteractionStep(options: {
                 'No unobstructed wheel anchor found inside the scroll container',
               );
             }
-            return tab.withInput(async () => {
+            return withBoundedInput('Scrolling container', async () => {
               const activateWait = stepBudget();
               await bounded(tab.activate(), activateWait, 'Activating tab');
               assertDocumentPin(session, tab, preGuardPin, step.action);
@@ -1752,7 +1803,7 @@ export async function executeInteractionStep(options: {
               ? inspectContainer(tab.session, scrollerNodeId, innerBefore!.frameId)
               : readDocumentScrollMetrics(tab, stepBudget());
           dispatchWheel = (dx, dy) =>
-            tab.withInput(async () => {
+            withBoundedInput('Scrolling page', async () => {
               const activateWait = stepBudget();
               await bounded(tab.activate(), activateWait, 'Activating tab');
               assertDocumentPin(session, tab, preGuardPin, step.action);

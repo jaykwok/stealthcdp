@@ -6,6 +6,7 @@ import {
   INSPECT_MCP_TOOLS,
   type BrowserMcpExtension,
   type RunBrowserOptions,
+  type RunScheduleOptions,
 } from './session.ts';
 import { buildActExpectSchema, conditionSchema } from './conditions.ts';
 import { frameIdSchema, frameLocatorSchema, locatorSchema, refSchema } from './targets.ts';
@@ -42,7 +43,9 @@ import {
   saveAsArtifactSchema,
   scriptArgSchema,
   scriptFileSchema,
+  validateFindArgs,
   validateNavigateArgs,
+  validateWaitArgs,
   scriptSourceSchema,
   snapshotModeEnum,
   storageNameSchema,
@@ -52,10 +55,12 @@ import {
   waitForEnum,
   waitUntilSchema,
   writeAnnotations,
+  type DeferredOpenerSnapshot,
   type McpOpsContext,
 } from './operations.ts';
+import { DisconnectedError, TimeoutError } from '../errors.ts';
 import { buildSingleStepSchema, executeInteractionStep } from './step-executor.ts';
-import { opScreenshot } from './screenshot.ts';
+import { opScreenshot, resolveScreenshotOptions } from './screenshot.ts';
 import type { Tab } from '../page/tab.ts';
 
 export interface AgentToolReqContext {
@@ -88,6 +93,9 @@ export interface AgentToolsetRegistrationContext {
     context: AgentToolReqContext,
     task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
     opts?: {
+      mode?: RunScheduleOptions['mode'];
+      tabId?: string;
+      blockInterrupts?: boolean;
       open?: boolean | RunBrowserOptions;
       interrupt?: boolean;
       timeout?: number;
@@ -99,6 +107,7 @@ export interface AgentToolsetRegistrationContext {
     context: AgentToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
     signal?: AbortSignal,
+    setupSignal?: AbortSignal,
   ) => Promise<T>;
   runWithProgress: <T>(
     context: AgentToolReqContext,
@@ -274,7 +283,10 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       },
       async (args, context) => {
         if (autoConnectOnObserve && !session.started) {
-          return runTool(context, (signal) => opTabs(ops, args, signal), { open: true });
+          return runTool(context, (signal) => opTabs(ops, args, signal), {
+            mode: 'read',
+            open: true,
+          });
         }
         try {
           return await runInterrupt(context, async (signal) => opTabs(ops, args, signal));
@@ -329,6 +341,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       async (args, context) =>
         runTool(context, (signal, exec) => opSnapshot(ops, args, signal, exec), {
           ...observeRunOpts,
+          mode: 'tab',
+          tabId: args.tabId,
           timeout: args.timeout,
           label: 'Snapshot',
         }),
@@ -355,12 +369,20 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         }),
         annotations: readAnnotations,
       },
-      async (args, context) =>
-        runTool(context, (signal, exec) => opFind(ops, args, signal, exec), {
+      async (args, context) => {
+        try {
+          validateFindArgs(args);
+        } catch (error) {
+          return toolError(error);
+        }
+        return runTool(context, (signal, exec) => opFind(ops, args, signal, exec), {
           ...observeRunOpts,
+          mode: 'tab',
+          tabId: args.tabId,
           timeout: args.timeout,
           label: 'Finding elements',
-        }),
+        });
+      },
     );
   }
 
@@ -381,6 +403,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       async (args, context) =>
         runTool(context, (signal, exec) => opRead(ops, args, signal, exec), {
           ...observeRunOpts,
+          mode: 'tab',
+          tabId: args.tabId,
           timeout: args.timeout,
           label: 'Reading elements',
         }),
@@ -408,12 +432,20 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         }),
         annotations: readAnnotations,
       },
-      async (args, context) =>
-        runTool(context, (signal, exec) => opWaitStructured(ops, args, signal, exec), {
+      async (args, context) => {
+        try {
+          validateWaitArgs(args);
+        } catch (error) {
+          return toolError(error);
+        }
+        return runTool(context, (signal, exec) => opWaitStructured(ops, args, signal, exec), {
           ...observeRunOpts,
+          mode: 'tab',
+          tabId: args.tabId,
           timeout: args.timeout,
           label: 'browser_wait',
-        }),
+        });
+      },
     );
   }
 
@@ -465,17 +497,25 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             }
           : readAnnotations,
       },
-      async (args, context) =>
-        runTool(
+      async (args, context) => {
+        try {
+          resolveScreenshotOptions(args as Parameters<typeof opScreenshot>[1]);
+        } catch (error) {
+          return toolError(error);
+        }
+        return runTool(
           context,
           (signal, exec) =>
             opScreenshot(ops, args as Parameters<typeof opScreenshot>[1], signal, exec),
           {
             ...observeRunOpts,
+            mode: 'tab',
+            tabId: args.tabId,
             timeout: args.timeout < ops.limit ? args.timeout : undefined,
             label: 'Screenshot',
           },
-        ),
+        );
+      },
     );
   }
 
@@ -533,6 +573,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               args.action === 'open' ? { openGuarded, browserRecovered } : undefined,
             ),
           {
+            mode: args.action === 'open' ? 'open' : 'tab',
+            ...(args.action !== 'open' ? { tabId: args.tabId } : {}),
             open:
               args.action === 'open'
                 ? {
@@ -623,7 +665,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               : mayUseChunked
                 ? ops.chunkedToolTimeout
                 : ops.defaultToolTimeout);
-          return await runTool(
+          let deferredOpenerSnap: DeferredOpenerSnapshot | undefined;
+          const actReply = await runTool(
             context,
             (signal, exec) =>
               opActSteps(
@@ -634,11 +677,49 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                   waitFor: args.waitFor,
                   prepared: prepared.batch,
                   timeout: args.timeout,
+                  onDeferredOpenerSnapshot: (req) => {
+                    deferredOpenerSnap = req;
+                  },
                 },
                 signal,
                 exec,
               ),
-            { timeout: initialTimeout, label: 'Browser action' },
+            { mode: 'tab', tabId: args.tabId, timeout: initialTimeout, label: 'Browser action' },
+          );
+          if (!deferredOpenerSnap) return actReply;
+          const deferred = deferredOpenerSnap;
+          if (deferred.remainingMs !== undefined && deferred.remainingMs <= 0) {
+            return result({
+              ...deferred.payload,
+              snapshotError: new TimeoutError('Browser action timed out').message,
+            });
+          }
+          return await runTool(
+            context,
+            async (runSignal, snapExec) => {
+              if (deferred.opener.closed || session.dialog(deferred.opener.id)) {
+                return result(deferred.payload);
+              }
+              return attachSnapshot(ops, deferred.opener, deferred.payload, {
+                snapshot: deferred.snapshot,
+                waitStep: snapExec.step(runSignal),
+              });
+            },
+            {
+              mode: 'tab',
+              tabId: deferred.opener.id,
+              timeout: deferred.remainingMs,
+              label: 'Opener snapshot',
+              onError: (error) => {
+                if (error instanceof DisconnectedError && deferred.opener.closed) {
+                  return result(deferred.payload);
+                }
+                return result({
+                  ...deferred.payload,
+                  snapshotError: error instanceof Error ? error.message : String(error),
+                });
+              },
+            },
           );
         } catch (error) {
           return toolError(error);
@@ -653,7 +734,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       'browser_dialog',
       {
         description:
-          'Accept or dismiss an open JavaScript alert/confirm/prompt/beforeunload dialog. Bypasses the action queue so dialog-blocked actions can settle.',
+          'Accept or dismiss an open JavaScript alert/confirm/prompt/beforeunload dialog. Runs on the interrupt lane so dialog-blocked tab actions can settle.',
         inputSchema: z.strictObject(
           {
             tabId: optionalTabId,
@@ -679,33 +760,47 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             try {
               let outcome: { tab: Tab; data: Record<string, unknown> };
               try {
-                // Keep browser_dialog on the interrupt lane so dialog-blocked actions never deadlock.
-                outcome = await session.interrupt(context.mcpReq.signal, async (signal) => {
-                  await progress(1, 'Running');
-                  session.assertNoRemoteHandoff();
-                  exec.linkSignal(signal);
-                  const resolvedTab = await exec.boundedSignal(
-                    (resolveSignal) => session.resolveDialogTab(args.tabId, resolveSignal),
-                    'Resolving dialog tab',
-                    signal,
-                  );
-                  const { receipt } = await executeInteractionStep({
-                    session,
-                    tab: resolvedTab,
-                    step: { action: 'dialog', accept: args.accept, promptText: args.promptText },
-                    exec,
-                    signal,
-                    guardAction,
-                    batch: { stepIndex: 0, totalSteps: 1 },
-                  });
-                  return {
-                    tab: resolvedTab,
-                    data: {
-                      ...receipt,
-                      ...session.tabInfo(resolvedTab, 'compact'),
-                    },
-                  };
-                });
+                // Keep browser_dialog on the interrupt lane so dialog-blocked actions never deadlock,
+                // while bounding wait behind active destructive teardown by the tool deadline.
+                outcome = await session.interrupt(
+                  context.mcpReq.signal,
+                  async (signal) => {
+                    await progress(1, 'Running');
+                    session.assertNoRemoteHandoff();
+                    exec.linkSignal(signal);
+                    const resolvedTab = await exec.boundedSignal(
+                      (resolveSignal) => session.resolveDialogTab(args.tabId, resolveSignal),
+                      'Resolving dialog tab',
+                      signal,
+                    );
+                    const dialogMutation = session.beginTabMutation(resolvedTab);
+                    try {
+                      const { receipt } = await executeInteractionStep({
+                        session,
+                        tab: resolvedTab,
+                        step: {
+                          action: 'dialog',
+                          accept: args.accept,
+                          promptText: args.promptText,
+                        },
+                        exec,
+                        signal,
+                        guardAction,
+                        batch: { stepIndex: 0, totalSteps: 1 },
+                      });
+                      return {
+                        tab: resolvedTab,
+                        data: {
+                          ...receipt,
+                          ...session.tabInfo(resolvedTab, 'compact'),
+                        },
+                      };
+                    } finally {
+                      dialogMutation.end();
+                    }
+                  },
+                  exec.signal,
+                );
               } catch (stepError) {
                 return toolError(stepError);
               }
@@ -721,6 +816,7 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
                       waitStep: exec.step(runSignal),
                     });
                   },
+                  { mode: 'tab', tabId: outcome.tab.id },
                 );
               } catch (error) {
                 return result({
@@ -752,8 +848,15 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         }),
         annotations: writeAnnotations,
       },
-      async (args, context) =>
-        runTool(
+      async (args, context) => {
+        if (args.tabId === 'active') {
+          return toolError(
+            new TypeError(
+              'browser_close_tab requires an explicit tabId such as "t1", not "active"',
+            ),
+          );
+        }
+        return runTool(
           context,
           (signal, exec) =>
             opNavigate(
@@ -769,10 +872,13 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               exec,
             ),
           {
+            mode: 'tab',
+            tabId: args.tabId,
             timeout: args.timeout >= ops.limit ? undefined : args.timeout,
             label: 'browser_close_tab',
           },
-        ),
+        );
+      },
     );
   }
 
@@ -858,6 +964,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               exec,
             ),
           {
+            mode: 'tab',
+            tabId: args.tabId,
             timeout: args.timeout,
             label: 'Script evaluation',
             onError: (error) =>
@@ -903,6 +1011,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
               exec,
             ),
           {
+            mode: 'tab',
+            tabId: args.tabId,
             timeout: args.timeout,
             label: 'Script evaluation',
             onError: (error) =>
@@ -930,7 +1040,11 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         annotations: readAnnotations,
       },
       async (args, context) =>
-        runTool(context, (signal) => opNetworkRead(ops, args, signal), observeRunOpts),
+        runTool(context, (signal) => opNetworkRead(ops, args, signal), {
+          ...observeRunOpts,
+          mode: 'tab',
+          tabId: args.tabId,
+        }),
     );
   }
 
@@ -955,7 +1069,11 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         annotations: readAnnotations,
       },
       async (args, context) =>
-        runTool(context, (signal) => opConsoleRead(ops, args, signal), observeRunOpts),
+        runTool(context, (signal) => opConsoleRead(ops, args, signal), {
+          ...observeRunOpts,
+          mode: 'tab',
+          tabId: args.tabId,
+        }),
     );
   }
 
@@ -986,12 +1104,23 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
         }),
         annotations: writeAnnotations,
       },
-      async (args, context) =>
-        runTool(
-          context,
-          (signal, exec) => opCapture(ops, args as Parameters<typeof opCapture>[1], signal, exec),
-          { timeout: args.timeout, label: 'Capture' },
-        ),
+      async (args, context) => {
+        const capArgs = args as Parameters<typeof opCapture>[1];
+        if (
+          capArgs.includeRuntime !== undefined &&
+          (capArgs.channel !== 'console' || capArgs.action !== 'start')
+        ) {
+          return toolError(
+            new TypeError('includeRuntime is only supported for channel="console" action="start"'),
+          );
+        }
+        return runTool(context, (signal, exec) => opCapture(ops, capArgs, signal, exec), {
+          mode: 'tab',
+          tabId: args.tabId,
+          timeout: args.timeout,
+          label: 'Capture',
+        });
+      },
     );
   }
 
@@ -1012,6 +1141,8 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
       },
       async (args, context) =>
         runTool(context, (signal, exec) => opNetworkBody(ops, args, signal, exec), {
+          mode: 'tab',
+          tabId: args.tabId,
           timeout: args.timeout,
           label: 'Network body',
         }),
@@ -1237,6 +1368,20 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             }
           },
           {
+            mode:
+              args.command.action === 'close_browser' ||
+              args.command.action === 'storage_clear_site_data' ||
+              args.command.action === 'storage_save' ||
+              args.command.action === 'storage_restore'
+                ? 'exclusive'
+                : 'tab',
+            ...(args.command.action === 'close_browser' ? { blockInterrupts: true } : {}),
+            ...('tabId' in args.command &&
+            args.command.action !== 'storage_clear_site_data' &&
+            args.command.action !== 'storage_save' &&
+            args.command.action !== 'storage_restore'
+              ? { tabId: args.command.tabId }
+              : {}),
             timeout:
               args.command.action === 'close_browser' && args.timeout >= ops.limit
                 ? undefined

@@ -2,6 +2,37 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.6.0 — 2026-12-21
+
+### Breaking Changes
+
+- **Native multi-tab concurrency in MCP / CLI by default (`src/mcp/scheduler.ts`, `src/mcp/session.ts`, `src/mcp/pool.ts`, `src/mcp/server.ts`, `src/mcp/agent-tools.ts`)**:
+  - Replaced the single global session/browser operation queue with a 5-level per-tab scheduler (`Session LifecycleBarrier` → `Browser LifecycleBarrier` → per-`targetId` FIFO `OperationQueue` → Browser `ConcurrencyGate` defaulting to `maxConcurrentTabs = 4` → existing connection-wide `InputCoordinator`). Distinct tabs now execute navigation, waits, snapshots, screenshots, and scripts in parallel by default while same-tab operations remain strictly FIFO and managed mouse/keyboard input stays connection-serialized.
+  - Set `maxConcurrentTabs: 1` (or CLI `--max-concurrent-tabs 1`) to restore single-tab serial page execution. Note that `maxConcurrentTabs: 1` restores serial page execution only; v0.6.0 metadata/interrupt routing, single-bind `active` resolution, and conservative `newTabs` attribution semantics remain active.
+  - Removed `BrowserAllocation.queue` in favor of `BrowserAllocation.scheduler` (`BrowserScheduler`), removed the legacy global session `OperationQueue`, and replaced global `session.holdQueue()` with operation-scoped `session.holdCurrent()` so post-return background cleanup holds only the originating tab's queue and lifecycle read lock without blocking sibling tabs.
+  - **`active` tab resolution now binds once at scheduling time**: When `tabId` is omitted or `"active"`, the target CDP `targetId` is resolved once before entering that tab's FIFO queue and re-verified when execution begins (failing with `DisconnectedError` if the bound tab closed while queued rather than drifting to another tab). Concurrent multi-tab callers should pass explicit `tabId` values (`t1`, `t2`), and sequential dependent calls (such as `open` followed by `snapshot("active")`) must await the earlier call.
+  - **Strict `newTabs` and `expect.newTab` attribution under concurrency (`src/mcp/session.ts`, `src/mcp/operations.ts`, `src/mcp/conditions.ts`)**: Unified all three modules onto `session.attributedNewTabs()`. New tabs with explicit CDP `openerId` match strictly by `openerId === tab.id`; explicitly `open`-created tabs are never attributed to unrelated tab actions; and unattributed no-opener tabs (such as `rel="noopener"`) fall back to set-difference only when no competing tab mutation (including `browser_evaluate` / `browser_run_script` / `browser_dialog`) or explicit `open` overlapped at any point during the observation window.
+  - Node.js SDK (`Browser`, `Tab`, `Element`, `Locator`) and `stealthcdp/raw` (`TargetSession`) keep their existing free-async programming semantics with zero implicit per-tab locks.
+
+### Added
+
+- **Per-tab MCP concurrency scheduler, unified tab lifecycle tracker & `--max-concurrent-tabs` (`src/mcp/scheduler.ts`, `src/mcp/tab-lifecycle.ts`, `src/mcp/queue.ts`, `src/mcp/manager.ts`, `src/cli/server-args.ts`, `src/mcp/cli.ts`, `src/browser/browser.ts`)**:
+  - Added `BrowserScheduler`, writer-preferring `LifecycleBarrier` (with interrupt bypass while active readers exist so `browser_dialog`, `browser_downloads`, `browser_tabs`, and `browser_handoff` completion can unblock dialog-stuck tabs, priority for waiting destructive writers once active readers drain, and deadline-bounded waiting during active teardown), FIFO `ConcurrencyGate`, and shared `WaitBudget` enforcing aggregate `queueLimit` (default `32`) across session and browser scheduler queues without penalizing parallel unblocked tabs or letting queued ops on one tab consume permits needed by other tabs.
+  - Added `maxConcurrentTabs` option (`BrowserMcpOptions`, `BrowserSessionManagerOptions`, `BrowserPool`) and CLI/server flag `--max-concurrent-tabs N` (default `4`).
+  - Added `OperationQueue.retire()` (with `retireSignal` aborting Level-4 permit waits) and `OperationQueue.claim()`, so closing a tab immediately rejects queued operations on that tab (while retaining target FIFO ownership via `holdTab` if `close_tab` times out in flight without holding lifecycle read locks itself; already-admitted waiters still bound graceful `session.release()` by their deadline while `session.dispose()` cancels immediately), and `browser_navigate({ action: "open" })` obeys `maxConcurrentTabs` even across consecutive create timeouts (`holdPermit`), keeps early `about:blank` `Target.targetCreated` targets unrunnable until `Target.createTarget` replies and synchronously claims their FIFO slot, closes late replies for both foreground and background `open` timeouts (unhiding any live target if close is refused so `browser_tabs` can recover it), coordinates foreground `Target.createTarget` and all cross-tab input activations with `browser.input` (releasing `browser.input` if a foreground create stalls past caller timeout), and tracks a monotonic `frontTab` activation epoch in `Browser`/`Tab` so late `Page.bringToFront` replies never corrupt cached focus.
+  - Decoupled `recoverExitedBrowser` from read locks (no read-to-write lock upgrade) using double-checked Session write locks so concurrent `open` calls after browser exit recover once with zero duplicate launches.
+  - Scoped lifecycle write barriers to Session level for `session.release()`, `close_browser`, `handoff`, and `storage_*`, enforced Level-2 Browser write barriers on browser teardown (`BrowserPool.closeEntry`), scheduled post-close opener snapshots on the opener tab's Level-3 FIFO queue, and isolated per-allocation tab/download/target event listeners by monotonic allocation generation so stale callbacks after `release()` never contaminate a replacement browser or scheduler.
+  - Added comprehensive offline concurrency regression suite in `test/unit/mcp-concurrency.test.ts`.
+
+### Changed
+
+- **Static pre-validation before tab scheduling (`src/mcp/agent-tools.ts`, `src/mcp/operations.ts`)**: Validated static arguments for `browser_navigate`, `browser_close_tab`, `browser_find`, `browser_wait`, `browser_screenshot`, and `browser_capture` before resolving `tabId` or acquiring scheduler locks so invalid arguments fail fast with `TypeError`.
+- **Aligned npm package metadata (`package.json`)**: Updated package `description` and `keywords` to match the repository summary (`Low-trace Chrome & Edge automation over CDP without Runtime.enable — TypeScript SDK, MCP server, and daemon CLI for AI agents`).
+
+### Docs
+
+- **Multi-tab concurrency & migration documentation (`README.md`, `README.zh-CN.md`, `docs/mcp.md`, `docs/zh-CN/mcp.md`)**: Documented the 5-level MCP/CLI concurrency scheduler, `--max-concurrent-tabs`, scoped lifecycle barriers, interrupt bypass, `active` bind-once semantics, and conservative `newTabs` attribution rules in both English and Simplified Chinese.
+
 ## 0.5.2 — 2026-12-19
 
 ### Breaking Changes

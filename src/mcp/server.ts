@@ -38,6 +38,7 @@ import {
   resolveToolsetPolicy,
   type BrowserActionContext,
   type RunBrowserOptions,
+  type RunScheduleOptions,
 } from './session.ts';
 export {
   AGENT_EXTENSION_TOOLS,
@@ -452,7 +453,7 @@ function createBrowserMcpServerInternal(
   const runQueued = <T>(
     context: AgentToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
-    open: boolean | RunBrowserOptions = false,
+    schedule: boolean | RunBrowserOptions | RunScheduleOptions = false,
     setupSignal?: AbortSignal,
   ): Promise<T> =>
     runWithProgress(context, (progress) =>
@@ -463,24 +464,32 @@ function createBrowserMcpServerInternal(
           await progress(1, 'Running');
           return task(runSignal);
         },
-        open,
+        schedule,
       ),
     );
   const runInterrupt = <T>(
     context: AgentToolReqContext,
     task: (signal: AbortSignal) => Promise<T>,
     signal: AbortSignal = context.mcpReq.signal,
+    setupSignal?: AbortSignal,
   ): Promise<T> =>
     runWithProgress(context, (progress) =>
-      session.interrupt(signal, async (intSignal) => {
-        await progress(1, 'Running');
-        return task(intSignal);
-      }),
+      session.interrupt(
+        signal,
+        async (intSignal) => {
+          await progress(1, 'Running');
+          return task(intSignal);
+        },
+        setupSignal,
+      ),
     );
   const runTool = async (
     context: AgentToolReqContext,
     task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
     opts?: {
+      mode?: RunScheduleOptions['mode'];
+      tabId?: string;
+      blockInterrupts?: boolean;
       open?: boolean | RunBrowserOptions;
       interrupt?: boolean;
       timeout?: number;
@@ -500,9 +509,18 @@ function createBrowserMcpServerInternal(
         exec.linkSignal(signal);
         return task(signal, exec);
       };
-      return await (opts?.interrupt
-        ? runInterrupt(context, execute, context.mcpReq.signal)
-        : runQueued(context, execute, opts?.open, exec.signal));
+      if (opts?.interrupt || opts?.mode === 'interrupt') {
+        return await runInterrupt(context, execute, context.mcpReq.signal, exec.signal);
+      }
+      const openOpts =
+        typeof opts?.open === 'boolean' ? (opts.open ? { open: true } : {}) : (opts?.open ?? {});
+      const schedule: RunScheduleOptions = {
+        ...openOpts,
+        ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
+        ...(opts?.tabId !== undefined ? { tabId: opts.tabId } : {}),
+        ...(opts?.blockInterrupts ? { blockInterrupts: true } : {}),
+      };
+      return await runQueued(context, execute, schedule, exec.signal);
     } catch (error) {
       return opts?.onError ? opts.onError(error) : toolError(error);
     } finally {
@@ -567,21 +585,23 @@ function createBrowserMcpServerInternal(
       async (uri, vars, extra) =>
         inLease(() => {
           session.assertNoRemoteHandoff();
+          const rawVar = String(vars.tabId ?? '');
           const load = async (signal?: AbortSignal) => {
-            const rawVar = String(vars.tabId ?? '');
-            const resolvedTabId =
-              rawVar === 'active'
-                ? session.tabAlias((await session.resolveActiveTab(signal)).id)
-                : rawVar;
+            const resolvedTab = await session.resolveTab(rawVar, signal);
+            const resolvedTabId = session.tabAlias(resolvedTab.id);
             return {
               contents: [{ uri: uri.href, mimeType, text: await readText(resolvedTabId, signal) }],
             };
           };
           return queued
-            ? session.run(extra?.mcpReq?.signal ?? new AbortController().signal, (signal) => {
-                session.assertNoRemoteHandoff();
-                return load(signal);
-              })
+            ? session.run(
+                extra?.mcpReq?.signal ?? new AbortController().signal,
+                (signal) => {
+                  session.assertNoRemoteHandoff();
+                  return load(signal);
+                },
+                { mode: 'tab', tabId: rawVar },
+              )
             : load(extra?.mcpReq?.signal);
         }),
     );
@@ -758,7 +778,11 @@ function createBrowserMcpServerInternal(
                 if (!linkInResult && !clientCapabilities(context)?.elicitation?.url)
                   throw new Error('Remote handoff requires the client elicitation.url capability');
                 const tab = await session.resolveTab(args.tabId, signal);
-                await tab.bringToFront();
+                if (!tab.browser.input.blocked) {
+                  await tab.withInput(() => tab.bringToFront());
+                } else {
+                  await tab.bringToFront();
+                }
                 session.forgetFrontTab();
                 const release = manager.retain(principal, leaseId);
                 let created: ReturnType<typeof manager.handoffs.create>;
@@ -834,7 +858,11 @@ function createBrowserMcpServerInternal(
               const tab = await session.resolveTab(args.tabId, signal);
               const targetId = session.tabAlias(tab.id);
               const token = session.beginHandoff(targetId);
-              await tab.bringToFront();
+              if (!tab.browser.input.blocked) {
+                await tab.withInput(() => tab.bringToFront());
+              } else {
+                await tab.bringToFront();
+              }
               session.forgetFrontTab();
               return inputRequired({
                 requestState: token,

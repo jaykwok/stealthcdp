@@ -19,6 +19,7 @@ import type {
   DownloadEntry,
   FrameLocator,
   FrameTarget,
+  NewTabAttributionScope,
   SnapshotLandmark,
 } from './session.ts';
 import {
@@ -66,7 +67,7 @@ function conditionMigrationError(
   }
   const legacyFlat = keys.filter((k) => LEGACY_FLAT_SELECTOR_KEYS.has(k));
   if (legacyFlat.length > 0) {
-    return `Unrecognized key(s) in ${contextLabel}: ${keys.join(', ')}. In v0.4.0, use target: { role | css | text | xpath } instead of flat selector fields (${legacyFlat.join(', ')}).`;
+    return `Unrecognized key(s) in ${contextLabel}: ${keys.join(', ')}. Use target: { role | css | text | xpath } instead of flat selector fields (${legacyFlat.join(', ')}).`;
   }
   return undefined;
 }
@@ -793,6 +794,8 @@ export interface ArmedExpectation {
   readonly beforeDownloadSeq: number;
   /** Last observed live `Frame` instance per explicit `modalGone` frame target key. */
   readonly seenModalFrames?: Map<string, Frame>;
+  /** Concurrency-safe `newTabs` attribution window shared with `session.act` and `opActSteps`. */
+  readonly newTabScope?: NewTabAttributionScope;
 }
 
 function modalGoneFrameKey(frameTarget: FrameTarget): string {
@@ -807,6 +810,7 @@ export function armExpectation(
   session: BrowserMcpSession,
   tab?: Tab,
   normalizedExpect?: NormalizedActExpect,
+  newTabScope?: NewTabAttributionScope,
 ): ArmedExpectation {
   const seenModalFrames = new Map<string, Frame>();
   if (tab && normalizedExpect) {
@@ -829,6 +833,7 @@ export function armExpectation(
     beforeTabIds: new Set(session.tabs().map((t) => t.id)),
     beforeDownloadSeq: session.latestDownload,
     seenModalFrames,
+    ...(newTabScope ? { newTabScope } : {}),
   };
 }
 
@@ -1360,8 +1365,11 @@ async function probeConditionOnce(
   const { session, tab, tabAlias, armed, commitBaseline, inAnyOf } = ctx;
 
   if (branch.kind === 'newTab') {
-    for (const candidate of session.tabs()) {
-      if (armed?.beforeTabIds.has(candidate.id) || candidate.closed) continue;
+    const candidates = armed?.newTabScope
+      ? session.attributedNewTabs(armed.newTabScope)
+      : session.tabs().filter((candidate) => !armed?.beforeTabIds.has(candidate.id));
+    for (const candidate of candidates) {
+      if (candidate.closed) continue;
       if (branch.url && !urlPatternMatches(branch.url, candidate.url)) continue;
       return {
         status: 'matched',

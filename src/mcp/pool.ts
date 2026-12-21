@@ -1,21 +1,23 @@
 import { Browser } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
+import { DisconnectedError } from '../errors.ts';
 import type { BrowserMcpOptions } from './session.ts';
 import { OperationQueue } from './queue.ts';
+import { BrowserScheduler, DEFAULT_MAX_CONCURRENT_TABS } from './scheduler.ts';
 import { defaultMcpLaunchOptions, validateMcpProxyOption } from './auth.ts';
-import { bounded, settleAll } from '../utils.ts';
+import { bounded, positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserAllocation {
   browser: Browser;
   context?: BrowserContext;
-  queue: OperationQueue;
+  scheduler: BrowserScheduler;
   release(): Promise<void>;
 }
 interface Entry {
   browser: Browser;
   users: number;
   lastUsed: number;
-  queue: OperationQueue;
+  scheduler: BrowserScheduler;
 }
 /** A blocked connection refuses managed input, so it gets no new allocations. */
 const unusable = ({ browser }: Entry) => browser.closed || !!browser.input.blocked;
@@ -31,16 +33,19 @@ export class BrowserPool {
   readonly maxBrowsers: number;
   readonly contextsPerBrowser: number;
   readonly queueLimit: number;
+  readonly maxConcurrentTabs: number;
   constructor(
     options: BrowserMcpOptions,
     maxBrowsers: number,
     contextsPerBrowser: number,
     queueLimit: number,
+    maxConcurrentTabs = options.maxConcurrentTabs ?? DEFAULT_MAX_CONCURRENT_TABS,
   ) {
     this.options = options;
     this.maxBrowsers = maxBrowsers;
     this.contextsPerBrowser = contextsPerBrowser;
     this.queueLimit = queueLimit;
+    this.maxConcurrentTabs = positiveInt(maxConcurrentTabs, 'maxConcurrentTabs');
     this.exclusive = !!(options.connect || options.launch?.userDataDir);
     validateMcpProxyOption(options);
   }
@@ -77,7 +82,12 @@ export class BrowserPool {
   }
   private async closeEntry(entry: Entry): Promise<void> {
     this.entries.delete(entry);
-    await this.closeBrowser(entry.browser);
+    entry.scheduler.retireAll(new DisconnectedError('Browser closed'));
+    await entry.scheduler.runExclusive(
+      new AbortController().signal,
+      () => this.closeBrowser(entry.browser),
+      { bypassLimit: true, blockInterrupts: true },
+    );
   }
   private async closeWithSignal(task: Promise<void>, signal: AbortSignal): Promise<void> {
     this.gate.hold(task);
@@ -158,7 +168,10 @@ export class BrowserPool {
           browser,
           users: 0,
           lastUsed: Date.now(),
-          queue: new OperationQueue(this.queueLimit),
+          scheduler: new BrowserScheduler({
+            maxConcurrentTabs: this.maxConcurrentTabs,
+            queueLimit: this.queueLimit,
+          }),
         };
         this.entries.add(entry);
       }
@@ -171,7 +184,7 @@ export class BrowserPool {
       return {
         browser: selected.browser,
         context,
-        queue: selected.queue,
+        scheduler: selected.scheduler,
         release: async () => {
           if (released) return;
           released = true;
@@ -238,7 +251,10 @@ export class BrowserPool {
       new AbortController().signal,
       async () => {
         const browsers = new Set<Browser>(this.pendingClose);
-        for (const entry of this.entries) browsers.add(entry.browser);
+        for (const entry of this.entries) {
+          entry.scheduler.retireAll(new DisconnectedError('Browser pool closed'));
+          browsers.add(entry.browser);
+        }
         this.entries.clear();
         await settleAll([...browsers].map((b) => this.closeBrowser(b)));
       },

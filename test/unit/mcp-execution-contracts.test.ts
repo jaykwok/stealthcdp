@@ -560,9 +560,13 @@ test('Contract C4 & C6: queue/connect/context timeouts return promptly, allow re
     const f = await createAgentFixture(t);
     const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
     const releaseHold = deferred();
-    await f.session.run(new AbortController().signal, async () => {
-      f.session.holdQueue(releaseHold.promise);
-    });
+    await f.session.run(
+      new AbortController().signal,
+      async () => {
+        f.session.holdCurrent(releaseHold.promise);
+      },
+      { mode: 'tab', tabId },
+    );
     const done: string[] = [];
     const readTabs = f.tool('browser_tabs', {}).then((res) => {
       done.push('tabs');
