@@ -6,7 +6,6 @@ import {
   ProtocolError,
   SessionEndedError,
   TimeoutError,
-  type EndReason,
   type SessionEndReason,
 } from '../errors.ts';
 import {
@@ -18,7 +17,8 @@ import {
   type WaitOptions,
 } from '../utils.ts';
 import { asDisconnected, isAttachmentGone } from './errors.ts';
-export { SessionEndedError, type EndReason, type SessionEndReason };
+import { Session, TargetSession } from './session.ts';
+export { Session, TargetSession } from './session.ts';
 export type Command = keyof ProtocolMapping.Commands;
 export type Event = keyof ProtocolMapping.Events;
 export type Params<M extends Command> = ProtocolMapping.Commands[M]['paramsType'];
@@ -759,18 +759,26 @@ export class Connection {
     }
     return pending;
   }
-  private failTransport(e: unknown): void {
-    this.finish(asDisconnected(e, 'CDP transport error'));
+  private closeTransportQuietly(): void {
     try {
       void Promise.resolve(this.transport.close()).catch(() => {});
     } catch {}
+  }
+  private closeQuietly(): void {
+    try {
+      void this.close().catch(() => {});
+    } catch {}
+  }
+  private failTransport(e: unknown): void {
+    this.finish(asDisconnected(e, 'CDP transport error'));
+    this.closeTransportQuietly();
   }
   private abandonAttach(id: number, recorder?: RequestRecorder): void {
     if (this.closed || this.abandoned.has(id)) return;
     const timer = setTimeout(() => {
       this.abandoned.delete(id);
       this.reportError(new TimeoutError('Cancelled attach cleanup timed out; disconnecting CDP'));
-      void this.close();
+      this.closeQuietly();
     }, ATTACH_CLEANUP_TIMEOUT);
     this.abandoned.set(id, { timer, recorder });
   }
@@ -800,7 +808,7 @@ export class Connection {
         const detached = wire.sessionId !== undefined && m.sessionId === undefined && !!m.error;
         if (wire.sessionId !== m.sessionId && !detached) {
           this.finish(new DisconnectedError('CDP response session mismatch'));
-          void this.transport.close();
+          this.closeTransportQuietly();
           return;
         }
         const at = performance.now();
@@ -885,7 +893,7 @@ export class Connection {
               void (abandoned.recorder
                 ? requestLedger.run(abandoned.recorder, cleanup)
                 : cleanup());
-            } else if (!m.error) void this.close();
+            } else if (!m.error) this.closeQuietly();
             this.pruneAttachingIds();
           }
           this.observeResponse(response);
@@ -913,13 +921,14 @@ export class Connection {
             p.resolve(m.result ?? {});
           } catch (error) {
             p.reject(error as Error);
-            if (!(error instanceof SessionEndedError)) void this.close();
+            if (!(error instanceof SessionEndedError)) this.closeQuietly();
           }
         }
         this.pruneAttachingIds();
         this.observeResponse(response);
       } else if (typeof m.method === 'string') {
         if (m.method === 'Target.attachedToTarget') {
+          if (m.sessionId && !this.sessions.has(m.sessionId)) return;
           const event = m.params as {
             sessionId: string;
             targetInfo?: { targetId?: string; type?: string };
@@ -927,18 +936,18 @@ export class Connection {
           if (event.targetInfo?.type) this.targetTypes.set(event.sessionId, event.targetInfo.type);
           if (event.targetInfo?.targetId)
             this.sessionTargets.set(event.sessionId, event.targetInfo.targetId);
-        }
-        if (m.method === 'Target.attachedToTarget' && !m.sessionId) {
-          const event = m.params as { sessionId: string; targetInfo: { targetId: string } };
-          if (
-            this.abandoned.size ||
-            [...this.pending.values()].some((p) => p.hooks?.targetId === event.targetInfo.targetId)
-          )
-            this.attachingIds.set(event.sessionId, undefined);
-        }
-        if (m.method === 'Target.attachedToTarget' && m.sessionId) {
-          if (!this.sessions.has(m.sessionId)) return;
-          this.sessionParents.set((m.params as { sessionId: string }).sessionId, m.sessionId);
+          if (!m.sessionId) {
+            if (
+              event.targetInfo?.targetId &&
+              (this.abandoned.size ||
+                [...this.pending.values()].some(
+                  (p) => p.hooks?.targetId === event.targetInfo!.targetId,
+                ))
+            )
+              this.attachingIds.set(event.sessionId, undefined);
+          } else {
+            this.sessionParents.set(event.sessionId, m.sessionId);
+          }
         }
         if (m.method === 'Target.detachedFromTarget') {
           const id = (m.params as { sessionId: string }).sessionId;
@@ -1008,7 +1017,7 @@ export class Connection {
       } else throw new Error('Invalid CDP message');
     } catch (e) {
       this.finish(new DisconnectedError(`Malformed CDP message: ${String(e)}`, { cause: e }));
-      void this.transport.close();
+      this.closeTransportQuietly();
     } finally {
       this.notifyDrain();
     }
@@ -1152,6 +1161,14 @@ export class Connection {
     this.routes.delete(id);
     this.notifyDrain();
   }
+  /** @internal Active attached child session count (for soak telemetry). */
+  get sessionCount(): number {
+    return this.sessions.size;
+  }
+  /** @internal Last observed CDP target type (`page`, `iframe`, etc.) for `sessionId`. */
+  targetTypeFor(sessionId: string): string | undefined {
+    return this.targetTypes.get(sessionId);
+  }
   private finish(reason: Error): void {
     if (this.failure) return;
     const failure = asDisconnected(reason, 'CDP connection closed');
@@ -1190,164 +1207,5 @@ export class Connection {
   async close(): Promise<void> {
     this.finish(new DisconnectedError('Connection closed by client'));
     await this.transport.close();
-  }
-}
-export class Session {
-  private failure?: Error;
-  private readonly subscriptions = new Set<() => void>();
-  readonly disconnected: EventHub<Error>;
-  /** @internal Emits once per distinct renderer crash generation (deduplicated across Inspector/Target). */
-  readonly crashed: EventHub<SessionEndedError>;
-  readonly connection: Connection;
-  readonly id?: string;
-  constructor(connection: Connection, id?: string) {
-    this.connection = connection;
-    this.id = id;
-    this.disconnected = new EventHub<Error>(connection.options.onError);
-    this.crashed = new EventHub<SessionEndedError>(connection.options.onError);
-  }
-  /** @internal Notifies crash subscribers once per distinct crash generation. */
-  noteCrash(reason: SessionEndedError): void {
-    if (!this.failure) this.crashed.emit(reason);
-  }
-  get closed(): boolean {
-    return !!this.failure || this.connection.closed;
-  }
-  /** The error that ended this session or its connection, once closed. */
-  get closeReason(): Error | undefined {
-    return this.failure ?? this.connection.closeReason;
-  }
-  /** @internal The error to throw when an operation observes this session is closed. */
-  closedError(): Error {
-    return this.closeReason ?? new DisconnectedError('Session closed');
-  }
-  send<M extends Command>(method: M, ...params: Params<M>): Promise<Result<M>> {
-    return this.sendWith(method, {}, ...params);
-  }
-  sendWith<M extends Command>(
-    method: M,
-    options: WaitOptions,
-    ...params: Params<M>
-  ): Promise<Result<M>> {
-    if (this.failure) return Promise.reject(this.failure);
-    return this.connection.request(this.id, method, params, options);
-  }
-  /** Wait for this session's active requests, wire replies and `onSettle` observers to settle. */
-  drain(options: DrainOptions = {}): Promise<void> {
-    return this.connection.drainSession(this.id, options);
-  }
-  private trackSubscription(method: string | undefined, listener: Listener<CdpEvent>): () => void {
-    if (this.closed) throw this.closedError();
-    const off = this.connection.subscribe(this.id, method, listener);
-    const dispose = () => {
-      off();
-      this.subscriptions.delete(dispose);
-    };
-    this.subscriptions.add(dispose);
-    return dispose;
-  }
-  on<E extends Event>(method: E, listener: Listener<EventParams<E>>): () => void {
-    return this.trackSubscription(method, (e) => listener(e.params as EventParams<E>));
-  }
-  /** Subscribes to every event of this session, in registration order with on(). */
-  onAny(listener: Listener<CdpEvent>): () => void {
-    return this.trackSubscription(undefined, listener);
-  }
-  waitFor<E extends Event>(
-    method: E,
-    predicate: (event: EventParams<E>) => boolean = () => true,
-    options: WaitOptions = {},
-  ): Promise<EventParams<E>> {
-    if (this.closed) return Promise.reject(this.closedError());
-    if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
-    const timeout = timeoutValue(options.timeout ?? this.connection.timeout);
-    let cleanup!: () => void;
-    const waiting = new Promise<EventParams<E>>((resolve, reject) => {
-      const off = this.on(method, (e) => {
-        try {
-          if (predicate(e)) {
-            cleanup();
-            resolve(e);
-          }
-        } catch (error) {
-          cleanup();
-          reject(error);
-        }
-      });
-      const offClose = this.disconnected.on((error) => {
-        cleanup();
-        reject(error);
-      });
-      cleanup = () => {
-        off();
-        offClose();
-      };
-    });
-    return bounded(waiting, { timeout, signal: options.signal }, method).finally(cleanup);
-  }
-  /** @internal */
-  invalidate(reason: Error): void {
-    if (this.failure) return;
-    this.failure = reason;
-    this.disconnected.emit(reason);
-    this.disconnected.clear();
-    this.crashed.clear();
-    for (const off of this.subscriptions) off();
-    this.subscriptions.clear();
-  }
-}
-
-/** One explicit raw attachment. Crash ends this logical lifetime; recovery requires a new one. */
-export class TargetSession extends Session {
-  readonly targetId: string;
-  private reason?: EndReason;
-  private resolveEnded!: (reason: EndReason) => void;
-  readonly ended = new Promise<EndReason>((resolve) => {
-    this.resolveEnded = resolve;
-  });
-  private detaching?: Promise<void>;
-  constructor(connection: Connection, id: string, targetId: string) {
-    super(connection, id);
-    this.targetId = targetId;
-  }
-  get endReason(): EndReason | undefined {
-    return this.reason;
-  }
-  /** @internal */
-  override invalidate(error: Error): void {
-    if (this.reason) return;
-    if (error instanceof SessionEndedError) {
-      const ended =
-        error.targetId === this.targetId
-          ? error
-          : new SessionEndedError(error.reason, this.targetId, {
-              sessionId: this.id,
-              cause: error,
-            });
-      this.reason = ended.reason;
-      super.invalidate(ended);
-    } else {
-      this.reason = 'disconnected';
-      super.invalidate(error);
-    }
-    this.resolveEnded(this.reason);
-  }
-  /** @internal */
-  end(reason: SessionEndReason): void {
-    if (this.closed) return;
-    const ended = new SessionEndedError(reason, this.targetId, { sessionId: this.id });
-    this.connection.detach(this.id!, ended);
-    // Also when another session object has taken over this ID on the connection.
-    this.invalidate(ended);
-    if (reason === 'target-crashed') void this.connection.cleanupAttachment(this.id!);
-  }
-  detach(options: WaitOptions = {}): Promise<void> {
-    if (options.timeout !== undefined) timeoutValue(options.timeout);
-    if (this.detaching) return bounded(this.detaching, options, 'TargetSession.detach');
-    if (this.closed) return Promise.resolve();
-    if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
-    timeoutValue(options.timeout ?? this.connection.timeout);
-    this.end('detach-requested');
-    return (this.detaching = this.connection.detachAttachment(this.id!, options));
   }
 }

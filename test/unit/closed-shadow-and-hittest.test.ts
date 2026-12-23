@@ -13,7 +13,7 @@ import {
 } from '../../src/raw/index.ts';
 import { collectShadowRootEntries } from '../../src/dom/closed-shadow.ts';
 import { INSPECT_SCROLL_CONTEXT_FN } from '../../src/dom/hit-test.ts';
-import { WAIT_FOR_FRAME_FN } from '../../src/page/wait-for-frame.ts';
+import { waitForFrameInPage } from '../../src/dom/browser-runtime.ts';
 import { isInComposedTree } from '../../src/dom/browser-runtime.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
@@ -746,7 +746,7 @@ test('Element.unobscuredInSession uses cssVisualViewport offset and closed-shado
       if (code.includes('document.documentElement||document')) {
         return { result: { type: 'object', objectId: 'doc-el' } };
       }
-      if (code.includes('__scdp_lookup.isInComposedTree(__scdp_hit,this)')) {
+      if (code.includes('__scdp_lookup.isInComposedTree(__scdp_hit,')) {
         sawClosedFallbackCount++;
         assert.deepEqual(params?.arguments, [{ objectId: 'obj-200' }, { objectId: 'obj-11' }]);
         return { result: { type: 'boolean', value: true } };
@@ -1593,7 +1593,7 @@ test('IsolatedWorldPool.withClosedShadowRootsAll fans out across frames with dis
 });
 
 test('waitForFrame runs zero *.enable / zero globalThis writes and settles cleanly for visible rAF, hidden timer, and occluded rAF timeout', async () => {
-  // 1) Directly verify WAIT_FOR_FRAME_FN across all 3 browser states.
+  // 1) Directly verify waitForFrameInPage across all 3 browser states.
   const runWaitFn = async (
     env: {
       visibilityState: string;
@@ -1629,7 +1629,7 @@ test('waitForFrame runs zero *.enable / zero globalThis writes and settles clean
         : {}),
     };
     try {
-      const fn = vm.runInNewContext(`(${WAIT_FOR_FRAME_FN.toString()})`, sandbox) as (
+      const fn = vm.runInNewContext(`(${waitForFrameInPage.toString()})`, sandbox) as (
         a: typeof arg,
       ) => Promise<{ mode: string; frames: number; visibilityState: string; elapsedMs: number }>;
       const result = await fn(arg);

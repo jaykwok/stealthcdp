@@ -2,6 +2,27 @@ import { randomUUID } from 'node:crypto';
 import { open, readFile, rename, rm, type FileHandle } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 
+const TRANSIENT_UNLINK_ERRORS = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
+
+/**
+ * @internal Best-effort removal of a staging `.tmp` file with brief backoff retries for transient
+ * Windows `EBUSY`/`EPERM`/`EACCES` contention (for example antivirus scanning right after writes).
+ */
+export async function removeTempFile(path: string, maxAttempts = 5): Promise<void> {
+  let delayMs = 25;
+  for (let attempt = 1; ; attempt++) {
+    try {
+      await rm(path, { force: true });
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code ?? '';
+      if (attempt >= maxAttempts || !TRANSIENT_UNLINK_ERRORS.has(code)) return;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
+      delayMs = Math.min(delayMs * 2, 200);
+    }
+  }
+}
+
 /** @internal Returns true when the OS reports `pid` is still alive (`EPERM` counts as live). */
 export function isPidAlive(pid: number): boolean {
   try {
@@ -27,7 +48,7 @@ export async function createExclusiveFile(
     return handle;
   } catch (error) {
     await handle.close().catch(() => {});
-    await rm(path, { force: true }).catch(() => {});
+    await removeTempFile(path);
     throw error;
   }
 }
@@ -42,7 +63,7 @@ export async function writeExclusiveFile(
   try {
     await handle.close();
   } catch (error) {
-    await rm(path, { force: true }).catch(() => {});
+    await removeTempFile(path);
     throw error;
   }
 }
@@ -78,11 +99,26 @@ export async function writeFileAtomic(
   if (!temp) throw new Error('Could not allocate exclusive temporary file');
   try {
     options?.signal?.throwIfAborted();
-    const committing = rename(temp, path);
+    const committing = (async () => {
+      let delayMs = 25;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await rename(temp, path);
+          return;
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code ?? '';
+          if (attempt >= 5 || !TRANSIENT_UNLINK_ERRORS.has(code) || options?.signal?.aborted) {
+            throw error;
+          }
+          await new Promise((resolve) => setTimeout(resolve, delayMs));
+          delayMs = Math.min(delayMs * 2, 200);
+        }
+      }
+    })();
     options?.onCommitStart?.(committing);
     await committing;
   } catch (error) {
-    await rm(temp, { force: true }).catch(() => {});
+    await removeTempFile(temp);
     throw error;
   }
 }
@@ -96,6 +132,27 @@ export async function removeIfUnchanged(path: string, expected: string): Promise
   } catch {
     return false;
   }
+}
+
+const STRICT_BASE64_RE = /^[A-Za-z0-9+/]*={0,2}$/;
+
+/**
+ * @internal Strictly validates base64 text and decodes it to a `Buffer`, returning `undefined`
+ * when the input contains invalid characters, bad padding/length, or exceeds `maxLength`.
+ */
+export function decodeStrictBase64(
+  raw: string,
+  options?: { stripWhitespace?: boolean; maxLength?: number },
+): Buffer | undefined {
+  const cleaned = options?.stripWhitespace ? raw.replace(/\s+/g, '') : raw;
+  if (
+    (options?.maxLength !== undefined && cleaned.length > options.maxLength) ||
+    cleaned.length % 4 !== 0 ||
+    !STRICT_BASE64_RE.test(cleaned)
+  ) {
+    return undefined;
+  }
+  return Buffer.from(cleaned, 'base64');
 }
 
 const BOUNDED_READ_CHUNK_BYTES = 64 * 1024;

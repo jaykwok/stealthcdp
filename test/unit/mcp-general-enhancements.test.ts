@@ -23,7 +23,7 @@ import {
   type BrowserActionContext,
   type SessionActivityStatus,
 } from '../../src/mcp/server.ts';
-import { renderSnapshot, selectNodes } from '../../src/mcp/snapshot.ts';
+import { renderSnapshot, selectNodes } from '../../src/mcp/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
 const reported = (reply: CallToolResult) => reply.structuredContent as Record<string, any>;
@@ -430,7 +430,7 @@ test('Element.fill and Element.type support editor containers, shortcut clearing
   // 1. Monaco container resolvedToChild=true, shortcut mode on Windows/Linux uses Control+a + Backspace + insertText
   const winFill = await runEditorCase({
     mac: false,
-    evalResult: { mode: 'shortcut', hadSelection: true, resolvedToChild: true },
+    evalResult: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: true },
     op: 'fill',
     text: 'int main() {\n  return 0;\n}',
   });
@@ -446,7 +446,7 @@ test('Element.fill and Element.type support editor containers, shortcut clearing
   // 2. macOS uses Meta+a + Backspace and fill('') sends Backspace only once (no insertText)
   const macClear = await runEditorCase({
     mac: true,
-    evalResult: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+    evalResult: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
     op: 'fill',
     text: '',
   });
@@ -460,7 +460,7 @@ test('Element.fill and Element.type support editor containers, shortcut clearing
   // 3. Plain input in DOM mode uses zero Control+a shortcuts
   const plainDom = await runEditorCase({
     mac: false,
-    evalResult: { mode: 'dom', hadSelection: true, resolvedToChild: false },
+    evalResult: { ok: true, mode: 'dom', hadSelection: true, resolvedToChild: false },
     op: 'fill',
     text: 'hello',
   });
@@ -470,7 +470,7 @@ test('Element.fill and Element.type support editor containers, shortcut clearing
   // 4. type({ replace: true }) on shortcut editor sends Control+a + Backspace + typed text
   const editorType = await runEditorCase({
     mac: false,
-    evalResult: { mode: 'shortcut', selected: true, resolvedToChild: true },
+    evalResult: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: true },
     op: 'type',
     text: 'ok',
     replace: true,
@@ -1439,7 +1439,7 @@ test('Element.fill and browser_act(fill) support chunked human-cadence insertion
     return {
       result: {
         type: 'object',
-        value: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+        value: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
       },
     };
   });
@@ -1953,7 +1953,7 @@ test('chunked fill bounds chunk count, adapts to slow IPC within tight deadlines
     return {
       result: {
         type: 'object',
-        value: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+        value: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
       },
     };
   });
@@ -2030,7 +2030,7 @@ test('chunked fill uses indent-safe chunk boundaries preventing auto-indent stac
     return {
       result: {
         type: 'object',
-        value: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+        value: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
       },
     };
   });
@@ -2120,7 +2120,7 @@ test('InputPolicy.fillCadence configures auto/chunked pacing and inherits into b
     return {
       result: {
         type: 'object',
-        value: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+        value: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
       },
     };
   });
@@ -2284,7 +2284,7 @@ test('chunked fill detects mid-fill focus loss and stops without sending remaini
     return {
       result: {
         type: 'object',
-        value: { mode: 'shortcut', hadSelection: true, resolvedToChild: false },
+        value: { ok: true, mode: 'shortcut', hadSelection: true, resolvedToChild: false },
       },
     };
   });

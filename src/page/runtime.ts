@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { Protocol } from 'devtools-protocol';
 import {
   ON_LATE_REPLY,
@@ -7,7 +8,7 @@ import {
 } from '../protocol/connection.ts';
 import { isNodeGone } from '../protocol/errors.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
-import type { WaitOptions } from '../utils.ts';
+import { abortReason, bounded, timeoutValue, type WaitOptions } from '../utils.ts';
 
 /** @internal Default short timeout for fire-and-forget CDP object/group releases. */
 const RELEASE_TIMEOUT = 1000;
@@ -190,4 +191,128 @@ export function resolveBackendNodes(
   options: ResolveBackendNodeOptions,
 ): Promise<Array<string | undefined>> {
   return Promise.all(backendNodeIds.map((id) => resolveBackendNode(send, id, options)));
+}
+
+/**
+ * Managed CDP `Runtime` object-group lease implementing `AsyncDisposable`.
+ * Releases all handles in the group via `Runtime.releaseObjectGroup` and tracks confirmation
+ * separately from in-flight attempts so a cancelled or timed-out `release()` can be retried.
+ */
+export class ObjectGroupScope implements AsyncDisposable {
+  readonly session: Session;
+  readonly name: string;
+  private confirmed = false;
+  private releaseStarted = false;
+  private inFlight?: Promise<void>;
+  private onConfirm?: () => void;
+
+  constructor(session: Session, name?: string) {
+    if (name !== undefined && !name)
+      throw new TypeError('objectGroup name must be a non-empty string');
+    this.session = session;
+    this.name = name ?? `scdp-group-${randomUUID()}`;
+  }
+
+  /** True once `Runtime.releaseObjectGroup` has been confirmed or the session/connection has closed. */
+  get released(): boolean {
+    return this.confirmed || this.session.closed;
+  }
+
+  /** @internal True once a `Runtime.releaseObjectGroup` attempt has been dispatched or confirmed. */
+  get releasing(): boolean {
+    return this.releaseStarted || this.released;
+  }
+
+  private markConfirmed(): void {
+    if (this.confirmed) return;
+    this.confirmed = true;
+    const wake = this.onConfirm;
+    this.onConfirm = undefined;
+    wake?.();
+  }
+
+  /**
+   * Releases every remote object in this group (1 s default caller timeout, applied even when only
+   * `signal` is provided). Idempotent once confirmed or once the session closes. Pre-aborted calls
+   * send no CDP command; concurrent and synchronously reentrant callers share one in-flight
+   * `Runtime.releaseObjectGroup`, any late confirmation wakes all active waiters, and each
+   * caller's `timeout` and `signal` settle only its own wait without aborting sibling waiters.
+   */
+  release(options: WaitOptions = {}): Promise<void> {
+    if (this.confirmed || this.session.closed) {
+      this.markConfirmed();
+      return Promise.resolve();
+    }
+    if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
+    const waitTimeout = timeoutValue(options.timeout ?? 1000);
+    let current = this.inFlight;
+    if (!current) {
+      this.releaseStarted = true;
+      // Register the shared attempt BEFORE calling `session.sendWith()` so synchronous reentrancy
+      // inside `observe.onSend` joins this attempt instead of sending a second release command.
+      let resolveAttempt!: () => void;
+      let rejectAttempt!: (reason?: unknown) => void;
+      const attempt = new Promise<void>((resolve, reject) => {
+        resolveAttempt = resolve;
+        rejectAttempt = reject;
+      });
+      // Prevent unhandledRejection if every caller cancels/times out before the shared send settles.
+      void attempt.catch(() => {});
+      this.inFlight = attempt;
+      current = attempt;
+      const clearAttempt = () => {
+        if (this.onConfirm === onConfirmed) this.onConfirm = undefined;
+        if (this.inFlight === attempt) this.inFlight = undefined;
+      };
+      const onConfirmed = () => {
+        clearAttempt();
+        resolveAttempt();
+      };
+      this.onConfirm = onConfirmed;
+      const wireOptions: LedgerOptions = {
+        timeout: Math.min(this.session.connection.timeout, Math.max(waitTimeout, 5000)),
+        [ON_LATE_REPLY]: () => {
+          this.markConfirmed();
+        },
+      };
+      let wire: Promise<unknown>;
+      try {
+        wire = requestLedger.exit(() =>
+          this.session.sendWith('Runtime.releaseObjectGroup', wireOptions, {
+            objectGroup: this.name,
+          }),
+        );
+      } catch (error) {
+        clearAttempt();
+        if (!this.confirmed) this.releaseStarted = false;
+        rejectAttempt(error);
+        return Promise.reject(error);
+      }
+      void wire.then(
+        () => {
+          clearAttempt();
+          this.markConfirmed();
+          resolveAttempt();
+        },
+        (error) => {
+          clearAttempt();
+          if (this.confirmed || this.session.closed) {
+            this.markConfirmed();
+            resolveAttempt();
+            return;
+          }
+          rejectAttempt(error);
+        },
+      );
+    }
+    return bounded(
+      current,
+      { timeout: waitTimeout, signal: options.signal },
+      'Runtime.releaseObjectGroup',
+    );
+  }
+
+  async [Symbol.asyncDispose](): Promise<void> {
+    await this.release().catch(() => {});
+  }
 }

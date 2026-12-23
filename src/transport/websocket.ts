@@ -1,7 +1,6 @@
 import WebSocket from 'ws';
 import type { RawData } from 'ws';
-import type { Transport } from './transport.ts';
-import { DEFAULT_MAX_MESSAGE_BYTES } from './pipe.ts';
+import { DEFAULT_MAX_MESSAGE_BYTES, type Transport } from './transport.ts';
 import { DisconnectedError, TimeoutError } from '../errors.ts';
 import { asDisconnected } from '../protocol/errors.ts';
 import {
@@ -17,9 +16,12 @@ export class WebSocketTransport implements Transport {
   private closed = false;
   private closing?: Promise<void>;
   private readonly socket: WebSocket;
+  private readonly onMessage: (data: RawData, binary: boolean) => void;
+  private readonly onClose: (code: number, reason: Buffer) => void;
+  private readonly onError: (error: Error) => void;
   private constructor(socket: WebSocket) {
     this.socket = socket;
-    socket.on('message', (data: RawData, binary: boolean) => {
+    this.onMessage = (data: RawData, binary: boolean) => {
       if (this.closed) return;
       if (binary) {
         this.fail(new DisconnectedError('Expected a CDP text WebSocket message'));
@@ -32,14 +34,23 @@ export class WebSocketTransport implements Transport {
           ? data
           : Buffer.from(data);
       this.onmessage?.(bytes.toString('utf8'));
-    });
-    socket.on('close', (code, reason) =>
-      this.fail(new DisconnectedError(`WebSocket closed (${code}): ${reason.toString()}`)),
-    );
-    socket.on('error', (error) => {
+    };
+    this.onClose = (code, reason) => {
+      this.detachListeners();
+      this.fail(new DisconnectedError(`WebSocket closed (${code}): ${reason.toString()}`));
+    };
+    this.onError = (error) => {
       this.fail(asDisconnected(error, 'WebSocket transport error'));
       socket.terminate();
-    });
+    };
+    socket.on('message', this.onMessage);
+    socket.on('close', this.onClose);
+    socket.on('error', this.onError);
+  }
+  private detachListeners(): void {
+    this.socket.off('message', this.onMessage);
+    this.socket.off('close', this.onClose);
+    this.socket.off('error', this.onError);
   }
   private fail(reason: Error): void {
     if (this.closed) return;
@@ -84,11 +95,12 @@ export class WebSocketTransport implements Transport {
         options.timeout ?? CONNECT_TIMEOUT,
       );
       options.signal?.addEventListener('abort', abort, { once: true });
+      const onError = (e: Error) =>
+        fail(asDisconnected(e, 'Could not connect to browser WebSocket'));
+      const onClose = () => fail(new DisconnectedError('Browser WebSocket closed before opening'));
       // Retain through aborted handshakes to consume late EventEmitter errors.
-      socket.on('error', (e) => fail(asDisconnected(e, 'Could not connect to browser WebSocket')));
-      socket.once('close', () =>
-        fail(new DisconnectedError('Browser WebSocket closed before opening')),
-      );
+      socket.on('error', onError);
+      socket.once('close', onClose);
       socket.once('open', () => {
         if (settled) {
           socket.terminate();
@@ -96,7 +108,10 @@ export class WebSocketTransport implements Transport {
         }
         settled = true;
         cleanup();
-        resolve(new WebSocketTransport(socket));
+        const transport = new WebSocketTransport(socket);
+        socket.off('error', onError);
+        socket.off('close', onClose);
+        resolve(transport);
       });
     });
   }
@@ -112,12 +127,14 @@ export class WebSocketTransport implements Transport {
   close(): Promise<void> {
     return (this.closing ??= new Promise((resolve) => {
       if (this.socket.readyState === WebSocket.CLOSED) {
+        this.detachListeners();
         resolve();
         return;
       }
       const timer = setTimeout(() => this.socket.terminate(), 1000);
       this.socket.once('close', () => {
         clearTimeout(timer);
+        this.detachListeners();
         resolve();
       });
       this.socket.close();

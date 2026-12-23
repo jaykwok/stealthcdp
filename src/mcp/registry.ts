@@ -1,8 +1,16 @@
+import { randomUUID } from 'node:crypto';
 import type { Tab } from '../page/tab.ts';
 import type { Frame } from '../page/frames.ts';
 import type { Element } from '../dom/element.ts';
 import { StaleElementError } from '../errors.ts';
-import type { Snapshot, SnapshotOptions } from './snapshot.ts';
+import { snapshotCacheKeyFromOptions } from './snapshot/query.ts';
+import type {
+  InteractiveDiffScope,
+  Snapshot,
+  SnapshotHistoryScope,
+  SnapshotOptions,
+} from './snapshot/types.ts';
+export type { InteractiveDiffScope, SnapshotHistoryScope } from './snapshot/types.ts';
 
 const MAX_REFS = 2000;
 const MAX_FRAME_ALIASES = 2000;
@@ -15,25 +23,16 @@ export interface RefMeta {
   readonly tag?: string;
 }
 
+export interface TabMeta {
+  readonly tag?: string;
+  readonly protected: boolean;
+  readonly owned: boolean;
+}
+
 export interface StoredRef {
   element: Element;
   key: string;
   meta?: RefMeta;
-}
-
-export interface InteractiveDiffScope {
-  readonly generation: number;
-  readonly excludeDisabled: boolean;
-  readonly excludeReadonly: boolean;
-  readonly limit: number;
-  readonly includeBoxes: boolean;
-}
-
-export interface SnapshotHistoryScope extends InteractiveDiffScope {
-  readonly tabId: string;
-  readonly frameId: string;
-  readonly interactiveOnly: boolean;
-  readonly viewportOnly: boolean;
 }
 
 class AliasMap {
@@ -93,11 +92,13 @@ class AliasMap {
  * tracking scoped strictly to owned tabs, and generation-bound snapshot diff cache.
  */
 export class McpRegistry {
+  private _sessionId = randomUUID();
   private refs = new Map<string, StoredRef>();
   private refKeys = new Map<string, string>();
   private refCounter = 0;
   private tabs = new AliasMap('t');
   private frames = new AliasMap('f');
+  private readonly tabMetaMap = new Map<string, TabMeta>();
   readonly titles = new Map<string, string>();
   readonly openers = new Map<string, string>();
   readonly lastSnapshots = new Map<string, Snapshot>();
@@ -120,8 +121,37 @@ export class McpRegistry {
   private frameInstanceIds = new WeakMap<Frame, number>();
   private frameInstanceCounter = 0;
 
+  get sessionId(): string {
+    return this._sessionId;
+  }
+
   get retainedRefs(): number {
     return this.refs.size;
+  }
+
+  getTabMeta(rawId: string): TabMeta {
+    return this.tabMetaMap.get(rawId) ?? { protected: false, owned: false };
+  }
+
+  setTabMeta(
+    rawId: string,
+    patch: { tag?: string | null; protected?: boolean; owned?: boolean },
+  ): TabMeta {
+    const prev = this.getTabMeta(rawId);
+    const nextTag = patch.tag === null ? undefined : (patch.tag ?? prev.tag);
+    const nextProtected = patch.protected ?? prev.protected;
+    const nextOwned = patch.owned ?? prev.owned;
+    const next: TabMeta = {
+      ...(nextTag !== undefined ? { tag: nextTag } : {}),
+      protected: nextProtected,
+      owned: nextOwned,
+    };
+    if (next.tag === undefined && !next.protected && !next.owned) {
+      this.tabMetaMap.delete(rawId);
+    } else {
+      this.tabMetaMap.set(rawId, next);
+    }
+    return next;
   }
 
   get retainedTabAliases(): number {
@@ -322,13 +352,14 @@ export class McpRegistry {
       | 'interactiveOnly'
       | 'excludeDisabled'
       | 'excludeReadonly'
+      | 'roles'
+      | 'excludeRoles'
       | 'viewportOnly'
       | 'includeBoxes'
       | 'limit'
     >,
   ): string {
-    const boxes = options.includeBoxes !== false ? 1 : 0;
-    return `${tabId}|${frameId}|${options.interactiveOnly ? 1 : 0}|${options.excludeDisabled ? 1 : 0}|${options.excludeReadonly ? 1 : 0}|${options.viewportOnly ? 1 : 0}|${boxes}|${options.limit}`;
+    return snapshotCacheKeyFromOptions(tabId, frameId, options);
   }
 
   recordSnapshot(
@@ -350,6 +381,8 @@ export class McpRegistry {
         generation: historyScope.generation,
         excludeDisabled: historyScope.excludeDisabled,
         excludeReadonly: historyScope.excludeReadonly,
+        ...(historyScope.roles ? { roles: historyScope.roles } : {}),
+        ...(historyScope.excludeRoles ? { excludeRoles: historyScope.excludeRoles } : {}),
         limit: historyScope.limit,
         includeBoxes: historyScope.includeBoxes,
       });
@@ -410,6 +443,7 @@ export class McpRegistry {
   onTabClosed(tabId: string, remainingTabs: readonly Tab[], pinnedTabIds?: Iterable<string>): void {
     this.titles.delete(tabId);
     this.openers.delete(tabId);
+    this.tabMetaMap.delete(tabId);
     for (const [ref, { element, key }] of this.refs) {
       if (element.frame.tab.id === tabId) {
         this.refs.delete(ref);
@@ -442,10 +476,12 @@ export class McpRegistry {
   }
 
   clear(): void {
+    this._sessionId = randomUUID();
     this.refs.clear();
     this.refKeys.clear();
     this.tabs.clear();
     this.frames.clear();
+    this.tabMetaMap.clear();
     this.titles.clear();
     this.openers.clear();
     this.lastSnapshots.clear();

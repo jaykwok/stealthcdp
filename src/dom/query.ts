@@ -1,23 +1,24 @@
 import type { Protocol } from 'devtools-protocol';
 import type { Frame } from '../page/frames.ts';
-import { checkException } from '../page/frames.ts';
 import {
   lateGroupRelease,
   releaseObjectGroup,
   resolveBackendNode,
   resolveBackendNodes,
+  throwEvaluationException,
   type ReleaseGroupRef,
   type ResolveNodeSend,
 } from '../page/runtime.ts';
 import type { Session } from '../protocol/connection.ts';
-import { isNodeGone } from '../protocol/errors.ts';
+import { isNodeGone, isObjectGone } from '../protocol/errors.ts';
 import {
   collectShadowRootEntries,
   discoverFrameClosedShadowRoots,
   type ClosedShadowRootEntry,
   type ClosedShadowSend,
 } from './closed-shadow.ts';
-import { batchProbeFilterChunks, Element } from './element.ts';
+import { batchProbeFilterChunks } from './batch.ts';
+import { Element } from './element.ts';
 import { isElementEnabled, isElementVisible } from './browser-runtime.ts';
 import { ProtocolError, StaleElementError } from '../errors.ts';
 import { budget, normalizeText, positiveInt, type WaitOptions } from '../utils.ts';
@@ -192,11 +193,12 @@ const SEARCH = `function(spec, visible, limit, walk, useDocument, ...extra) {
         for (let i = all.length - 1; i >= 0; i--) {
           const e = all[i];
           const hitsText = textMatch(e);
-          const clickable = hitsText && getComputedStyle(e).pointerEvents !== 'none';
+          const visOk = spec.matchVisible !== undefined ? shown(e) === spec.matchVisible : !visible || shown(e);
+          const clickable = hitsText && visOk && getComputedStyle(e).pointerEvents !== 'none';
           if (clickable) matched.add(e);
-          // A disabled control with pointer-events: none still owns its text and must block outer
-          // non-disabled wrapper elements from being selected as a fallback.
-          const blockedByDisabled = hitsText && !enabled(e);
+          // A visible disabled control with pointer-events: none still owns its text and must block
+          // outer non-disabled wrapper elements from being selected as a fallback.
+          const blockedByDisabled = hitsText && visOk && !enabled(e);
           if (matched.has(e) || hasDescendant.has(e) || blockedByDisabled) {
             const p = e.parentNode;
             if (p && p !== root) hasDescendant.add(p);
@@ -507,25 +509,38 @@ export async function query(
             .map((objectId) => ({ objectId })),
         ],
       });
-      checkException(result);
+      throwEvaluationException(result);
       const matches: Element[] = [];
       if (result.result.objectId) {
-        const { result: properties } = await session.sendWith('Runtime.getProperties', step(), {
+        const propsWait = lateGroupRelease(step(), session, group);
+        const { result: properties } = await session.sendWith('Runtime.getProperties', propsWait, {
           objectId: result.result.objectId,
           ownProperties: true,
         });
         const items = properties
           .filter((p) => /^\d+$/.test(p.name) && p.value?.objectId)
           .sort((a, b) => Number(a.name) - Number(b.name));
-        // One budget for the batch: a step() that throws midway would orphan sent requests.
-        const wait = step();
-        const nodes = await Promise.all(
-          items.map((p) =>
-            session.sendWith('DOM.describeNode', wait, { objectId: p.value!.objectId! }),
-          ),
-        );
-        for (const { node } of nodes)
-          matches.push(new Element(frame, node.backendNodeId, generation, session));
+        // Describe in bounded chunks so large matches never flood CDP, and skip transiently detached
+        // nodes instead of aborting the whole query/waitForSelector.
+        const DESCRIBE_CHUNK = 64;
+        for (let i = 0; i < items.length; i += DESCRIBE_CHUNK) {
+          const wait = step();
+          const slice = items.slice(i, i + DESCRIBE_CHUNK);
+          const described = await Promise.all(
+            slice.map((p) =>
+              session
+                .sendWith('DOM.describeNode', wait, { objectId: p.value!.objectId! })
+                .catch((error: unknown) => {
+                  if (isNodeGone(error) || isObjectGone(error)) return undefined;
+                  throw error;
+                }),
+            ),
+          );
+          for (const item of described) {
+            if (item)
+              matches.push(new Element(frame, item.node.backendNodeId, generation, session));
+          }
+        }
       }
       return { matches, missingExtra: extraResolved.some((id) => !id) };
     };

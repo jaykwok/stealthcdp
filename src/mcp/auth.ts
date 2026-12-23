@@ -109,8 +109,7 @@ export function validateMcpProxyOption(options: {
   }
   if (!isProxyProtocol(proxy.protocol)) throw new TypeError('Unsupported proxy protocol');
   if (options.connect) throw new TypeError('A proxy cannot be applied to a connected browser');
-  const exclusive = Boolean(options.connect || options.launch?.userDataDir);
-  if ((proxy.username || proxy.password) && exclusive) {
+  if ((proxy.username || proxy.password) && options.launch?.userDataDir) {
     throw new TypeError(
       'Authenticated proxies need per-lease contexts; omit userDataDir or use an unauthenticated proxy',
     );

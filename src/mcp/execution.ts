@@ -12,7 +12,7 @@
 import { TimeoutError } from '../errors.ts';
 import { requestLedger, withSentHook } from '../protocol/connection.ts';
 import { abortReason, bounded, boundedSignal, timeoutValue, type WaitOptions } from '../utils.ts';
-import type { BrowserActionContext } from './session.ts';
+import type { BrowserActionContext } from './policy.ts';
 
 export interface ToolExecutionOptions {
   /** Initial (or maximum candidate) total timeout in ms; omit for unbounded (session operationTimeout only). */
@@ -290,7 +290,7 @@ export class DispatchLedger {
 
   /**
    * Reverts ONLY the current step's dispatch fact when the target explicitly confirmed zero
-   * mutation (e.g. `Element.select` returning `lastSelectNoOp`). Never erases earlier steps' facts.
+   * mutation. Never erases earlier steps' facts.
    */
   confirmStepNoOp(): void {
     this._stepDispatched = false;

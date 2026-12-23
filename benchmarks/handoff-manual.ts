@@ -110,7 +110,7 @@ try {
     transport = new StdioClientTransport({
       command: process.execPath,
       args: [
-        fileURLToPath(new URL('../src/mcp/cli.ts', import.meta.url)),
+        fileURLToPath(new URL('../src/cli/main.ts', import.meta.url)),
         '--executable',
         await findExecutable(),
         '--headful',

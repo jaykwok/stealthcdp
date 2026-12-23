@@ -8,7 +8,7 @@ import { Client, InMemoryTransport, type CallToolResult } from '@modelcontextpro
 import { Browser } from '../src/index.ts';
 import { BrowserSessionManager, createBrowserMcpServer } from '../src/mcp/server.ts';
 import { BrowserMcpSession } from '../src/mcp/session.ts';
-import { OperationQueue } from '../src/mcp/queue.ts';
+import type { BrowserScheduler } from '../src/mcp/scheduler.ts';
 import { serve } from '../test/fixtures/serve.ts';
 
 // Run explicitly; benchmarks are not correctness tests or performance promises.
@@ -101,16 +101,33 @@ function instrument(browser: Browser) {
   };
   return messages;
 }
-// Benchmark-only observation: no production scheduling policy changes. Session queue wait
-// includes the time previous operations spent waiting for their browser queue.
-function observeQueue(queue: OperationQueue, waits: number[]) {
-  const run = queue.run.bind(queue);
-  queue.run = (signal, task) => {
+// Benchmark-only observation: no production scheduling policy changes. Tracks queue/permit wait
+// time inside each BrowserScheduler before operations enter execution.
+function observeScheduler(scheduler: BrowserScheduler, waits: number[]) {
+  const runOnTab = scheduler.runOnTab.bind(scheduler);
+  scheduler.runOnTab = (targetId, signal, task, opts) => {
     const submittedAt = performance.now();
-    return run(signal, () => {
-      waits.push(performance.now() - submittedAt);
-      return task();
-    });
+    return runOnTab(
+      targetId,
+      signal,
+      (op) => {
+        waits.push(performance.now() - submittedAt);
+        return task(op);
+      },
+      opts,
+    );
+  };
+  const runExclusive = scheduler.runExclusive.bind(scheduler);
+  scheduler.runExclusive = (signal, task, opts) => {
+    const submittedAt = performance.now();
+    return runExclusive(
+      signal,
+      (op) => {
+        waits.push(performance.now() - submittedAt);
+        return task(op);
+      },
+      opts,
+    );
   };
 }
 async function memory(browsers: Browser[]) {
@@ -173,7 +190,7 @@ const report: Record<string, unknown> = {
   },
   config: { repeats, rounds, sizes, leaseCounts },
   methodology:
-    'Local fixture; fresh profiles, default sandbox, explicit headless. Cold launch excludes close. RTT is Browser.getVersion. AX measures complete wire response separately from bounded snapshot output. Pool tasks use official InMemory MCP: snapshot-only reads and mixed fill, click, snapshot; pre-created refs, one warmup, browser-wide serialization retained. Memory is endpoint RSS, summed over CDP-reported Chrome processes (excludes crash handler; shared pages may be double-counted), not peak/PSS. CPU is controller plus CDP-reported Chrome process CPU during measured workload; exited process CPU may be absent. No Python comparison or multi-day soak.',
+    'Local fixture; fresh profiles, default sandbox, explicit headless. Cold launch excludes close. RTT is Browser.getVersion. AX measures complete wire response separately from bounded snapshot output. Pool tasks use official InMemory MCP: snapshot-only reads and mixed fill, click, snapshot; pre-created refs, one warmup, bounded per-tab concurrency scheduler. Memory is endpoint RSS, summed over CDP-reported Chrome processes (excludes crash handler; shared pages may be double-counted), not peak/PSS. CPU is controller plus CDP-reported Chrome process CPU during measured workload; exited process CPU may be absent. No Python comparison or multi-day soak.',
 };
 try {
   const transportResults: unknown[] = [];
@@ -337,17 +354,14 @@ try {
           records.push({ client, tabId, input: await find('#name'), button: await find('#click') });
         }
         const setupMs = performance.now() - setup;
-        const sessionWait: number[] = [],
-          browserWait: number[] = [];
-        const observed = new Set<OperationQueue>();
+        const browserWait: number[] = [];
+        const observed = new Set<BrowserScheduler>();
         for (const id of leases) {
           const session = manager.session('benchmark', id);
-          const queue = Reflect.get(session, 'queue') as OperationQueue;
-          const allocation = Reflect.get(session, 'allocation') as { queue: OperationQueue };
-          observeQueue(queue, sessionWait);
-          if (!observed.has(allocation.queue)) {
-            observed.add(allocation.queue);
-            observeQueue(allocation.queue, browserWait);
+          const scheduler = session.scheduler;
+          if (!observed.has(scheduler)) {
+            observed.add(scheduler);
+            observeScheduler(scheduler, browserWait);
           }
         }
         const latencies: number[] = [],
@@ -395,7 +409,7 @@ try {
           );
         await task(-1, false);
         assert.deepEqual(errors, [], 'Warmup workload failed');
-        sessionWait.length = browserWait.length = 0;
+        browserWait.length = 0;
         errors.length = 0;
         const before = await memory([...browsers]),
           cpu = process.cpuUsage(),
@@ -412,7 +426,7 @@ try {
         pools.push({
           workload,
           contexts: count,
-          queueWaitMs: { session: distribution(sessionWait), browser: distribution(browserWait) },
+          queueWaitMs: { browser: distribution(browserWait) },
           setupMs,
           stats,
           taskMs: distribution(latencies),

@@ -18,7 +18,11 @@ export function isGroupGone(error: unknown): boolean {
 }
 const exitHooks = new Set<() => void>();
 const runExitHooks = (): void => {
-  for (const hook of exitHooks) hook();
+  for (const hook of exitHooks) {
+    try {
+      hook();
+    } catch {}
+  }
 };
 /** @internal Registers a synchronous process `exit` hook via one shared listener; returns an unsubscribe callback. */
 export function onProcessExit(fn: () => void): () => void {
@@ -164,8 +168,12 @@ export class XvfbSession {
   }
   /** @internal For process exit, where nothing can be awaited. */
   endNow(): void {
-    killGroup(this.child, 'SIGKILL');
-    rmSync(this.directory, { recursive: true, force: true });
+    try {
+      killGroup(this.child, 'SIGKILL');
+    } catch {}
+    try {
+      rmSync(this.directory, { recursive: true, force: true });
+    } catch {}
   }
   /** Ends the server and removes its files. */
   stop(): Promise<void> {
@@ -184,7 +192,10 @@ export class XvfbSession {
       ]);
       clearTimeout(timer);
       await rm(this.directory, { recursive: true, force: true });
-    })());
+    })().catch((error: unknown) => {
+      this.stopping = undefined;
+      throw error;
+    }));
   }
   async [Symbol.asyncDispose](): Promise<void> {
     await this.stop();

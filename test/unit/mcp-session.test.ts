@@ -20,7 +20,7 @@ import { Browser } from '../../src/browser/browser.ts';
 import { acquireProfileLock, BrowserProcess } from '../../src/browser/launcher.ts';
 import { Element } from '../../src/dom/element.ts';
 import { ActionBlockedError, ProfileInUseError, TimeoutError } from '../../src/errors.ts';
-import { InputActionError, InputBlockedError } from '../../src/input/behavior.ts';
+import { InputActionError, InputBehavior, InputBlockedError } from '../../src/input/behavior.ts';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
 import { BrowserPool } from '../../src/mcp/pool.ts';
 import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
@@ -65,7 +65,7 @@ function fakeTab(browser: any, id = 'tab') {
     context: undefined,
     framesManager: { changes: new EventHub() },
     downloads: new EventHub(),
-    inputBehavior: { policy: { mode: 'instant' } },
+    inputBehavior: undefined as unknown as InputBehavior,
     network: { responses: new EventHub(), enable: async () => {} },
     setInputPolicy() {},
     withInput: (task: () => Promise<unknown>) => task(),
@@ -78,6 +78,10 @@ function fakeTab(browser: any, id = 'tab') {
       tab.closed = true;
     },
   };
+  tab.inputBehavior = new InputBehavior(
+    (task) => tab.withInput(task),
+    () => {},
+  );
   tab.mainFrame = { id: 'frame', generation: 0, detached: false, session, tab, url: tab.url };
   tab.frames = [tab.mainFrame];
   const emit = (method: string, event: unknown = {}) => hub.emit({ method, event });
@@ -780,8 +784,8 @@ test('browser_act select stops at its own timeout', async (t) => {
     timeout: 20,
   });
   expect(reported(reply)).toMatchObject({
-    error: 'TimeoutError',
-    message: 'Selecting options timed out',
+    error: 'InputActionError',
+    causeError: 'TimeoutError',
   });
 });
 
@@ -1371,8 +1375,11 @@ test('download cursors clear on tab close and session release, and readTextFile 
     await session.waitForDownload(alias, undefined, { timeout: 2000 });
     await tab.close();
   }
-  const cursors = (session as unknown as { downloadCursors: Map<string, number> }).downloadCursors;
-  assert.equal(cursors.size, 0, 'closed tabs must remove their download wait cursors');
+  assert.equal(
+    session.downloadCursorCount,
+    0,
+    'closed tabs must remove their download wait cursors',
+  );
   assert.equal(
     session.downloadList({}).length,
     100,
@@ -1463,9 +1470,9 @@ test('download cursors clear on tab close and session release, and readTextFile 
     state: 'canceled',
   });
   await session.waitForDownload(liveAlias, undefined, { timeout: 2000 });
-  assert.equal(cursors.size, 1);
+  assert.equal(session.downloadCursorCount, 1);
   await session.release();
-  assert.equal(cursors.size, 0);
+  assert.equal(session.downloadCursorCount, 0);
 });
 
 test('browser_navigate(open) performs controlled auto-recovery for exited owned browsers and enforces safety boundaries', async (t) => {
@@ -2163,9 +2170,10 @@ test('BrowserPool bounds pendingClose retry by caller signal and keeps shared he
   const a2 = await sharedPool.acquire(free);
   const b1 = await sharedPool.acquire(free);
   assert.equal(sharedLaunches, 2);
-  // Browser A dies and its close fails continuously -> moves into pendingClose.
+  // Browser A dies: releasing a1 while a2 is still active does not prematurely close Browser A;
+  // releasing the final user a2 attempts close, fails, and moves Browser A into pendingClose.
   sharedStates[0]!.closed = true;
-  await assert.rejects(() => a1.release(), /profile cleanup still busy/);
+  await a1.release();
   await assert.rejects(() => a2.release(), /profile cleanup still busy/);
 
   // New lease reuses healthy Browser B immediately without hitting Browser A's failing close!

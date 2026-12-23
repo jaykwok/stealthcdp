@@ -13,11 +13,11 @@ import { Browser } from '../../src/browser/browser.ts';
 import { Element } from '../../src/dom/element.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { buildAgentMcpInstructions } from '../../src/mcp/agent-tools.ts';
-import { prepareBatch } from '../../src/mcp/operations.ts';
+import { prepareBatch } from '../../src/mcp/ops/index.ts';
 import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
-import { buildSingleStepSchema } from '../../src/mcp/step-executor.ts';
+import { buildSingleStepSchema } from '../../src/mcp/steps/index.ts';
 import { decodePng, encodePng, MAX_PIXELS } from '../../src/mcp/png.ts';
 import {
   MAX_INLINE_SCREENSHOT_BYTES,
@@ -31,7 +31,7 @@ import {
   extractDocumentLayout,
   frameGeometry,
   renderSnapshot,
-} from '../../src/mcp/snapshot.ts';
+} from '../../src/mcp/snapshot/index.ts';
 
 function pixels(width: number, height: number) {
   const data = new Uint8Array(width * height * 4);

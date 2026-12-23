@@ -87,7 +87,41 @@ class MockHTMLTextAreaElement extends MockHTMLInputElement {
 class MockHTMLSelectElement extends MockHTMLInputElement {
   override tagName = 'SELECT';
   multiple = false;
-  selectedOptions = [{ value: 'a' }];
+  selectedIndex = 0;
+  options: Array<{
+    value: string;
+    label: string;
+    textContent: string;
+    selected: boolean;
+    matches: () => boolean;
+  }>;
+  events: string[] = [];
+  constructor() {
+    super();
+    const self = this;
+    this.options = [
+      { value: 'a', label: 'A', textContent: 'A', selected: true, matches: () => false },
+      { value: 'b', label: 'B', textContent: 'B', selected: false, matches: () => false },
+    ].map((opt, idx) => ({
+      ...opt,
+      get selected() {
+        return self.selectedIndex === idx;
+      },
+      set selected(v: boolean) {
+        if (v) self.selectedIndex = idx;
+      },
+    }));
+  }
+  get selectedOptions() {
+    return this.options.filter((o) => o.selected);
+  }
+  getRootNode(): { activeElement: unknown } {
+    return { activeElement: this };
+  }
+  dispatchEvent(ev: { type: string }) {
+    this.events.push(ev.type);
+    return true;
+  }
 }
 class MockSVGElement {}
 class MockMutationObserver {
@@ -103,10 +137,7 @@ class MockMutationObserver {
   disconnect() {}
 }
 class MockPerformanceObserver {
-  private readonly cb: (list: { getEntries(): unknown[] }) => void;
-  constructor(cb: (list: { getEntries(): unknown[] }) => void) {
-    this.cb = cb;
-  }
+  constructor(_cb: (list: { getEntries(): unknown[] }) => void) {}
   observe() {}
   disconnect() {}
 }
@@ -475,6 +506,56 @@ for (const [name, fn] of exportedEntries) {
     assert.equal(compiled(editor, false), true);
     doc.activeElement = nestedInput;
     assert.equal(compiled(editor, false), false);
+  } else if (name === 'inspectSelectElement') {
+    const sel = new MockHTMLSelectElement();
+    let focusCalls = 0;
+    sel.focus = () => {
+      focusCalls++;
+    };
+    assert.deepEqual(
+      { ...compiled(sel, { requested: ['b'], human: false }) },
+      {
+        ok: true,
+        mode: 'dom',
+      },
+    );
+    assert.deepEqual(
+      { ...compiled(sel, { requested: ['a'], human: true }) },
+      {
+        ok: true,
+        mode: 'noop',
+        values: ['a'],
+      },
+    );
+    assert.equal(compiled(sel, { requested: ['b'], human: true }).mode, 'keyboard');
+    assert.equal(focusCalls, 0);
+  } else if (name === 'focusSelectElement') {
+    const doc: { activeElement: unknown } = { activeElement: null };
+    const sel = new MockHTMLSelectElement();
+    let focusCalls = 0;
+    sel.getRootNode = () => doc;
+    sel.focus = () => {
+      focusCalls++;
+      doc.activeElement = sel;
+    };
+    assert.equal(compiled(sel), true);
+    assert.equal(focusCalls, 1);
+    const unfocusable = new MockHTMLSelectElement();
+    unfocusable.getRootNode = () => ({ activeElement: null });
+    assert.equal(compiled(unfocusable), false);
+    assert.equal(compiled(new MockHTMLInputElement()), false);
+  } else if (name === 'applyDomSelect') {
+    const sel = new MockHTMLSelectElement();
+    const out = compiled(sel, { requested: ['b'] });
+    assert.equal(out.ok, true);
+    assert.deepEqual([...out.values], ['b']);
+    assert.deepEqual(sel.events, ['input', 'change']);
+  } else if (name === 'applyFallbackSelect') {
+    const sel = new MockHTMLSelectElement();
+    const out = compiled(sel, { targetValue: 'b', targetIndex: 1 });
+    assert.deepEqual([...out], ['b']);
+  } else {
+    assert.fail(`Unhandled browser-runtime export "${name}" in check-browser-runtime.ts`);
   }
 }
 

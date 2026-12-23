@@ -40,10 +40,17 @@ export function decodePng(bytes: Uint8Array): Image {
       throw new TypeError(`PNG chunk ${type} fails its CRC`);
     at += 12 + length;
     if (type === 'IHDR') {
+      if (body.length !== 13) throw new TypeError('Invalid PNG IHDR chunk length');
       width = body.readUInt32BE(0);
       height = body.readUInt32BE(4);
-      const [depth, color, , , interlace] = body.subarray(8, 13);
-      if (depth !== 8 || (color !== 2 && color !== 6) || interlace !== 0)
+      const [depth, color, compression, filterMethod, interlace] = body.subarray(8, 13);
+      if (
+        depth !== 8 ||
+        (color !== 2 && color !== 6) ||
+        compression !== 0 ||
+        filterMethod !== 0 ||
+        interlace !== 0
+      )
         throw new TypeError('Only 8-bit, non-interlaced RGB and RGBA PNGs are supported');
       channels = color === 6 ? 4 : 3;
       if (!width || !height || width * height > MAX_PIXELS)

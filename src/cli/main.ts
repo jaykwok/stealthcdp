@@ -2,23 +2,24 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { serveBrowserMcpStdio } from './server.ts';
-import { startBrowserMcpHttpServer } from './http.ts';
-import { startBrowserMcpSocketServer } from './socket.ts';
-import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS } from './protocol.ts';
+import { serveBrowserMcpStdio } from '../mcp/server.ts';
+import { startBrowserMcpHttpServer } from '../mcp/http.ts';
+import { startBrowserMcpSocketServer } from '../mcp/socket.ts';
+import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS } from '../mcp/protocol.ts';
 import { PACKAGE } from '../version.ts';
-import { parseServerArgs } from '../cli/server-args.ts';
+import { parseServerArgs, SERVER_BOOL_FLAGS } from './server-args.ts';
 import {
   CLI_SUBCOMMANDS,
   formatCliSummaryHelp,
   formatCommandHelp,
   runCliSubcommand,
-} from '../cli/index.ts';
+} from './index.ts';
 
-const HELP = `stealthcdp ${PACKAGE.version} — MCP browser server (${MCP_SUPPORTED_VERSIONS.join(', ')}) & CLI
+export const SERVER_HELP = `stealthcdp ${PACKAGE.version} — MCP browser server (${MCP_SUPPORTED_VERSIONS.join(', ')}) & CLI
 
-Server mode (when invoked without a subcommand):
+Server mode (when invoked without a subcommand, or via "mcp" / "serve"):
   --mcp-transport stdio|http|socket   stdio (default), http (/mcp), or socket (local IPC)
+  --http                              shorthand for --mcp-transport http
   --port N                            HTTP port (default 3100)
   --max-sessions-per-lease N          max 2025-era HTTP MCP sessions per lease (default 16)
   --session-idle-ms MS                idle timeout for 2025-era HTTP MCP sessions (default: leaseIdleMs, 1800000)
@@ -26,14 +27,14 @@ Server mode (when invoked without a subcommand):
   --token-env NAME                    env var holding a >=32 character token (http/socket)
   --headful | --headless              default headful
   --virtual-display                   run headful Chrome on its own Xvfb server (Linux)
-  --browser-transport pipe|websocket  CDP transport (default pipe)
+  --browser-transport pipe|websocket  CDP transport (default pipe; alias: --transport)
   --executable PATH                   Chrome/Chromium/Edge binary
   --user-data-dir PATH                persistent profile
   --endpoint URL                      connect to a running browser instead of launching
   --expose-existing-tabs              with --endpoint, also expose pre-existing tabs
   --proxy URL                         upstream proxy
   --user-agent UA | --lang LOCALE | --window-size WxH | --preset agent|default
-  --input-policy instant|human        default per-tab input policy
+  --input-policy instant|human        default per-tab input policy (alias: --input-mode)
   --input-activate-tab auto|never     bring tab to front before managed input (default auto; use never for silent background interaction)
   --toolset agent|inspect             MCP toolset (default agent; read-only defaults to inspect)
   --extensions NAME[,NAME]|none       agent extensions (default: downloads,evaluate,handoff; opt-in: run_script,network,console,admin; use "none" for core 10 only)
@@ -49,31 +50,41 @@ Server mode (when invoked without a subcommand):
 
 ${formatCliSummaryHelp()}`;
 
-function hasHelpFlagBeforeDashDash(args: readonly string[]): boolean {
-  for (const arg of args) {
+const HELP_FLAGS = new Set(['--help', '-h']);
+const VERSION_FLAGS = new Set(['--version', '-v']);
+
+function hasTopLevelFlag(args: readonly string[], names: ReadonlySet<string>): boolean {
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
     if (arg === '--') break;
-    if (arg === '--help' || arg === '-h') return true;
+    if (names.has(arg)) return true;
+    // Skip values of `--flag value` pairs so e.g. `--user-agent -v` does not trigger --version.
+    if (
+      arg.startsWith('--') &&
+      !arg.includes('=') &&
+      args[i + 1] !== undefined &&
+      !args[i + 1]!.startsWith('--')
+    ) {
+      const next = args[i + 1]!;
+      if (next !== '-h' && next !== '-v') continue;
+      if (!SERVER_BOOL_FLAGS.has(arg)) i++;
+    }
   }
   return false;
 }
 
 export async function main(args: string[]): Promise<void> {
   const first = args[0];
-  const isRemovedSubcommand = first === 'batch';
   const isSubcommand = first !== undefined && CLI_SUBCOMMANDS.has(first);
-  if (isRemovedSubcommand) {
-    await runCliSubcommand(args);
+  if (!isSubcommand && hasTopLevelFlag(args, HELP_FLAGS)) {
+    console.log(SERVER_HELP);
     return;
   }
-  if (!isSubcommand && hasHelpFlagBeforeDashDash(args)) {
-    console.log(HELP);
-    return;
-  }
-  if (isSubcommand && hasHelpFlagBeforeDashDash(args.slice(1))) {
+  if (isSubcommand && hasTopLevelFlag(args.slice(1), HELP_FLAGS)) {
     console.log(formatCommandHelp(first));
     return;
   }
-  if (!isSubcommand && (args.includes('--version') || args.includes('-v'))) {
+  if (!isSubcommand && hasTopLevelFlag(args, VERSION_FLAGS)) {
     console.log(PACKAGE.version);
     return;
   }

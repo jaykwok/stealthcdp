@@ -24,7 +24,7 @@ export interface ClosedShadowDiscovery {
 /**
  * Live read-only closed Shadow DOM lookup passed as the first argument to
  * `IsolatedWorld.withClosedShadowRoots()` callbacks. Never writes to `globalThis` and works
- * identically across `'strict'`, `'guard'` and `'none'` verification modes.
+ * identically across `'guard'` and `'none'` verification modes.
  */
 export interface BrowserClosedShadowLookup {
   /** Discovered shadow roots resolved in this isolated world, in document order. */

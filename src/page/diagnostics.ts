@@ -1,3 +1,4 @@
+import type { Session } from '../protocol/connection.ts';
 import type { Tab, Environment } from './tab.ts';
 import {
   stableJSON,
@@ -154,12 +155,13 @@ export async function diagnoseEnvironment(
     frames.push(
       await f.inspectEnvironment({ ...wait(), worker: options.worker, webgl: options.webgl }),
     );
+  const envState = tab.environmentState();
   const report: EnvironmentDiagnostics = {
     sampledAt: new Date().toISOString(),
     browser: tab.browser.version.product,
     frames,
-    nativeBaseline: tab.environmentState().nativeBaseline,
-    overrides: tab.environmentState(),
+    nativeBaseline: envState.nativeBaseline,
+    overrides: envState,
     fonts: { status: 'not-requested', source: 'browser' },
     http: { status: 'not-requested', source: 'browser' },
     webrtc: { status: 'not-requested', source: 'browser' },
@@ -186,26 +188,36 @@ export async function diagnoseEnvironment(
     const selectors = options.fontSelectors;
     report.fonts = await runProbe(options.signal, async () => {
       const values: NonNullable<EnvironmentDiagnostics['fonts']['value']> = [];
+      const framesBySession = new Map<Session, typeof tab.frames>();
       for (const f of tab.frames) {
+        const list = framesBySession.get(f.session) ?? [];
+        list.push(f);
+        framesBySession.set(f.session, list);
+      }
+      for (const [session, sessionFrames] of framesBySession) {
         wait();
-        const { targetInfo } = await f.session.sendWith('Target.getTargetInfo', wait());
+        const { targetInfo } = await session.sendWith('Target.getTargetInfo', wait());
         const probe = await tab.browser.attachSession(targetInfo.targetId, wait());
         try {
           await probe.sendWith('DOM.enable', wait());
           await probe.sendWith('CSS.enable', wait());
           await probe.sendWith('DOM.getDocument', wait(), { depth: 0 });
-          for (const selector of selectors) {
-            const el = await f.query(selector, wait());
-            if (!el) continue;
-            const { nodeIds } = await probe.sendWith(
-              'DOM.pushNodesByBackendIdsToFrontend',
-              wait(),
-              { backendNodeIds: [el.backendNodeId] },
-            );
-            const { fonts } = await probe.sendWith('CSS.getPlatformFontsForNode', wait(), {
-              nodeId: nodeIds[0]!,
-            });
-            values.push({ frameId: f.id, selector, fonts });
+          for (const f of sessionFrames) {
+            for (const selector of selectors) {
+              const el = await f.query(selector, wait());
+              if (!el) continue;
+              const { nodeIds } = await probe.sendWith(
+                'DOM.pushNodesByBackendIdsToFrontend',
+                wait(),
+                { backendNodeIds: [el.backendNodeId] },
+              );
+              const nodeId = nodeIds[0];
+              if (!nodeId) continue;
+              const { fonts } = await probe.sendWith('CSS.getPlatformFontsForNode', wait(), {
+                nodeId,
+              });
+              values.push({ frameId: f.id, selector, fonts });
+            }
           }
         } finally {
           // Detach only our agents; disabling the caller's DOM/CSS domains could
@@ -217,7 +229,7 @@ export async function diagnoseEnvironment(
         status: values.length ? 'observed' : 'unavailable',
         source: 'browser',
         value: values,
-        error: values.length ? undefined : 'No matching text nodes',
+        error: values.length ? undefined : 'No matching elements',
       };
     });
   }
@@ -549,7 +561,7 @@ export async function alignEnvironment(
         ...options.inspect,
         worker: true,
         ...step(),
-        geolocation: !!requested.geolocation,
+        geolocation: options.inspect?.geolocation ?? !!requested.geolocation,
       });
     } catch (error) {
       if (options.signal?.aborted) throw abortReason(options.signal);

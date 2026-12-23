@@ -2,10 +2,19 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, posix, relative, resolve } from 'node:path';
-import { BROWSER_MCP_TOOLS } from '../src/mcp/server.ts';
+import * as mcpApi from '../src/mcp/server.ts';
+import * as mcpHttpApi from '../src/mcp/http.ts';
+import * as mcpSocketApi from '../src/mcp/socket.ts';
 import * as rootApi from '../src/index.ts';
 import * as rawApi from '../src/raw/index.ts';
 import * as testingApi from '../src/testing/index.ts';
+
+const INTERNAL_MCP_EXPORTS = new Set([
+  'debounceSessionChanges',
+  'serveBrowserMcpDualEra',
+  'isOwnerOnlyRealDir',
+  'socketAuthExchange',
+]);
 
 const ROOT = resolve(import.meta.dirname, '..');
 const EXPECTED_GUIDES = [
@@ -229,7 +238,10 @@ const requiredSymbols = new Set<string>([
   ...Object.keys(rootApi),
   ...Object.keys(rawApi),
   ...Object.keys(testingApi),
-  ...BROWSER_MCP_TOOLS,
+  ...Object.keys(mcpApi).filter((k) => !INTERNAL_MCP_EXPORTS.has(k)),
+  ...Object.keys(mcpHttpApi).filter((k) => !INTERNAL_MCP_EXPORTS.has(k)),
+  ...Object.keys(mcpSocketApi).filter((k) => !INTERNAL_MCP_EXPORTS.has(k)),
+  ...mcpApi.BROWSER_MCP_TOOLS,
 ]);
 
 for (const sym of requiredSymbols) {

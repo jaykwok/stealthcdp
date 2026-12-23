@@ -34,7 +34,7 @@ const cyclesLimit = Number(option('--cycles', '0'));
 assert.ok(Number.isFinite(hours) && hours > 0 && hours <= 168);
 assert.ok(Number.isSafeInteger(interval) && interval >= 10);
 assert.ok(Number.isSafeInteger(cyclesLimit) && cyclesLimit >= 0);
-const output = resolve(option('--output', `dev/soak-${process.platform}-${Date.now()}`));
+const output = resolve(option('--output', `test-results/soak-${process.platform}-${Date.now()}`));
 await mkdir(output, { recursive: true });
 const exists = (path: string) =>
   access(path).then(
@@ -164,7 +164,7 @@ function resources(browser: Browser) {
   return {
     tabs: browser.tabs.length,
     contexts: browser.contextMap.size,
-    sessions: (Reflect.get(browser.connection, 'sessions') as Map<string, unknown>).size,
+    sessions: browser.connection.sessionCount,
     listeners: browser.connection.listenerCount,
     pending: browser.connection.pendingCount,
   };

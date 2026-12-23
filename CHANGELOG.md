@@ -2,6 +2,40 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.7.0 — 2026-12-24
+
+### Breaking Changes
+
+- **Removed `BrowserContext.saveCookies()` and `BrowserContext.loadCookies()`**:
+  - Migrate JSON cookie-array persistence to `context.cookies()` and `context.setCookies(cookies)` paired with your own file I/O (note that `context.storageState()` / `context.restoreStorage()` uses a distinct full-state envelope format and is not a drop-in replacement for legacy cookie-array files):
+    - Before: `await context.saveCookies('cookies.json')` / `await context.loadCookies('cookies.json')`
+    - After: `await writeFile('cookies.json', JSON.stringify(await context.cookies(), null, 2))` and `await context.setCookies(JSON.parse(await readFile('cookies.json', 'utf8')))`.
+- **Removed historical v0.3.1 / v0.5.0 rejection tombstones**:
+  - Removed special-case legacy error stubs for already-removed inputs (`toolset: 'classic'` / `--toolset classic`, `browser_observe` / `browser_devtools` in `disabledTools`, `stealthcdp batch`, and positional `--role` name hints); they now report standard invalid-option or unknown-command errors.
+
+### Changed
+
+- **Modular architecture with zero runtime circular dependencies**: Split monolithic modules across `src/mcp/{ops,snapshot,steps,conditions}/`, `src/cli/{commands,flags,main,types}.ts`, `src/dom/{editable,geometry,batch,wheel-scroll}.ts`, `src/input/{coordinator,keyboard,keys,mouse,shared}.ts`, `src/browser/{executable,profile-lock,site-data,storage-state}.ts`, `src/page/{isolated-world-guard,js-handle,world-registry}.ts`, and `src/protocol/{session,window}.ts`. Moved the CLI entry point to `src/cli/main.ts` (`dist/cli/main.js`), decoupled `stealthcdp/raw` from `Tab`, and consolidated version-numbered unit test files into feature-scoped suites.
+- **Expanded static engineering guardrails (`scripts/check-browser-runtime.ts`, `scripts/check-docs.ts`, `scripts/check-dist-types.ts`)**: Verified all 27 zero-closure browser-runtime functions in isolated V8 VM contexts with fail-closed dispatch, validated exported symbol coverage and TypeScript snippets across all 6 bilingual guides, and strictly type-checked all generated `.d.ts` declarations.
+
+### Fixed
+
+- **Shared `BrowserPool` and `BrowserMcpSession` concurrency & resource ownership (`src/mcp/pool.ts`, `src/mcp/session.ts`, `src/mcp/http.ts`, `src/mcp/socket.ts`)**:
+  - Shared-pool `release()`, `reap()`, and full-capacity `acquire()` now detach and wait for slow-closing browsers outside the global pool gate so releasing or acquiring healthy browsers never blocks on unrelated cleanup or cancelled waits, while keeping exclusive pools strictly serialized; `BrowserPool.close()` joins in-flight draining barriers rather than bypassing active readers.
+  - Cancelled `BrowserPool.acquire()` and standalone authenticated-proxy `BrowserMcpSession` startups reliably close late-resolving `BrowserContext` and `ProxyForwarder` instances once.
+  - Fresh cold-start callers arriving while an abandoned `BrowserMcpSession` launch cleans up wait for cleanup to settle instead of inheriting the earlier caller's abort error.
+  - Closing HTTP and socket MCP servers preserves caller-owned `BrowserSessionManager` instances.
+- **Input, drag-and-drop, and human-mode `<select>` correctness (`src/dom/element.ts`, `src/dom/editable.ts`, `src/dom/browser-runtime.ts`, `src/input/action.ts`)**:
+  - `Element.dragTo()` watches target frames and ancestors for navigation, fails with `ActionabilityError` before pressing when the source becomes unhittable after scrolling the target into view, and fires HTML5 `onFirstDispatch` once.
+  - `inspectSelectElement()` is strictly read-only; human-mode `select()` runs a post-resolve, pre-focus guard before `focusSelectElement()`, falls back to DOM selection only when normal `focus()` does not take focus (propagating cancellations, timeouts, guard rejections, and context loss), re-verifies focus on each arrow `keyDown`, and keeps preparatory focus out of `onFirstDispatch` / `dispatch: 'sent'`.
+  - `InputAction` retries pre-wire blocked normal-phase releases during cleanup and ignores post-completion navigation during cleanup drain.
+- **Environment, frames, worlds, CLI, and transport boundaries (`src/browser/browser.ts`, `src/page/tab.ts`, `src/page/frames.ts`, `src/page/world-registry.ts`, `src/page/isolated-world.ts`, `src/cli/flags/snapshot.ts`, `src/mcp/scripts.ts`, `src/transport/websocket.ts`)**:
+  - `Tab.setEnvironment()` surfaces `Target.setAutoAttach` failures (resetting the cached promise for retries) and rolls back `this.environment` on protocol errors.
+  - `Frame.execute()` preserves `networkIdleLoader` on same-document execution context loss.
+  - `TargetWorldRegistry` prunes cold-failure bursts within its 256-slot cap while keeping `recovering` slots for recovery telemetry.
+  - CLI `snap --since` omits `mode` unless explicitly specified so MCP inherits `full`/`viewport` baseline mode, filters, and `limit`.
+  - `validateScriptDirIsolation()` detects overlapping symlinked ancestors even when nested leaf directories do not exist yet, `selectNodes()` applies `excludeDisabled`/`excludeReadonly` in `full`/`viewport` modes, and `WebSocketTransport.close()` detaches socket listeners.
+
 ## 0.6.0 — 2026-12-21
 
 ### Breaking Changes

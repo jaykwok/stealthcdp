@@ -19,6 +19,13 @@ function firstSentence(text: string | undefined): string {
   return idx > 0 ? text.slice(0, idx + 1) : text;
 }
 
+const preDispatchCallErrors = new WeakSet<Error>();
+
+function markPreDispatchError(error: Error): Error {
+  preDispatchCallErrors.add(error);
+  return error;
+}
+
 function formatMissingToolError(
   toolName: string,
   sourceCommand: string,
@@ -26,26 +33,34 @@ function formatMissingToolError(
   cause: unknown,
 ): Error {
   if (toolName === 'browser_run_script') {
-    return new Error(
-      'Connected daemon does not expose "browser_run_script". Start the daemon with --script-dir <dir> --extensions run_script (run "stealthcdp daemon stop" first if a daemon is already running).',
-      { cause },
+    return markPreDispatchError(
+      new Error(
+        'Connected daemon does not expose "browser_run_script". Start the daemon with --script-dir <dir> --extensions run_script (run "stealthcdp daemon stop" first if a daemon is already running).',
+        { cause },
+      ),
     );
   }
   if (toolName === 'browser_evaluate' && sourceCommand === 'eval' && toolArgs.scriptFile) {
-    return new Error(
-      'Connected daemon does not expose "browser_evaluate". If the daemon runs in whitelisted script mode, use "stealthcdp run <scriptFile>" instead; otherwise restart the daemon with the evaluate extension ("stealthcdp daemon stop").',
-      { cause },
+    return markPreDispatchError(
+      new Error(
+        'Connected daemon does not expose "browser_evaluate". If the daemon runs in whitelisted script mode, use "stealthcdp run <scriptFile>" instead; otherwise restart the daemon with the evaluate extension ("stealthcdp daemon stop").',
+        { cause },
+      ),
     );
   }
   if (toolName === 'browser_response_body') {
-    return new Error(
-      'Connected daemon does not expose "browser_response_body". Restart the daemon with --allow-network-body and the network extension ("stealthcdp daemon stop").',
-      { cause },
+    return markPreDispatchError(
+      new Error(
+        'Connected daemon does not expose "browser_response_body". Restart the daemon with --allow-network-body and the network extension ("stealthcdp daemon stop").',
+        { cause },
+      ),
     );
   }
-  return new Error(
-    `Connected daemon does not expose "${toolName}". Ensure the daemon uses the required toolset/extensions and matches StealthCDP ${PACKAGE.version}; run "stealthcdp daemon stop" to restart it after upgrading.`,
-    { cause },
+  return markPreDispatchError(
+    new Error(
+      `Connected daemon does not expose "${toolName}". Ensure the daemon uses the required toolset/extensions and matches StealthCDP ${PACKAGE.version}; run "stealthcdp daemon stop" to restart it after upgrading.`,
+      { cause },
+    ),
   );
 }
 
@@ -58,6 +73,98 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
       error.code === SdkErrorCode.RequestTimeout &&
       error.message === String(signal.reason))
   );
+}
+
+function extractReplyText(reply: CallToolResult): string {
+  return reply.content
+    .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
+    .map((c) => c.text)
+    .join('\n');
+}
+
+type ChainStepOutcome =
+  | { readonly kind: 'success' }
+  | { readonly kind: 'error'; readonly reason: 'error' }
+  | { readonly kind: 'interrupted'; readonly reason: string }
+  | { readonly kind: 'stopped-early'; readonly reason: string };
+
+function classifyChainStepOutcome(tool: string, reply: CallToolResult): ChainStepOutcome {
+  if (reply.isError === true) return { kind: 'error', reason: 'error' };
+  const data = reply.structuredContent as Record<string, unknown> | undefined;
+  if (!data) return { kind: 'success' };
+  if (data.expectation === 'interrupted') {
+    return { kind: 'interrupted', reason: 'interrupted' };
+  }
+  if (data.interruptedByDialog === true) {
+    return { kind: 'interrupted', reason: 'dialog' };
+  }
+  if (data.stoppedEarly === true) {
+    return { kind: 'stopped-early', reason: String(data.stopReason ?? 'stoppedEarly') };
+  }
+  if (
+    tool === 'browser_act' &&
+    (data.pending === true || (typeof data.pendingSteps === 'number' && data.pendingSteps > 0))
+  ) {
+    return { kind: 'interrupted', reason: 'pending' };
+  }
+  if (tool === 'browser_wait' && data.matched === false) {
+    return { kind: 'interrupted', reason: 'wait-unmet' };
+  }
+  if (
+    (tool === 'browser_act' ||
+      (tool === 'browser_navigate' && data.navigated !== undefined) ||
+      tool === 'browser_evaluate' ||
+      tool === 'browser_run_script') &&
+    (data.tabClosed === true ||
+      data.snapshotSkipped === 'tabClosed' ||
+      data.snapshotSkipped === 'dialog' ||
+      (data.dialog !== undefined && data.dialog !== null))
+  ) {
+    return {
+      kind: 'interrupted',
+      reason:
+        data.tabClosed === true || data.snapshotSkipped === 'tabClosed' ? 'tabClosed' : 'dialog',
+    };
+  }
+  return { kind: 'success' };
+}
+
+function isUncertainCallError(error: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || isAbortError(error, signal)) return true;
+  if (error instanceof Error && preDispatchCallErrors.has(error)) return false;
+  const code = (error as { code?: unknown } | null)?.code;
+  // JSON-RPC MethodNotFound (-32601) and InvalidParams (-32602) reject before executing the tool.
+  if (code === -32601 || code === -32602) return false;
+  const msg = error instanceof Error ? error.message : String(error);
+  return !/does not expose|Invalid arguments|not found/i.test(msg);
+}
+
+async function callSingleTool(
+  client: Client,
+  toolName: string,
+  toolArgs: Record<string, unknown>,
+  sourceCommand: string,
+  reqOpts: { signal: AbortSignal } | undefined,
+  signal?: AbortSignal,
+): Promise<CallToolResult> {
+  try {
+    return (await client.callTool(
+      { name: toolName, arguments: toolArgs },
+      reqOpts,
+    )) as CallToolResult;
+  } catch (callError) {
+    if (isAbortError(callError, signal)) {
+      throw new Error(
+        `Request cancelled while executing "${toolName}"; remote action outcome may be unknown — inspect page state before retrying`,
+        { cause: callError },
+      );
+    }
+    const msg = callError instanceof Error ? callError.message : String(callError);
+    if (/Tool .+ not found/i.test(msg)) {
+      throw formatMissingToolError(toolName, sourceCommand, toolArgs, callError);
+    }
+    throw callError;
+  }
 }
 
 export async function executeCliCommand(
@@ -164,26 +271,271 @@ export async function executeCliCommand(
       return { exitCode: 0, stdout, data };
     }
 
-    // plan.kind === 'tool'
-    let reply: CallToolResult;
-    try {
-      reply = (await client.callTool(
-        { name: plan.toolName, arguments: plan.toolArgs },
-        reqOpts,
-      )) as CallToolResult;
-    } catch (callError) {
-      if (isAbortError(callError, signal)) {
-        throw new Error(
-          `Request cancelled while executing "${plan.toolName}"; remote action outcome may be unknown — inspect page state before retrying`,
-          { cause: callError },
-        );
+    if (plan.kind === 'close_by_tag') {
+      const tabsReply = await callSingleTool(client, 'browser_tabs', {}, 'close', reqOpts, signal);
+      if (tabsReply.isError) {
+        const errText =
+          extractReplyText(tabsReply) || JSON.stringify(tabsReply.structuredContent ?? {});
+        return {
+          exitCode: 1,
+          stdout: '',
+          stderr: jsonOut
+            ? JSON.stringify(tabsReply.structuredContent ?? { text: errText })
+            : errText,
+          data: tabsReply.structuredContent,
+        };
       }
-      const msg = callError instanceof Error ? callError.message : String(callError);
-      if (/Tool .+ not found/i.test(msg)) {
-        throw formatMissingToolError(plan.toolName, plan.sourceCommand, plan.toolArgs, callError);
+      const statusData = (tabsReply.structuredContent ?? {}) as {
+        sessionId?: string;
+        tabs?: Array<{ tabId: string; tag?: string; protected?: boolean; owned?: boolean }>;
+      };
+      // Exact tag match only (never substring/glob matching on destructive close).
+      const matchingTabs = (statusData.tabs ?? []).filter((t) => t.tag === plan.tag);
+      const closed: string[] = [];
+      const skippedProtected: Array<{ tabId: string; tag?: string }> = [];
+      const skippedUnowned: Array<{ tabId: string; tag?: string }> = [];
+      const skippedChanged: Array<{ tabId: string; reason: string; error: string }> = [];
+      const failed: Array<{
+        tabId: string;
+        error: string;
+        reason?: string;
+        retryable?: boolean;
+        uncertain?: boolean;
+        hint?: string;
+      }> = [];
+      let cancelled = false;
+
+      for (const tab of matchingTabs) {
+        if (signal?.aborted) {
+          cancelled = true;
+          break;
+        }
+        if (tab.owned !== true) {
+          skippedUnowned.push({ tabId: tab.tabId, ...(tab.tag ? { tag: tab.tag } : {}) });
+          continue;
+        }
+        if (tab.protected && !plan.force) {
+          skippedProtected.push({ tabId: tab.tabId, ...(tab.tag ? { tag: tab.tag } : {}) });
+          continue;
+        }
+        const closeArgs: Record<string, unknown> = {
+          tabId: tab.tabId,
+          expectedTag: plan.tag,
+          onlyOwned: true,
+        };
+        if (statusData.sessionId) closeArgs.expectedSessionId = statusData.sessionId;
+        if (plan.force) closeArgs.force = true;
+        if (plan.timeout !== undefined) closeArgs.timeout = plan.timeout;
+
+        let closeReply: CallToolResult;
+        try {
+          closeReply = await callSingleTool(
+            client,
+            'browser_close_tab',
+            closeArgs,
+            'close',
+            reqOpts,
+            signal,
+          );
+        } catch (callErr) {
+          const isCancel = Boolean(signal?.aborted) || isAbortError(callErr, signal);
+          failed.push({
+            tabId: tab.tabId,
+            error: callErr instanceof Error ? callErr.message : String(callErr),
+            uncertain: isUncertainCallError(callErr, signal),
+          });
+          if (isCancel) {
+            cancelled = true;
+            break;
+          }
+          continue;
+        }
+
+        if (closeReply.isError) {
+          const errPayload = closeReply.structuredContent as
+            | {
+                reason?: string;
+                message?: string;
+                retryable?: boolean;
+                dispatch?: string;
+                hint?: string;
+              }
+            | undefined;
+          const reason = errPayload?.reason;
+          const errMsg =
+            errPayload?.message ?? (extractReplyText(closeReply) || 'Failed to close tab');
+          if (reason === 'tab-tag-mismatch' || reason === 'session-mismatch') {
+            skippedChanged.push({ tabId: tab.tabId, reason, error: errMsg });
+          } else if (reason === 'tab-unowned') {
+            skippedUnowned.push({ tabId: tab.tabId, ...(tab.tag ? { tag: tab.tag } : {}) });
+          } else if (reason === 'tab-protected') {
+            skippedProtected.push({ tabId: tab.tabId, ...(tab.tag ? { tag: tab.tag } : {}) });
+          } else {
+            const uncertain =
+              errPayload?.dispatch === 'sent' ||
+              (errPayload?.retryable === false && /dispatched/i.test(errPayload.hint ?? ''));
+            failed.push({
+              tabId: tab.tabId,
+              error: errMsg,
+              ...(reason ? { reason } : {}),
+              ...(typeof errPayload?.retryable === 'boolean'
+                ? { retryable: errPayload.retryable }
+                : {}),
+              ...(uncertain ? { uncertain: true } : {}),
+              ...(typeof errPayload?.hint === 'string' ? { hint: errPayload.hint } : {}),
+            });
+          }
+        } else {
+          closed.push(tab.tabId);
+        }
       }
-      throw callError;
+
+      const summary = {
+        ...(statusData.sessionId ? { sessionId: statusData.sessionId } : {}),
+        tag: plan.tag,
+        matched: matchingTabs.length,
+        closed,
+        skippedProtected,
+        skippedUnowned,
+        ...(skippedChanged.length ? { skippedChanged } : {}),
+        failed,
+        ...(cancelled ? { cancelled: true } : {}),
+      };
+      const hasFailure = failed.length > 0 || cancelled;
+      const textSummary = [
+        `Closed ${closed.length}/${matchingTabs.length} tab(s) with exact tag ${JSON.stringify(plan.tag)}`,
+        ...(skippedProtected.length
+          ? [
+              `Skipped ${skippedProtected.length} protected tab(s): ${skippedProtected.map((t) => t.tabId).join(', ')} (pass --force to close)`,
+            ]
+          : []),
+        ...(skippedUnowned.length
+          ? [
+              `Skipped ${skippedUnowned.length} external (unowned) tab(s): ${skippedUnowned.map((t) => t.tabId).join(', ')} (close explicitly by tabId)`,
+            ]
+          : []),
+        ...(skippedChanged.length
+          ? [
+              `Skipped ${skippedChanged.length} tab(s) whose tag/session changed concurrently: ${skippedChanged.map((t) => t.tabId).join(', ')}`,
+            ]
+          : []),
+        ...(failed.length
+          ? [
+              `Failed ${failed.length} tab(s): ${failed.map((f) => `${f.tabId} (${f.error}${f.uncertain ? '; outcome uncertain' : ''})`).join('; ')}`,
+            ]
+          : []),
+        ...(cancelled ? ['Cancelled before processing all matching tabs.'] : []),
+      ].join('\n');
+      const rendered = jsonOut ? JSON.stringify(summary) : textSummary;
+      return {
+        exitCode: hasFailure ? 1 : 0,
+        stdout: hasFailure ? '' : rendered,
+        ...(hasFailure ? { stderr: rendered } : {}),
+        data: summary,
+      };
     }
+
+    if (plan.kind === 'chain') {
+      const stepResults: Array<Record<string, unknown>> = [];
+      let failedStepIndex: number | undefined;
+      let stopReason: string | undefined;
+      let interruptedSteps = 0;
+
+      for (let i = 0; i < plan.steps.length; i++) {
+        const step = plan.steps[i]!;
+        if (signal?.aborted) {
+          failedStepIndex = i;
+          stopReason = 'cancelled';
+          stepResults.push({
+            index: i,
+            tool: step.tool,
+            ok: false,
+            isError: true,
+            error: `Request cancelled before chain step ${i} ("${step.tool}")`,
+            uncertain: false,
+          });
+          break;
+        }
+        let reply: CallToolResult;
+        try {
+          reply = await callSingleTool(client, step.tool, step.args, 'chain', reqOpts, signal);
+        } catch (callErr) {
+          const isCancel = Boolean(signal?.aborted) || isAbortError(callErr, signal);
+          failedStepIndex = i;
+          stopReason = isCancel ? 'cancelled' : 'call_error';
+          stepResults.push({
+            index: i,
+            tool: step.tool,
+            ok: false,
+            isError: true,
+            error: callErr instanceof Error ? callErr.message : String(callErr),
+            uncertain: isUncertainCallError(callErr, signal),
+          });
+          break;
+        }
+
+        const text = extractReplyText(reply);
+        const data = reply.structuredContent as Record<string, unknown> | undefined;
+        const outcome = classifyChainStepOutcome(step.tool, reply);
+        const isInterruptedLike =
+          outcome.kind === 'interrupted' || outcome.kind === 'stopped-early';
+        if (isInterruptedLike) interruptedSteps++;
+
+        const stepEntry: Record<string, unknown> = {
+          index: i,
+          tool: step.tool,
+          ok: outcome.kind === 'success',
+          ...(outcome.kind === 'error' ? { isError: true } : {}),
+          ...(isInterruptedLike ? { interrupted: true, interruptReason: outcome.reason } : {}),
+          ...(data !== undefined ? { result: data } : text ? { text } : {}),
+        };
+        stepResults.push(stepEntry);
+
+        if (outcome.kind === 'error') {
+          failedStepIndex = i;
+          stopReason = 'error';
+          break;
+        }
+        if (isInterruptedLike && plan.stopOnInterrupted) {
+          failedStepIndex = i;
+          stopReason = outcome.reason;
+          break;
+        }
+      }
+
+      const ok = stopReason === undefined;
+      const completedSteps = stepResults.filter((r) => r.ok === true).length;
+      const summary: Record<string, unknown> = {
+        ok,
+        completedSteps,
+        executedSteps: stepResults.length,
+        ...(interruptedSteps > 0 ? { interruptedSteps } : {}),
+        totalSteps: plan.steps.length,
+        ...(failedStepIndex !== undefined ? { failedStepIndex, stopReason } : {}),
+        stepResults,
+      };
+      const rendered = jsonOut
+        ? JSON.stringify(summary)
+        : ok
+          ? `Chain completed (${completedSteps}/${plan.steps.length} steps succeeded${interruptedSteps ? `, ${interruptedSteps} interrupted` : ''}).\n${JSON.stringify(summary)}`
+          : `Chain stopped at step ${failedStepIndex} (${stopReason}; ${completedSteps}/${plan.steps.length} completed).\n${JSON.stringify(summary)}`;
+      return {
+        exitCode: ok ? 0 : 1,
+        stdout: ok ? rendered : '',
+        ...(ok ? {} : { stderr: rendered }),
+        data: summary,
+      };
+    }
+
+    // plan.kind === 'tool'
+    const reply = await callSingleTool(
+      client,
+      plan.toolName,
+      plan.toolArgs,
+      plan.sourceCommand,
+      reqOpts,
+      signal,
+    );
 
     const imageBlock = reply.content.find(
       (c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image',
@@ -227,11 +579,7 @@ export async function executeCliCommand(
       };
     }
 
-    const textBlocks = reply.content
-      .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
-      .map((c) => c.text)
-      .join('\n');
-
+    const textBlocks = extractReplyText(reply);
     const baseData = reply.structuredContent;
     const mergedData =
       savedReceipt !== undefined

@@ -423,10 +423,14 @@ test('wrapper matchStepIndex verifies inner editable child, freezes per-step ide
     if (p.type === 'rawKeyDown' && p.key === 'Enter') enterCount++;
   });
 
-  // Wrapper with lastEditableChildTarget checks inner <input> rather than wrapper textContent.
+  // Wrapper with childTarget receipt checks inner <input> rather than wrapper textContent.
   const wrapStub = mkEl(501);
-  wrapStub.fill = async () => {
-    wrapStub.lastEditableChildTarget = { tag: 'INPUT', path: [0] };
+  wrapStub.fill = async (_text, opts) => {
+    opts?.onEditTarget?.({
+      childTarget: { tag: 'INPUT', path: [0] },
+      childIdentityLost: false,
+      proxyTextarea: false,
+    });
   };
   wrapStub.readPostEditControlState = async () => ({ value: '', isProxy: false });
   wrapStub.evaluate = (async (fn: any, arg: any) =>
@@ -461,8 +465,12 @@ test('wrapper matchStepIndex verifies inner editable child, freezes per-step ide
   const childB = mkEl(232);
   const wrapRef = f.session.addRef(wrap);
   let wrapCalls = 0;
-  wrap.fill = async () => {
-    wrap.lastEditedElement = ++wrapCalls === 1 ? childA : childB;
+  wrap.fill = async (_text, opts) => {
+    opts?.onEditTarget?.({
+      editedElement: ++wrapCalls === 1 ? childA : childB,
+      childIdentityLost: false,
+      proxyTextarea: false,
+    });
   };
   wrap.readPostEditControlState = async () => ({ value: 'OK', isProxy: false });
   childA.evaluate = async () =>
@@ -483,13 +491,15 @@ test('wrapper matchStepIndex verifies inner editable child, freezes per-step ide
   assert.equal(reported(frozenRes).error, 'StaleElementError');
   assert.equal(enterCount, 0);
 
-  // Unresolved child identity (lastEditedChildIdentityLost) fails fast on matchStepIndex.
+  // Unresolved child identity (childIdentityLost) fails fast on matchStepIndex.
   const wrapLost = mkEl(233);
   const wrapLostRef = f.session.addRef(wrapLost);
-  wrapLost.fill = async () => {
-    wrapLost.lastEditedElement = undefined;
-    wrapLost.lastEditableChildTarget = { tag: 'INPUT', path: [0] };
-    wrapLost.lastEditedChildIdentityLost = true;
+  wrapLost.fill = async (_text, opts) => {
+    opts?.onEditTarget?.({
+      childTarget: { tag: 'INPUT', path: [0] },
+      childIdentityLost: true,
+      proxyTextarea: false,
+    });
   };
   wrapLost.readPostEditControlState = async () => ({ value: 'OK', isProxy: false });
   const lostRes = await f.tool('browser_act', {
@@ -539,9 +549,6 @@ test('wrapper matchStepIndex verifies inner editable child, freezes per-step ide
         },
       };
     }
-    if (fn.includes('resolveEditableChildInPage')) {
-      return { result: { type: 'object', objectId: 'child-inner-obj' } };
-    }
     if (fn.includes('isConnected') && fn.includes('isPassword')) {
       valueCheckCalls++;
       if (valueCheckCalls === 2) childReplaced = true;
@@ -551,6 +558,9 @@ test('wrapper matchStepIndex verifies inner editable child, freezes per-step ide
           value: { connected: true, matches: true, isPassword: false, length: 2, preview: 'OK' },
         },
       };
+    }
+    if (fn.includes('resolveEditableChildInPage')) {
+      return { result: { type: 'object', objectId: 'child-inner-obj' } };
     }
     return { result: { type: 'string', value: 'OK' } };
   });

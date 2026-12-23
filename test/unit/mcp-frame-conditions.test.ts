@@ -13,7 +13,7 @@ import {
   normalizeCondition,
   verifyExpectation,
   waitForDocumentCondition,
-} from '../../src/mcp/conditions.ts';
+} from '../../src/mcp/conditions/index.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,

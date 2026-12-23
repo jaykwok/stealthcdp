@@ -1,30 +1,38 @@
 import type { Protocol } from 'devtools-protocol';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { writeFileAtomic } from '../fs-utils.ts';
 import type { Browser, NewTabOptions } from './browser.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
 import type { Frame } from '../page/frames.ts';
 import { ProxyForwarder } from '../optional/proxy.ts';
-import {
-  ClearSiteDataError,
-  DisconnectedError,
-  ProtocolError,
-  SessionEndedError,
-  StealthCdpError,
-  TimeoutError,
-} from '../errors.ts';
-import { isTargetGone } from '../protocol/errors.ts';
-import { bounded, budget, httpOrigin, positiveInt, within, type WaitOptions } from '../utils.ts';
+import { DisconnectedError, ProtocolError, SessionEndedError, StealthCdpError } from '../errors.ts';
+import { bounded, httpOrigin, within, type WaitOptions } from '../utils.ts';
 import { TabScope } from './tab-scope.ts';
-import {
-  blockedDatabase,
-  exportIndexedDB,
-  importIndexedDB,
-  type IndexedDBDatabase,
-} from './indexeddb.ts';
 import { checkedInputPolicy, cloneInputPolicy, type InputPolicy } from '../input/behavior.ts';
+import {
+  clearContextSiteData,
+  type ClearSiteDataOptions,
+  type ClearSiteDataResult,
+  type SiteDataHost,
+} from './site-data.ts';
+export type { ClearSiteDataOptions, ClearSiteDataResult, SiteDataType } from './site-data.ts';
+import {
+  exportContextStorageState,
+  restoreContextStorageState,
+  type RestoreStorageOptions,
+  type SavedStorageState,
+  type StorageState,
+  type StorageStateHost,
+  type StorageStateOptions,
+} from './storage-state.ts';
+export type {
+  RestoreStorageOptions,
+  SavedStorageState,
+  StorageState,
+  StorageStateOptions,
+} from './storage-state.ts';
+
 export interface ContextOptions {
   proxyServer?: string;
   proxyBypassList?: string;
@@ -33,87 +41,10 @@ export interface ContextOptions {
   /** Input policy of the context's tabs and popups; see setDefaultInputPolicy(). */
   inputPolicy?: InputPolicy;
 }
-export interface StorageState {
-  version: 2;
-  cookies: Protocol.Network.CookieParam[];
-  origins: Array<{
-    origin: string;
-    localStorage: Record<string, string>;
-    indexedDB?: IndexedDBDatabase[];
-  }>;
-  sessionStorage?: Array<{ origin: string; values: Record<string, string> }>;
-}
-/** A state to restore; files saved before the format had a version have none. */
-export type SavedStorageState = Omit<StorageState, 'version'> & { version?: 2 };
-export interface StorageStateOptions extends WaitOptions {
-  /** Also export these; cookies and localStorage always are. */
-  include?: Array<'sessionStorage' | 'indexedDB'>;
-  /** Fails the export when its JSON would be larger; 64 MiB by default. */
-  maxBytes?: number;
-  /** Also writes the state to this file. */
-  path?: string;
-}
-export interface RestoreStorageOptions extends WaitOptions {
-  /** Receives the state's sessionStorage, and is left on about:blank. */
-  sessionStorageTab?: Tab;
-}
-export type SiteDataType =
-  'cookies' | 'localStorage' | 'sessionStorage' | 'indexedDB' | 'cacheStorage' | 'serviceWorkers';
-export interface ClearSiteDataOptions extends WaitOptions {
-  /** Hosts whose data is cleared together with their subdomains, such as `example.com`. */
-  domains?: string[];
-  /** Exact HTTP(S) origins: their pages and storage, and the cookies of their host. */
-  origins?: string[];
-  /**
-   * When `true`, clears every known origin in this context (and all cookies when `types` includes
-   * `'cookies'`), minus anything matched by `excludeDomains` or `excludeOrigins`. Requires explicit
-   * opt-in so omitting `domains` and `origins` cannot wipe the context by accident.
-   */
-  allKnown?: boolean;
-  /**
-   * Hosts (and their subdomains) excluded from clearing, taking precedence over `domains`,
-   * `origins`, and `allKnown`. Cookies on excluded hosts or partitioned under them are also kept.
-   */
-  excludeDomains?: string[];
-  /**
-   * Exact HTTP(S) origins excluded from clearing, taking precedence over `domains`, `origins`, and
-   * `allKnown`. Cookies on an excluded origin's host or partitioned under it are also kept.
-   */
-  excludeOrigins?: string[];
-  /** Defaults to every type. */
-  types?: SiteDataType[];
-  /**
-   * Tabs that show a matching origin could write its data back, and tabs that have shown one
-   * keep its sessionStorage. "fail" (default) refuses before clearing anything, "close" closes
-   * them, and "blank" clears their sessionStorage of matching origins and leaves them on
-   * about:blank. Matching pages this client has not attached can only be closed. The call covers
-   * the pages open when it starts, attached or not, and not pages that open during it.
-   */
-  openTabs?: 'fail' | 'close' | 'blank';
-  /**
-   * One deadline for the whole call, without one by default; each command keeps the connection's
-   * command timeout. Restoring a tab after a visit has its own 5 s deadline per step, and a
-   * temporary tab still open at the deadline closes after the call returns.
-   */
-  timeout?: number;
-}
-export interface ClearSiteDataResult {
-  /** Deleted cookies, without their values. */
-  cookies: Array<Pick<Protocol.Network.Cookie, 'name' | 'domain' | 'path' | 'partitionKey'>>;
-  /** Origins whose storage was cleared. */
-  origins: string[];
-  /** Target IDs of the tabs and pages that were closed or blanked. */
-  tabs: string[];
-}
+
 /** Deadline of each step that restores a tab after visiting origins in it. */
 const RESTORE_TIMEOUT = 5_000;
-const DEFAULT_STATE_BYTES = 64 * 1024 * 1024;
-const STORAGE_TYPES: Partial<Record<SiteDataType, string>> = {
-  localStorage: 'local_storage',
-  indexedDB: 'indexeddb',
-  cacheStorage: 'cache_storage',
-  serviceWorkers: 'service_workers',
-};
+
 export class BrowserContext {
   downloadDirectory?: string;
   private readonly usedOrigins = new Set<string>();
@@ -196,16 +127,6 @@ export class BrowserContext {
   async clearCookies(): Promise<void> {
     this.assertOpen();
     await this.browser.cdp.send('Storage.clearCookies', { browserContextId: this.id });
-  }
-  async saveCookies(path: string): Promise<void> {
-    this.assertOpen();
-    await writeFile(path, JSON.stringify(await this.cookies(), null, 2));
-  }
-  async loadCookies(path: string): Promise<void> {
-    this.assertOpen();
-    await this.setCookies(
-      JSON.parse(await readFile(path, 'utf8')) as Protocol.Network.CookieParam[],
-    );
   }
   async grantPermissions(
     permissions: Protocol.Browser.PermissionType[],
@@ -354,261 +275,6 @@ export class BrowserContext {
     return matched;
   }
   /**
-   * Deletes the cookies and storage of some sites, keeping everything else in the context.
-   * Pages and storage match a listed origin exactly, or any origin under a listed domain.
-   * Cookies ignore scheme and port: those of a listed origin's host, of a listed domain and its
-   * subdomains, and cookies partitioned under such a site are deleted. Storage is cleared for the
-   * listed origins, for `http(s)://<domain>`, and for every origin under a listed domain that this
-   * context is known to have used. sessionStorage belongs to a tab: it is cleared in the tabs
-   * that hold it, which openTabs must allow. Storage commands go to a page session, which Chrome
-   * requires. Once it has started, a call that stops, by timeout, signal or a failed step, throws
-   * ClearSiteDataError with what it did so far.
-   */
-  async clearSiteData(options: ClearSiteDataOptions): Promise<ClearSiteDataResult> {
-    this.assertOpen();
-    if (!options || typeof options !== 'object')
-      throw new TypeError('clearSiteData requires an options object');
-    const parseDomain = (domain: string) => {
-      const host = domain.toLowerCase().replace(/^\./, '');
-      if (!host || !URL.canParse(`http://${host}/`) || new URL(`http://${host}/`).hostname !== host)
-        throw new TypeError(`Not a domain: ${domain}`);
-      return host;
-    };
-    const parseOrigin = (origin: string) => {
-      const normalized = httpOrigin(origin);
-      if (!normalized) throw new TypeError(`Not an HTTP(S) origin: ${origin}`);
-      return normalized;
-    };
-    const domains = (options.domains ?? []).map(parseDomain);
-    const origins = new Set((options.origins ?? []).map(parseOrigin));
-    const excludeDomains = (options.excludeDomains ?? []).map(parseDomain);
-    const excludeOrigins = new Set((options.excludeOrigins ?? []).map(parseOrigin));
-    if (options.allKnown !== undefined && typeof options.allKnown !== 'boolean')
-      throw new TypeError('allKnown must be a boolean');
-    const allKnown = options.allKnown === true;
-    if (!domains.length && !origins.size && !allKnown)
-      throw new TypeError('clearSiteData requires domains, origins, or allKnown: true');
-    const types = new Set(options.types ?? (Object.keys(STORAGE_TYPES) as SiteDataType[]));
-    if (!options.types) types.add('cookies').add('sessionStorage');
-    for (const type of types)
-      if (!['cookies', 'sessionStorage', ...Object.keys(STORAGE_TYPES)].includes(type))
-        throw new TypeError(`Unknown site data type: ${type}`);
-    const openTabs = options.openTabs ?? 'fail';
-    if (!['fail', 'close', 'blank'].includes(openTabs))
-      throw new TypeError('openTabs must be fail, close or blank');
-
-    const hostUnder = (host: string, list: string[]) =>
-      list.some((domain) => host === domain || host.endsWith(`.${domain}`));
-    const under = (host: string) => hostUnder(host, domains);
-    const underExcluded = (host: string) => hostUnder(host, excludeDomains);
-    const originExcluded = (origin: string) =>
-      excludeOrigins.has(origin) || underExcluded(new URL(origin).hostname);
-    const originMatches = (url: string) => {
-      const origin = httpOrigin(url);
-      if (origin === undefined || originExcluded(origin)) return false;
-      return allKnown || origins.has(origin) || under(new URL(origin).hostname);
-    };
-    const originHosts = new Set([...origins].map((origin) => new URL(origin).hostname));
-    const excludeOriginHosts = new Set(
-      [...excludeOrigins].map((origin) => new URL(origin).hostname),
-    );
-    const hostIncluded = (host: string) => allKnown || originHosts.has(host) || under(host);
-    const hostExcluded = (host: string) => excludeOriginHosts.has(host) || underExcluded(host);
-    const cookieMatches = (cookie: Protocol.Network.Cookie) => {
-      const domainHost = cookie.domain.replace(/^\./, '').toLowerCase();
-      const key = cookie.partitionKey as Protocol.Network.CookiePartitionKey | string | undefined;
-      const site = typeof key === 'string' ? key : key?.topLevelSite;
-      const partitionHost =
-        site && URL.canParse(site) ? new URL(site).hostname.toLowerCase() : undefined;
-      if (hostExcluded(domainHost) || (partitionHost !== undefined && hostExcluded(partitionHost)))
-        return false;
-      return (
-        hostIncluded(domainHost) || (partitionHost !== undefined && hostIncluded(partitionHost))
-      );
-    };
-
-    const step = budget(options, 'clearSiteData');
-    // Filled in as steps complete, so that a call that stops reports what it did.
-    const result: ClearSiteDataResult = { cookies: [], origins: [], tabs: [] };
-    let refusal: StealthCdpError | undefined;
-    try {
-      // The call covers the pages of this context open when it starts, attached or not, fixed here
-      // before the first wait. Pages that open during the call are left alone.
-      const live = new Set(this.browser.tabs.map((tab) => tab.id));
-      const pages = new Set(this.tabs.map((tab) => tab.id));
-      const unattached = this.browser.pageTargets.filter((info) => !live.has(info.targetId));
-      const known = new Set(this.usedOrigins);
-      for (const info of await this.inContext(unattached, step())) {
-        pages.add(info.targetId);
-        const origin = httpOrigin(info.url);
-        if (origin) known.add(origin);
-      }
-      // Collect every origin before any page changes: closing or blanking a tab loses its frames.
-      // A page still being attached is waited for, and one attached meanwhile is read as a tab.
-      const held = new Map<string, string[]>();
-      // Reattaching keeps the target ID but replaces the Tab and its session.
-      const collected = new Set<Tab>();
-      for (;;) {
-        const attaching = [...pages].flatMap((id) => this.browser.attachInProgress(id) ?? []);
-        if (attaching.length) {
-          await bounded(Promise.allSettled(attaching), step(), 'clearSiteData');
-          continue;
-        }
-        const unread = this.tabs.filter((tab) => pages.has(tab.id) && !collected.has(tab));
-        if (!unread.length) break;
-        for (const tab of unread) {
-          const committed = new Set(tab.origins);
-          // History also names origins the tab committed before this client attached it.
-          const history = await tab.cdp
-            .sendWith('Page.getNavigationHistory', step())
-            .catch(() => undefined);
-          step();
-          for (const entry of history?.entries ?? []) {
-            const origin = httpOrigin(entry.url);
-            if (origin) committed.add(origin);
-          }
-          const matching = new Set(held.get(tab.id));
-          for (const origin of committed) {
-            known.add(origin);
-            if (originMatches(origin)) matching.add(origin);
-          }
-          held.set(tab.id, [...matching]);
-          collected.add(tab);
-        }
-      }
-
-      // Each page is handled by whether this client has it attached now, with no wait since the
-      // last check above.
-      const session = types.has('sessionStorage');
-      const holds = (id: string) => session && !!held.get(id)?.length;
-      const tabs = this.tabs.filter(
-        (tab) =>
-          pages.has(tab.id) &&
-          (holds(tab.id) || tab.frames.some((frame) => originMatches(frame.url))),
-      );
-      const attached = new Set(this.tabs.map((tab) => tab.id));
-      // Pages this client has not attached, or no longer has, are known by their target info.
-      const foreign = [...pages].flatMap((id) => {
-        const info = this.browser.targetInfo.get(id);
-        return info && !attached.has(id) && (holds(id) || originMatches(info.url)) ? [info] : [];
-      });
-      for (const info of foreign) {
-        const origin = httpOrigin(info.url);
-        if (origin) known.add(origin);
-      }
-      if (openTabs === 'fail' && (tabs.length || foreign.length))
-        throw (refusal = new StealthCdpError(
-          `Tabs show these sites or hold their sessionStorage, and could keep or write their data back: ${[...tabs.map((tab) => tab.url), ...foreign.map((info) => info.url)].join(', ')}; pass openTabs: 'close' or 'blank'`,
-        ));
-      if (openTabs === 'blank' && foreign.length)
-        throw (refusal = new StealthCdpError(
-          `Pages this client has not attached show these sites or hold their sessionStorage: ${foreign.map((info) => info.url).join(', ')}; attach them with attachTarget() or pass openTabs: 'close'`,
-        ));
-      // By target ID, as a page attached or detached meanwhile is closed differently. A page that
-      // closed by itself needs no closing.
-      const close = async (targetId: string) => {
-        try {
-          // The budget is checked before the page is closed, not after.
-          const wait = step();
-          const tab = this.tabs.find((t) => t.id === targetId);
-          if (tab) await bounded(tab.close(), wait, 'clearSiteData');
-          else await this.browser.cdp.sendWith('Target.closeTarget', wait, { targetId });
-        } catch (error) {
-          if (this.browser.targetInfo.has(targetId) && !isTargetGone(error)) throw error;
-        }
-        result.tabs.push(targetId);
-      };
-      const clearSession = (frame: Frame, origin: string) => {
-        const wait = step();
-        return bounded(frame.setStorage({}, 'session', true, origin), wait, 'clearSiteData');
-      };
-      for (const info of foreign) await close(info.targetId);
-      for (const tab of tabs) {
-        if (openTabs === 'close') {
-          // Closing a tab also discards all of its sessionStorage.
-          await close(tab.id);
-          continue;
-        }
-        if (session)
-          for (const frame of tab.frames) {
-            const origin = httpOrigin(frame.url);
-            if (origin && originMatches(origin)) await clearSession(frame, origin);
-          }
-        await tab.goto('about:blank', step());
-        // A tab keeps an origin's sessionStorage after leaving it, and shows it again on return.
-        // Suppress origin recording so visiting cleared origins does not re-add them to known origins.
-        const tabHeld = held.get(tab.id) ?? [];
-        if (session)
-          await tab.withoutRecordingOrigins(() =>
-            this.visitOrigins(tab, tabHeld, clearSession, step),
-          );
-        if (session) {
-          for (const origin of tabHeld) tab.forgetOrigin(origin);
-          for (const origin of tab.origins) if (originMatches(origin)) tab.forgetOrigin(origin);
-        }
-        result.tabs.push(tab.id);
-      }
-
-      const storageTypes = [...types].flatMap((type) => STORAGE_TYPES[type] ?? []).join(',');
-      const cleared = new Set<string>();
-      if (storageTypes) {
-        for (const origin of origins) if (!originExcluded(origin)) cleared.add(origin);
-        for (const domain of domains)
-          for (const candidate of [`https://${domain}`, `http://${domain}`])
-            if (!originExcluded(candidate)) cleared.add(candidate);
-        for (const origin of known) if (originMatches(origin)) cleared.add(origin);
-      }
-      // Only forget an origin from context.origins once every origin-scoped persistent storage
-      // type has been cleared; partial clears keep it so a later allKnown clear does not miss
-      // remaining cacheStorage or serviceWorkers.
-      const forgetsContextOrigins = (Object.keys(STORAGE_TYPES) as SiteDataType[]).every((type) =>
-        types.has(type),
-      );
-      const jar = async () =>
-        (
-          await this.browser.cdp.sendWith('Storage.getCookies', step(), {
-            browserContextId: this.id,
-          })
-        ).cookies.filter(cookieMatches);
-      await this.withPageSession(async (session) => {
-        if (storageTypes)
-          for (const origin of cleared) {
-            await session.sendWith('Storage.clearDataForOrigin', step(), { origin, storageTypes });
-            result.origins.push(origin);
-            if (forgetsContextOrigins) this.forgetOrigin(origin);
-          }
-        if (!types.has('cookies')) return;
-        for (const { name, domain, path, partitionKey } of await jar()) {
-          await session.sendWith('Network.deleteCookies', step(), {
-            name,
-            domain,
-            path,
-            partitionKey,
-          });
-          result.cookies.push(
-            partitionKey ? { name, domain, path, partitionKey } : { name, domain, path },
-          );
-        }
-      }, step);
-      if (types.has('cookies')) {
-        const remaining = await jar();
-        if (remaining.length)
-          throw new ClearSiteDataError(
-            `Cookies were set again while clearing: ${remaining.map((c) => `${c.name} (${c.domain})`).join(', ')}`,
-            result,
-          );
-      }
-      return result;
-    } catch (error) {
-      if (error === refusal || error instanceof ClearSiteDataError) throw error;
-      throw new ClearSiteDataError(
-        `clearSiteData stopped: ${error instanceof Error ? error.message : String(error)}`,
-        result,
-        { cause: error },
-      );
-    }
-  }
-  /**
    * Runs `fn` on the session of an open tab of this context, or of an owned temporary tab. The tab
    * is closed within `step`'s budget; once that is spent, it closes after this returns, and a
    * failure to close it is reported through browser.errors.
@@ -621,6 +287,52 @@ export class BrowserContext {
     if (open) return fn(open.cdp);
     return this.withTempTab((tab) => fn(tab.cdp), 'about:blank', step);
   }
+  private siteDataHost(): SiteDataHost {
+    const context = this;
+    return {
+      id: this.id,
+      browser: this.browser,
+      get tabs() {
+        return context.tabs;
+      },
+      usedOrigins: this.usedOrigins,
+      assertOpen: () => this.assertOpen(),
+      forgetOrigin: (origin) => this.forgetOrigin(origin),
+      inContext: (pages, options) => this.inContext(pages, options),
+      visitOrigins: (tab, origins, fn, step) => this.visitOrigins(tab, origins, fn, step),
+      withPageSession: (fn, step) => this.withPageSession(fn, step),
+    };
+  }
+  private storageStateHost(): StorageStateHost {
+    return {
+      context: this,
+      get tabs() {
+        return this.context.tabs;
+      },
+      get origins() {
+        return this.context.origins;
+      },
+      assertOpen: () => this.assertOpen(),
+      cookies: (options) => this.cookies(options),
+      setCookies: (cookies, options) => this.setCookies(cookies, options),
+      atOrigins: (origins, fn, step) => this.atOrigins(origins, fn, step),
+      visitOrigins: (tab, origins, fn, step) => this.visitOrigins(tab, origins, fn, step),
+    };
+  }
+  /**
+   * Deletes the cookies and storage of some sites, keeping everything else in the context.
+   * Pages and storage match a listed origin exactly, or any origin under a listed domain.
+   * Cookies ignore scheme and port: those of a listed origin's host, of a listed domain and its
+   * subdomains, and cookies partitioned under such a site are deleted. Storage is cleared for the
+   * listed origins, for `http(s)://<domain>`, and for every origin under a listed domain that this
+   * context is known to have used. sessionStorage belongs to a tab: it is cleared in the tabs
+   * that hold it, which openTabs must allow. Storage commands go to a page session, which Chrome
+   * requires. Once it has started, a call that stops, by timeout, signal or a failed step, throws
+   * ClearSiteDataError with what it did so far.
+   */
+  clearSiteData(options: ClearSiteDataOptions): Promise<ClearSiteDataResult> {
+    return clearContextSiteData(this.siteDataHost(), options);
+  }
   /**
    * Cookies plus first-party localStorage of every HTTP(S) origin any frame of this context has
    * committed, including iframes and tabs closed since. Origins with empty storage are omitted.
@@ -629,89 +341,8 @@ export class BrowserContext {
    * IndexedDB databases of those origins. When several tabs show an origin, the first one's
    * sessionStorage is exported.
    */
-  async storageState(options: StorageStateOptions = {}): Promise<StorageState> {
-    this.assertOpen();
-    if (!options || typeof options !== 'object')
-      throw new TypeError('storageState() takes options; use { path } to write a file');
-    const maxBytes = positiveInt(options.maxBytes ?? DEFAULT_STATE_BYTES, 'maxBytes');
-    const include = new Set(options.include);
-    const step = budget(options, 'Saving storage state');
-    const origins = new Map<string, Record<string, string>>();
-    const databases = new Map<string, IndexedDBDatabase[]>();
-    const byteBudget = { left: maxBytes };
-    const pending = new Set(this.origins);
-    const all = [...pending];
-    const sessionStorage = new Map<string, Record<string, string>>();
-    // Live top-level documents hold their origin's first-party storage; read them in place.
-    for (const tab of this.tabs) {
-      step();
-      const origin = httpOrigin(tab.url);
-      if (!origin || tab.crashed) continue;
-      if (include.has('sessionStorage') && !sessionStorage.has(origin))
-        try {
-          sessionStorage.set(origin, await tab.mainFrame.storage('session', origin, step()));
-        } catch (error) {
-          if (error instanceof TimeoutError || options.signal?.aborted) throw error;
-          step();
-          // Navigated, sandboxed or closed meanwhile: no document holds this tab's storage now.
-        }
-      if (origins.has(origin)) continue;
-      try {
-        origins.set(origin, await tab.mainFrame.storage('local', origin, step()));
-        pending.delete(origin);
-      } catch (error) {
-        if (error instanceof TimeoutError || options.signal?.aborted) throw error;
-        step();
-        // Navigated, sandboxed or closed meanwhile: read it from the temporary tab instead.
-      }
-    }
-    step();
-    await this.atOrigins(
-      include.has('indexedDB') ? all : pending,
-      async (frame, origin) => {
-        step();
-        if (pending.has(origin)) origins.set(origin, await frame.storage('local', origin, step()));
-        if (!include.has('indexedDB')) return;
-        step();
-        const found = await exportIndexedDB(frame, origin, byteBudget, step());
-        if (found.length) databases.set(origin, found);
-      },
-      step,
-    );
-    for (const [origin, values] of origins)
-      if (!Object.keys(values).length && !databases.has(origin)) origins.delete(origin);
-    step();
-    const cookies = (await this.cookies(step())).map((c) => ({
-      name: c.name,
-      value: c.value,
-      domain: c.domain,
-      path: c.path,
-      secure: c.secure,
-      httpOnly: c.httpOnly,
-      sameSite: c.sameSite,
-      expires: c.session ? undefined : c.expires,
-      partitionKey: c.partitionKey,
-    }));
-    const state: StorageState = {
-      version: 2,
-      cookies,
-      origins: [...origins].map(([origin, localStorage]) => {
-        const stored = databases.get(origin);
-        return { origin, localStorage, ...(stored ? { indexedDB: stored } : {}) };
-      }),
-    };
-    if (include.has('sessionStorage'))
-      state.sessionStorage = [...sessionStorage]
-        .filter(([, values]) => Object.keys(values).length)
-        .map(([origin, values]) => ({ origin, values }));
-    const text = JSON.stringify(state, null, 2);
-    if (Buffer.byteLength(text) > maxBytes)
-      throw new RangeError(`Storage state exceeds maxBytes (${maxBytes})`);
-    if (options.path) {
-      step();
-      await writeFileAtomic(options.path, text, 0o600, { signal: options.signal });
-    }
-    return state;
+  storageState(options: StorageStateOptions = {}): Promise<StorageState> {
+    return exportContextStorageState(this.storageStateHost(), options);
   }
   /**
    * Sets the cookies, then replaces the localStorage of each listed origin. An open top-level
@@ -720,94 +351,8 @@ export class BrowserContext {
    * replaced, which is refused while a page shows their origin. A state's sessionStorage goes to
    * `sessionStorageTab`, which is navigated through its origins on empty intercepted pages.
    */
-  async restoreStorage(
-    state: SavedStorageState,
-    options: RestoreStorageOptions = {},
-  ): Promise<void> {
-    this.assertOpen();
-    const step = budget(options, 'Restoring storage state');
-    step();
-    if (state.version !== undefined && state.version !== 2)
-      throw new TypeError(`Unsupported storage state version: ${String(state.version)}`);
-    const entries = new Map<string, Record<string, string>>();
-    const databases = new Map<string, IndexedDBDatabase[]>();
-    for (const entry of state.origins) {
-      const origin = httpOrigin(entry.origin);
-      if (!origin) throw new TypeError('Storage restore requires HTTP(S) origins');
-      entries.set(origin, entry.localStorage);
-      if (entry.indexedDB?.length) databases.set(origin, entry.indexedDB);
-    }
-    const session = new Map<string, Record<string, string>>();
-    for (const entry of state.sessionStorage ?? []) {
-      const origin = httpOrigin(entry.origin);
-      if (!origin) throw new TypeError('Storage restore requires HTTP(S) origins');
-      session.set(origin, entry.values);
-    }
-    const target = options.sessionStorageTab;
-    if (session.size && !target)
-      throw new TypeError('This state has sessionStorage; pass sessionStorageTab to receive it');
-    if (target && target.context !== this)
-      throw new TypeError('sessionStorageTab must belong to this context');
-    const holders = this.tabs.filter((tab) =>
-      tab.frames.some((frame) => databases.has(httpOrigin(frame.url) ?? '')),
-    );
-    if (holders.length)
-      throw new StealthCdpError(
-        `Pages of these origins may hold their IndexedDB databases open; close them before restoring: ${holders.map((tab) => tab.url).join(', ')}`,
-      );
-    await this.setCookies(state.cookies, step());
-    step();
-    // Write through a live top-level document of the origin where one exists: a write from the
-    // temporary tab reaches other renderers asynchronously, after this method has returned.
-    for (const tab of this.tabs) {
-      step();
-      const origin = httpOrigin(tab.url);
-      const values = origin && entries.get(origin);
-      if (!origin || !values || tab.crashed) continue;
-      try {
-        await tab.mainFrame.setStorage(values, 'local', true, origin, step());
-        entries.delete(origin);
-      } catch (error) {
-        if (error instanceof TimeoutError || options.signal?.aborted) throw error;
-        step();
-        // Navigated, sandboxed or closed meanwhile: write it from the temporary tab instead.
-      }
-    }
-    const visits = new Set([...entries.keys(), ...databases.keys()]);
-    step();
-    await this.atOrigins(
-      visits,
-      async (frame, origin) => {
-        step();
-        const values = entries.get(origin);
-        if (values) await frame.setStorage(values, 'local', true, origin, step());
-        const stored = databases.get(origin);
-        if (!stored) return;
-        step();
-        await importIndexedDB(frame, origin, stored, step()).catch((error: unknown) => {
-          const name = blockedDatabase(error);
-          throw name === undefined
-            ? error
-            : new StealthCdpError(
-                `Another page or worker of ${origin} keeps IndexedDB database ${name} open; it was not restored, and is deleted when that connection closes`,
-                { cause: error },
-              );
-        });
-      },
-      step,
-    );
-    if (target && session.size) {
-      step();
-      await this.visitOrigins(
-        target,
-        [...session.keys()],
-        (frame, origin) => {
-          step();
-          return frame.setStorage(session.get(origin)!, 'session', true, origin, step());
-        },
-        step,
-      );
-    }
+  restoreStorage(state: SavedStorageState, options: RestoreStorageOptions = {}): Promise<void> {
+    return restoreContextStorageState(this.storageStateHost(), state, options);
   }
   close(): Promise<void> {
     if (!this.id)

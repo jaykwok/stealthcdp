@@ -1,19 +1,25 @@
 import type { Frame } from '../page/frames.ts';
-import {
-  batchEvaluateIsolatedChunks,
-  batchProbeFilterChunks,
-  type DragOptions,
-  type Element,
-  type FillOptions,
-  type SetCheckedResult,
-  type TypeOptions,
+import { batchEvaluateIsolatedChunks, batchProbeFilterChunks } from './batch.ts';
+import type {
+  DragOptions,
+  Element,
+  FillOptions,
+  SetCheckedResult,
+  TypeOptions,
 } from './element.ts';
 import { isElementVisible } from './browser-runtime.ts';
 import type { QueryOptions, Selector } from './query.ts';
 import { InputActionError, type InputOptions, type InputReport } from '../input/behavior.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
 import { isContextGone, isNodeGone } from '../protocol/errors.ts';
-import { budget, nonNegativeInt, normalizeText, poll, type WaitOptions } from '../utils.ts';
+import {
+  abortReason,
+  budget,
+  nonNegativeInt,
+  normalizeText,
+  poll,
+  type WaitOptions,
+} from '../utils.ts';
 
 export type LocatorQueryOptions = Omit<QueryOptions, 'timeout' | 'signal' | 'limit'>;
 
@@ -369,7 +375,12 @@ export class Locator {
     }
   }
   private isIndexed(): boolean {
-    return this.steps.some((s) => s.kind === 'nth');
+    for (let i = this.steps.length - 1; i >= 0; i--) {
+      const kind = this.steps[i]!.kind;
+      if (kind === 'nth') return true;
+      if (kind === 'query') return false;
+    }
+    return false;
   }
   /**
    * Resolves the action target: when `.first()` / `.nth()` is not specified and multiple responsive
@@ -403,6 +414,22 @@ export class Locator {
         return await action(element, { ...options, ...step() });
       } catch (error) {
         if (!retryable(error)) throw error;
+        const { timeout = 0, signal } = step();
+        if (signal?.aborted) throw abortReason(signal);
+        const waitMs = Math.min(20, Math.max(0, timeout));
+        if (waitMs > 0) {
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(abortReason(signal!));
+            };
+            const timer = setTimeout(() => {
+              signal?.removeEventListener('abort', onAbort);
+              resolve();
+            }, waitMs);
+            signal?.addEventListener('abort', onAbort, { once: true });
+          });
+        }
       }
     }
   }
@@ -416,7 +443,27 @@ export class Locator {
     target: Element | { x: number; y: number },
     options: DragOptions = {},
   ): ReturnType<Element['dragTo']> {
-    return this.act('drag', options, (element, o) => element.dragTo(target, o), true);
+    return this.act(
+      'drag',
+      options,
+      async (element, o) => {
+        if ('frame' in target) target.assertValid();
+        try {
+          return await element.dragTo(target, o);
+        } catch (error) {
+          // Do not spin retrying the source locator when the caller-supplied target Element went stale.
+          if ('frame' in target && error instanceof StaleElementError) {
+            try {
+              target.assertValid();
+            } catch {
+              throw error;
+            }
+          }
+          throw error;
+        }
+      },
+      true,
+    );
   }
   fill(text: string, options: FillOptions = {}): Promise<void> {
     return this.act('fill', options, (element, o) => element.fill(text, o), true);

@@ -73,6 +73,9 @@ export async function encodeValue(value: unknown, budget: ByteBudget): Promise<u
       return { $t: type, v: base64(new Uint8Array(v.buffer, v.byteOffset, v.byteLength)) };
     if (type === 'Blob' || type === 'File') {
       const blob = v as File;
+      // Pre-check estimated base64 payload before materializing a potentially huge Blob in memory.
+      const estBytes = Math.ceil(blob.size / 3) * 4 + 32;
+      if (budget.left < estBytes) throw new RangeError('IndexedDB storage state exceeded maxBytes');
       return {
         $t: type,
         v: base64(new Uint8Array(await blob.arrayBuffer())),
@@ -270,11 +273,18 @@ async function writeDatabases(
       await new Promise<void>((resolve, reject) => {
         transaction.oncomplete = () => resolve();
         transaction.onabort = () => reject(transaction.error);
-        for (const { name: storeName, keyPath, records } of stores) {
-          const store = transaction.objectStore(storeName);
-          for (const { key, value } of records)
-            if (keyPath === null) store.put(decode(value), decode(key) as IDBValidKey);
-            else store.put(decode(value));
+        try {
+          for (const { name: storeName, keyPath, records } of stores) {
+            const store = transaction.objectStore(storeName);
+            for (const { key, value } of records)
+              if (keyPath === null) store.put(decode(value), decode(key) as IDBValidKey);
+              else store.put(decode(value));
+          }
+        } catch (error) {
+          try {
+            transaction.abort();
+          } catch {}
+          reject(error);
         }
       });
     } finally {

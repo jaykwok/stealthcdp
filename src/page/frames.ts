@@ -24,12 +24,9 @@ import { Locator } from '../dom/locator.ts';
 import type { Tab } from './tab.ts';
 import { frameFetch, type FetchOptions, type FetchResponse } from './fetch.ts';
 import { resolveMainContext } from './execution-context.ts';
-import {
-  decodeRemoteValue,
-  encodeCallArgument,
-  releaseRemoteObjects,
-  throwEvaluationException,
-} from './runtime.ts';
+import { decodeRemoteValue, releaseRemoteObjects, throwEvaluationException } from './runtime.ts';
+import { argument, JSHandle } from './js-handle.ts';
+export { argument, JSHandle } from './js-handle.ts';
 import {
   inspectEnvironment,
   type InspectEnvironmentOptions,
@@ -49,86 +46,6 @@ type FrameExecuteOptions = EvaluateOptions & {
   /** @internal Invoked synchronously when the evaluation CDP command actually reaches the transport (after `beforeSend`). */
   onSent?: () => void;
 };
-export function argument(value: unknown): Protocol.Runtime.CallArgument {
-  if (value instanceof JSHandle) {
-    value.assertValid();
-    return value.object.objectId
-      ? { objectId: value.object.objectId }
-      : argument(valueOf(value.object));
-  }
-  return encodeCallArgument(value);
-}
-export function valueOf(object: Protocol.Runtime.RemoteObject): unknown {
-  return decodeRemoteValue(object);
-}
-/**
- * Throws the page exception of an evaluation as an EvaluationError. With `session`, the exception
- * object (and any returned handle) is released; otherwise it must belong to an object group that
- * the caller releases.
- */
-export function checkException(
-  result: {
-    result?: Protocol.Runtime.RemoteObject;
-    exceptionDetails?: Protocol.Runtime.ExceptionDetails;
-  },
-  session?: Session,
-): void {
-  throwEvaluationException(result, session);
-}
-export class JSHandle<T = unknown> {
-  private disposed = false;
-  readonly generation: number;
-  readonly session: Session;
-  readonly frame: Frame;
-  readonly object: Protocol.Runtime.RemoteObject;
-  constructor(frame: Frame, object: Protocol.Runtime.RemoteObject) {
-    this.frame = frame;
-    this.object = object;
-    this.generation = frame.generation;
-    this.session = frame.session;
-  }
-  /** @internal */
-  assertValid(): void {
-    if (this.disposed)
-      throw new StaleElementError('JavaScript handle was disposed', { reason: 'disposed' });
-    if (this.frame.detached)
-      throw new StaleElementError('JavaScript handle belongs to a detached frame', {
-        reason: 'frame-detached',
-      });
-    if (
-      this.session.closed ||
-      this.generation !== this.frame.generation ||
-      this.session !== this.frame.session
-    )
-      throw new StaleElementError('JavaScript handle belongs to an expired document', {
-        reason: 'context-gone',
-      });
-  }
-  async jsonValue(): Promise<T> {
-    this.assertValid();
-    if (!this.object.objectId) return valueOf(this.object) as T;
-    const result = await this.session.send('Runtime.callFunctionOn', {
-      objectId: this.object.objectId,
-      functionDeclaration: 'function(){return this}',
-      returnByValue: true,
-      awaitPromise: true,
-    });
-    checkException(result, this.session);
-    this.assertValid();
-    return valueOf(result.result) as T;
-  }
-  async dispose(): Promise<void> {
-    if (this.disposed) return;
-    this.disposed = true;
-    if (this.object.objectId && !this.session.closed)
-      await this.session
-        .sendWith('Runtime.releaseObject', { timeout: 1000 }, { objectId: this.object.objectId })
-        .catch(() => {});
-  }
-  async [Symbol.asyncDispose](): Promise<void> {
-    await this.dispose();
-  }
-}
 const LOAD_STATES = new Set<LoadState>(['interactive', 'complete', 'domcontentloaded', 'load']);
 /** Serialized into the frame's isolated world for atomic origin-checked storage reads/writes. */
 function runStorage({
@@ -192,9 +109,9 @@ export class Frame {
   get children(): Frame[] {
     return [...this.manager.frames.values()].filter((f) => f.parentId === this.id && !f.detached);
   }
-  invalidate(): void {
+  invalidate(clearNetworkIdle = true): void {
     this.generation++;
-    this.networkIdleLoader = undefined;
+    if (clearNetworkIdle) this.networkIdleLoader = undefined;
     this.main = undefined;
     this.isolated = undefined;
   }
@@ -227,7 +144,7 @@ export class Frame {
         void promise.catch((error: unknown) => {
           if (this.main?.promise === promise) {
             this.main = undefined;
-            if (isContextGone(error)) this.invalidate();
+            if (isContextGone(error)) this.invalidate(false);
           }
         });
       }
@@ -326,12 +243,13 @@ export class Frame {
               returnByValue: !handle,
             });
     } catch (error) {
-      // Invalidate for the NEXT call; user code may already have had side effects.
+      // Invalidate cached context handles for the NEXT call without clearing `networkIdleLoader`
+      // on same-document context loss; real document navigations clear it via FrameManager.
       if (generation === this.generation && session === this.session && isContextGone(error))
-        this.invalidate();
+        this.invalidate(false);
       throw error;
     }
-    checkException(result, session);
+    throwEvaluationException(result, session);
     if (session.closed) throw session.closedError();
     if (this.detached || generation !== this.generation || session !== this.session) {
       releaseRemoteObjects(session, [result.result.objectId]);
@@ -355,7 +273,7 @@ export class Frame {
       onSent?: () => void;
     } = {},
   ): Promise<T> {
-    return valueOf(await this.execute(fn, arg, options, false)) as T;
+    return decodeRemoteValue(await this.execute(fn, arg, options, false)) as T;
   }
   async evaluateHandle<T = unknown, A = unknown>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
@@ -385,6 +303,14 @@ export class Frame {
   async queryAll(selector: Selector, options: QueryOptions = {}): Promise<Element[]> {
     return query(this, selector, options);
   }
+  /** @internal Runs a scoped query rooted at `scope` without creating a `dom/element -> dom/query` import edge. */
+  queryScoped(
+    selector: Selector,
+    options: QueryOptions | undefined,
+    scope: Protocol.DOM.BackendNodeId,
+  ): Promise<Element[]> {
+    return query(this, selector, options, scope);
+  }
   async query(selector: Selector, options: QueryOptions = {}): Promise<Element | undefined> {
     return (await this.queryAll(selector, { ...options, limit: 1 }))[0];
   }
@@ -401,7 +327,11 @@ export class Frame {
           return await fn(step);
         } catch (e) {
           onError?.(e);
-          if ((e instanceof StaleElementError || isContextGone(e)) && !this.detached)
+          if (
+            (isContextGone(e) ||
+              (e instanceof StaleElementError && e.reason !== 'frame-detached')) &&
+            !this.detached
+          )
             return undefined;
           throw e;
         }
@@ -687,10 +617,17 @@ export class FrameManager {
       }
       this.track(child);
       this.sessionFrames.set(child, e.targetInfo.targetId);
-      child.disconnected.on(() => {
+      const offChildDisconnect = child.disconnected.on(() => {
         this.untrack(child);
         for (const frame of this.frames.values()) if (frame.session === child) this.retire(frame);
       });
+      const existingSub = this.subscriptions.get(child);
+      this.subscriptions.set(child, () => {
+        existingSub?.();
+        offChildDisconnect();
+      });
+      const prevFrame = this.frames.get(e.targetInfo.targetId);
+      if (prevFrame && prevFrame.session !== child) prevFrame.loading = false;
       this.upsert(e.targetInfo.targetId, child);
       let resumed = !e.waitingForDebugger;
       const resume = async () => {
@@ -747,6 +684,7 @@ export class FrameManager {
       // Descendants of an old document cannot survive its navigation.
       for (const child of f.children) this.retire(child);
       if (e.type === 'BackForwardCacheRestore') {
+        f.loading = false;
         const key = `restore:${f.id}`;
         const task = this.restoreTree(f, session);
         this.setup.set(key, task);

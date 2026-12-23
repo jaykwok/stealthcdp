@@ -10,7 +10,7 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { runCliSubcommand } from '../../src/cli/index.ts';
-import { main } from '../../src/mcp/cli.ts';
+import { main } from '../../src/cli/main.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { removeTree } from '../../src/utils.ts';
 

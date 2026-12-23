@@ -17,6 +17,3 @@ Thumbs.db
 test-results/
 .tmp/
 .claude/
-
-# Downloaded client compatibility fixtures
-/tmp/

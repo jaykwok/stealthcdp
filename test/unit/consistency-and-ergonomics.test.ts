@@ -734,8 +734,12 @@ test('5. ActionabilityError on setChecked/fill/select, hover & screenshot on dis
     return true;
   });
 
-  // select() on non-<select> throws ActionabilityError (not EvaluationError).
-  await assert.rejects(radioEl.select('a'), ActionabilityError);
+  // select() on non-<select> throws InputActionError with ActionabilityError cause.
+  await assert.rejects(radioEl.select('a'), (error: unknown) => {
+    assert.ok(error instanceof InputActionError);
+    assert.ok(error.cause instanceof ActionabilityError);
+    return true;
+  });
 
   // fill() on disabled element throws InputActionError with ActionabilityError cause.
   await assert.rejects(textEl.fill('abc', { timeout: 100 }), (error: unknown) => {

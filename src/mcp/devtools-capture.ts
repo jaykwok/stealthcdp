@@ -3,7 +3,7 @@ import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
 import { ProtocolError } from '../errors.ts';
 import { releaseRemoteObjects } from '../page/runtime.ts';
-import type { WaitOptions } from '../utils.ts';
+import { budget, type WaitOptions } from '../utils.ts';
 
 export interface NetworkEntry {
   requestId: string;
@@ -105,8 +105,12 @@ function isBodyEvictedError(error: unknown): boolean {
   );
 }
 
-function sliceUtf8(buffer: Buffer, maxBytes: number): { text: string; truncated: boolean } {
-  if (buffer.length <= maxBytes) return { text: buffer.toString('utf8'), truncated: false };
+function sliceUtf8(
+  buffer: Buffer,
+  maxBytes: number,
+): { text: string; truncated: boolean; bytes: number } {
+  if (buffer.length <= maxBytes)
+    return { text: buffer.toString('utf8'), truncated: false, bytes: buffer.length };
   let end = maxBytes;
   while (end > 0 && (buffer[end]! & 0xc0) === 0x80) end--;
   if (end > 0) {
@@ -123,7 +127,7 @@ function sliceUtf8(buffer: Buffer, maxBytes: number): { text: string; truncated:
               : 1;
     if (end - 1 + seqLen > maxBytes) end--;
   }
-  return { text: buffer.subarray(0, end).toString('utf8'), truncated: true };
+  return { text: buffer.subarray(0, end).toString('utf8'), truncated: true, bytes: end };
 }
 
 function mapLogLevel(level: string | undefined): ConsoleLevel {
@@ -224,7 +228,9 @@ export class DevtoolsCaptureManager {
       net.stopped = true;
       this.captures.delete(tabId);
       for (const off of net.offs) off();
-      void net.release?.().catch(() => {});
+      const rel = net.release;
+      net.release = undefined;
+      void rel?.().catch(() => {});
     }
     const capture = this.consoles.get(tabId);
     if (capture) void stopConsoleCapture(capture);
@@ -383,7 +389,11 @@ export class DevtoolsCaptureManager {
     if (options.filter) entries = entries.filter((e) => e.url.includes(options.filter!));
     if (options.onlyErrors) entries = entries.filter((e) => e.failed === true || e.status >= 400);
     if (types) entries = entries.filter((e) => types.has(e.type.toLowerCase()));
-    return { capturing: true, total: entries.length, entries: entries.slice(-options.limit) };
+    return {
+      capturing: true,
+      total: entries.length,
+      entries: options.limit > 0 ? entries.slice(-options.limit) : [],
+    };
   }
 
   async networkBody(
@@ -475,8 +485,8 @@ export class DevtoolsCaptureManager {
         raw.body.length > limitBytes + 4 ? raw.body.slice(0, limitBytes + 4) : raw.body;
       sliceBuf = Buffer.from(prefix, 'utf8');
     }
-    const { text } = sliceUtf8(sliceBuf, limitBytes);
-    const truncated = totalBytes > Buffer.byteLength(text, 'utf8');
+    const { text, truncated: sliceTruncated, bytes: slicedBytes } = sliceUtf8(sliceBuf, limitBytes);
+    const truncated = sliceTruncated || totalBytes > slicedBytes;
     return {
       requestId,
       available: true,
@@ -646,7 +656,8 @@ export class DevtoolsCaptureManager {
       const sessions = tab.framesManager?.sessions?.size
         ? tab.framesManager.sessions
         : [tab.session];
-      for (const s of sessions) await attachSession(s, wait);
+      const step = budget(wait, 'Console capture');
+      for (const s of sessions) await attachSession(s, step());
       return {
         capturing: this.consoles.get(rawTabId) === state,
         runtimeEnabled: state.runtimeEnabled,
@@ -683,7 +694,7 @@ export class DevtoolsCaptureManager {
       capturing: true,
       runtimeEnabled: state.runtimeEnabled,
       total: entries.length,
-      entries: entries.slice(-options.limit),
+      entries: options.limit > 0 ? entries.slice(-options.limit) : [],
     };
   }
 

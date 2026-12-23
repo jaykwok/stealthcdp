@@ -419,14 +419,26 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
   const cStyle = getComputedStyle(container);
   const cOx = cStyle.overflowX || cStyle.overflow || 'visible';
   const cOy = cStyle.overflowY || cStyle.overflow || 'visible';
+  let docOx = cOx;
+  let docOy = cOy;
+  if (isDocument) {
+    const htmlStyle = doc.documentElement ? getComputedStyle(doc.documentElement) : null;
+    const bodyStyle = doc.body ? getComputedStyle(doc.body) : null;
+    const htmlOx = htmlStyle ? (htmlStyle.overflowX || htmlStyle.overflow || 'visible') : 'visible';
+    const htmlOy = htmlStyle ? (htmlStyle.overflowY || htmlStyle.overflow || 'visible') : 'visible';
+    docOx = htmlOx === 'visible' && bodyStyle ? (bodyStyle.overflowX || bodyStyle.overflow || 'visible') : htmlOx;
+    docOy = htmlOy === 'visible' && bodyStyle ? (bodyStyle.overflowY || bodyStyle.overflow || 'visible') : htmlOy;
+  }
   const cRawRect = isDocument
     ? toRect(0, 0, innerWidth, innerHeight)
     : fromDomRect(container.getBoundingClientRect());
+  const rootW = container.clientWidth > 0 ? container.clientWidth : innerWidth;
+  const rootH = container.clientHeight > 0 ? container.clientHeight : innerHeight;
   const cCanX = isDocument
-    ? container.scrollWidth > innerWidth + 1
+    ? docOx !== 'hidden' && docOx !== 'clip' && container.scrollWidth > rootW + 1
     : __scdp_scrollOverflow(cOx) && container.scrollWidth > container.clientWidth + 1;
   const cCanY = isDocument
-    ? container.scrollHeight > innerHeight + 1
+    ? docOy !== 'hidden' && docOy !== 'clip' && container.scrollHeight > rootH + 1
     : __scdp_scrollOverflow(cOy) && container.scrollHeight > container.clientHeight + 1;
 
   let clipped = clipByAncestors(elementRect, el, window);
@@ -894,6 +906,7 @@ export async function hitTestPoint(
         },
       );
       if (scrollContext.wheelMutable) wheelMutable = true;
+      if (scrollContext.tag && OPAQUE_FRAME_HOST_TAGS.has(scrollContext.tag)) opaqueHost = true;
     } catch (error) {
       if (!(error instanceof StaleElementError)) throw error;
     }

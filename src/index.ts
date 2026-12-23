@@ -60,8 +60,7 @@ export type {
 } from './page/environment.ts';
 export { Frame, JSHandle } from './page/frames.ts';
 export type { EvaluateOptions, World, EvaluationInput, LoadState } from './page/frames.ts';
-export { isContextGone } from './page/execution-context.ts';
-export { isFrameGone } from './protocol/errors.ts';
+export { isContextGone, isFrameGone } from './protocol/errors.ts';
 export type { NavigationOptions } from './page/navigation.ts';
 export { Network, Route } from './page/network.ts';
 export type { Response, FailedRequest } from './page/network.ts';
@@ -122,7 +121,6 @@ export type {
   PresentationScreencastOptions,
   PresentationReport,
 } from './page/presentation.ts';
-export { SessionEndedError } from './protocol/connection.ts';
 export type {
   Connection,
   Session,
@@ -136,8 +134,6 @@ export type {
   ConnectionOptions,
   DrainOptions,
   TraceEntry,
-  EndReason,
-  SessionEndReason,
   ConnectionObserver,
   ResponseObservation,
 } from './protocol/connection.ts';

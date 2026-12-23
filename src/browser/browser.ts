@@ -9,7 +9,7 @@ import {
 } from '../protocol/connection.ts';
 import { isTargetGone } from '../protocol/errors.ts';
 import { BrowserProcess, type LaunchOptions } from './launcher.ts';
-import { ReleaseUncertainError } from './guardian.ts';
+import { ReleaseUncertainError } from '../errors.ts';
 import { attachStartupTracker, StartupTracker } from './startup.ts';
 import { BrowserContext, type ContextOptions } from './context.ts';
 import type { TabScope } from './tab-scope.ts';
@@ -28,6 +28,7 @@ import {
   EventHub,
   MAX_TIMEOUT,
   poll,
+  settleAll,
   timeoutValue,
   within,
   withSignal,
@@ -95,7 +96,7 @@ export class Browser {
   readonly targetInfo = new Map<string, Protocol.Target.TargetInfo>();
   readonly tabCreated: EventHub<Tab>;
   readonly tabClosed: EventHub<Tab>;
-  /** Emits whenever any attached tab commits a cross-document or same-document main-frame navigation. */
+  /** Emits whenever any attached tab commits a cross-document or same-document navigation on any frame. */
   readonly tabNavigated: EventHub<TabNavigationEvent>;
   readonly errors = new EventHub<unknown>();
   readonly version: Protocol.Browser.GetVersionResponse;
@@ -266,6 +267,7 @@ export class Browser {
           if (browser.attachPolicy === 'all')
             await poll(
               async () => {
+                if (browser.closed) throw new DisconnectedError('Browser closed during startup');
                 const tab = browser.tabs.find((t) => t.mainFrame.url === 'about:blank');
                 return tab && !tab.closed ? true : undefined;
               },
@@ -278,8 +280,7 @@ export class Browser {
             !options.userAgent
           ) {
             startup.enter('environment-configuration');
-            const configuring = step();
-            await bounded(browser.maskHeadless(), configuring, 'Headless configuration');
+            await browser.maskHeadless(step);
           }
           if (launched.nativeEnvironment) {
             step();
@@ -311,7 +312,7 @@ export class Browser {
    * Replaces "HeadlessChrome" with "Chrome" in the UA string and UA-CH brands across page,
    * Dedicated Worker, SharedWorker and ServiceWorker sessions.
    */
-  private async maskHeadless(): Promise<void> {
+  private async maskHeadless(step?: () => WaitOptions): Promise<void> {
     if (!this.version.userAgent.includes('HeadlessChrome')) return;
     const userAgent = this.version.userAgent.replace('HeadlessChrome/', 'Chrome/');
     const rename = (list: unknown) =>
@@ -327,10 +328,20 @@ export class Browser {
     const probeContext = await this.newContext();
     let ch: Record<string, unknown> | undefined;
     try {
-      ch = await probeContext.withTempTab(
-        async (probe) => (await probe.inspectEnvironment()).document.userAgentData,
-        'chrome://version',
-      );
+      const probeWait = step?.();
+      ch = await (probeWait
+        ? bounded(
+            probeContext.withTempTab(
+              async (probe) => (await probe.inspectEnvironment(step?.())).document.userAgentData,
+              'chrome://version',
+            ),
+            probeWait,
+            'Headless configuration',
+          )
+        : probeContext.withTempTab(
+            async (probe) => (await probe.inspectEnvironment()).document.userAgentData,
+            'chrome://version',
+          ));
     } finally {
       await probeContext.close().catch((error: unknown) => {
         if (!this.closed) this.reportError(error);
@@ -350,8 +361,8 @@ export class Browser {
       wow64: ch.wow64,
     } as Protocol.Emulation.UserAgentMetadata;
     this.baseEnvironment = { ...this.baseEnvironment, userAgent, userAgentMetadata };
-    await this.ensureWorkerAutoAttach();
-    for (const t of this.tabs) await t.setEnvironment({ userAgent, userAgentMetadata });
+    await this.ensureWorkerAutoAttach(step?.());
+    for (const t of this.tabs) await t.setEnvironment({ userAgent, userAgentMetadata }, step?.());
   }
   /**
    * @internal Enables root-level auto-attach for newly started SharedWorkers and ServiceWorkers so
@@ -396,8 +407,9 @@ export class Browser {
       })
       .then(
         () => {},
-        () => {
+        (error) => {
           this.workerAutoAttachPromise = undefined;
+          throw error;
         },
       );
     await this.workerAutoAttachPromise;
@@ -560,10 +572,11 @@ export class Browser {
       tab?.dispose();
     });
     this.cdp.on('Browser.downloadWillBegin', (e) => {
+      if (!/^[\w-]+$/.test(e.guid)) return;
       const tab = this.tabForFrame(e.frameId);
       const context = tab?.context ?? this.unattachedDownloadContext(e.frameId);
       if (!context?.downloadDirectory) return;
-      if (!tab && (context.closed || context.isClosing || !/^[\w-]+$/.test(e.guid))) return;
+      if (!tab && (context.closed || context.isClosing)) return;
       const download = new Download(
         context,
         e.guid,
@@ -1093,12 +1106,22 @@ export class Browser {
         }
       }
     } finally {
-      await this.connection.close();
       try {
-        if (this.owned) await this.process!.close();
+        await this.connection.close();
       } finally {
-        for (const context of this.contexts) await context.proxy?.close();
-        this.downloads.clear();
+        try {
+          if (this.owned) await this.process!.close();
+        } finally {
+          try {
+            await settleAll(
+              [...this.contexts]
+                .map((context) => context.proxy?.close())
+                .filter((p): p is Promise<void> => p !== undefined),
+            );
+          } finally {
+            this.downloads.clear();
+          }
+        }
       }
     }
   }

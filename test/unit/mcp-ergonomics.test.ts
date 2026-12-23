@@ -17,7 +17,7 @@ import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserMcpSession } from '../../src/mcp/session.ts';
 import { encodePng } from '../../src/mcp/png.ts';
-import { renderSnapshot, selectNodes } from '../../src/mcp/snapshot.ts';
+import { renderSnapshot, selectNodes } from '../../src/mcp/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
 function deferred<T = void>() {

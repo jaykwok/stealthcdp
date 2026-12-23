@@ -1,16 +1,7 @@
 import { spawn, type ChildProcess } from 'node:child_process';
-import {
-  mkdtemp,
-  readFile,
-  readdir,
-  rm,
-  access,
-  open,
-  mkdir,
-  type FileHandle,
-} from 'node:fs/promises';
-import { tmpdir, homedir, hostname } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { mkdtemp, readFile, readdir, rm, mkdir, type FileHandle } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
 import type { Readable, Writable } from 'node:stream';
 import { WebSocketTransport } from '../transport/websocket.ts';
 import { PipeTransport } from '../transport/pipe.ts';
@@ -23,7 +14,7 @@ import {
   StartupTracker,
   type StartupProcessDiagnostics,
 } from './startup.ts';
-import { Guardian, ReleaseUncertainError } from './guardian.ts';
+import { Guardian } from './guardian.ts';
 import {
   checkXvfbOptions,
   isGroupGone,
@@ -40,21 +31,31 @@ import {
 import { updateProfileSettings, type ProfileSettings } from './profile.ts';
 import {
   DisconnectedError,
+  ReleaseUncertainError,
   StealthCdpError,
-  ProfileInUseError,
   TimeoutError,
   UnsupportedError,
 } from '../errors.ts';
-import { createExclusiveFile, isPidAlive } from '../fs-utils.ts';
 import {
-  bounded,
+  boundedSignal,
   budget,
   CONNECT_TIMEOUT,
   poll,
   removeTree,
-  withSignal,
   type WaitOptions,
 } from '../utils.ts';
+import { findExecutable, normalizeChannels, type BrowserChannel } from './executable.ts';
+export { findExecutable, type BrowserChannel, type FindExecutableOptions } from './executable.ts';
+import {
+  acquireProfileLock,
+  checkNativeProfileLock,
+  parseActivePort,
+  PROFILE_LOCK_FILE,
+  PROFILE_RECLAIM_FILE,
+  releaseProfileLock,
+  removeStaleActivePort,
+} from './profile-lock.ts';
+export { acquireProfileLock } from './profile-lock.ts';
 /** What `prepareProfile` is called with besides the profile directory. */
 export interface ProfilePreparation extends WaitOptions {
   /** A temporary profile the library created for this launch and deletes on close. */
@@ -65,22 +66,6 @@ export interface ProfilePreparation extends WaitOptions {
    * `.stealthcdp.lock` and `.stealthcdp.lock.reclaim`.
    */
   empty: boolean;
-}
-export type BrowserChannel = 'chrome' | 'edge' | 'chromium';
-export interface FindExecutableOptions {
-  executablePath?: string;
-  /**
-   * Ordered browser channel preference when `executablePath` is omitted.
-   * When set explicitly, channel preference takes precedence over `CHROME_PATH` unless
-   * `respectEnv: true` is passed.
-   */
-  prefer?: readonly BrowserChannel[];
-  /**
-   * When `true`, `CHROME_PATH` takes precedence over `prefer` (resolution order:
-   * `executablePath > CHROME_PATH > prefer > auto-detect`). Defaults to `false` so channel
-   * pinning is preserved unless explicitly relaxed.
-   */
-  respectEnv?: boolean;
 }
 export interface LaunchOptions extends WaitOptions, ConnectionOptions {
   executablePath?: string;
@@ -177,24 +162,9 @@ export const AGENT_ARGS = [
   '--disable-renderer-backgrounding',
   '--disable-background-timer-throttling',
 ] as const;
-function executableOnPath(names: string[]): Promise<string | undefined> {
-  const extensions = process.platform === 'win32' ? ['.exe'] : [''];
-  function* candidates() {
-    for (const dir of (process.env.PATH ?? '').split(delimiter).filter(Boolean))
-      for (const name of names) for (const ext of extensions) yield resolve(dir, name + ext);
-  }
-  return firstExisting(candidates());
-}
 function flagName(arg: string): string {
   const eq = arg.indexOf('=');
   return eq < 0 ? arg : arg.slice(0, eq);
-}
-function parseActivePort(contents: string): { port: string; path: string } | undefined {
-  const [port, path] = contents.trim().split(/\r?\n/);
-  if (!port || !/^\d+$/.test(port) || !path?.startsWith('/devtools/browser/')) return undefined;
-  const numeric = Number(port);
-  if (!Number.isSafeInteger(numeric) || numeric < 1 || numeric > 65535) return undefined;
-  return { port, path };
 }
 const SIGNALS = ['SIGINT', 'SIGTERM'] as const;
 /** For each signal, the launched processes that close Chrome on it, with their error handlers. */
@@ -235,160 +205,6 @@ function unwatchSignals(owner: BrowserProcess): void {
     signalOwners.delete(signal);
     signalListeners.delete(signal);
   }
-}
-const DEFAULT_BROWSER_CHANNELS: readonly BrowserChannel[] = ['chrome', 'chromium', 'edge'];
-const BROWSER_CHANNELS = new Set<BrowserChannel>(DEFAULT_BROWSER_CHANNELS);
-
-function normalizeChannels(
-  prefer: readonly BrowserChannel[],
-  optionName = 'prefer',
-): BrowserChannel[] {
-  if (!Array.isArray(prefer) || prefer.length === 0)
-    throw new TypeError(`${optionName} must be a non-empty array of browser channels`);
-  const seen = new Set<BrowserChannel>();
-  const result: BrowserChannel[] = [];
-  for (const channel of prefer) {
-    if (typeof channel !== 'string' || !BROWSER_CHANNELS.has(channel as BrowserChannel))
-      throw new TypeError(`Invalid browser channel: ${String(channel)}`);
-    const valid = channel as BrowserChannel;
-    if (!seen.has(valid)) {
-      seen.add(valid);
-      result.push(valid);
-    }
-  }
-  return result;
-}
-
-interface ChannelCandidates {
-  stablePaths: string[];
-  previewPaths: string[];
-  pathNames: string[];
-}
-const LINUX_CHANNELS: Record<BrowserChannel, ChannelCandidates> = {
-  chrome: {
-    stablePaths: [
-      '/usr/bin/google-chrome',
-      '/usr/bin/google-chrome-stable',
-      '/opt/google/chrome/chrome',
-    ],
-    previewPaths: [],
-    pathNames: ['google-chrome', 'google-chrome-stable'],
-  },
-  chromium: {
-    stablePaths: ['/usr/bin/chromium', '/usr/bin/chromium-browser', '/snap/bin/chromium'],
-    previewPaths: [],
-    pathNames: ['chromium', 'chromium-browser'],
-  },
-  edge: {
-    stablePaths: [
-      '/usr/bin/microsoft-edge',
-      '/usr/bin/microsoft-edge-stable',
-      '/opt/microsoft/msedge/msedge',
-    ],
-    previewPaths: [],
-    pathNames: ['microsoft-edge', 'microsoft-edge-stable'],
-  },
-};
-function channelCandidates(channel: BrowserChannel): ChannelCandidates {
-  if (process.platform === 'win32') {
-    const pf = process.env.PROGRAMFILES ?? 'C:\\Program Files';
-    const pf86 = process.env['PROGRAMFILES(X86)'] ?? 'C:\\Program Files (x86)';
-    const local = process.env.LOCALAPPDATA ?? join(homedir(), 'AppData/Local');
-    const win = (
-      roots: string[],
-      rel: string,
-      pathName: string,
-      previewRel?: string,
-    ): ChannelCandidates => ({
-      stablePaths: roots.map((root) => join(root, rel)),
-      previewPaths: previewRel ? [join(local, previewRel)] : [],
-      pathNames: [pathName],
-    });
-    return {
-      chrome: win(
-        [pf, pf86, local],
-        'Google/Chrome/Application/chrome.exe',
-        'chrome',
-        'Google/Chrome SxS/Application/chrome.exe',
-      ),
-      chromium: win([pf, local], 'Chromium/Application/chrome.exe', 'chromium'),
-      edge: win([pf, pf86, local], 'Microsoft/Edge/Application/msedge.exe', 'msedge'),
-    }[channel];
-  }
-  if (process.platform === 'darwin') {
-    const bin = (app: string) => `Applications/${app}.app/Contents/MacOS/${app}`;
-    const mac = (app: string, pathNames: string[], previewApp?: string): ChannelCandidates => ({
-      stablePaths: [`/${bin(app)}`, join(homedir(), bin(app))],
-      previewPaths: previewApp ? [`/${bin(previewApp)}`] : [],
-      pathNames,
-    });
-    return {
-      chrome: mac(
-        'Google Chrome',
-        ['google-chrome', 'google-chrome-stable'],
-        'Google Chrome Canary',
-      ),
-      chromium: mac('Chromium', ['chromium', 'chromium-browser']),
-      edge: mac('Microsoft Edge', ['microsoft-edge']),
-    }[channel];
-  }
-  return LINUX_CHANNELS[channel];
-}
-
-async function firstExisting(paths: Iterable<string>): Promise<string | undefined> {
-  for (const path of paths) {
-    try {
-      await access(path);
-      return path;
-    } catch {}
-  }
-  return undefined;
-}
-
-export async function findExecutable(options?: string | FindExecutableOptions): Promise<string> {
-  const explicit = typeof options === 'string' ? options : options?.executablePath;
-  const prefer =
-    typeof options === 'object' && options?.prefer !== undefined
-      ? normalizeChannels(options.prefer, 'prefer')
-      : undefined;
-  const respectEnv = typeof options === 'object' ? options?.respectEnv === true : false;
-  if (explicit !== undefined) {
-    if (typeof explicit !== 'string' || !explicit.trim())
-      throw new TypeError('executablePath must be a non-empty string');
-    await access(explicit);
-    return resolve(explicit);
-  }
-  const envPath = process.env.CHROME_PATH;
-  if ((!prefer || respectEnv) && envPath) {
-    await access(envPath);
-    return resolve(envPath);
-  }
-  if (prefer) {
-    for (const channel of prefer) {
-      const { stablePaths, previewPaths, pathNames } = channelCandidates(channel);
-      const installed = await firstExisting([...stablePaths, ...previewPaths]);
-      if (installed) return installed;
-      const onPath = await executableOnPath(pathNames);
-      if (onPath) return onPath;
-    }
-    throw new StealthCdpError(
-      respectEnv
-        ? `Browser executable not found for channel(s): ${prefer.join(', ')}; set executablePath or CHROME_PATH`
-        : `Browser executable not found for channel(s): ${prefer.join(', ')}; set executablePath, pass respectEnv: true to allow CHROME_PATH, or omit channel/prefer`,
-    );
-  }
-  // Preserve legacy default priority: all stable installs across Chrome, Chromium and Edge
-  // before preview builds (Canary/SxS) and PATH lookup.
-  const allCandidates = DEFAULT_BROWSER_CHANNELS.map((channel) => channelCandidates(channel));
-  const stable = await firstExisting(allCandidates.flatMap(({ stablePaths }) => stablePaths));
-  if (stable) return stable;
-  const preview = await firstExisting(allCandidates.flatMap(({ previewPaths }) => previewPaths));
-  if (preview) return preview;
-  const found = await executableOnPath([
-    ...new Set(allCandidates.flatMap(({ pathNames }) => pathNames)),
-  ]);
-  if (found) return found;
-  throw new StealthCdpError('Chrome not found; set executablePath or CHROME_PATH');
 }
 export class BrowserProcess {
   /**
@@ -648,7 +464,9 @@ export class BrowserProcess {
         await mkdir(profile, { recursive: true });
         lock = await acquireProfileLock(profile);
         // Read under the lock, before anything in the profile changes.
-        empty = (await readdir(profile)).every((name) => name === LOCK || name === RECLAIM);
+        empty = (await readdir(profile)).every(
+          (name) => name === PROFILE_LOCK_FILE || name === PROFILE_RECLAIM_FILE,
+        );
         // Never accidentally connect to a different Chrome already using this profile.
         await removeStaleActivePort(profile);
         await checkNativeProfileLock(profile);
@@ -669,11 +487,11 @@ export class BrowserProcess {
       if (options.prepareProfile) {
         const wait = step();
         const timeout = wait.timeout!;
-        const { signal } = withSignal(wait, AbortSignal.timeout(timeout));
-        await bounded(
-          Promise.resolve().then(() =>
-            options.prepareProfile!(profile, { timeout, signal, temporary, empty }),
-          ),
+        await boundedSignal(
+          (signal) =>
+            Promise.resolve(
+              options.prepareProfile!(profile, { timeout, signal, temporary, empty }),
+            ),
           wait,
           'Profile preparation',
         );
@@ -713,7 +531,7 @@ export class BrowserProcess {
         virtualDisplay && !options.supervised
           ? await XvfbSession.start({
               ...virtualDisplay,
-              signal: options.signal,
+              ...step(),
               bound: options.detached !== true,
             })
           : undefined;
@@ -802,7 +620,7 @@ export class BrowserProcess {
       if (processHandle) await processHandle.close().catch(() => {});
       else {
         await display?.stop().catch(() => {});
-        if (lock) await releaseLock(profile, lock, { bestEffort: true });
+        if (lock) await releaseProfileLock(profile, lock, { bestEffort: true });
         if (temporary) await removeTree(profile).catch(() => {});
       }
       throw e;
@@ -894,7 +712,7 @@ export class BrowserProcess {
   }
   private async unlock(): Promise<void> {
     if (!this.lock && !this.lockFilePending) return;
-    await releaseLock(this.profile, this.lock, {
+    await releaseProfileLock(this.profile, this.lock, {
       onClosed: () => {
         this.lock = undefined;
       },
@@ -973,7 +791,6 @@ export class BrowserProcess {
     }
     await this.display?.stop();
     if (this.temporary) {
-      await this.unlock();
       await removeTree(this.profile);
     } else {
       // Remove DevToolsActivePort before unlocking so a retry after lock release can never delete
@@ -982,210 +799,5 @@ export class BrowserProcess {
       await this.unlock();
     }
     this.cleanedUp = true;
-  }
-}
-
-/**
- * Rejects while a Chrome still serves the endpoint recorded in the profile's DevToolsActivePort.
- * Removes the file when nothing answers there: a Chrome killed before a clean shutdown (for
- * example together with an MCP server its host terminated) leaves it behind.
- */
-async function removeStaleActivePort(profile: string): Promise<void> {
-  const path = join(profile, 'DevToolsActivePort');
-  let contents: string;
-  try {
-    contents = await readFile(path, 'utf8');
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code === 'ENOENT') return;
-    throw e;
-  }
-  const parsed = parseActivePort(contents);
-  if (!parsed) {
-    await rm(path, { force: true });
-    return;
-  }
-  const { port, path: browserPath } = parsed;
-  const live = await fetch(`http://127.0.0.1:${Number(port)}/json/version`, {
-    signal: AbortSignal.timeout(1000),
-  })
-    .then(
-      async (response) =>
-        (
-          (await response.json()) as { webSocketDebuggerUrl?: string }
-        ).webSocketDebuggerUrl?.endsWith(browserPath) === true,
-    )
-    // Nothing answering there, or something other than Chrome's DevTools endpoint.
-    .catch(() => false);
-  if (live)
-    throw new ProfileInUseError(
-      profile,
-      `Chrome is serving this profile on port ${port}; use connect(), or close that Chrome first`,
-    );
-  await rm(path, { force: true });
-}
-
-/**
- * Windows Chrome holds lockfile with exclusive sharing. Node reports EBUSY for the sharing
- * violation. Mere existence (including an unlocked file left after a crash) is not ownership.
- * Do not classify EACCES/EPERM as an owner: they can be filesystem permissions.
- * Unix SingletonLock/SingletonSocket need separate platform-specific validation.
- */
-async function checkNativeProfileLock(profile: string): Promise<void> {
-  if (process.platform !== 'win32') return;
-  let handle: FileHandle;
-  try {
-    handle = await open(join(profile, 'lockfile'), 'r+');
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return;
-    if ((error as NodeJS.ErrnoException).code === 'EBUSY')
-      throw new ProfileInUseError(
-        profile,
-        'Chrome holds this profile lock; connect to its debugging endpoint, or close that Chrome first',
-      );
-    throw error;
-  }
-  await handle.close();
-}
-
-const LOCK = '.stealthcdp.lock';
-/** Exists while a process checks whether the lock's owner has exited. */
-const RECLAIM = `${LOCK}.reclaim`;
-/** Tells this process from an earlier one with the same PID. */
-const INSTANCE = String(performance.timeOrigin);
-function writeLockFile(filePath: string): Promise<FileHandle> {
-  return createExclusiveFile(filePath, `${process.pid}\n${hostname()}\n${INSTANCE}\n`);
-}
-function inspectLockOwner(contents: string): {
-  owner: number;
-  host: string;
-  localValid: boolean;
-  live: boolean;
-} {
-  const [pid, host = '', instance] = contents.split('\n');
-  const owner = Number(pid);
-  const localValid = host === hostname() && Number.isSafeInteger(owner) && owner > 0;
-  // This PID with another start time was an exited process whose PID this one reuses, as
-  // happens to PID 1 when a container restarts.
-  const live =
-    localValid &&
-    !(owner === process.pid && instance && instance !== INSTANCE) &&
-    isPidAlive(owner);
-  return { owner, host, localValid, live };
-}
-async function releaseLock(
-  profile: string,
-  lock: FileHandle | undefined,
-  options: { bestEffort?: boolean; onClosed?: () => void; onRemoved?: () => void } = {},
-): Promise<void> {
-  if (lock) {
-    await (options.bestEffort ? lock.close().catch(() => {}) : lock.close());
-    options.onClosed?.();
-  }
-  const lockPath = join(profile, LOCK);
-  if (!lock) {
-    // Retrying unlink after our handle closed: verify we still own the lock file before removing it.
-    try {
-      const content = await readFile(lockPath, 'utf8');
-      const [pid, host = '', instance = ''] = content.split('\n');
-      if (Number(pid) !== process.pid || host !== hostname() || instance !== INSTANCE) {
-        options.onRemoved?.();
-        return;
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        options.onRemoved?.();
-        return;
-      }
-      if (!options.bestEffort) throw error;
-      return;
-    }
-  }
-  const remove = rm(lockPath, { force: true });
-  if (options.bestEffort) {
-    await remove.catch(() => {});
-    options.onRemoved?.();
-  } else {
-    await remove;
-    options.onRemoved?.();
-  }
-}
-/**
- * Exclusive profile lock containing "pid\nhostname\nstart time". A lock left by a dead local
- * process (crash, kill -9) is replaced; locks held by live processes or other hosts are respected.
- */
-export async function acquireProfileLock(profile: string): Promise<FileHandle> {
-  const path = join(profile, LOCK);
-  try {
-    return await writeLockFile(path);
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-  }
-  // A contender that needed no recovery can still create the lock first.
-  const claim = async () => {
-    try {
-      return await writeLockFile(path);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      throw new ProfileInUseError(profile, 'Another process acquired the profile lock first');
-    }
-  };
-  // Serialize stale-lock deletion. Checking a PID and then unlinking without this guard lets
-  // two contenders both read the stale owner and one delete the other's newly acquired lock.
-  const recoveryPath = join(profile, RECLAIM);
-  const recoveryBusy = () =>
-    new StealthCdpError(
-      `Profile lock recovery is in progress; if interrupted, remove ${recoveryPath} only after confirming the recorded owner has exited`,
-    );
-  const openRecovery = async (): Promise<FileHandle> => {
-    try {
-      return await writeLockFile(recoveryPath);
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-      // If a previous recovery process crashed/exited before removing `.stealthcdp.lock.reclaim`,
-      // reclaim it safely instead of wedging the persistent profile forever.
-      let reclaimContents = '';
-      try {
-        reclaimContents = await readFile(recoveryPath, 'utf8');
-      } catch (readErr) {
-        if ((readErr as NodeJS.ErrnoException).code === 'ENOENT')
-          return await writeLockFile(recoveryPath);
-        throw recoveryBusy();
-      }
-      if (reclaimContents) {
-        const info = inspectLockOwner(reclaimContents);
-        if (info.localValid && !info.live) {
-          await rm(recoveryPath, { force: true });
-          return await writeLockFile(recoveryPath);
-        }
-      }
-      throw recoveryBusy();
-    }
-  };
-  let recovery: FileHandle;
-  try {
-    recovery = await openRecovery();
-  } catch (e) {
-    if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
-    throw recoveryBusy();
-  }
-  try {
-    let contents: string;
-    try {
-      contents = await readFile(path, 'utf8');
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== 'ENOENT') throw e;
-      return await claim();
-    }
-    const info = inspectLockOwner(contents);
-    if (!info.localValid || info.live) {
-      const message = `Profile is locked by ${info.owner > 0 ? `PID ${info.owner} on ${info.host || 'an unknown host'}` : 'another process'}; remove ${path} only after confirming it has exited`;
-      if (info.localValid && info.live) throw new ProfileInUseError(profile, message);
-      throw new StealthCdpError(message);
-    }
-    await rm(path, { force: true });
-    return await claim();
-  } finally {
-    await recovery.close();
-    await rm(recoveryPath, { force: true });
   }
 }

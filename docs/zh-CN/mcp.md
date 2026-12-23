@@ -65,27 +65,27 @@ stealthcdp daemon stop
 - **`toolset: 'agent'`（默认）**：注册 **10 个核心工具**（`AGENT_MCP_TOOLS`）以及按宿主能力门控的扩展工具（`AGENT_EXTENSION_TOOLS`）。默认仅在满足宿主前提时启用 `downloads`（配置 `downloadDir`）、`evaluate` 与 `handoff`（远程接管可用）；`run_script`、`network`、`console` 与 `admin` 通过 `--extensions` / `extensions` 按需启用（传 `--extensions none` 或 `extensions: []` 仅注册 10 个核心工具）。未知或已废弃的 `disabledTools` 会抛 `TypeError`，且单个禁用不隐式级联（完整只读隔离请用 `--read-only` / `toolset: 'inspect'`）。
 - **`toolset: 'inspect'`（`--read-only` / `readOnly: true` 下的默认工具集）**：严格只注册 **6 个只读观察工具**（`INSPECT_MCP_TOOLS`，裁剪 `saveAs`、`returnImage`、`browser_capture` 与 `browser_response_body`），仅当 `extensions` 显式列出时追加只读 `browser_network` / `browser_console`。将 `readOnly: true` 与 `toolset: 'agent'` 混用会抛 `TypeError`。
 
-| 工具                    | 分组   | 核心能力摘要                                                                                                                                          |
-| ----------------------- | ------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser_tabs`          | 观察   | 列出标签页、子帧（含 `name`）、弹窗、`activeTabId` 与 `inputBlocked`，不启动浏览器（支持 `filter`/`verbose`）。                                       |
-| `browser_snapshot`      | 观察   | 输出 `[eN]` 引用与 `[sN]` 快照 ID（默认 `interactive`，支持 `diff`/`viewport`/`full`/`since`/`frameId`/`frame`）。                                    |
-| `browser_find`          | 观察   | 跨 open/closed Shadow DOM 与子帧按 `{ role, css, text, xpath }` 查找元素，支持 `visible`/`enabled` 过滤。                                             |
-| `browser_read`          | 观察   | 批量读取实时 `value`（密码自动掩码）、`checked`、`selected*`、`disabled`、`readonly`、`visible`、`href`、`text`。                                     |
-| `browser_wait`          | 观察   | 等待单文档锚定的 `condition`（`target`/`ref` 默认 `state: 'visible'`、`url`、`textGone`、`loadState`）或固定 `ms`。                                   |
-| `browser_screenshot`    | 观察   | 截取视口、`fullPage`、单元素（`ref`/`target`+`frame`）或 Set-of-Marks（`marks`）；默认 `preset: 'preview'`，支持 `original` 与 `returnImage: false`。 |
-| `browser_navigate`      | 核心写 | `open`（支持 `background` 与已退出浏览器自恢复）、`goto`（`reloadIfSameDocument`）、`back`、`forward`、`reload`。                                     |
-| `browser_act`           | 核心写 | 顺序执行、遇错即停的 1–20 步 `steps`（`click`/`fill`/`type`/`select`/`check`/`drag`/`scroll`/`upload`/`wait`）+ `expect` + `snapshot`。               |
-| `browser_dialog`        | 核心写 | 走中断通道应答原生 JS 弹窗，支持可选后置 `snapshot`。                                                                                                 |
-| `browser_close_tab`     | 核心写 | 关闭显式指定的 `tabId`（拒绝 `"active"` 防止误关）。                                                                                                  |
-| `browser_downloads`     | 扩展   | `list` / `wait` / `get` 下载记录，返回 `path`/`sizeBytes`/`sha256` 与 `wait_start`/`in_progress` 超时诊断。                                           |
-| `browser_evaluate`      | 扩展   | 执行内联 JS 或 `--script-dir` 沙箱 `scriptFile`（支持 `frameId`/`frame`、`arg`、`saveAs` 与 `minBytes`/`expectedBytes`）。                            |
-| `browser_run_script`    | 扩展   | 仅执行 `--script-dir` 白名单 `.js`/`.mjs` 脚本，不暴露任意内联 JS 求值（按需启用 `run_script`）。                                                     |
-| `browser_network`       | 扩展   | 读取网络请求记录（`durationMs` 计至响应头或失败，支持 `resourceTypes` 与 `errorsOnly`）。                                                             |
-| `browser_console`       | 扩展   | 读取控制台与页面异常日志（支持 `levels`、`limit`）。                                                                                                  |
-| `browser_capture`       | 扩展   | 启动、停止或清空 `network` / `console` 采集通道（仅可写会话）。                                                                                       |
-| `browser_response_body` | 扩展   | 按 `requestId` 读取已采集响应体字节（需 `--allow-network-body`，仅可写会话）。                                                                        |
-| `browser_handoff`       | 扩展   | 通过 MCP elicitation 或鉴权 HTTP 远程视图暂停自动操作，交由人工接管。                                                                                 |
-| `browser_admin`         | 扩展   | 判别联合管理命令：`close_browser`、`input_policy_*`、`environment_*`、`storage_*`（按需启用 `admin`）。                                               |
+| 工具                    | 分组   | 核心能力摘要                                                                                                                                                                                        |
+| ----------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_tabs`          | 观察   | 列出标签页（含 `sessionId`/`tag`/`protected`/`owned`）、子帧（含 `name`）、弹窗、`activeTabId` 与 `inputBlocked`，不启动浏览器（支持 `filter`/`tag`/`verbose`）。                                   |
+| `browser_snapshot`      | 观察   | 输出 `[eN]` 引用与 `[sN]` 快照 ID（默认 `interactive`，支持 `diff`/`viewport`/`full`/`since`/`root`/`rootCss`/`roles`/`excludeRoles`/`frameId`/`frame`，长值输出 `valueTruncated`/`valueLength`）。 |
+| `browser_find`          | 观察   | 跨 open/closed Shadow DOM 与子帧按 `{ role, css, text, xpath }` 查找元素，支持 `visible`/`enabled` 过滤。                                                                                           |
+| `browser_read`          | 观察   | 批量读取实时 `value`（密码自动掩码；超 1,000 字符输出 `valueTruncated`/`valueLength`）、`checked`、`selected*`、`disabled`、`readonly`、`visible`、`href`、`text`。                                 |
+| `browser_wait`          | 观察   | 等待单文档锚定的 `condition`（`target`/`ref` 默认 `state: 'visible'`、`url`、`textGone`、`loadState`）或固定 `ms`。                                                                                 |
+| `browser_screenshot`    | 观察   | 截取视口、`fullPage`、单元素（`ref`/`target`+`frame`）或 Set-of-Marks（`marks`）；默认 `preset: 'preview'`，支持 `original` 与 `returnImage: false`。                                               |
+| `browser_navigate`      | 核心写 | `open`（`background`/`tag`/`protected` 与已退出浏览器自恢复）、`goto`（`reloadIfSameDocument`）、`back`、`forward`、`reload` 及 `tab_meta`（`tag`/`protected`）。                                   |
+| `browser_act`           | 核心写 | 顺序执行、遇错即停的 1–20 步 `steps`（`click`/`fill`/`type`/`select`/`check`/`drag`/`scroll`/`upload`/`wait`）+ `expect` + `snapshot`。                                                             |
+| `browser_dialog`        | 核心写 | 走中断通道应答原生 JS 弹窗，支持可选后置 `snapshot`。                                                                                                                                               |
+| `browser_close_tab`     | 核心写 | 关闭显式指定的 `tabId`（拒绝 `"active"`；遇 `protected` 拒绝关闭除非传 `force: true`；支持锁内复检 `expectedTag`/`expectedSessionId`/`onlyOwned` 前置条件）。                                       |
+| `browser_downloads`     | 扩展   | `list` / `wait` / `get` 下载记录，返回 `path`/`sizeBytes`/`sha256` 与 `wait_start`/`in_progress` 超时诊断。                                                                                         |
+| `browser_evaluate`      | 扩展   | 执行内联 JS 或 `--script-dir` 沙箱 `scriptFile`（支持 `frameId`/`frame`、`arg`、`saveAs` 与可选后置 `snapshot`）。                                                                                  |
+| `browser_run_script`    | 扩展   | 仅执行 `--script-dir` 白名单 `.js`/`.mjs` 脚本，不暴露任意内联 JS 求值（`run_script`，支持 `saveAs` 与可选后置 `snapshot`）。                                                                       |
+| `browser_network`       | 扩展   | 读取网络请求记录（`durationMs` 计至响应头或失败，支持 `resourceTypes` 与 `onlyErrors`）。                                                                                                           |
+| `browser_console`       | 扩展   | 读取控制台与页面异常日志（支持 `levels`、`limit`）。                                                                                                                                                |
+| `browser_capture`       | 扩展   | 启动、停止或清空 `network` / `console` 采集通道（仅可写会话）。                                                                                                                                     |
+| `browser_response_body` | 扩展   | 按 `requestId` 读取已采集响应体字节（需 `--allow-network-body`，仅可写会话）。                                                                                                                      |
+| `browser_handoff`       | 扩展   | 通过 MCP elicitation 或鉴权 HTTP 远程视图暂停自动操作，交由人工接管。                                                                                                                               |
+| `browser_admin`         | 扩展   | 判别联合管理命令：`close_browser`、`input_policy_*`、`environment_*`、`storage_*`（按需启用 `admin`）。                                                                                             |
 
 ## 常用 MCP 场景配方
 
@@ -119,14 +119,14 @@ stealthcdp daemon stop
 - **统一内联大小保护**：所有 `returnImage: true` 截图——包括 `marks`、元素、显式 `scale`、`jpeg` 与 `webp`——均统一执行 **4.5 MB**（`4,500,000` 字节）原始字节内联上限（避免 Base64 触发 Socket 8 MiB 输出缓冲断连），超限时明确报错引导改用 `preset: "preview"` 或 `saveAs` + `returnImage: false`。
 - **单元素与 Set-of-Marks**：支持 `ref` 或动态 `target`（配合可选 `frameId` / `frame`），元素截图启用 `captureBeyondViewport: true` 避免长元素截断；`marks: "interactive" | "all"` 绘制高对比 5×7 带边框标签并自动防重叠（仅 PNG，`preview` 默认限宽 `1280`，`original` 不限宽，支持 `includeFrames: true`）。
 
-| 捕获模式 / 参数                  | 兼容参数                                                           | 说明                                                             |
-| -------------------------------- | ------------------------------------------------------------------ | ---------------------------------------------------------------- |
-| `preset: "preview"`（MCP 默认）  | 任意模式；显式 `format`/`quality`/`scale`/`maxWidth` 覆盖          | `jpeg` q80、`maxWidth: 1280`（`marks` 保持 `png` 且限宽 1280）。 |
-| `preset: "original"`（CLI 默认） | 任意模式；支持显式参数覆盖                                         | 原分辨率无损 `png`，绝不静默切换格式。                           |
-| `fullPage: true`                 | `preset`、`format`、`quality`、`scale` 或 `maxWidth`               | 与 `ref`、`target`、`marks` 互斥。                               |
-| `ref` 或 `target`                | `preset`、`format`、`quality`、`scale` 或 `maxWidth`（配 `frame`） | 启用 `captureBeyondViewport: true`；与 `fullPage`/`marks` 互斥。 |
-| `marks: "interactive"\|"all"`    | `preset`、`includeFrames`、`scale` 或 `maxWidth`、`format: "png"`  | 仅支持 PNG；不推进 `browser_snapshot` 的 `diff` 基线。           |
-| `saveAs` + `returnImage: false`  | 任意捕获模式（可写且配置 `downloadDir`）                           | 原子写盘并省略 Base64 图像块（归档上限 32 MB）。                 |
+| 捕获模式 / 参数                             | 兼容参数                                                           | 说明                                                                                       |
+| ------------------------------------------- | ------------------------------------------------------------------ | ------------------------------------------------------------------------------------------ |
+| `preset: "preview"`（MCP 默认）             | 任意模式；显式 `format`/`quality`/`scale`/`maxWidth` 覆盖          | `jpeg` q80、`maxWidth: 1280`（`marks` 保持 `png` 且限宽 1280）。                           |
+| `preset: "original"`（CLI 非 `marks` 默认） | 任意模式；支持显式参数覆盖                                         | 原分辨率无损 `png`，绝不静默切换格式（`marks` 默认 `preview`，需 `--original` 解除限宽）。 |
+| `fullPage: true`                            | `preset`、`format`、`quality`、`scale` 或 `maxWidth`               | 与 `ref`、`target`、`marks` 互斥。                                                         |
+| `ref` 或 `target`                           | `preset`、`format`、`quality`、`scale` 或 `maxWidth`（配 `frame`） | 启用 `captureBeyondViewport: true`；与 `fullPage`/`marks` 互斥。                           |
+| `marks: "interactive"\|"all"`               | `preset`、`includeFrames`、`scale` 或 `maxWidth`、`format: "png"`  | 仅支持 PNG；不推进 `browser_snapshot` 的 `diff` 基线。                                     |
+| `saveAs` + `returnImage: false`             | 任意捕获模式（可写且配置 `downloadDir`）                           | 原子写盘并省略 Base64 图像块（归档上限 32 MB）。                                           |
 
 ```json
 {
@@ -189,39 +189,41 @@ stealthcdp shot --save-as preview.jpg --preview    # 压缩预览仅在服务端
 - **单趟整批静态预检**：`browser_act` 在派发第 0 步前校验全部 `steps`、`expect` 与 `snapshot` 选项，静态错误直接返回 `completedSteps: 0`、`failedStepIndex`、`failedStepAction` 与 `retryable: false`，零输入派发。
 - **文档锚定与复合动作保护**：所有文档作用域等待（`browser_wait`、`browser_navigate.expect`、`browser_act` `wait` 步骤与 `browser_act.expect`）、相对导航（`reload`/`back`/`forward`）及动态 `target` 交互均锚定 `(frame, session, generation, documentCommit)`，跨越 `beforeAction`、激活标签页与分阶段输入持续复检，防止导航或子帧漂移导致误操作或拼凑跨文档结果。
 - **步骤核验与预期**：`browser_act` 支持派发边界跨文档 `newDocument: true` 门控、步骤级 `value` / `matchStepIndex` + `stableMs` 稳态校验（自动拒绝虚拟化 `proxy-textarea` 缓冲区）、`expect.anyOf`（2–5 个不可嵌套分支）、`modal` / `modalGone`（原生 JS 弹窗与 ARIA `dialog`/`alertdialog`，不含纯 CSS 遮罩）、`download`、`newTab`、被动只读 `windowOpens` 与 `observedChange`（`"dom"` / `"dialog"`）。
-- **快照与 `inputBlocked`**：`browser_snapshot` 在 `diff` / `since: 'sN'` 下自动继承省略的过滤选项、折叠重复 `about:blank` 子帧并默认抑制纯滚动 `offscreen` ↔ `in-viewport` 噪声（`includeViewportChurn: true` 可恢复）；读取 `browser://tabs/{tabId}/snapshot` 与 `marks` 截图均不推进 `diff` 基线。若 `browser_tabs` 或 `browser://state` 返回 `inputBlocked: true`，应重新建立会话而非反复刷新引用。
+- **快照与 `inputBlocked`**：`browser_snapshot` 在分页前执行 `roles` / `excludeRoles` 角色过滤（跳过被滤除父容器时仍继续遍历子控件并独立保留 `activeDialog`），支持通过 `rootCss` 唯一匹配 CSS 子树（失效绝不静默回退全页，也不推进全页 diff 基线），在 `diff` / `since: 'sN'` 下自动继承省略的过滤选项，对超过 500 字符的非敏感表单值显式输出 `valueTruncated: true` 与 `valueLength` 并以不序列化的内部摘要识别截断区之外的等长变更（`browser_read` 超过 1,000 字符亦输出 `valueTruncated`/`valueLength`），折叠重复 `about:blank` 子帧并默认抑制纯滚动 `offscreen` ↔ `in-viewport` 噪声（`includeViewportChurn: true` 可恢复）；读取 `browser://tabs/{tabId}/snapshot` 与 `marks` 截图均不推进 `diff` 基线。若 `browser_tabs` 或 `browser://state` 返回 `inputBlocked: true`，应重新建立会话而非反复刷新引用。
+- **标签页元数据与所有权边界**：`tag`、`protected` 与 `owned` 均为绑定当前 `sessionId` 的内存态元数据（守护进程或会话重启后清空）。`owned: true` 用于区分当前会话新开的标签页与外部已有页面（`owned: false`），**并非**同一租约内多个 Agent 之间的强权限隔离。`tabs --tag` 支持子串/`*` 通配查询，而 `stealthcdp close --tag <tag>` 仅执行**精确**标签匹配，默认跳过外部页面（`owned: false`）与受保护页面（`--force` 仅解除 `protected`），并向服务端透传 `expectedTag`、`expectedSessionId` 与 `onlyOwned: true`，由服务端在单页锁内关闭前再次复检（并发改标等变化归入 `skippedChanged`）。
 
 ### 脚本失败阶段与大产物上限
 
 - **`failedPhase` 阶段分类**：`browser_evaluate` 与 `browser_run_script` 失败时通过 `failedPhase` 区分 `"preflight"`（`scriptCompleted: false`；参数/策略校验、读文件或排队超时、`beforeAction`/`beforeSend` 拒绝、派发前文档漂移）、`"exec"`（`retryable: false` 且省略 `scriptCompleted`；派发后执行超时或页面未捕获异常）与 `"save"`（`scriptCompleted: true`、`retryable: false`；落盘或 `minBytes`/`expectedBytes` 校验失败）。
+- **脚本后置快照状态**：当 `browser_evaluate` / `browser_run_script` 请求了 `snapshot` 但因原生弹窗或页面关闭无法采集时，结果仍保留脚本返回值，并显式返回 `snapshotSkipped: "dialog"`（附 `dialog`）或 `snapshotSkipped: "tabClosed"`（附 `tabClosed: true`），不会无提示消失。
 - **产物流式上限**：`saveAs` 对 JSON/文本/内联产物上限 **12 MiB** 解码字节（16 MiB 传输字符串）；超过 12 MiB 的 `Blob` / `ArrayBuffer` 在单次执行内按 3 MiB 分片流式写入并做增量 SHA-256 校验，最高 **100 MiB** 后原子提交。截图与常规浏览器下载使用各自独立的边界。
 
 ## 零 Token CLI（`stealthcdp <cmd>`）
 
 本地 CLI 通过三层入口操控常驻鉴权 Socket 守护进程：
 
-1. **高频快捷命令**：`open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close`、`snap`、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`eval`、`run`、`downloads`、`net`、`console`。（`batch` 已在 `v0.5.0` 移除，请改用 `act`。）
+1. **高频快捷命令**：`open`、`goto`、`back`、`forward`、`reload`、`tabs`、`tab-meta`、`close`、`snap`、`find`、`read`、`wait`、`shot`、`click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`eval`、`run`、`downloads`、`net`、`console`。（`batch` 已在 `v0.5.0` 移除，多步输入请用 `act`，多工具串联请用 `chain`。）
 2. **完整 `act` 请求**：通过内联参数、`--stdin` 或 `--file <path>` 提交完整 `browser_act` JSON，支持 `--tab`、`--timeout`、`--snap`、`--diff`（与顶层 JSON 字段冲突时在连接前报错）。
-3. **通用 MCP 入口**：`tools`、`describe <tool>`、`call <tool>`、`resource list|read <uri>` 直接访问守护进程暴露的全部工具与未来字段。`call` 仅接受 `--stdin`、`--file`、`--lease`、`--socket-path`、`--token-env`、`--json` 并原样透传 JSON。（`browser_handoff` 需交互式 elicitation 或 HTTP 远程客户端，本地 CLI 会直接快速失败。）
+3. **通用 MCP 入口与单连接串联**：`tools`、`describe <tool>`、`call <tool>`、`chain`、`resource list|read <uri>` 直接访问守护进程暴露的全部工具与未来字段。`call` 仅接受 `--stdin`、`--file`、`--lease`、`--socket-path`、`--token-env`、`--json` 并原样透传 JSON；`chain` 复用单条本地 Socket 连接顺序调用 1–20 个 MCP 工具，遇工具报错、协议/传输异常（仍保留已执行步骤的 `stepResults` 与 `completedSteps`）、`expectation: "interrupted"`、`interruptedByDialog: true`、`stoppedEarly: true`、`browser_act` 返回 `pending: true` / `pendingSteps > 0` 或 `browser_wait` 返回 `matched: false` 默认快速停止（传 `--continue-on-interrupted` 可放行中断信号，但被中断步骤仍记为 `ok: false, interrupted: true`）。（`browser_handoff` 需交互式 elicitation 或 HTTP 远程客户端，本地 CLI 会直接快速失败。）
 
-| 类别       | 命令                                                                                                      | 常用参数                                                                                                                          |
-| ---------- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------- |
-| 守护进程   | `daemon start\|status\|stop`                                                                              | `start` 支持服务端参数（`--headful`、`--user-data-dir`、`--script-dir`、`--upload-dir`、`--extensions`、`--max-concurrent-tabs`） |
-| 导航       | `open`、`goto`、`back`、`forward`、`reload`、`tabs`、`close <tabId\|browser>`                             | `--wait-until`、`--background`、`--reload-if-same`、`--expect`、`--snap`、`--diff`、`--verbose`                                   |
-| 观察       | `snap`、`find`、`read`、`wait`、`shot`                                                                    | `--frame`/`--frame-name`/`--frame-url`、`--since`、`--marks`、`--preview`/`--original`、`--save-as`、`--max-width`                |
-| 交互       | `click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`act` | 动态 `--css`/`--role`/`--name`/`--text`/`--xpath`、`--text-file`、`--wait-for`、`--expect`、`--stdin`、`--file`                   |
-| 脚本与诊断 | `eval`、`run`、`downloads`、`net`、`console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`、`--save-as`、`--min-bytes`、`--expected-bytes`、`--resource-types`、`--levels`                |
-| 通用 MCP   | `tools`、`describe <tool>`、`call <tool>`、`resource list\|read <uri>`                                    | `--stdin`、`--file`、`--json`、`--lease`、`--socket-path`、`--token-env`                                                          |
+| 类别       | 命令                                                                                                      | 常用参数                                                                                                                                  |
+| ---------- | --------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| 守护进程   | `daemon start\|status\|stop`                                                                              | `start` 支持服务端参数（`--headful`、`--user-data-dir`、`--script-dir`、`--upload-dir`、`--extensions`、`--max-concurrent-tabs`）         |
+| 导航       | `open`、`goto`、`back`、`forward`、`reload`、`tabs`、`tab-meta`、`close <tabId\|--tag\|browser>`          | `--wait-until`、`--wait-text`/`--wait-css`/`--wait-frame-name`、`--background`、`--tag`、`--protect`/`--unprotect`、`--force`、`--reload` |
+| 观察       | `snap`、`find`、`read`、`wait`、`shot`                                                                    | `--root-css`、`--roles`/`--exclude-roles`、`--frame`/`--frame-name`/`--frame-url`、`--since`、`--marks`、`--preview`/`--original`         |
+| 交互       | `click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`act` | 动态 `--css`/`--role`/`--name`/`--text`/`--xpath`、`--text-file`、`--wait-for`、`--expect`、`--stdin`、`--file`                           |
+| 脚本与诊断 | `eval`、`run`、`downloads`、`net`、`console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`、`--arg-kv`、`--arg-text`、`--snap`/`--diff`、`--save-as`、`--resource-types`、`--levels`              |
+| 通用 MCP   | `tools`、`describe <tool>`、`call <tool>`、`chain`、`resource list\|read <uri>`                           | `--stdin`、`--file`、`--continue-on-interrupted`、`--json`、`--lease`、`--socket-path`、`--token-env`                                     |
 
 核心行为约定：
 
 - **默认守护进程扩展**：未显式传 `--toolset`、`--extensions` 或 `--read-only` 时自动启用 `downloads,evaluate,network,console,admin`。仅传 `--script-dir` **不会**自动启用 `run_script`，需显式传 `--script-dir ./scripts --extensions run_script`。
-- **严格启动与探活**：带显式参数调用 `stealthcdp daemon start` 会先预检所有服务端配置，并拒绝静默复用已运行的守护进程（请先 `daemon stop` 或通过 `STEALTHCDP_CLI_STATE` 隔离）。探活采用零租约鉴权 `ping` 握手（v0.5.0+ 状态文件记录 `ping: true`，即使连接满载也绝不回退至占用租约的旧握手；仅 v0.4.x 历史状态文件保留一次兼容回退）。
+- **严格启动与探活**：带显式参数调用 `stealthcdp daemon start` 会先预检所有服务端配置，并拒绝静默复用已运行的守护进程（请先 `daemon stop` 或通过 `STEALTHCDP_CLI_STATE` 隔离）。探活采用零租约鉴权 `ping` 握手，即使连接满载也绝不回退至占用租约的握手。
 - **解析、帮助与大小限制**：`--help` / `<cmd> --help` 输出至 `stdout`（退出码 `0`，不拉起守护进程），错误输出至 `stderr`。支持 `--`、`--key=value`（`--flag=true|false`）、`SIGINT` 取消与本地 `shot <file>` 原子写入。原始 JSON 输入上限 **1 MiB**（至多移除一个 BOM + 严格 RFC 8259 空白），`eval`/`run` 连接前按 **32,768 个 UTF-16 码元**预检 `arg`，客户端发送前校验 **256 KiB** 默认 Socket UTF-8 帧长而不破坏健康连接。
 
 ### Agent 实例隔离与 PowerShell 安全传参
 
-Windows PowerShell 5.1 中内联 `--arg '{"pid":"123"}'` 会被外壳剥离双引号。实战 Agent 与多项目隔离推荐组合使用 `STEALTHCDP_DAEMON_MODE=existing`（未设置/空值默认为 `auto`，非法值直接抛 `TypeError`）与独立 `STEALTHCDP_CLI_STATE`，显式启动守护进程，并通过 UTF-8 `--arg-file` 或 `--arg-stdin` 传入参数。`existing` 模式仅禁止业务命令隐式拉起默认守护进程（未运行时快速失败，不创建锁或状态文件），不影响 `daemon start|stop|status`、`--socket-path`、`--help` 与 `--version`：
+Windows PowerShell 5.1 中内联 `--arg '{"pid":"123"}'` 会被外壳剥离双引号。实战 Agent 与多项目隔离推荐组合使用 `STEALTHCDP_DAEMON_MODE=existing`（未设置/空值默认为 `auto`，非法值直接抛 `TypeError`）与独立 `STEALTHCDP_CLI_STATE`，显式启动守护进程，并通过 `--arg-kv`、`--arg-text`、UTF-8 `--arg-file` 或 `--arg-stdin` 传入参数。`existing` 模式仅禁止业务命令隐式拉起默认守护进程（未运行时快速失败，不创建锁或状态文件），不影响 `daemon start|stop|status`、`--socket-path`、`--help` 与 `--version`：
 
 ```powershell
 # 独立 Agent 守护进程 + 禁止隐式拉起 + PowerShell 安全传参
@@ -234,15 +236,18 @@ stealthcdp daemon start `
   --script-dir '.\scripts' `
   --extensions run_script
 
-# 运行页面脚本前需先打开标签页
-stealthcdp open https://example.com
+# 打开带会话标签的页面，并用免 JSON 参数直达 SPA 就绪态
+stealthcdp open https://example.com --tag batch1 --wait-text "Dashboard" --timeout 15000
 
-# 跨 PowerShell 5.1 / 7+（尤其是含非 ASCII 参数）优先推荐 UTF-8 --arg-file
+# 通过 --arg-kv（纯字符串、不做隐式类型推断）与 --arg-text（本地 UTF-8 文件）安全传参
+stealthcdp run extract.js --arg-kv id=000123 --arg-text expected=.\draft.txt --snap
+
+# 需要嵌套 JSON 结构时仍可配合 UTF-8 --arg-file / --arg-stdin 作为底表合并
 [System.IO.File]::WriteAllText("$PWD\args.json", '{"pid":"123"}', [System.Text.UTF8Encoding]::new($false))
 stealthcdp run extract.js --arg-file .\args.json
 
-# 或通过 --arg-stdin 管道传入
-@{ pid = '123' } | ConvertTo-Json -Compress | stealthcdp run extract.js --arg-stdin
+# 按标签安全清理批次内未受保护的临时页
+stealthcdp close --tag batch1 --json
 ```
 
 ## 编程接入与多租户传输（`stdio`、`http`、`socket`）
@@ -285,6 +290,12 @@ console.log(
 await socketService.close();
 await httpService.close();
 ```
+
+用于自定义宿主嵌入与工具链集成的其他子路径导出：
+
+- **`stealthcdp/mcp`**：`BrowserMcpSession`（单租约浏览器与短引用运行时）、`LeaseError`（租约配额/查找异常）、`BROWSER_RESOURCE_URIS`、`MCP_PROTOCOL_VERSION`、`MCP_COMPATIBLE_VERSIONS` 与 `toolError()`（结构化 MCP 错误序列化辅助函数）。
+- **`stealthcdp/mcp/http`**：`createBrowserMcpHttpService()`，用于将 `/mcp`、`/health` 与 `/admin/shutdown` 挂载到宿主现有的 Node.js `http.Server` 而不额外监听端口。
+- **`stealthcdp/mcp/socket`**：`DEFAULT_SOCKET_MAX_MESSAGE_BYTES`（默认 256 KiB NDJSON 帧长上限）与 `socketJsonRpcFrameBytes()`（UTF-8 线缆字节计数）。
 
 ## 安全边界与 `beforeAction` 策略钩子
 

@@ -81,6 +81,10 @@ export function createCommandGuard(
 ): NonNullable<ConnectionOptions['beforeSend']> {
   if (options.onBlocked !== undefined && typeof options.onBlocked !== 'function')
     throw new TypeError('onBlocked must be a function');
+  if (options.blocked !== undefined && !Array.isArray(options.blocked))
+    throw new TypeError('blocked must be an array of strings');
+  if (options.extraBlocked !== undefined && !Array.isArray(options.extraBlocked))
+    throw new TypeError('extraBlocked must be an array of strings');
   const blockedList = [
     ...(options.blocked ?? READ_ONLY_BLOCKED_COMMANDS),
     ...(options.extraBlocked ?? []),

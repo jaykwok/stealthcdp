@@ -205,7 +205,6 @@ export class PresentationLease {
   private readonly cleanups: Array<() => void> = [];
   private readonly durationController = new AbortController();
   private readonly closeController = new AbortController();
-  private startAttempted = false;
   private ownsSession = false;
   private disconnected = false;
   private readonly inFlight = new Set<Promise<void>>();
@@ -321,7 +320,6 @@ export class PresentationLease {
         this.cleanups.push(() => clearTimeout(timer));
       }
 
-      this.startAttempted = true;
       this.report.attempted = true;
       const remaining = Number.isFinite(this.options.maxDuration)
         ? Math.max(0, this.options.maxDuration - (performance.now() - startAt))
@@ -378,12 +376,14 @@ export class PresentationLease {
 
     this.report.frames++;
     this.report.encodedBytes += bytes;
-    const acknowledge = () =>
-      this.session.sendWith(
+    const acknowledge = () => {
+      if (this.report.closed || this.disconnected || this.session.closed) return Promise.resolve();
+      return this.session.sendWith(
         'Page.screencastFrameAck',
         { timeout: this.options.ackTimeout },
         { sessionId: event.sessionId },
       );
+    };
     const deliver = this.options.deliver;
     const ack = (
       deliver ? (async () => deliver(event))().then(acknowledge, acknowledge) : acknowledge()
@@ -423,7 +423,7 @@ export class PresentationLease {
     await this.startTask?.catch(() => {});
     const stopStep = budget({ timeout: this.options.stopTimeout }, 'Presentation ACK cleanup');
     let stopFailed = false;
-    if (this.startAttempted && !this.session.closed && !this.disconnected) {
+    if (this.report.attempted && !this.session.closed && !this.disconnected) {
       try {
         await this.session.sendWith('Page.stopScreencast', stopStep());
       } catch (error) {

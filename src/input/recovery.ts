@@ -9,7 +9,7 @@ export class PresentationRecovery {
   private readonly after: number;
   private readonly recover: (session: Session) => Promise<void> | undefined;
   private readonly paused: (session: Session) => boolean;
-  private readonly timers = new Set<ReturnType<typeof setTimeout>>();
+  private readonly timers = new Map<number, ReturnType<typeof setTimeout>>();
   private readonly recoveredSessions = new WeakSet<Session>();
   private disposed = false;
   /**
@@ -31,15 +31,25 @@ export class PresentationRecovery {
   /** Recovers the request once if it is still unanswered after the threshold. */
   watch(connection: Connection, id: number, session: Session): void {
     if (this.disposed) return;
+    const prev = this.timers.get(id);
+    if (prev) clearTimeout(prev);
     // Once a session has already stalled for `after` ms during this action (confirming a hidden or
     // minimized window), subsequent commands in the same action wake frames after a short delay so
     // multi-sample human paths do not stall `N * 250ms` and blow the action deadline.
     const waitMs = this.recoveredSessions.has(session) ? Math.min(this.after, 25) : this.after;
     const timer = setTimeout(() => {
-      this.timers.delete(timer);
+      if (this.timers.get(id) === timer) this.timers.delete(id);
       this.attempt(connection, id, session);
     }, waitMs);
-    this.timers.add(timer);
+    this.timers.set(id, timer);
+  }
+  /** Cancels the pending stall timer as soon as CDP answers `id`. */
+  replied(id: number): void {
+    const timer = this.timers.get(id);
+    if (timer) {
+      clearTimeout(timer);
+      this.timers.delete(id);
+    }
   }
   private attempt(connection: Connection, id: number, session: Session): void {
     if (this.disposed || session.closed || !connection.outstanding(new Set([id]))) return;
@@ -56,7 +66,7 @@ export class PresentationRecovery {
   }
   dispose(): void {
     this.disposed = true;
-    for (const timer of this.timers) clearTimeout(timer);
+    for (const timer of this.timers.values()) clearTimeout(timer);
     this.timers.clear();
   }
 }

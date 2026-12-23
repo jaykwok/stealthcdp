@@ -7,14 +7,15 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { DisconnectedError, StealthCdpError, TimeoutError } from '../errors.ts';
+import {
+  DisconnectedError,
+  ReleaseUncertainError,
+  StealthCdpError,
+  TimeoutError,
+} from '../errors.ts';
+export { ReleaseUncertainError } from '../errors.ts';
 import { abortReason, bounded, type WaitOptions } from '../utils.ts';
 import type { StartupProcessDiagnostics } from './startup.ts';
-
-/** Release may have committed even though its acknowledgement was lost. Never retry by killing. */
-export class ReleaseUncertainError extends StealthCdpError {
-  override name = 'ReleaseUncertainError';
-}
 /** Marks a StealthCdpError for a command the helper refused or never received. */
 const COMMAND_NOT_PERFORMED = Symbol('COMMAND_NOT_PERFORMED');
 function commandNotPerformed(message: string, options?: ErrorOptions): StealthCdpError {
@@ -183,18 +184,19 @@ export class Guardian {
       this.requests.clear();
     };
     let helperStderr = '';
+    let hasChromeStderr = false;
     this.child.stderr!.setEncoding('utf8');
     this.child.stderr!.on('data', (text: string) => {
       helperStderr = (helperStderr + text).slice(-16384);
-      if (!this.state.stderr) this.state.stderr = helperStderr;
+      if (!hasChromeStderr) this.state.stderr = helperStderr;
     });
     this.child.stdin!.on('error', fail);
     this.child.on('error', fail);
     this.stopped = new Promise<void>((resolve) => {
       this.child.once('close', (code) => {
         if (this.released && code === 0) this.state.exited = true;
-        const detail = this.state.stderr || helperStderr;
-        if (!this.state.stderr && helperStderr) this.state.stderr = helperStderr;
+        const detail = hasChromeStderr ? this.state.stderr : helperStderr;
+        if (!hasChromeStderr && helperStderr) this.state.stderr = helperStderr;
         fail(new DisconnectedError(`Browser guardian exited (${code}): ${detail}`));
         resolve();
       });
@@ -213,7 +215,12 @@ export class Guardian {
         };
         if (message.stderr !== undefined) {
           const decoded = Buffer.from(message.stderr, 'base64').toString('utf8').slice(-16384);
-          if (decoded || !helperStderr) this.state.stderr = decoded;
+          if (decoded) {
+            hasChromeStderr = true;
+            this.state.stderr = decoded;
+          } else if (!hasChromeStderr) {
+            this.state.stderr = helperStderr;
+          }
         }
         if (message.type === 'started') {
           this.state.pid = message.pid;
@@ -297,7 +304,7 @@ export class Guardian {
   /** A failed close is not cached, so a later close() can wait again. */
   close(): Promise<void> {
     return (this.closing ??= (async () => {
-      // EOF is the cleanup command, including during helper compilation or Chrome spawn.
+      // EOF is the cleanup command (including while Chrome is still spawning).
       this.child.stdin?.end();
       await bounded(this.stopped, { timeout: 15000 }, 'Browser guardian cleanup');
       if (!this.state.exited && this.state.pid) {

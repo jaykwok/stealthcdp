@@ -49,7 +49,11 @@ export function isElementEnabled(el: Node): boolean {
       : raw
   ) as HTMLElement | null;
   if (!target || (target.nodeType !== undefined && target.nodeType !== 1)) return false;
-  return !target.matches(':disabled') && target.getAttribute('aria-disabled') !== 'true';
+  const nativeDisabled =
+    typeof target.matches === 'function'
+      ? target.matches(':disabled')
+      : (target as unknown as { disabled?: unknown }).disabled === true;
+  return !nativeDisabled && target.getAttribute?.('aria-disabled') !== 'true';
 }
 
 export function isInComposedTree(target: Node | null, ancestor: Node): boolean {
@@ -486,29 +490,13 @@ export function readElementControlValue(
   el: HTMLElement,
   childTarget?: EditableChildTarget | null,
 ): string | boolean | string[] | null {
-  const target = resolveEditableChildInPage(el, childTarget);
-  if (!target) return null;
-  if (target instanceof HTMLTextAreaElement) {
-    // Virtualized editors mirror only a cursor-window buffer in hidden/collapsed proxy <textarea>s.
-    // Omit value rather than returning misleading partial text, while preserving scrolled-off or
-    // application-hosted ordinary visible <textarea>s.
-    return isProxyBufferTextarea(target) ? null : target.value;
-  }
-  if (target instanceof HTMLInputElement) {
-    const t = (target.type || 'text').toLowerCase();
-    if (t === 'password') return target.value ? '••••' : '';
-    if (t === 'checkbox' || t === 'radio') return target.checked;
-    return target.value;
-  }
-  if (target instanceof HTMLSelectElement) {
-    return target.multiple ? Array.from(target.selectedOptions, (o) => o.value) : target.value;
-  }
-  const ariaChecked = target.getAttribute?.('aria-checked');
-  if (ariaChecked !== null && ariaChecked !== undefined) return ariaChecked === 'true';
-  if (target.isContentEditable) return (target.textContent ?? '').slice(0, 500);
-  return null;
+  return readPostEditControlInPage(el, childTarget).value;
 }
-withBrowserHelpers(readElementControlValue, [resolveEditableChildInPage, isProxyBufferTextarea]);
+withBrowserHelpers(readElementControlValue, [
+  resolveEditableChildInPage,
+  isProxyBufferTextarea,
+  readPostEditControlInPage,
+]);
 
 export interface PostEditControlState {
   value: string | boolean | string[] | null;
@@ -845,53 +833,56 @@ export interface ClickEffectSnapshot {
   dialogOpened?: boolean;
 }
 
+function findDeepActiveElement(): globalThis.Element | null {
+  let cur: globalThis.Element | null = document.activeElement ?? null;
+  while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
+    cur = cur.shadowRoot.activeElement;
+  }
+  return cur;
+}
+
+function readClickTargetState(node: Node): string {
+  if (!node || node.nodeType !== 1) return '';
+  const e = node as HTMLElement & {
+    value?: unknown;
+    checked?: unknown;
+    selectedIndex?: unknown;
+    open?: unknown;
+  };
+  return JSON.stringify([
+    typeof e.value === 'string' ? e.value : null,
+    typeof e.checked === 'boolean' ? e.checked : null,
+    typeof e.selectedIndex === 'number' ? e.selectedIndex : null,
+    typeof e.open === 'boolean' ? e.open : null,
+    e.getAttribute?.('aria-expanded') ?? null,
+    e.getAttribute?.('aria-selected') ?? null,
+    e.getAttribute?.('aria-pressed') ?? null,
+    e.getAttribute?.('aria-checked') ?? null,
+  ]);
+}
+
+function collectVisibleDialogs(): Set<globalThis.Element> {
+  const found = new Set<globalThis.Element>();
+  try {
+    const list = document.querySelectorAll(
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
+    );
+    for (let i = 0; i < list.length; i++) {
+      const d = list[i]!;
+      const cs = getComputedStyle(d);
+      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
+      const rect = d.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) found.add(d);
+    }
+  } catch {}
+  return found;
+}
+
 /** Records pre-click DOM/focus/control baseline inside the isolated world (auto-expiring). */
 export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number }): boolean {
   if (typeof MutationObserver !== 'function') return false;
   const root = document.documentElement || document.body;
   if (!root) return false;
-  const deepActive = (): globalThis.Element | null => {
-    let cur: globalThis.Element | null = document.activeElement ?? null;
-    while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
-      cur = cur.shadowRoot.activeElement;
-    }
-    return cur;
-  };
-  const readState = (node: Node): string => {
-    if (!node || node.nodeType !== 1) return '';
-    const e = node as HTMLElement & {
-      value?: unknown;
-      checked?: unknown;
-      selectedIndex?: unknown;
-      open?: unknown;
-    };
-    return JSON.stringify([
-      typeof e.value === 'string' ? e.value : null,
-      typeof e.checked === 'boolean' ? e.checked : null,
-      typeof e.selectedIndex === 'number' ? e.selectedIndex : null,
-      typeof e.open === 'boolean' ? e.open : null,
-      e.getAttribute?.('aria-expanded') ?? null,
-      e.getAttribute?.('aria-selected') ?? null,
-      e.getAttribute?.('aria-pressed') ?? null,
-      e.getAttribute?.('aria-checked') ?? null,
-    ]);
-  };
-  const visibleDialogs = (): Set<globalThis.Element> => {
-    const found = new Set<globalThis.Element>();
-    try {
-      const list = document.querySelectorAll(
-        'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
-      );
-      for (let i = 0; i < list.length; i++) {
-        const d = list[i]!;
-        const cs = getComputedStyle(d);
-        if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-        const rect = d.getBoundingClientRect();
-        if (rect.width > 0 && rect.height > 0) found.add(d);
-      }
-    } catch {}
-    return found;
-  };
   type ProbeEntry = {
     el: Node;
     mo: MutationObserver;
@@ -919,10 +910,10 @@ export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number
       entry.mutated = true;
     }),
     mutated: false,
-    activeBefore: deepActive(),
-    stateBefore: readState(el),
+    activeBefore: findDeepActiveElement(),
+    stateBefore: readClickTargetState(el),
     urlBefore: typeof location === 'object' && location ? String(location.href ?? '') : '',
-    dialogsBefore: visibleDialogs(),
+    dialogsBefore: collectVisibleDialogs(),
     timer: setTimeout(
       () => {
         try {
@@ -945,6 +936,11 @@ export function startClickEffectProbe(el: Node, arg: { id: string; ttlMs: number
   registry.set(arg.id, entry);
   return true;
 }
+withBrowserHelpers(startClickEffectProbe, [
+  findDeepActiveElement,
+  readClickTargetState,
+  collectVisibleDialogs,
+]);
 
 /** Disconnects a click effect probe (flushing pending records) and reports observed page changes. */
 export function finishClickEffectProbe(id: string): ClickEffectSnapshot | null {
@@ -968,55 +964,28 @@ export function finishClickEffectProbe(id: string): ClickEffectSnapshot | null {
     if (entry.mo.takeRecords().length > 0) entry.mutated = true;
     entry.mo.disconnect();
   } catch {}
-  let cur: globalThis.Element | null = document.activeElement ?? null;
-  while (cur && cur.shadowRoot && cur.shadowRoot.activeElement) {
-    cur = cur.shadowRoot.activeElement;
-  }
-  const readState = (node: Node): string => {
-    if (!node || node.nodeType !== 1) return '';
-    const e = node as HTMLElement & {
-      value?: unknown;
-      checked?: unknown;
-      selectedIndex?: unknown;
-      open?: unknown;
-    };
-    return JSON.stringify([
-      typeof e.value === 'string' ? e.value : null,
-      typeof e.checked === 'boolean' ? e.checked : null,
-      typeof e.selectedIndex === 'number' ? e.selectedIndex : null,
-      typeof e.open === 'boolean' ? e.open : null,
-      e.getAttribute?.('aria-expanded') ?? null,
-      e.getAttribute?.('aria-selected') ?? null,
-      e.getAttribute?.('aria-pressed') ?? null,
-      e.getAttribute?.('aria-checked') ?? null,
-    ]);
-  };
+  const cur = findDeepActiveElement();
   const urlNow = typeof location === 'object' && location ? String(location.href ?? '') : '';
   let dialogOpened = false;
-  try {
-    const list = document.querySelectorAll(
-      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]',
-    );
-    for (let i = 0; i < list.length; i++) {
-      const d = list[i]!;
-      if (entry.dialogsBefore.has(d)) continue;
-      const cs = getComputedStyle(d);
-      if (cs.display === 'none' || cs.visibility === 'hidden') continue;
-      const rect = d.getBoundingClientRect();
-      if (rect.width > 0 && rect.height > 0) {
-        dialogOpened = true;
-        break;
-      }
+  for (const d of collectVisibleDialogs()) {
+    if (!entry.dialogsBefore.has(d)) {
+      dialogOpened = true;
+      break;
     }
-  } catch {}
+  }
   return {
     mutated: entry.mutated,
-    stateChanged: !entry.el.isConnected || readState(entry.el) !== entry.stateBefore,
+    stateChanged: !entry.el.isConnected || readClickTargetState(entry.el) !== entry.stateBefore,
     focusChanged: cur !== entry.activeBefore,
     urlChanged: urlNow !== entry.urlBefore,
     dialogOpened,
   };
 }
+withBrowserHelpers(finishClickEffectProbe, [
+  findDeepActiveElement,
+  readClickTargetState,
+  collectVisibleDialogs,
+]);
 
 /** Runs in the isolated world so the page cannot observe or hook `fetch` or the abort registry. */
 export async function pageFetch({
@@ -1175,6 +1144,8 @@ export interface ElementReadState {
   disabled: boolean;
   readonly: boolean;
   value?: string;
+  valueTruncated?: boolean;
+  valueLength?: number;
   checked?: boolean;
   selected?: boolean;
   selectedIndex?: number;
@@ -1202,23 +1173,15 @@ export function readElementStateInPage(el: Node): ElementReadState | null {
   };
   const tag = String(node.tagName || '').toLowerCase();
   const visible = isElementVisible(node);
-  const ariaDisabled = node.getAttribute?.('aria-disabled') === 'true';
-  let fieldsetDisabled = false;
-  if (typeof node.closest === 'function') {
-    const fs = node.closest('fieldset[disabled]');
-    if (fs) {
-      const firstLegend = fs.querySelector('legend');
-      fieldsetDisabled = !(firstLegend && firstLegend.contains(node));
-    }
-  }
-  const disabled = Boolean(node.disabled === true || ariaDisabled || fieldsetDisabled);
+  const enabled = isElementEnabled(node);
+  const disabled = !enabled;
   const readonly = Boolean(
     node.readOnly === true || node.getAttribute?.('aria-readonly') === 'true',
   );
   const out: ElementReadState = {
     tag,
     visible,
-    enabled: !disabled,
+    enabled,
     disabled,
     readonly,
     text: String(node.innerText ?? node.textContent ?? '')
@@ -1232,7 +1195,13 @@ export function readElementStateInPage(el: Node): ElementReadState | null {
       const raw = typeof node.value === 'string' ? node.value : '';
       out.value = raw ? '••••' : '';
     } else if (typeof node.value === 'string') {
-      out.value = node.value.slice(0, 1000);
+      if (node.value.length > 1000) {
+        out.value = node.value.slice(0, 1000);
+        out.valueTruncated = true;
+        out.valueLength = node.value.length;
+      } else {
+        out.value = node.value;
+      }
     }
   }
   if (tag === 'input' && (inputType === 'checkbox' || inputType === 'radio')) {
@@ -1263,7 +1232,7 @@ export function readElementStateInPage(el: Node): ElementReadState | null {
   }
   return out;
 }
-withBrowserHelpers(readElementStateInPage, [isElementVisible]);
+withBrowserHelpers(readElementStateInPage, [isElementVisible, isElementEnabled]);
 
 export interface ElementValueCheck {
   connected: boolean;
@@ -1294,31 +1263,10 @@ export function checkElementValueInPage(
   const expected = typeof arg === 'string' ? arg : arg.expected;
   const childTarget = typeof arg === 'string' ? undefined : arg.childTarget;
   const includePreview = typeof arg === 'string' ? true : arg.includePreview !== false;
-  let target: (HTMLElement & { value?: unknown; type?: unknown }) | null = el as HTMLElement & {
-    value?: unknown;
-    type?: unknown;
-  };
-  if (childTarget && Array.isArray(childTarget.path) && childTarget.path.length > 0) {
-    let cur: HTMLElement | undefined = el as HTMLElement;
-    for (let i = 0; i < childTarget.path.length; i++) {
-      const idx = childTarget.path[i]!;
-      const kids = cur?.children;
-      if (!kids || idx < 0 || idx >= kids.length) {
-        return { connected: false, matches: false, isPassword: false, length: 0 };
-      }
-      cur = kids[idx] as HTMLElement | undefined;
-    }
-    if (
-      !cur ||
-      (cur.nodeType !== undefined && cur.nodeType !== 1) ||
-      cur.isConnected === false ||
-      (cur.tagName || '').toUpperCase() !== childTarget.tag ||
-      (childTarget.id !== undefined && (cur.id || '') !== childTarget.id) ||
-      (childTarget.name !== undefined && (cur.getAttribute?.('name') || '') !== childTarget.name)
-    ) {
-      return { connected: false, matches: false, isPassword: false, length: 0 };
-    }
-    target = cur as HTMLElement & { value?: unknown; type?: unknown };
+  const target = resolveEditableChildInPage(el, childTarget) as
+    (HTMLElement & { value?: unknown; type?: unknown }) | null;
+  if (!target || target.isConnected === false) {
+    return { connected: false, matches: false, isPassword: false, length: 0 };
   }
   if (typeof HTMLTextAreaElement !== 'undefined' && isProxyBufferTextarea(target)) {
     return { connected: true, matches: false, isPassword: false, isProxy: true, length: 0 };
@@ -1334,7 +1282,7 @@ export function checkElementValueInPage(
     ...(includePreview && !isPassword && actual.length <= 120 ? { preview: actual } : {}),
   };
 }
-withBrowserHelpers(checkElementValueInPage, [isProxyBufferTextarea]);
+withBrowserHelpers(checkElementValueInPage, [resolveEditableChildInPage, isProxyBufferTextarea]);
 
 /**
  * Verifies that `el` is still the active editable focus target before inserting text, clearing,
@@ -1370,4 +1318,172 @@ export function isEditableTargetFocusedInPage(el: HTMLElement, childAllowed: boo
     cur = cur.parentElement ?? null;
   }
   return cur === el;
+}
+
+export type SelectInspectOutcome =
+  | { readonly ok: false; readonly error: string }
+  | { readonly ok: true; readonly mode: 'noop'; readonly values: string[] }
+  | {
+      readonly ok: true;
+      readonly mode: 'keyboard';
+      readonly delta: number;
+      readonly targetIndex: number;
+      readonly targetValue: string;
+    }
+  | { readonly ok: true; readonly mode: 'dom' };
+
+export type ApplyDomSelectOutcome =
+  { readonly ok: false; readonly error: string } | { readonly ok: true; readonly values: string[] };
+
+function matchSelectOptions(
+  el: HTMLElement,
+  requested: string[],
+):
+  | { readonly ok: false; readonly error: string }
+  | {
+      readonly ok: true;
+      readonly select: HTMLSelectElement;
+      readonly optionsList: HTMLOptionElement[];
+      readonly pickedIndices: Set<number>;
+    } {
+  if (!(el instanceof HTMLSelectElement)) {
+    const role = el.getAttribute?.('role')?.trim().toLowerCase();
+    if (role === 'combobox' || role === 'listbox') {
+      return {
+        ok: false,
+        error: `select() requires a native <select> element (target has role="${role}"; click the combobox and then click the desired option instead)`,
+      };
+    }
+    return { ok: false, error: 'select() requires a select element' };
+  }
+  if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true') {
+    return { ok: false, error: 'select() target is disabled' };
+  }
+  const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
+  const optionsList = Array.from(el.options);
+  const pickedIndices = new Set<number>();
+  const missing: string[] = [];
+  for (const item of requested) {
+    let found = optionsList.findIndex((o) => o.value === item);
+    if (found < 0) {
+      const targetLabel = norm(item);
+      found = optionsList.findIndex(
+        (o) => norm(o.label ?? '') === targetLabel || norm(o.textContent ?? '') === targetLabel,
+      );
+    }
+    if (found < 0) missing.push(item);
+    else if (optionsList[found]!.matches(':disabled')) {
+      return { ok: false, error: `Option "${item}" is disabled` };
+    } else {
+      pickedIndices.add(found);
+    }
+  }
+  if (missing.length > 0) {
+    const available = optionsList
+      .slice(0, 12)
+      .map((o) => JSON.stringify(o.value || norm(o.label || o.textContent || '')))
+      .join(', ');
+    return {
+      ok: false,
+      error: `select() option not found: ${missing.map((m) => JSON.stringify(m)).join(', ')}${available ? ` (available: ${available})` : ''}`,
+    };
+  }
+  return { ok: true, select: el, optionsList, pickedIndices };
+}
+
+/**
+ * Pure read-only `<select>` option validation and mode selection. Never mutates selection,
+ * focus, or page events.
+ */
+export function inspectSelectElement(
+  el: HTMLElement,
+  opts: { requested: string[]; human: boolean },
+): SelectInspectOutcome {
+  const matched = matchSelectOptions(el, opts.requested);
+  if (!matched.ok) return matched;
+  const { select, optionsList, pickedIndices } = matched;
+  // In human mode on single-select with 1 target option, navigate with real keyboard arrows,
+  // counting only enabled options (Chromium skips disabled options on Arrow keys).
+  if (opts.human && !select.multiple && pickedIndices.size === 1) {
+    const targetIndex = [...pickedIndices][0]!;
+    const currentIndex = select.selectedIndex;
+    if (currentIndex === targetIndex) {
+      return {
+        ok: true,
+        mode: 'noop',
+        values: Array.from(select.selectedOptions, (option) => option.value),
+      };
+    }
+    if (currentIndex >= 0) {
+      const dir = targetIndex > currentIndex ? 1 : -1;
+      let enabledSteps = 0;
+      for (let k = currentIndex + dir; dir > 0 ? k <= targetIndex : k >= targetIndex; k += dir) {
+        if (!optionsList[k]?.matches(':disabled')) enabledSteps++;
+      }
+      if (enabledSteps > 0 && enabledSteps <= 30) {
+        return {
+          ok: true,
+          mode: 'keyboard',
+          delta: dir * enabledSteps,
+          targetIndex,
+          targetValue: optionsList[targetIndex]!.value,
+        };
+      }
+    }
+  }
+  return { ok: true, mode: 'dom' };
+}
+withBrowserHelpers(inspectSelectElement, [matchSelectOptions]);
+
+/**
+ * Focuses a `<select>` element in the page and reports whether it became the active element in
+ * its root. Used right before human-mode keyboard arrow selection so callers fall back to DOM
+ * selection only when a normal `focus()` does not take focus.
+ */
+export function focusSelectElement(el: HTMLElement): boolean {
+  if (!(el instanceof HTMLSelectElement)) return false;
+  el.focus();
+  return (el.getRootNode() as Document | ShadowRoot).activeElement === el;
+}
+
+/** Applies validated `<select>` option selection in the DOM and dispatches `input` + `change`. */
+export function applyDomSelect(
+  el: HTMLElement,
+  opts: { requested: string[] },
+): ApplyDomSelectOutcome {
+  const matched = matchSelectOptions(el, opts.requested);
+  if (!matched.ok) return matched;
+  const matchedIndices = matched.pickedIndices;
+  for (let i = 0; i < matched.optionsList.length; i++) {
+    matched.optionsList[i]!.selected = matchedIndices.has(i);
+  }
+  matched.select.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  matched.select.dispatchEvent(new Event('change', { bubbles: true }));
+  return {
+    ok: true,
+    values: Array.from(matched.select.selectedOptions, (option) => option.value),
+  };
+}
+withBrowserHelpers(applyDomSelect, [matchSelectOptions]);
+
+/** Verifies and finalizes a single-select target option after human-mode Arrow key presses. */
+export function applyFallbackSelect(
+  el: HTMLElement,
+  opts: { targetValue: string; targetIndex: number },
+): string[] | undefined {
+  if (!(el instanceof HTMLSelectElement)) return undefined;
+  const option = el.options[opts.targetIndex];
+  if (
+    !option ||
+    option.value !== opts.targetValue ||
+    option.matches(':disabled') ||
+    el.matches(':disabled')
+  )
+    return undefined;
+  if (el.selectedIndex !== opts.targetIndex) {
+    option.selected = true;
+    el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    el.dispatchEvent(new Event('change', { bubbles: true }));
+  }
+  return Array.from(el.selectedOptions, (opt) => opt.value);
 }

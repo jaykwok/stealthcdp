@@ -16,6 +16,8 @@ import { test, type TestContext } from 'node:test';
 import vm from 'node:vm';
 import { Element } from '../../src/dom/element.ts';
 import { TimeoutError } from '../../src/errors.ts';
+import { removeTempFile } from '../../src/fs-utils.ts';
+import { poll } from '../../src/utils.ts';
 import {
   MAX_ARTIFACT_BYTES,
   MAX_STREAM_ARTIFACT_BYTES,
@@ -393,8 +395,16 @@ test('chunked binary saveAs: single execution, multi-chunk streaming, dedup/over
   assert.equal(tooBig.isError, true);
   assert.match(textOf(tooBig), /browser_downloads/);
 
-  // Verify zero leftover .tmp or failed output files on disk.
-  const files = (await readdir(dlDir)).sort();
+  // Verify zero leftover .tmp or failed output files on disk (poll briefly so Step 4's
+  // async post-timeout handle close + staging temp cleanup settles on slower Windows I/O).
+  const files = await poll(
+    async () => {
+      const entries = (await readdir(dlDir)).sort();
+      return entries.some((name) => name.endsWith('.tmp')) ? undefined : entries;
+    },
+    { timeout: 2000 },
+    'staging .tmp cleanup',
+  );
   assert.deepEqual(files, ['report (1).pdf', 'report.pdf']);
 });
 
@@ -1653,4 +1663,41 @@ test('resolveScriptFile enforces 64 KiB + 1 byte bounded reads, supports AbortSi
     slowOpenSpy.mock.restore();
     syncBuiltinESMExports();
   }
+});
+
+test('removeTempFile retries transient EBUSY/EPERM unlink errors and removes the staging file', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-rm-retry-'));
+  t.after(() => rm(dir, { recursive: true, force: true }).catch(() => {}));
+
+  const target = join(dir, '.stealthcdp-staging.tmp');
+  await writeFile(target, 'temp-data');
+
+  const origRm = fsPromises.rm;
+  let attempts = 0;
+  const rmSpy = t.mock.method(
+    fsPromises,
+    'rm',
+    async (...args: Parameters<typeof fsPromises.rm>) => {
+      if (args[0] === target) {
+        attempts++;
+        if (attempts === 1) {
+          throw Object.assign(new Error('resource busy'), { code: 'EBUSY' });
+        }
+        if (attempts === 2) {
+          throw Object.assign(new Error('operation not permitted'), { code: 'EPERM' });
+        }
+      }
+      return origRm(...args);
+    },
+  );
+  syncBuiltinESMExports();
+  try {
+    await removeTempFile(target);
+  } finally {
+    rmSpy.mock.restore();
+    syncBuiltinESMExports();
+  }
+
+  assert.equal(attempts, 3);
+  assert.deepEqual(await readdir(dir), []);
 });

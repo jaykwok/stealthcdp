@@ -125,11 +125,16 @@ export async function frameFetch<T>(
       );
     }
     let aborted: boolean;
-    try {
-      aborted = await frame.evaluate(abortPageFetch, id, { world: 'isolated', timeout: 2_000 });
-    } catch {
-      // A replaced document has cancelled its own requests.
-      aborted = frame.generation !== generation || frame.session !== session || frame.detached;
+    if (frame.generation !== generation || frame.session !== session || frame.detached) {
+      // A replaced or detached document has already cancelled its own requests.
+      aborted = true;
+    } else {
+      try {
+        aborted = await frame.evaluate(abortPageFetch, id, { world: 'isolated', timeout: 2_000 });
+      } catch {
+        // A replaced document has cancelled its own requests.
+        aborted = frame.generation !== generation || frame.session !== session || frame.detached;
+      }
     }
     throw new FetchCancelledError(
       aborted

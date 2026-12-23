@@ -38,7 +38,7 @@ export class InputTargets {
           targetInfo.type === 'page'
             ? this.registerPage(targetInfo.targetId)
             : targetInfo.type === 'iframe' && event.sessionId
-              ? this.sessions.get(event.sessionId)?.page
+              ? this.pageForSession(event.sessionId)
               : undefined;
         if (page) this.targets.set(targetInfo.targetId, page);
         this.sessions.set(sessionId, {
@@ -139,13 +139,26 @@ export class InputTargets {
     const page = this.registerPage(pageId);
     this.sessions.set(session.id, { ...previous, page });
     if (previous?.targetId) this.targets.set(previous.targetId, page);
+    if (this.dialogs.has(session.id) && this.dialogs.get(session.id) === undefined) {
+      this.dialogs.set(session.id, page);
+      this.dialogChanged(page);
+    }
   }
 
   pageFor(session: Session): InputPage | undefined {
-    return (
+    const known =
       (session.id && this.pageForSession(session.id)) ||
-      (session instanceof TargetSession ? this.pageForTarget(session.targetId) : undefined)
-    );
+      (session instanceof TargetSession ? this.pageForTarget(session.targetId) : undefined);
+    if (known) return known;
+    // Raw `TargetSession`s may already have attached before `InputTargets` was lazily constructed.
+    if (session instanceof TargetSession && !session.closed && session.id) {
+      const targetType = this.connection.targetTypeFor(session.id);
+      if (targetType === 'page' || targetType === undefined) {
+        this.registerSession(session, session.targetId);
+        return this.pages.get(session.targetId);
+      }
+    }
+    return undefined;
   }
 
   /**

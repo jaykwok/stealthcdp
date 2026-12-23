@@ -5,7 +5,7 @@ import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { Element } from '../../src/dom/element.ts';
 import { encodePng } from '../../src/mcp/png.ts';
-import { classifyClickObservedChange } from '../../src/mcp/step-executor.ts';
+import { classifyClickObservedChange } from '../../src/mcp/steps/index.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,
@@ -19,7 +19,7 @@ import {
   type Snapshot,
   type SnapshotLandmark,
   type SnapshotNode,
-} from '../../src/mcp/snapshot.ts';
+} from '../../src/mcp/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import {
   createAgentFixture,
@@ -899,6 +899,7 @@ test('snapshot root:"activeDialog" scopes strictly to modal without expanding on
     },
     rawTab.session.id,
   );
+  await rawTab.cdp.send('Browser.getVersion');
   const withNative = reported(
     await f.tool('browser_act', {
       tabId,
@@ -1296,44 +1297,44 @@ test('explicit since inherits excludeReadonly from baseline and expires on confl
   assert.equal(sConflict.sinceExpired, true);
 });
 
-test('legacy pre-v0.4.0 wait, modal, and sibling snapshot parameters fail fast with migration hints', async (t) => {
+test('strict schemas reject unrecognized wait, modal, and sibling snapshot fields', async (t) => {
   const f = await agentFixture(t);
   const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
-  const legacyCases: Array<{ tool: string; args: Record<string, unknown>; match: RegExp }> = [
+  const invalidCases: Array<{ tool: string; args: Record<string, unknown>; match: RegExp }> = [
     {
       tool: 'browser_act',
       args: { tabId, steps: [{ action: 'wait', css: '#go' }] },
-      match: /target: \{ role \| css \| text \| xpath \}/,
+      match: /Unrecognized key: "css"/,
     },
     {
       tool: 'browser_act',
       args: { tabId, steps: [{ action: 'wait', target: { css: '#go' }, visible: true }] },
-      match: /"visible" was removed; use state:/,
+      match: /Unrecognized key: "visible"/,
     },
     {
       tool: 'browser_wait',
       args: { tabId, condition: { target: { css: '#go' }, visible: true } },
-      match: /"visible" was removed; use state:/,
+      match: /Unrecognized key: "visible"/,
     },
     {
       tool: 'browser_act',
       args: { tabId, steps: [{ action: 'wait', ms: 1 }], expect: { modal: { frameId: 'f1' } } },
-      match: /at the top level of expect/,
+      match: /Invalid/i,
     },
     {
       tool: 'browser_act',
       args: { tabId, steps: [{ action: 'wait', ms: 1 }], snapshot: true, snapshotMode: 'diff' },
-      match: /merged into snapshot:/,
+      match: /Unrecognized key: "snapshotMode"/,
     },
     {
       tool: 'browser_navigate',
       args: { action: 'reload', tabId, snapshot: true, snapshotRoot: 'activeDialog' },
-      match: /merged into snapshot:/,
+      match: /Unrecognized key: "snapshotRoot"/,
     },
     {
       tool: 'browser_dialog',
       args: { tabId, accept: true, snapshot: true, snapshotMode: 'diff' },
-      match: /merged into snapshot:/,
+      match: /Unrecognized key: "snapshotMode"/,
     },
     {
       tool: 'browser_act',
@@ -1345,9 +1346,9 @@ test('legacy pre-v0.4.0 wait, modal, and sibling snapshot parameters fail fast w
       match: /root cannot be combined with mode="diff"/,
     },
   ];
-  for (const tc of legacyCases) {
+  for (const tc of invalidCases) {
     const r = await f.tool(tc.tool, tc.args);
-    assert.equal(r.isError, true, `expected legacy rejection for ${tc.tool}`);
+    assert.equal(r.isError, true, `expected strict schema rejection for ${tc.tool}`);
     const msg = String(reported(r).message ?? textOf(r));
     assert.match(msg, tc.match);
   }

@@ -391,7 +391,7 @@ test('Element.click, fill, type, and select invoke the caller guard at most once
         },
       };
     }
-    if (fn.includes('matchedIndices')) {
+    if (fn.includes('inspectSelectElement')) {
       return {
         result: {
           type: 'object',

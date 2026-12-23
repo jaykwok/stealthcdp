@@ -1,4 +1,5 @@
-import type { ConsoleEntry, ElementDescription, NetworkEntry, ReadRefItem } from './session.ts';
+import type { ConsoleEntry, NetworkEntry } from './devtools-capture.ts';
+import type { ElementDescription, ReadRefItem } from './policy.ts';
 
 const quote = (text: string) => JSON.stringify(text);
 
@@ -44,10 +45,17 @@ export function renderReadItems(tabId: string, items: readonly ReadRefItem[]): s
     const role = item.role || item.tag || 'element';
     const name = item.name ? ` ${quote(item.name)}` : '';
     const attrs: string[] = [];
-    if (item.value !== undefined) attrs.push(`value=${quote(item.value)}`);
+    if (item.value !== undefined) {
+      const trunc =
+        item.valueTruncated && item.valueLength !== undefined
+          ? ` [truncated ${item.value.length}/${item.valueLength}]`
+          : '';
+      attrs.push(`value=${quote(item.value)}${trunc}`);
+    }
     if (item.checked !== undefined) attrs.push(`checked=${item.checked}`);
     if (item.selectedText !== undefined) attrs.push(`selected=${quote(item.selectedText)}`);
     else if (item.selectedIndex !== undefined) attrs.push(`selectedIndex=${item.selectedIndex}`);
+    else if (item.selected !== undefined) attrs.push(`selected=${item.selected}`);
     if (item.href !== undefined) attrs.push(`href=${quote(item.href)}`);
     const flags: string[] = [];
     if (item.visible === false) flags.push('hidden');

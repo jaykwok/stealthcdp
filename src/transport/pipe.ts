@@ -1,10 +1,9 @@
 import type { Readable, Writable } from 'node:stream';
-import type { Transport } from './transport.ts';
+import { DEFAULT_MAX_MESSAGE_BYTES, type Transport } from './transport.ts';
+export { DEFAULT_MAX_MESSAGE_BYTES } from './transport.ts';
 import { DisconnectedError } from '../errors.ts';
 import { asDisconnected } from '../protocol/errors.ts';
 import { positiveInt } from '../utils.ts';
-/** @internal Default maximum inbound CDP message size in bytes (256 MiB). */
-export const DEFAULT_MAX_MESSAGE_BYTES = 256 * 1024 * 1024;
 /** CDP pipe framing operates on bytes: UTF-8 characters may span arbitrary chunks. */
 export class PipeDecoder {
   private chunks: Buffer[] = [];

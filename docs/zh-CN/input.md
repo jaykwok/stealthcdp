@@ -8,17 +8,17 @@
 
 可在启动时（`Browser.launch({ inputPolicy })`）、上下文级（`context.setDefaultInputPolicy(policy)`）或标签页级（`tab.setInputPolicy(policy)`）配置 `InputPolicy`。
 
-| 选项           | 可选值                                 | 默认值       | 典型调整场景                                                        |
-| -------------- | -------------------------------------- | ------------ | ------------------------------------------------------------------- |
-| `mode`         | `'instant'` \| `'human'`               | `'instant'`  | 需要 Fitts/最小加加速度鼠标轨迹、微颤与拟人节奏时切为 `'human'`     |
-| `seed`         | 32 位整数                              | 随机         | 固定 Mulberry32 种子，使测试与回放轨迹完全可复现                    |
-| `typing`       | `'auto'` \| `'keys'` \| `'insertText'` | `'auto'`     | `'auto'` 对 US-ASCII 发送真实按键事件，非 ASCII 字素走 `insertText` |
-| `scroll`       | `'auto'` \| `'wheel'` \| `'dom'`       | `'auto'`     | 手势敏感页面强制 `'wheel'`；快速定位可强制 `'dom'`                  |
-| `wheelProfile` | `'trackpad'` \| `'wheel'`              | `'trackpad'` | `'trackpad'` 模拟触控板动量曲线；`'wheel'` 发送离散滚轮刻度         |
-| `activateTab`  | `'auto'` \| `'never'`                  | `'auto'`     | 后台任务设为 `'never'`，避免 `Page.bringToFront` 抢占桌面焦点       |
-| `fillCadence`  | `'instant'` \| `'chunked'` \| `'auto'` | `'auto'`     | `'chunked'` 将长文本按自然边界分段写入并配合 `fillDelay`            |
-| `fillDelay`    | `[minMs, maxMs]`（`0..10000`）         | `[12, 36]`   | 分段间停顿范围（受操作 `timeout` 约束）                             |
-| `targetInset`  | `0..0.45`                              | `0.2`        | 可见矩形内部采样点击坐标的内缩比例                                  |
+| 选项           | 可选值                                 | 默认值       | 典型调整场景                                                                                      |
+| -------------- | -------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------- |
+| `mode`         | `'instant'` \| `'human'`               | `'instant'`  | 需要 Fitts/最小加加速度鼠标轨迹、微颤与拟人节奏时切为 `'human'`                                   |
+| `seed`         | 32 位整数                              | 随机         | 固定 Mulberry32 种子，使测试与回放轨迹完全可复现                                                  |
+| `typing`       | `'auto'` \| `'keys'` \| `'insertText'` | `'auto'`     | `'human'` 模式下对 US-ASCII 发真实按键、非 ASCII 走 `insertText`；`'instant'` 统一走 `insertText` |
+| `scroll`       | `'auto'` \| `'wheel'` \| `'dom'`       | `'auto'`     | 手势敏感页面强制 `'wheel'`；快速定位可强制 `'dom'`                                                |
+| `wheelProfile` | `'trackpad'` \| `'wheel'`              | `'trackpad'` | `'trackpad'` 模拟触控板动量曲线；`'wheel'` 发送离散滚轮刻度                                       |
+| `activateTab`  | `'auto'` \| `'never'`                  | `'auto'`     | 后台任务设为 `'never'`，避免 `Page.bringToFront` 抢占桌面焦点                                     |
+| `fillCadence`  | `'instant'` \| `'chunked'` \| `'auto'` | `'instant'`  | `'chunked'` 将长文本按自然边界分段写入并配合 `fillDelay`；`'auto'` 仅在 `'human'` 下分段          |
+| `fillDelay`    | `[minMs, maxMs]`（`0..10000`）         | `[12, 36]`   | 分段间停顿范围（受操作 `timeout` 约束）                                                           |
+| `targetInset`  | `0..0.45`                              | `0.2`        | 可见矩形内部采样点击坐标的内缩比例                                                                |
 
 ```ts
 import { Browser } from 'stealthcdp';

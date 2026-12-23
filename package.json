@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Low-trace Chrome & Edge automation over CDP without Runtime.enable — TypeScript SDK, MCP server, and daemon CLI for AI agents",
   "keywords": [
     "stealthcdp",
@@ -60,8 +60,8 @@
     }
   },
   "bin": {
-    "stealthcdp": "dist/mcp/cli.js",
-    "stealthcdp-mcp": "dist/mcp/cli.js"
+    "stealthcdp": "dist/cli/main.js",
+    "stealthcdp-mcp": "dist/cli/main.js"
   },
   "files": [
     "dist",
@@ -73,13 +73,13 @@
     "docs/zh-CN/*.md"
   ],
   "scripts": {
-    "mcp": "node src/mcp/cli.ts",
+    "mcp": "node src/cli/main.ts",
     "check": "tsc --noEmit && tsc -p tsconfig.test.json && node scripts/check-browser-runtime.ts && node scripts/check-docs.ts",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node scripts/copy-assets.ts",
     "test": "node --test --test-timeout=60000 \"test/unit/*.test.ts\"",
     "test:integration": "node --test --test-concurrency=1 --test-timeout=60000 \"test/integration/*.test.ts\"",
     "test:audit": "node --test --test-concurrency=1 --test-timeout=60000 test/unit/execution-context.test.ts test/integration/runtime.test.ts",
-    "test:mcp": "node --test --test-concurrency=1 --test-timeout=60000 \"test/unit/mcp-*.test.ts\" \"test/integration/mcp*.test.ts\"",
+    "test:mcp": "node --test --test-concurrency=1 --test-timeout=60000 \"test/unit/mcp-*.test.ts\" \"test/unit/cli-*.test.ts\" \"test/integration/mcp*.test.ts\"",
     "test:compat": "node --test --test-concurrency=1 --test-timeout=120000 test/integration/runtime.test.ts test/integration/environment.test.ts test/integration/churn.test.ts",
     "test:signals": "node --test --test-concurrency=1 --test-timeout=60000 test/integration/native-signals.test.ts",
     "test:all": "npm run check && npm test && npm run test:integration && npm run test:dist",

@@ -16,9 +16,11 @@ import {
 import {
   parseServerArgs,
   resolveDaemonExtensionFlags,
+  SERVER_BOOL_FLAGS,
+  SERVER_VALUE_FLAGS,
   validateDaemonStartFlags,
 } from '../../src/cli/server-args.ts';
-import { main } from '../../src/mcp/cli.ts';
+import { main, SERVER_HELP } from '../../src/cli/main.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { removeTree } from '../../src/utils.ts';
@@ -324,15 +326,15 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   );
   await assert.rejects(
     () => buildCliPlan(['shot', 'report.png', '--format', 'jpeg'], ''),
-    /conflicts with --format jpeg/i,
+    /Output file extension for "report\.png" conflicts with format "jpeg"/i,
   );
   await assert.rejects(
     () => buildCliPlan(['shot', '--save-as', 'report.png', '--format', 'jpeg'], ''),
-    /conflicts with --format jpeg/i,
+    /"saveAs" extension for "report\.png" conflicts with format "jpeg"/i,
   );
   await assert.rejects(
     () => buildCliPlan(['shot', 'marks.jpg', '--marks', 'interactive'], ''),
-    /conflicts with --marks/i,
+    /Output file extension for "marks\.jpg" conflicts with "marks"/i,
   );
   await assert.rejects(
     () => buildCliPlan(['shot', 'report.png', '--quality', '80'], ''),
@@ -356,10 +358,18 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   assert.match(stdoutLines[0]!, /\.mask/);
   assert.doesNotMatch(stdoutLines[0]!, /Server mode \(when invoked without a subcommand\)/);
 
-  // `--help` on `wait` also includes CSS overlay note; `formatCommandHelp` works for every subcommand.
+  // `--help` on `wait` also includes CSS overlay note; `formatCommandHelp` works for every subcommand
+  // and documents every declared flag across COMMAND_SPECS and server-args.ts.
   assert.match(formatCommandHelp('wait'), /\.mask/);
   for (const spec of COMMAND_SPECS) {
-    assert.match(formatCommandHelp(spec.name), new RegExp(`^stealthcdp ${spec.name} —`));
+    const help = formatCommandHelp(spec.name);
+    assert.match(help, new RegExp(`^stealthcdp ${spec.name} —`));
+    for (const flag of [...spec.boolFlags, ...spec.valueFlags, ...(spec.multiValueFlags ?? [])]) {
+      assert.ok(help.includes(flag), `Missing flag ${flag} in formatCommandHelp('${spec.name}')`);
+    }
+  }
+  for (const flag of [...SERVER_BOOL_FLAGS, ...SERVER_VALUE_FLAGS]) {
+    assert.ok(SERVER_HELP.includes(flag), `Missing server flag ${flag} in SERVER_HELP`);
   }
 });
 

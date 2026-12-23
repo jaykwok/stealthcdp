@@ -133,6 +133,7 @@ test('closing continues past a failed endpoint and closes the manager and the li
 test('DELETE /leases tells an unknown lease from a failed release and keeps the cause', async (t) => {
   const errors: Error[] = [];
   const manager = new BrowserSessionManager();
+  t.after(() => manager.close());
   const service = createBrowserMcpHttpService({
     tokens,
     manager,
@@ -441,6 +442,7 @@ test('HTTP sessionIdleMs defaults to manager.limits.leaseIdleMs across 2025 prot
   assert.equal(leaseMatched.limits.sessionIdleSource, 'lease');
 
   const injectedManager = new BrowserSessionManager({ leaseIdleMs: eightHours });
+  t.after(() => injectedManager.close());
   const injectedSvc = createBrowserMcpHttpService({
     tokens: { [token]: 'alice' },
     manager: injectedManager,

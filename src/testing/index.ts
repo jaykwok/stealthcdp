@@ -380,7 +380,7 @@ export class ScriptedChrome {
           lifecycle,
         });
       };
-      if (delayMs !== undefined && delayMs > 0) setTimeout(commit, delayMs);
+      if (delayMs !== undefined && delayMs > 0) setTimeout(commit, delayMs).unref();
       else setImmediate(commit);
       return sameDocument ? { frameId } : { frameId, loaderId };
     });

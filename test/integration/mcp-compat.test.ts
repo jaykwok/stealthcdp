@@ -18,7 +18,7 @@ import { findExecutable } from '../../src/index.ts';
 const alice = 'a'.repeat(40),
   bob = 'b'.repeat(40);
 const tokens = { [alice]: 'alice', [bob]: 'bob' };
-const cli = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+const cli = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
 function clientFor(version: string, elicitation = false) {
   return new Client(
     { name: 'generic-agent', version: '1' },
@@ -142,9 +142,7 @@ for (const version of MCP_COMPATIBLE_VERSIONS)
         // order. Keep the strict wire assertion; do not add server delays to influence packets.
         assert.deepEqual(progress, [0, 1, 2].slice(0, progress.length));
         if (progress.length !== 3)
-          t.diagnostic(
-            `SDK progress callbacks: ${progress}; wire: 0,1,2 before result (see test/sdk-progress.mjs)`,
-          );
+          t.diagnostic(`SDK progress callbacks: ${progress}; wire: 0,1,2 before result`);
         await poll(async () => (notifications > 0 ? true : undefined), { timeout: 2000 });
         await client.unsubscribeResource({ uri: 'browser://state' });
         const snapshot = await call(client, 'browser_snapshot', { tabId });

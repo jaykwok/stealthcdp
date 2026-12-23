@@ -1,8 +1,8 @@
 import { randomBytes } from 'node:crypto';
 import type { Protocol } from 'devtools-protocol';
+import { decodeStrictBase64 } from '../fs-utils.ts';
 import type { Frame, World } from '../page/frames.ts';
-import { checkException } from '../page/frames.ts';
-import { releaseRemoteObjects } from '../page/runtime.ts';
+import { releaseRemoteObjects, throwEvaluationException } from '../page/runtime.ts';
 import type { Session } from '../protocol/connection.ts';
 import type { Element } from '../dom/element.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
@@ -70,89 +70,75 @@ const SERIALIZE_EVAL_VALUE_BODY = (
   maxResultLength: number,
   acceptBinary: boolean,
   streamLimits?: { maxInlineBytes: number; maxStreamBytes: number },
-) => `
-        if (value === undefined) return { type: 'undefined' };
-        ${
-          acceptBinary
-            ? streamLimits
-              ? `
-        if (typeof Blob !== 'undefined' && value instanceof Blob) {
-          const blobSize = value.size;
-          if (typeof blobSize === 'number' && Number.isFinite(blobSize) && blobSize >= 0) {
-            if (blobSize > ${streamLimits.maxStreamBytes}) {
-              throw new RangeError('Binary result exceeds ${streamLimits.maxStreamBytes} bytes saveAs streaming limit; use browser_downloads for larger files');
-            }
-            if (blobSize > ${streamLimits.maxInlineBytes}) {
-              return { type: 'stream', kind: 'blob', size: blobSize, mediaType: value.type || '', data: value };
-            }
-          }
-          const buf = new Uint8Array(await value.arrayBuffer());
-          if (buf.byteLength > ${streamLimits.maxStreamBytes}) {
-            throw new RangeError('Binary result exceeds ${streamLimits.maxStreamBytes} bytes saveAs streaming limit; use browser_downloads for larger files');
-          }
-          if (buf.byteLength > ${streamLimits.maxInlineBytes}) {
-            return { type: 'stream', kind: 'blob', size: buf.byteLength, mediaType: value.type || '', data: new Blob([buf]) };
-          }
+) => {
+  const binaryBranch = !acceptBinary
+    ? ''
+    : `
+        const encodeBytes = (buf) => {
           let bin = '';
           for (let i = 0; i < buf.length; i += 0x8000) {
             bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
           }
-          return { type: 'binary', base64: btoa(bin), ...(value.type ? { mediaType: value.type } : {}) };
-        }
-        if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-          const buf = value instanceof ArrayBuffer
-            ? new Uint8Array(value)
-            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          return btoa(bin);
+        };
+        const isBlob = typeof Blob !== 'undefined' && value instanceof Blob;
+        const isBytes = !isBlob && (value instanceof ArrayBuffer || ArrayBuffer.isView(value));
+        if (isBlob || isBytes) {
+          const mediaType = isBlob ? (value.type || '') : '';
+          ${
+            streamLimits
+              ? `
+          if (isBlob) {
+            const blobSize = value.size;
+            if (typeof blobSize === 'number' && Number.isFinite(blobSize) && blobSize >= 0) {
+              if (blobSize > ${streamLimits.maxStreamBytes}) {
+                throw new RangeError('Binary result exceeds ${streamLimits.maxStreamBytes} bytes saveAs streaming limit; use browser_downloads for larger files');
+              }
+              if (blobSize > ${streamLimits.maxInlineBytes}) {
+                return { type: 'stream', kind: 'blob', size: blobSize, mediaType, data: value };
+              }
+            }
+          }
+          const buf = isBlob
+            ? new Uint8Array(await value.arrayBuffer())
+            : value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
           if (buf.byteLength > ${streamLimits.maxStreamBytes}) {
             throw new RangeError('Binary result exceeds ${streamLimits.maxStreamBytes} bytes saveAs streaming limit; use browser_downloads for larger files');
           }
           if (buf.byteLength > ${streamLimits.maxInlineBytes}) {
             if (typeof Blob !== 'undefined') {
-              return { type: 'stream', kind: 'blob', size: buf.byteLength, mediaType: '', data: new Blob([buf]) };
+              return { type: 'stream', kind: 'blob', size: buf.byteLength, mediaType, data: new Blob([buf]) };
             }
-            return { type: 'stream', kind: 'buffer', size: buf.byteLength, mediaType: '', data: buf.slice() };
+            return { type: 'stream', kind: 'buffer', size: buf.byteLength, mediaType, data: buf.slice() };
           }
-          let bin = '';
-          for (let i = 0; i < buf.length; i += 0x8000) {
-            bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-          }
-          return { type: 'binary', base64: btoa(bin) };
-        }
-        `
+          return { type: 'binary', base64: encodeBytes(buf), ...(mediaType ? { mediaType } : {}) };`
               : `
-        if (typeof Blob !== 'undefined' && value instanceof Blob) {
-          if (typeof value.size === 'number' && Math.ceil(value.size / 3) * 4 > ${maxResultLength}) {
+          if (isBlob && typeof value.size === 'number' && Math.ceil(value.size / 3) * 4 > ${maxResultLength}) {
             throw new RangeError('Binary result exceeds ${maxResultLength} base64 characters');
           }
-          const buf = new Uint8Array(await value.arrayBuffer());
-          const estLen = Math.ceil(buf.byteLength / 3) * 4;
-          if (estLen > ${maxResultLength}) throw new RangeError('Binary result exceeds ${maxResultLength} base64 characters');
-          let bin = '';
-          for (let i = 0; i < buf.length; i += 0x8000) {
-            bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+          const buf = isBlob
+            ? new Uint8Array(await value.arrayBuffer())
+            : value instanceof ArrayBuffer
+              ? new Uint8Array(value)
+              : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+          if (Math.ceil(buf.byteLength / 3) * 4 > ${maxResultLength}) {
+            throw new RangeError('Binary result exceeds ${maxResultLength} base64 characters');
           }
-          return { type: 'binary', base64: btoa(bin), ...(value.type ? { mediaType: value.type } : {}) };
-        }
-        if (value instanceof ArrayBuffer || ArrayBuffer.isView(value)) {
-          const buf = value instanceof ArrayBuffer
-            ? new Uint8Array(value)
-            : new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-          const estLen = Math.ceil(buf.byteLength / 3) * 4;
-          if (estLen > ${maxResultLength}) throw new RangeError('Binary result exceeds ${maxResultLength} base64 characters');
-          let bin = '';
-          for (let i = 0; i < buf.length; i += 0x8000) {
-            bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+          return { type: 'binary', base64: encodeBytes(buf), ...(mediaType ? { mediaType } : {}) };`
           }
-          return { type: 'binary', base64: btoa(bin) };
         }
-        `
-            : ''
-        }
+        `;
+  return `
+        if (value === undefined) return { type: 'undefined' };
+        ${binaryBranch}
         const json = JSON.stringify(value);
         if (json === undefined) throw new TypeError('Return a JSON-serializable value or undefined');
         if (json.length > ${maxResultLength}) throw new RangeError('Script result exceeds ${maxResultLength} JSON characters; return a smaller projection');
         return { type: 'json', json };
 `;
+};
 
 /** Script compilation and execution occur in Chrome, never in the MCP host. */
 export async function evaluateScript(
@@ -218,7 +204,7 @@ export async function evaluateScript(
             returnByValue: true,
             awaitPromise: true,
           });
-          checkException(metaCall, session);
+          throwEvaluationException(metaCall, session);
           frame.assertDocument(generation, session, 'while reading evaluation result');
           const unwrapped = metaCall.result.value;
           if (
@@ -267,19 +253,17 @@ export async function evaluateScript(
                     returnByValue: true,
                     awaitPromise: true,
                   });
-                  checkException(chunkCall, session);
+                  throwEvaluationException(chunkCall, session);
                   frame.assertDocument(generation, session, 'during binary saveAs transfer');
                   const rawB64 = chunkCall.result.value;
                   const maxB64Len = Math.ceil(expectedLen / 3) * 4;
-                  if (
-                    typeof rawB64 !== 'string' ||
-                    rawB64.length > maxB64Len ||
-                    rawB64.length % 4 !== 0 ||
-                    !/^[A-Za-z0-9+/]*={0,2}$/.test(rawB64)
-                  ) {
+                  const buf =
+                    typeof rawB64 === 'string'
+                      ? decodeStrictBase64(rawB64, { maxLength: maxB64Len })
+                      : undefined;
+                  if (!buf) {
                     throw new EvaluationError('Invalid base64 chunk during binary saveAs transfer');
                   }
-                  const buf = Buffer.from(rawB64, 'base64');
                   if (buf.byteLength !== expectedLen) {
                     throw new EvaluationError(
                       `Binary chunk size mismatch during saveAs transfer: expected ${expectedLen} bytes, received ${buf.byteLength}`,
@@ -371,7 +355,7 @@ export async function evaluateScript(
             returnByValue: !streamBinary,
             awaitPromise: true,
           });
-          checkException(call);
+          throwEvaluationException(call);
           element.assertValid();
           if (streamBinary) {
             return unwrapRemote(call.result, element.session, element.frame.generation, false);
@@ -410,7 +394,7 @@ export async function evaluateScript(
               arguments: [{ value: binding }],
               returnByValue: true,
             });
-            checkException(setup);
+            throwEvaluationException(setup);
             element.assertValid();
             options.beforeDispatch?.();
             const result = await run(binding);
@@ -460,6 +444,9 @@ export async function evaluateScript(
       typeof packet.base64 === 'string' &&
       packet.base64.length <= maxResultLength
     ) {
+      if (!decodeStrictBase64(packet.base64, { maxLength: maxResultLength })) {
+        throw new EvaluationError('Invalid base64 binary payload returned by script');
+      }
       const mediaType =
         'mediaType' in packet && typeof packet.mediaType === 'string'
           ? packet.mediaType

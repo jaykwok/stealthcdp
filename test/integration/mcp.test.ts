@@ -46,7 +46,7 @@ async function find(client: Client, tabId: string, css: string) {
     })
   ).elements[0]!.ref;
 }
-const cli = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+const cli = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
 
 for (const mode of ['websocket', 'pipe'] as const) {
   test(`MCP stdio ${mode}: discovery, snapshot refs, nested frames, actions and errors`, async () => {

@@ -1,4 +1,4 @@
-import { abortReason, timeoutValue, withSignal, type WaitOptions } from '../utils.ts';
+import { abortReason, boundedSignal, timeoutValue, type WaitOptions } from '../utils.ts';
 import { TimeoutError, UnsupportedError } from '../errors.ts';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
@@ -51,15 +51,15 @@ export async function checkNativeHost(value: NativeEnvironment, wait: WaitOption
     });
   }
   let stdout: string;
-  const deadline = AbortSignal.timeout(Math.ceil(timeout));
   try {
-    ({ stdout } = await promisify(execFile)('locale', ['-a'], {
-      signal: withSignal(wait, deadline).signal,
-      maxBuffer: 1024 * 1024,
-    }));
+    ({ stdout } = await boundedSignal(
+      (signal) => promisify(execFile)('locale', ['-a'], { signal, maxBuffer: 1024 * 1024 }),
+      { timeout: Math.ceil(timeout), signal: wait.signal },
+      'Listing Linux locales',
+    ));
   } catch (error) {
     if (wait.signal?.aborted) throw abortReason(wait.signal);
-    if (deadline.aborted) throw new TimeoutError('Listing Linux locales timed out');
+    if (error instanceof TimeoutError) throw error;
     throw new UnsupportedError('Could not list Linux locales with locale -a', { cause: error });
   }
   const normalize = (s: string) => s.trim().toLowerCase().replaceAll('-', '');

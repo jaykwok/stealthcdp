@@ -4,19 +4,23 @@ import { readBoundedRegularFile } from '../fs-utils.ts';
 
 const MAX_CLI_JSON_INPUT_BYTES = 1_048_576;
 
-export interface ParsedArgv {
+interface ParsedArgv {
   flags: Map<string, string | boolean>;
+  multiFlags: Map<string, string[]>;
   positionals: string[];
 }
 
 export type CliStdin = AsyncIterable<Uint8Array | string> | string;
 
-export interface ParseOptionsSpec {
+interface ParseOptionsSpec {
   readonly boolFlags: ReadonlySet<string>;
   readonly valueFlags: ReadonlySet<string>;
+  /** Repeatable value flags whose values are collected in invocation order. */
+  readonly multiValueFlags?: ReadonlySet<string>;
   /** All known flags across CLI commands so unsupported-vs-unknown error wording stays accurate. */
   readonly knownBoolFlags?: ReadonlySet<string>;
   readonly knownValueFlags?: ReadonlySet<string>;
+  readonly knownMultiValueFlags?: ReadonlySet<string>;
   /** Command label for unsupported-option errors (e.g. "close", "call", "act"). */
   readonly commandLabel: string;
 }
@@ -29,10 +33,12 @@ function parseBoolLiteral(flag: string, raw: string): boolean {
 
 /**
  * Parses CLI subcommand tokens with support for `--` end-of-options, `--key=value`,
- * strict duplicate rejection, and missing-value detection (preventing `--text --json` swallowing).
+ * repeatable multi-value flags, strict duplicate rejection for single-value/bool flags,
+ * and missing-value detection (preventing `--text --json` swallowing).
  */
 export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): ParsedArgv {
   const flags = new Map<string, string | boolean>();
+  const multiFlags = new Map<string, string[]>();
   const positionals: string[] = [];
   let endOfOptions = false;
 
@@ -58,17 +64,20 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
 
     const isAllowedBool = spec.boolFlags.has(name);
     const isAllowedValue = spec.valueFlags.has(name);
+    const isAllowedMulti = spec.multiValueFlags?.has(name) === true;
 
-    if (!isAllowedBool && !isAllowedValue) {
+    if (!isAllowedBool && !isAllowedValue && !isAllowedMulti) {
       const isKnownElsewhere =
-        Boolean(spec.knownBoolFlags?.has(name)) || Boolean(spec.knownValueFlags?.has(name));
+        Boolean(spec.knownBoolFlags?.has(name)) ||
+        Boolean(spec.knownValueFlags?.has(name)) ||
+        Boolean(spec.knownMultiValueFlags?.has(name));
       if (isKnownElsewhere) {
         throw new TypeError(`Option ${name} is not supported by stealthcdp ${spec.commandLabel}`);
       }
       throw new TypeError(`Unknown option: ${name}`);
     }
 
-    if (flags.has(name)) {
+    if (!isAllowedMulti && flags.has(name)) {
       throw new TypeError(`Duplicate option: ${name}`);
     }
 
@@ -77,21 +86,32 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
       continue;
     }
 
+    let val: string;
     if (hasInlineValue) {
-      flags.set(name, inlineValue!);
-      continue;
+      val = inlineValue!;
+    } else {
+      const next = args[++i];
+      if (next === undefined || next.startsWith('--')) {
+        throw new TypeError(
+          `Missing value for ${name}${next !== undefined ? ` (use ${name}=<value> if the value starts with "--")` : ''}`,
+        );
+      }
+      val = next;
     }
 
-    const next = args[++i];
-    if (next === undefined || next.startsWith('--')) {
-      throw new TypeError(
-        `Missing value for ${name}${next !== undefined ? ` (use ${name}=<value> if the value starts with "--")` : ''}`,
-      );
+    if (isAllowedMulti) {
+      let list = multiFlags.get(name);
+      if (!list) {
+        list = [];
+        multiFlags.set(name, list);
+      }
+      list.push(val);
+    } else {
+      flags.set(name, val);
     }
-    flags.set(name, next);
   }
 
-  return { flags, positionals };
+  return { flags, multiFlags, positionals };
 }
 
 function takeFlag(
@@ -119,6 +139,12 @@ export function takeBoolFlag(
   return typeof value === 'boolean' ? value : undefined;
 }
 
+export function takeMultiStringFlag(multiFlags: Map<string, string[]>, name: string): string[] {
+  const list = multiFlags.get(name);
+  if (list !== undefined) multiFlags.delete(name);
+  return list ?? [];
+}
+
 export function parseNumberFlag(flag: string, raw: string): number {
   const trimmed = raw.trim();
   const num = Number(trimmed);
@@ -136,6 +162,14 @@ export function parseJsonFlag(flag: string, raw: string): unknown {
   }
 }
 
+export function parseJsonObjectFlag(flag: string, raw: string): Record<string, unknown> {
+  const parsed = parseJsonFlag(flag, raw);
+  if (!isPlainObject(parsed)) {
+    throw new TypeError(`Option ${flag} requires a JSON object`);
+  }
+  return parsed;
+}
+
 function parseCsvListFlag(flag: string, raw: string): string[] {
   const parts = raw
     .split(',')
@@ -147,7 +181,7 @@ function parseCsvListFlag(flag: string, raw: string): string[] {
   return parts;
 }
 
-export type FlagSpec = string | readonly [key: string, kind: 'bool' | 'number' | 'csv'];
+type FlagSpec = string | readonly [key: string, kind: 'bool' | 'number' | 'csv'];
 
 export function pickFlags(
   flags: Map<string, string | boolean>,
@@ -196,118 +230,6 @@ export function parseEndpointArg(raw: string): { ref: string } | { x: number; y:
   const coords = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec(raw);
   if (coords) return { x: Number(coords[1]), y: Number(coords[2]) };
   throw new TypeError(`Expected element ref (e.g. e12) or x,y coordinates, got: ${raw}`);
-}
-
-export interface FrameTargetArgs {
-  frameId?: string;
-  frame?: { name?: string; url?: string };
-}
-
-/** Parses mutually exclusive `--frame` (frameId) vs `--frame-name` / `--frame-url` (logical frame). */
-export function takeFrameFlags(flags: Map<string, string | boolean>): FrameTargetArgs {
-  const frameId = takeStringFlag(flags, '--frame');
-  const frameName = takeStringFlag(flags, '--frame-name');
-  const frameUrl = takeStringFlag(flags, '--frame-url');
-  const hasLogical = frameName !== undefined || frameUrl !== undefined;
-  if (frameId !== undefined && hasLogical) {
-    throw new TypeError('Specify either --frame (frameId) or --frame-name/--frame-url, not both');
-  }
-  if (frameId !== undefined) return { frameId };
-  if (hasLogical) {
-    return {
-      frame: {
-        ...(frameName !== undefined ? { name: frameName } : {}),
-        ...(frameUrl !== undefined ? { url: frameUrl } : {}),
-      },
-    };
-  }
-  return {};
-}
-
-export function hasAnyFrameTarget(frame: FrameTargetArgs): boolean {
-  return frame.frameId !== undefined || frame.frame !== undefined;
-}
-
-export interface LocatorParseResult {
-  target?: Record<string, unknown>;
-}
-
-/**
- * Parses structured locator flags (`--role`, `--name`, `--text`, `--css`, `--xpath`, `--exact`).
- * When `positionalCss` is provided, a positional CSS selector participates in exclusivity checks.
- */
-export function takeLocatorFlags(
-  flags: Map<string, string | boolean>,
-  cmd: string,
-  options: { positionalCss?: string } = {},
-): LocatorParseResult {
-  const roleVal = takeStringFlag(flags, '--role');
-  const nameVal = takeStringFlag(flags, '--name');
-  const xpathVal = takeStringFlag(flags, '--xpath');
-  const textVal = takeStringFlag(flags, '--text');
-  const cssVal = takeStringFlag(flags, '--css');
-  const exactVal = takeBoolFlag(flags, '--exact');
-  const exactOpt = exactVal === true ? { exact: true } : exactVal === false ? { exact: false } : {};
-
-  const positionalCss = options.positionalCss;
-  const primaryCount = [roleVal, xpathVal, textVal, cssVal, positionalCss].filter(
-    (v) => v !== undefined,
-  ).length;
-
-  if (primaryCount > 1) {
-    throw new TypeError(`Specify only one locator in stealthcdp ${cmd}`);
-  }
-  if (nameVal !== undefined && roleVal === undefined) {
-    throw new TypeError(`Option --name requires --role in stealthcdp ${cmd}`);
-  }
-  if (exactVal !== undefined && roleVal === undefined && textVal === undefined) {
-    throw new TypeError(`Option --exact requires --role or --text in stealthcdp ${cmd}`);
-  }
-  if (primaryCount === 0) return {};
-
-  if (roleVal !== undefined) {
-    return {
-      target: {
-        role: roleVal,
-        ...(nameVal !== undefined ? { name: nameVal } : {}),
-        ...exactOpt,
-      },
-    };
-  }
-  if (xpathVal !== undefined) return { target: { xpath: xpathVal } };
-  if (textVal !== undefined) return { target: { text: textVal, ...exactOpt } };
-  if (cssVal !== undefined) return { target: { css: cssVal } };
-  return { target: { css: positionalCss } };
-}
-
-/** Parses mutually exclusive `--snap`, `--diff`, and `--snapshot <json>` post-action options. */
-export function takePostSnapshotFlags(flags: Map<string, string | boolean>): unknown | undefined {
-  const snapVal = takeBoolFlag(flags, '--snap');
-  const diffVal = takeBoolFlag(flags, '--diff');
-  const snapshotRaw = takeStringFlag(flags, '--snapshot');
-  const count = [snapVal !== undefined, diffVal !== undefined, snapshotRaw !== undefined].filter(
-    Boolean,
-  ).length;
-  if (count > 1) {
-    throw new TypeError('Specify at most one of --snap, --diff, or --snapshot');
-  }
-  if (diffVal !== undefined) {
-    return diffVal ? { mode: 'diff' } : false;
-  }
-  if (snapVal !== undefined) {
-    return snapVal;
-  }
-  if (snapshotRaw !== undefined) {
-    const parsed = parseJsonFlag('--snapshot', snapshotRaw);
-    if (
-      typeof parsed !== 'boolean' &&
-      (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
-    ) {
-      throw new TypeError('Option --snapshot requires a JSON boolean or object');
-    }
-    return parsed;
-  }
-  return undefined;
 }
 
 export function isPlainObject(value: unknown): value is Record<string, unknown> {
@@ -409,22 +331,30 @@ async function readBoundedStdin(
   return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Buffer.concat(chunks));
 }
 
-/** Reads raw UTF-8 text from a local JSON file (bounded by `MAX_CLI_JSON_INPUT_BYTES`, fatal UTF-8, preserves BOM). */
-async function readBoundedJsonFile(
+/** Reads a local UTF-8 regular file with strict byte limit, fatal UTF-8 decoding, and AbortSignal support. */
+export async function readBoundedUtf8File(
   filePath: string,
   label: string,
+  fileFlag: string,
+  maxBytes = MAX_CLI_JSON_INPUT_BYTES,
   signal?: AbortSignal,
-  fileFlag = '--file',
+  options: { ignoreBOM?: boolean } = {},
 ): Promise<string> {
   const raw = await readBoundedRegularFile(resolve(filePath), {
-    maxBytes: MAX_CLI_JSON_INPUT_BYTES,
+    maxBytes,
     signal,
     onNotRegular: () => new TypeError(`${label} ${fileFlag} must be a regular file: ${filePath}`),
-    onExceed: () =>
-      new RangeError(`${label} ${fileFlag} input exceeds ${MAX_CLI_JSON_INPUT_BYTES} bytes`),
+    onExceed: () => new RangeError(`${label} ${fileFlag} input exceeds ${maxBytes} bytes`),
     onAbort: (abortSignal) => cancelledInputError(label, abortSignal),
   });
-  return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(raw);
+  try {
+    return new TextDecoder('utf-8', {
+      fatal: true,
+      ignoreBOM: options.ignoreBOM === true,
+    }).decode(raw);
+  } catch {
+    throw new TypeError(`${label} ${fileFlag} is not valid UTF-8: ${filePath}`);
+  }
 }
 
 interface JsonInputFlagNames {
@@ -433,7 +363,7 @@ interface JsonInputFlagNames {
   file: string;
 }
 
-export interface JsonInputSource {
+interface JsonInputSource {
   inline?: string;
   fromStdin: boolean;
   filePath?: string;
@@ -482,7 +412,14 @@ export async function readJsonInput(source: JsonInputSource): Promise<unknown> {
         `Option ${fileFlag} requires a non-empty path in stealthcdp ${source.label}`,
       );
     }
-    text = await readBoundedJsonFile(source.filePath, source.label, source.signal, fileFlag);
+    text = await readBoundedUtf8File(
+      source.filePath,
+      source.label,
+      fileFlag,
+      MAX_CLI_JSON_INPUT_BYTES,
+      source.signal,
+      { ignoreBOM: true },
+    );
     emptyError = new TypeError(`Empty JSON file for stealthcdp ${source.label}`);
   } else {
     if (Buffer.byteLength(source.inline!, 'utf8') > MAX_CLI_JSON_INPUT_BYTES) {

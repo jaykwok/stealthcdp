@@ -1,4 +1,5 @@
-import { frameViewportClip, intersectBox, type Box, type SnapshotNode } from './snapshot.ts';
+import { frameViewportClip, intersectBox, type Box } from './geometry.ts';
+import type { SnapshotNode } from './snapshot/types.ts';
 import { decodePng, encodePng, type Image } from './png.ts';
 import type { BrowserMcpSession } from './session.ts';
 import { bounded, scaleForMaxWidth } from '../utils.ts';
@@ -285,7 +286,10 @@ export async function markedScreenshot(
         truncated = true;
         break;
       }
-      const clip = await frameViewportClip(child, viewport, () => ({ signal })).catch(() => null);
+      const clip = await frameViewportClip(child, viewport, () => ({ signal })).catch((err) => {
+        if (signal.aborted) throw err;
+        return null;
+      });
       if (!clip) continue;
       const childSnapshot = await session
         .snapshot(
@@ -299,7 +303,10 @@ export async function markedScreenshot(
           { signal },
           false,
         )
-        .catch(() => undefined);
+        .catch((err) => {
+          if (signal.aborted) throw err;
+          return undefined;
+        });
       if (!childSnapshot) continue;
       if (childSnapshot.truncated) truncated = true;
       if (appendLegendNodes(legend, childSnapshot.nodes, clip, childSnapshot.frameId)) {
@@ -331,6 +338,9 @@ export async function markedScreenshot(
   // viewport size does not, and the factor below would be off.
   const bytes = await tab.screenshot({ format: 'png', scale: effectiveScale, signal });
   const image = decodePng(bytes);
+  if (!(viewport.width > 0) || !(viewport.height > 0)) {
+    throw new RangeError('Cannot draw marks on a zero-sized viewport');
+  }
   // Image pixels per CSS pixel: covers the device scale factor and `scale` alike.
   const factor = image.width / viewport.width;
   drawMarks(

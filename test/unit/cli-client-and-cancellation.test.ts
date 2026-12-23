@@ -19,7 +19,7 @@ import {
   runCliSubcommand,
 } from '../../src/cli/index.ts';
 import { validateDaemonStartFlags } from '../../src/cli/server-args.ts';
-import { main } from '../../src/mcp/cli.ts';
+import { main } from '../../src/cli/main.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
 import { encodePng } from '../../src/mcp/png.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
@@ -936,14 +936,14 @@ test('CLI hardening: empty socket-path, shot & stdin abort, schema-derived help 
   assert.deepEqual(findAllFalse.plan.toolArgs.frame, { name: 'checkout' });
   await assert.rejects(
     () => buildCliPlan(['find', '--role', 'button', 'Save'], ''),
-    /Positional role name was removed in v0\.5\.0.*--name <name> with --role/,
+    /Specify only one locator in stealthcdp find/,
   );
 
-  // 9. `batch` fails fast with migration error via both runCliSubcommand and main();
+  // 9. Unknown subcommand `batch` fails fast via both runCliSubcommand and main();
   //    `formatCliSummaryHelp()` dynamically includes every command in COMMAND_SPECS.
   await assert.rejects(
     () => main(['batch', '[{"action":"wait","ms":1}]']),
-    /stealthcdp batch was removed in v0\.5\.0.*stealthcdp act '\{"steps":\[\{"action":"wait","ms":50\}\]\}'/,
+    /Unknown option or invalid value: batch/,
   );
   const summary = formatCliSummaryHelp();
   for (const spec of COMMAND_SPECS) {
@@ -952,7 +952,7 @@ test('CLI hardening: empty socket-path, shot & stdin abort, schema-derived help 
 });
 
 test('CLI exits on SIGINT and oversized stdin while the producer keeps the pipe open', async () => {
-  const entry = new URL('../../src/mcp/cli.ts', import.meta.url).href;
+  const entry = new URL('../../src/cli/main.ts', import.meta.url).href;
   for (const args of [
     ['act', '--stdin'],
     ['call', 'browser_tabs', '--stdin'],
@@ -1038,7 +1038,7 @@ test('tool names and screenshot I/O errors cannot masquerade as cancellation', a
 });
 
 test('CLI subprocess output stream contract: --help and --version write to stdout (exit 0), errors write to stderr (exit 1)', async () => {
-  const cliPath = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const cliPath = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
   const runChild = async (args: string[]) => {
     const child = childProcess.spawn(process.execPath, [cliPath, ...args], {
       windowsHide: true,

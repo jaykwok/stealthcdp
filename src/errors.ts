@@ -22,7 +22,7 @@ export type EndReason =
 /** Single-session termination reasons (excluding whole-connection disconnect). */
 export type SessionEndReason = Exclude<EndReason, 'disconnected'>;
 /**
- * A single target or session ended while the browser CDP connection remained distinct from it.
+ * A single target or session ended while the browser CDP connection remained open.
  * Connection-level disconnects throw `DisconnectedError` instead.
  */
 export class SessionEndedError extends StealthCdpError {
@@ -159,4 +159,11 @@ export class FetchCancelledError extends StealthCdpError {
     super(message, options);
     this.aborted = aborted;
   }
+}
+/**
+ * Release was sent to the supervision helper, but its reply was lost: the helper may have handed
+ * Chrome off or ended it. The caller must not assume ownership either way.
+ */
+export class ReleaseUncertainError extends StealthCdpError {
+  override name = 'ReleaseUncertainError';
 }

@@ -1,10 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import type { Session } from '../protocol/connection.ts';
 import { StaleElementError, UnsupportedError } from '../errors.ts';
-import { CONTEXT_GONE, isContextGone, isNodeGone } from '../protocol/errors.ts';
-import { releaseObjectGroup } from './runtime.ts';
-
-export { isContextGone };
+import { CONTEXT_GONE, isNodeGone } from '../protocol/errors.ts';
+import { lateGroupRelease, releaseObjectGroup } from './runtime.ts';
 
 // V8 implementation detail, NOT a CDP guarantee. Check it against an official
 // isolated-world ID on every discovery, and fail closed on incompatible engines.
@@ -42,14 +40,21 @@ export async function resolveMainContext(
   isolatedContext: number,
 ): Promise<number> {
   const objectGroup = randomUUID();
+  const group = { name: objectGroup, released: false };
+  const lateEval = lateGroupRelease({}, session, group, (reply) =>
+    Boolean((reply as { result?: { objectId?: string } } | undefined)?.result?.objectId),
+  );
+  const lateResolve = lateGroupRelease({}, session, group);
   try {
     // The isolated context belongs to the exact frame, including same-process
     // children. No DOM-tree search, frame-owner access or injected bridge needed.
-    const isolated = await session.send('Runtime.evaluate', {
+    const isolated = await session.sendWith('Runtime.evaluate', lateEval, {
       expression: 'this.document',
       contextId: isolatedContext,
       objectGroup,
       generatePreview: false,
+      silent: true,
+      disableBreaks: true,
     });
     const source = parseRemoteObjectId(isolated.result.objectId);
     if (source.context !== isolatedContext)
@@ -61,7 +66,7 @@ export async function resolveMainContext(
     // Chromium ResolveNode uses the node's owning frame MAIN world when the
     // executionContextId is omitted. Always use that frame's CDP session.
     const { object } = await session
-      .send('DOM.resolveNode', { backendNodeId: node.backendNodeId, objectGroup })
+      .sendWith('DOM.resolveNode', lateResolve, { backendNodeId: node.backendNodeId, objectGroup })
       .catch(onNodeGone);
     const main = parseRemoteObjectId(object.objectId);
     if (main.isolate !== source.isolate || main.context === isolatedContext)
@@ -69,11 +74,13 @@ export async function resolveMainContext(
 
     // Verify the inferred context still points at this document before caching
     // it. This read has no user-script side effects and never replays evaluation.
-    const probe = await session.send('Runtime.evaluate', {
+    const probe = await session.sendWith('Runtime.evaluate', lateEval, {
       expression: 'this.document',
       contextId: main.context,
       objectGroup,
       generatePreview: false,
+      silent: true,
+      disableBreaks: true,
     });
     if (!probe.result.objectId)
       throw new UnsupportedError('Main-world document could not be verified');
@@ -84,7 +91,7 @@ export async function resolveMainContext(
       throw new UnsupportedError('Resolved execution context belongs to a different document');
     return main.context;
   } finally {
-    // Cleanup must still run after caller cancellation; do not reuse its signal.
+    group.released = true;
     await releaseObjectGroup(session, objectGroup);
   }
 }

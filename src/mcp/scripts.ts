@@ -1,18 +1,21 @@
-import { createHash, randomUUID } from 'node:crypto';
-import { constants as fsConstants, realpathSync } from 'node:fs';
-import {
-  copyFile,
-  link,
-  mkdir,
-  open,
-  realpath,
-  rename,
-  rm,
-  type FileHandle,
-} from 'node:fs/promises';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { createHash } from 'node:crypto';
+import { realpathSync } from 'node:fs';
+import { realpath, type FileHandle } from 'node:fs/promises';
+import { extname, isAbsolute, relative, resolve, sep, dirname, basename } from 'node:path';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
-import { readBoundedRegularFile, writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
+import {
+  decodeStrictBase64,
+  readBoundedRegularFile,
+  removeTempFile,
+  writeFileAtomic,
+} from '../fs-utils.ts';
+import {
+  assertDirectDownloadDest,
+  commitStagedFile,
+  openStagingFile,
+  resolveContainedDownloadDir,
+  writeStagingFile,
+} from './artifacts.ts';
 
 const MAX_SCRIPT_FILE_BYTES = 64 * 1024;
 /** Raw decoded byte limit for inline `saveAs` artifacts (matches the 16 MiB base64/JSON wire cap). */
@@ -86,24 +89,56 @@ function isStrictlyInside(realRoot: string, target: string): boolean {
   return true;
 }
 
-function maybeRealpathSync(dir: string): string {
-  try {
-    return realpathSync(resolve(dir));
-  } catch {
-    return resolve(dir);
+/**
+ * Resolves `dir` through symlinks even when trailing segments do not exist yet, by walking up to
+ * the nearest existing ancestor, resolving its realpath, and re-appending the remaining segments.
+ */
+function resolvePathWithAncestorRealpathSync(dir: string): string {
+  let current = resolve(dir);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = realpathSync(current);
+      return tail.length ? resolve(real, ...tail.reverse()) : real;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') return resolve(dir);
+      const parent = dirname(current);
+      if (parent === current) return resolve(dir);
+      tail.push(basename(current));
+      current = parent;
+    }
+  }
+}
+
+async function resolvePathWithAncestorRealpath(dir: string): Promise<string> {
+  let current = resolve(dir);
+  const tail: string[] = [];
+  for (;;) {
+    try {
+      const real = await realpath(current);
+      return tail.length ? resolve(real, ...tail.reverse()) : real;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code !== 'ENOENT') return resolve(dir);
+      const parent = dirname(current);
+      if (parent === current) return resolve(dir);
+      tail.push(basename(current));
+      current = parent;
+    }
   }
 }
 
 /**
  * Returns true if two directory paths are identical or one is nested inside the other
- * (comparing both logical `resolve()` paths and existing `realpathSync()` paths).
+ * (comparing both logical `resolve()` paths and ancestor-resolved `realpathSync()` paths).
  */
 function directoriesOverlap(dirA: string, dirB: string): boolean {
   const resA = resolve(dirA);
   const resB = resolve(dirB);
   if (isSameOrInside(resA, resB) || isSameOrInside(resB, resA)) return true;
-  const realA = maybeRealpathSync(resA);
-  const realB = maybeRealpathSync(resB);
+  const realA = resolvePathWithAncestorRealpathSync(resA);
+  const realB = resolvePathWithAncestorRealpathSync(resB);
   return isSameOrInside(realA, realB) || isSameOrInside(realB, realA);
 }
 
@@ -247,7 +282,7 @@ export async function resolveScriptFile(
 
   for (const forbidden of forbiddenDirs) {
     if (!forbidden) continue;
-    const realForbidden = await realpath(resolve(forbidden)).catch(() => resolve(forbidden));
+    const realForbidden = await resolvePathWithAncestorRealpath(forbidden);
     if (isSameOrInside(realForbidden, realDir) || isSameOrInside(realDir, realForbidden)) {
       throw new TypeError('scriptDir overlaps an agent-writable directory');
     }
@@ -273,7 +308,7 @@ export async function resolveScriptFile(
   }
   for (const forbidden of forbiddenDirs) {
     if (!forbidden) continue;
-    const realForbidden = await realpath(resolve(forbidden)).catch(() => resolve(forbidden));
+    const realForbidden = await resolvePathWithAncestorRealpath(forbidden);
     if (isSameOrInside(realForbidden, realTarget)) {
       throw new TypeError('Resolved scriptFile lies inside an agent-writable directory');
     }
@@ -292,88 +327,9 @@ export async function resolveScriptFile(
   return source;
 }
 
-function splitStemExt(filename: string): { stem: string; ext: string } {
-  const dot = filename.lastIndexOf('.');
-  if (dot <= 0) return { stem: filename, ext: '' };
-  return { stem: filename.slice(0, dot), ext: filename.slice(dot) };
-}
-
 export interface ArtifactCommitOptions {
   signal?: AbortSignal;
   onCommitStart?: (commit: Promise<void>) => void;
-}
-
-function checkArtifactDest(realDir: string, fileName: string): string {
-  const dest = resolve(realDir, fileName);
-  const rel = relative(normalizeForCompare(realDir), normalizeForCompare(dest));
-  if (
-    !rel ||
-    rel === '.' ||
-    rel === '..' ||
-    rel.includes('/') ||
-    rel.includes('\\') ||
-    rel.includes(sep) ||
-    isAbsolute(rel)
-  ) {
-    throw new TypeError('saveAs.name must stay directly inside downloadDir');
-  }
-  return dest;
-}
-
-async function commitStagedArtifact(
-  tempPath: string,
-  realDir: string,
-  options: SaveArtifactOptions,
-  checkBeforeCommit: () => void,
-  onCommitStart?: (commit: Promise<void>) => void,
-): Promise<{ file: string; path: string }> {
-  let finalName = options.name;
-  let finalPath = checkArtifactDest(realDir, finalName);
-
-  if (options.overwrite) {
-    checkBeforeCommit();
-    const committing = rename(tempPath, finalPath);
-    onCommitStart?.(committing);
-    await committing;
-    return { file: finalName, path: finalPath };
-  }
-
-  const { stem, ext } = splitStemExt(options.name);
-  let written = false;
-  for (let attempt = 0; attempt <= 1000; attempt++) {
-    checkBeforeCommit();
-    finalName = attempt === 0 ? options.name : `${stem} (${attempt})${ext}`;
-    finalPath = checkArtifactDest(realDir, finalName);
-    try {
-      const linking = link(tempPath, finalPath);
-      onCommitStart?.(linking);
-      await linking;
-      written = true;
-      break;
-    } catch (error) {
-      const code = (error as NodeJS.ErrnoException).code;
-      if (code === 'EEXIST') continue;
-      if (code === 'EPERM' || code === 'EXDEV' || code === 'ENOTSUP' || code === 'EACCES') {
-        checkBeforeCommit();
-        try {
-          const copying = copyFile(tempPath, finalPath, fsConstants.COPYFILE_EXCL);
-          onCommitStart?.(copying);
-          await copying;
-          written = true;
-          break;
-        } catch (copyErr) {
-          if ((copyErr as NodeJS.ErrnoException).code === 'EEXIST') continue;
-          throw copyErr;
-        }
-      }
-      throw error;
-    }
-  }
-  if (!written) {
-    throw new Error(`Could not allocate unique file name for ${options.name}`);
-  }
-  await rm(tempPath, { force: true }).catch(() => {});
-  return { file: finalName, path: finalPath };
 }
 
 /**
@@ -407,11 +363,11 @@ export async function saveEvaluateArtifact(
       if (typeof val !== 'string') {
         throw new TypeError('saveAs encoding="base64" requires the script to return a string');
       }
-      const cleaned = val.replace(/\s+/g, '');
-      if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]*={0,2}$/.test(cleaned)) {
+      const decoded = decodeStrictBase64(val, { stripWhitespace: true });
+      if (!decoded) {
         throw new TypeError('Script did not return valid base64 text');
       }
-      bytes = Buffer.from(cleaned, 'base64');
+      bytes = decoded;
       mediaType = inferMediaType(options.name, 'application/octet-stream');
     } else if (encoding === 'utf8') {
       if (typeof val !== 'string') {
@@ -435,15 +391,11 @@ export async function saveEvaluateArtifact(
   }
   assertArtifactSizeBounds(bytes.byteLength, options);
 
-  commit?.signal?.throwIfAborted();
-  const resolvedDir = resolve(downloadDir!);
-  await mkdir(resolvedDir, { recursive: true });
-  commit?.signal?.throwIfAborted();
-  const realDir = await realpath(resolvedDir);
-  commit?.signal?.throwIfAborted();
+  const checkAbort = () => commit?.signal?.throwIfAborted();
+  const realDir = await resolveContainedDownloadDir(downloadDir!, checkAbort);
 
   let finalName = options.name;
-  let finalPath = checkArtifactDest(realDir, finalName);
+  let finalPath = assertDirectDownloadDest(realDir, finalName);
 
   if (options.overwrite) {
     await writeFileAtomic(finalPath, bytes, 0o600, commit);
@@ -451,33 +403,17 @@ export async function saveEvaluateArtifact(
     let tempPath: string | undefined;
     let committed = false;
     try {
-      for (let attempt = 0; attempt < 3; attempt++) {
-        commit?.signal?.throwIfAborted();
-        const candidate = resolve(realDir, `.stealthcdp-${process.pid}-${randomUUID()}.tmp`);
-        try {
-          await writeExclusiveFile(candidate, bytes, 0o600);
-          tempPath = candidate;
-          break;
-        } catch (error) {
-          if ((error as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 2) continue;
-          throw error;
-        }
-      }
-      if (!tempPath) {
-        throw new Error('Could not allocate exclusive temporary staging file');
-      }
-      ({ file: finalName, path: finalPath } = await commitStagedArtifact(
+      tempPath = await writeStagingFile(realDir, bytes, 0o600, checkAbort);
+      ({ file: finalName, path: finalPath } = await commitStagedFile(
         tempPath,
         realDir,
         options,
-        () => {
-          commit?.signal?.throwIfAborted();
-        },
+        checkAbort,
         commit?.onCommitStart,
       ));
       committed = true;
     } finally {
-      if (tempPath && !committed) await rm(tempPath, { force: true }).catch(() => {});
+      if (tempPath && !committed) await removeTempFile(tempPath);
     }
   }
 
@@ -515,40 +451,19 @@ export async function saveArtifactStream(
   }
   assertArtifactSizeBounds(meta.size, options);
 
-  assertCurrent?.();
-  const resolvedDir = resolve(downloadDir!);
-  await mkdir(resolvedDir, { recursive: true });
-  assertCurrent?.();
-  const realDir = await realpath(resolvedDir);
-  assertCurrent?.();
+  const realDir = await resolveContainedDownloadDir(downloadDir!, assertCurrent);
 
   // Validate destination path before creating staging file.
-  checkArtifactDest(realDir, options.name);
+  assertDirectDownloadDest(realDir, options.name);
 
   let tempPath: string | undefined;
   let handle: FileHandle | undefined;
-  let createdTemp = false;
   let committed = false;
   const hash = createHash('sha256');
   let sizeBytes = 0;
 
   try {
-    assertCurrent?.();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const candidateTemp = resolve(realDir, `.stealthcdp-${process.pid}-${randomUUID()}.tmp`);
-      try {
-        handle = await open(candidateTemp, 'wx', 0o600);
-        tempPath = candidateTemp;
-        createdTemp = true;
-        break;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === 'EEXIST' && attempt < 2) continue;
-        throw error;
-      }
-    }
-    if (!handle || !tempPath) {
-      throw new Error('Could not allocate exclusive temporary staging file');
-    }
+    ({ tempPath, handle } = await openStagingFile(realDir, 0o600, assertCurrent));
     await pump(async (chunk) => {
       if (sizeBytes + chunk.byteLength > maxBytes) {
         throw new RangeError(
@@ -575,7 +490,7 @@ export async function saveArtifactStream(
     handle = undefined;
     assertCurrent?.();
 
-    const { file: finalName, path: finalPath } = await commitStagedArtifact(
+    const { file: finalName, path: finalPath } = await commitStagedFile(
       tempPath,
       realDir,
       options,
@@ -596,6 +511,6 @@ export async function saveArtifactStream(
     };
   } finally {
     if (handle) await handle.close().catch(() => {});
-    if (createdTemp && !committed && tempPath) await rm(tempPath, { force: true }).catch(() => {});
+    if (!committed && tempPath) await removeTempFile(tempPath);
   }
 }

@@ -440,7 +440,7 @@ test('MCP full workflow (open/goto/observe/click/fill/press_key/scroll/evaluate/
       return {
         result: {
           type: 'object',
-          value: { ok: true, kind: 'input', hasValue: false, value: filledValue, tag: 'INPUT' },
+          value: { ok: true, mode: 'dom', hadSelection: false, resolvedToChild: false },
         },
       };
     }

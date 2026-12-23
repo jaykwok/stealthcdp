@@ -1,4 +1,4 @@
-// Windows 10+ guardian. Compiled to a private temporary executable by system PowerShell.
+// Windows 10+ guardian. Compiled and cached by SHA-256 under %LOCALAPPDATA%\stealthcdp\guardian-cache.
 // Chrome is assigned to the kill-on-close job at creation, never in a later attach step.
 using System;
 using System.Collections.Generic;
@@ -233,7 +233,7 @@ public static class StealthCdpGuardian {
                         SetKillOnClose(job, false);
                         lock (LogLock) { Released = true; Array.Clear(Tail, 0, Tail.Length); TailCount = 0; }
                         Send(new { type = "released", id = command["id"] });
-                        // Original-host streams are no longer needed. The logger is independently owned.
+                        // Original host disconnects its stdio pipes after receiving "released"; logger stays independent.
                     }
                 }
                 if (!Released && Dirty && ++reportTicks >= 5) {

@@ -72,7 +72,7 @@ test('every external package imported by src/ is declared in package.json depend
 test('CLI executes main() when invoked through a symlink (npm bin layout)', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-cli-link-'));
   t.after(() => removeTree(dir));
-  const target = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const target = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
   const linkPath = join(dir, 'stealthcdp-bin.ts');
   try {
     await symlink(target, linkPath, 'file');
@@ -276,7 +276,6 @@ test('CLI daemon start serializes concurrent launches and daemon stop uses authe
   assert.equal(d1.running, true);
   assert.equal(d1.pid, d2.pid);
   assert.equal(d1.path, d2.path);
-  assert.equal((JSON.parse(await readFile(stateFile, 'utf8')) as { ping?: boolean }).ping, true);
 
   const statusRunning = JSON.parse((await runCliSubcommand(['daemon', 'status'])).stdout) as {
     running: boolean;
@@ -867,7 +866,7 @@ test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and
   const dummy = { path: 'unused.sock', token: 'x'.repeat(32) };
   await assert.rejects(
     () => runCliSubcommand(['batch', '[]'], dummy),
-    /stealthcdp batch was removed in v0\.5\.0; migrate to "stealthcdp act"/,
+    /Unknown CLI subcommand: batch/,
   );
   await assert.rejects(
     () => runCliSubcommand(['act', '{}', '--stdin'], dummy, '{}'),
@@ -1200,7 +1199,7 @@ test('act --stdin keeps 1 MiB raw JSON read guard while rejecting >256 KiB wire 
 
 test('CLI HTTP startup log prints effective leaseIdleMs, sessionIdleMs, source, and maxSessionsPerLease', async (t) => {
   const { spawn } = await import('node:child_process');
-  const cliEntry = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const cliEntry = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
   const token = 'l'.repeat(40);
   const child = spawn(
     process.execPath,

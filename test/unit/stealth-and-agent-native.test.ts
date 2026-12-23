@@ -36,7 +36,7 @@ import { ScriptedChrome, type RecordedCommand } from '../../src/testing/index.ts
 import { poll } from '../../src/utils.ts';
 
 const execFileAsync = promisify(execFile);
-const cliPath = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+const cliPath = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
 const reported = (reply: CallToolResult) => reply.structuredContent as Record<string, any>;
 const replyText = (reply: CallToolResult) =>
   (reply.content.find((c) => c.type === 'text') as { text: string } | undefined)?.text ?? '';
@@ -433,7 +433,10 @@ test('Element.setChecked supports ARIA checkables and Element.select supports la
   // ARIA combobox gives targeted hint on select().
   await assert.rejects(
     makeEl(22).select('Japan'),
-    (e: unknown) => e instanceof ActionabilityError && /combobox/.test(e.message),
+    (e: unknown) =>
+      e instanceof InputActionError &&
+      e.cause instanceof ActionabilityError &&
+      /combobox/.test(e.cause.message),
   );
 
   // Native <select> matches by label and throws listing available options when unmatched.
@@ -445,9 +448,10 @@ test('Element.setChecked supports ARIA checkables and Element.select supports la
   await assert.rejects(
     makeEl(23).select('Mars'),
     (e: unknown) =>
-      e instanceof ActionabilityError &&
-      /option not found/i.test(e.message) &&
-      e.message.includes('us'),
+      e instanceof InputActionError &&
+      e.cause instanceof ActionabilityError &&
+      /option not found/i.test(e.cause.message) &&
+      e.cause.message.includes('us'),
   );
 
   await browser.drain({ timeout: 1000 });
@@ -458,7 +462,10 @@ test('Element.setChecked supports ARIA checkables and Element.select supports la
   });
   const held = tab.withInput(() => barrier);
   try {
-    await assert.rejects(makeEl(23).select('Japan', { timeout: 20 }), TimeoutError);
+    await assert.rejects(
+      makeEl(23).select('Japan', { timeout: 20 }),
+      (e: unknown) => e instanceof InputActionError && e.cause instanceof TimeoutError,
+    );
     const controller = new AbortController();
     const cancelled = makeEl(23).select('Japan', { signal: controller.signal });
     controller.abort(new Error('cancel selection'));

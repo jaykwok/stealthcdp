@@ -1,14 +1,23 @@
-import { constants, copyFile, link, lstat, unlink } from 'node:fs/promises';
+import { constants, copyFile, link, lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { EventHub, type WaitOptions } from '../utils.ts';
 import { StealthCdpError } from '../errors.ts';
+import { removeTempFile } from '../fs-utils.ts';
 import type { BrowserContext } from './context.ts';
 
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i;
 const MAX_FILENAME_BYTES = 220;
 const MAX_EXT_BYTES = 32;
 const MAX_DEDUP_ATTEMPTS = 1000;
-const HARDLINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS', 'EXDEV']);
+/** @internal Errno codes indicating hard-linking is unsupported on the target filesystem. */
+export const HARDLINK_UNSUPPORTED = new Set([
+  'EPERM',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'ENOSYS',
+  'EXDEV',
+  'EACCES',
+]);
 
 function splitFilename(name: string): { stem: string; ext: string } {
   const dot = name.lastIndexOf('.');
@@ -102,7 +111,7 @@ export class Download {
       if (!useCopyFallback) {
         try {
           await link(source, dest);
-          await unlink(source).catch(() => {});
+          await removeTempFile(source);
           return 'ok';
         } catch (error) {
           const code = (error as NodeJS.ErrnoException).code;
@@ -113,7 +122,7 @@ export class Download {
       }
       try {
         await copyFile(source, dest, constants.COPYFILE_EXCL);
-        await unlink(source).catch(() => {});
+        await removeTempFile(source);
         return 'ok';
       } catch (error) {
         return (error as NodeJS.ErrnoException).code === 'EEXIST' ? 'exists' : 'abort';

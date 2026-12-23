@@ -6,13 +6,15 @@
 
 ## 可用套件一览
 
-| npm 脚本                           | 测试与验证目标                                                                                                                                                             |
-| ---------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `npm run bench:mcp`                | 实测冷启动（`pipe` 与 `websocket`）、`Browser.getVersion` 往返、AX+DOM 快照规模（`100`–`10,000` 节点）与多租约 `BrowserSessionManager` 吞吐                                |
-| `npm run bench:audit`              | 对比三组原生基线（`A-native`、`B-endpoint`、`C-raw`）与 `default-native`、`default-masked`、`explicit-environment`、`preset: 'agent'` 的文档、Worker 与 `Sec-CH-UA` 一致性 |
-| `npm run bench:worker-environment` | 验证 Dedicated / Shared / Service Worker 的启动暂停覆盖能力（`Target.setAutoAttach` + `waitingForDebugger`）且无双暂停死锁                                                 |
-| `npm run bench:ax-subtree`         | 对比整帧 `Accessibility.getFullAXTree` 与局部 `Accessibility.queryAXTree` 的结果等价性、延迟与密码脱敏行为                                                                 |
-| `npm run test:soak`                | 跨 HTTP（`pipe`）与 Socket（`websocket`）MCP 服务的多小时长跑，监控引用数、CDP 会话数、监听器上限与多租约 Cookie 隔离                                                      |
+| npm 脚本                           | 测试与验证目标                                                                                                                                                                                                                                      |
+| ---------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `npm run bench:mcp`                | 实测冷启动（`pipe` 与 `websocket`）、`Browser.getVersion` 往返、AX+DOM 快照规模（`100`–`10,000` 节点）与多租约 `BrowserSessionManager` 吞吐                                                                                                         |
+| `npm run bench:audit`              | 对比 5 组基线阶段（`A-native`、`A-matched`、`B-endpoint`、`C-raw`、`D-attached`）与 6 组变体（`default-native`、`default-masked`、`explicit-environment`、`preset: 'agent'`、`occluded-flag`、`renderer-flag`）的文档、Worker 与 `Sec-CH-UA` 一致性 |
+| `npm run bench:audit:manual`       | 有头交互式差异审计脚本，产物输出到 `test-results/`                                                                                                                                                                                                  |
+| `npm run bench:handoff:manual`     | 有头交互式人工接管验证脚本，产物输出到 `test-results/`                                                                                                                                                                                              |
+| `npm run bench:worker-environment` | 验证 Dedicated / Shared / Service Worker 的启动暂停覆盖能力（`Target.setAutoAttach` + `waitingForDebugger`）且无双暂停死锁                                                                                                                          |
+| `npm run bench:ax-subtree`         | 对比整帧 `Accessibility.getFullAXTree` 与局部 `Accessibility.queryAXTree` 的结果等价性、延迟与密码脱敏行为                                                                                                                                          |
+| `npm run test:soak`                | 跨 HTTP（`pipe`）与 Socket（`websocket`）MCP 服务的多小时长跑，监控引用数、CDP 会话数、监听器上限与多租约 Cookie 隔离                                                                                                                               |
 
 ## 快速执行命令
 

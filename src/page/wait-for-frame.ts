@@ -53,13 +53,6 @@ export interface WaitForFrameResult {
   readonly elapsedMs: number;
 }
 
-/** @internal Browser-side bounded frame-commit helper (background-tab and occluded-window safe). */
-export const WAIT_FOR_FRAME_FN: (arg: {
-  frames: number;
-  rafTimeoutMs: number;
-  hiddenDelayMs: number;
-}) => Promise<WaitForFrameResult> = waitForFrameInPage;
-
 /**
  * Waits for Blink to commit one (or `frames`) animation frame in an isolated world without
  * enabling `Runtime`, `Page` or `DOM` and without touching `globalThis`.
@@ -112,7 +105,7 @@ export async function waitForFrame(
       WaitForFrameResult,
       { frames: number; rafTimeoutMs: number; hiddenDelayMs: number }
     >(
-      WAIT_FOR_FRAME_FN,
+      waitForFrameInPage,
       { frames, rafTimeoutMs, hiddenDelayMs },
       {
         ...step(),

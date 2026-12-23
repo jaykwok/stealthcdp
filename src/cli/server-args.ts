@@ -22,7 +22,7 @@ import {
 import { isProxyProtocol } from '../optional/proxy.ts';
 import { positiveInt } from '../utils.ts';
 
-export interface ParsedServerCliOptions {
+interface ParsedServerCliOptions {
   browser: BrowserSessionManagerOptions;
   transport: 'stdio' | 'http' | 'socket';
   socketPath?: string;
@@ -98,7 +98,7 @@ const VALID_EXTENSIONS = new Set<string>([
   'admin',
 ]);
 
-const BOOL_FLAGS = new Set([
+export const SERVER_BOOL_FLAGS = new Set([
   '--http',
   '--remote-handoff',
   '--remote-handoff-link-in-result',
@@ -113,7 +113,7 @@ const BOOL_FLAGS = new Set([
   '--allow-console-runtime',
 ]);
 
-const VALUE_FLAGS = new Set([
+export const SERVER_VALUE_FLAGS = new Set([
   '--transport',
   '--browser-transport',
   '--window-size',
@@ -159,11 +159,21 @@ function optionNameOf(arg: string): string {
 }
 
 export function resolveDaemonExtensionFlags(launchFlags: readonly string[]): string[] {
-  const hasCustomToolsetOrExtensions = launchFlags.some((flag) => {
+  let hasCustomExtensions = false;
+  let hasReadOnlyOrInspect = false;
+  for (let i = 0; i < launchFlags.length; i++) {
+    const flag = launchFlags[i]!;
     const key = optionNameOf(flag);
-    return key === '--extensions' || key === '--toolset' || key === '--read-only';
-  });
-  return hasCustomToolsetOrExtensions ? [] : ['--extensions', DAEMON_DEFAULT_EXTENSIONS];
+    if (key === '--extensions') hasCustomExtensions = true;
+    if (key === '--read-only') hasReadOnlyOrInspect = true;
+    if (key === '--toolset') {
+      const value = flag.includes('=') ? flag.slice(flag.indexOf('=') + 1) : launchFlags[i + 1];
+      if (value !== 'agent') hasReadOnlyOrInspect = true;
+    }
+  }
+  return hasCustomExtensions || hasReadOnlyOrInspect
+    ? []
+    : ['--extensions', DAEMON_DEFAULT_EXTENSIONS];
 }
 
 export function validateDaemonStartFlags(launchFlags: readonly string[]): ParsedServerCliOptions {
@@ -232,8 +242,8 @@ export function parseServerArgs(args: readonly string[]): ParsedServerCliOptions
     const option = hasInlineValue ? raw.slice(0, eqIdx) : raw;
     const inlineValue = hasInlineValue ? raw.slice(eqIdx + 1) : undefined;
 
-    const isBool = BOOL_FLAGS.has(option);
-    const isValue = VALUE_FLAGS.has(option);
+    const isBool = SERVER_BOOL_FLAGS.has(option);
+    const isValue = SERVER_VALUE_FLAGS.has(option);
     if (!isBool && !isValue) {
       throw new TypeError(`Unknown option or invalid value: ${option}`);
     }
@@ -312,11 +322,6 @@ export function parseServerArgs(args: readonly string[]): ParsedServerCliOptions
       if (!parts.length) throw new TypeError(`Invalid --disable-tool value: ${value}`);
       disabled.push(...parts);
     } else if (option === '--toolset') {
-      if (value === 'classic') {
-        throw new TypeError(
-          'toolset: "classic" was removed in v0.3.1; migrate to --toolset agent (default) or --toolset inspect (read-only), or pin stealthcdp@0.2.5',
-        );
-      }
       if (!(BROWSER_MCP_TOOLSETS as readonly string[]).includes(value)) {
         throw new TypeError(`Invalid --toolset value: ${value}; expected "agent" or "inspect"`);
       }

@@ -337,7 +337,16 @@ for (const method of [
     chrome.handle('Page.bringToFront', () => {});
     chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
     chrome.handle('DOM.resolveNode', () => ({ object: { type: 'object', objectId: 'node' } }));
-    chrome.handle('Runtime.callFunctionOn', () => ({ result: { type: 'boolean', value: true } }));
+    chrome.handle('Runtime.callFunctionOn', (p) =>
+      String(p.functionDeclaration ?? '').includes('selectContent')
+        ? {
+            result: {
+              type: 'object',
+              value: { ok: true, mode: 'dom', hadSelection: false, resolvedToChild: false },
+            },
+          }
+        : { result: { type: 'boolean', value: true } },
+    );
     chrome.handle('Runtime.releaseObjectGroup', () => {});
     chrome.handle('Input.insertText', () => {});
     await using browser = await chrome.connect();

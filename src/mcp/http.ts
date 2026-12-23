@@ -279,6 +279,7 @@ function httpService(options: BrowserMcpHttpOptions): {
     options.streamTimeout,
   );
   const manager = options.manager ?? new BrowserSessionManager(options.browser);
+  const ownedManager = options.manager ? undefined : manager;
   const sessionIdleSource: BrowserMcpHttpLimits['sessionIdleSource'] =
     options.sessionIdleMs !== undefined ? 'explicit' : 'lease';
   const sessionIdleMs = positiveMs(
@@ -610,7 +611,6 @@ function httpService(options: BrowserMcpHttpOptions): {
           method: original.method,
           headers: original.headers,
           signal: AbortSignal.any([original.signal, lifetime.signal, abort.signal]),
-          ...(original.method === 'POST' ? { body: JSON.stringify(body) } : {}),
         });
         const response = legacy
           ? await endpoint.legacy.fetch(request, body, authInfo)
@@ -640,7 +640,7 @@ function httpService(options: BrowserMcpHttpOptions): {
         try {
           await stop();
         } finally {
-          await manager.close();
+          if (ownedManager) await ownedManager.close();
         }
       })());
     },

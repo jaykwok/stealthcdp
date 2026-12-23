@@ -8,17 +8,17 @@
 
 Configure `InputPolicy` at launch (`Browser.launch({ inputPolicy })`), per context (`context.setDefaultInputPolicy(policy)`), or per tab (`tab.setInputPolicy(policy)`).
 
-| Option         | Values                                 | Default      | When to Change It                                                          |
-| -------------- | -------------------------------------- | ------------ | -------------------------------------------------------------------------- |
-| `mode`         | `'instant'` \| `'human'`               | `'instant'`  | Use `'human'` for Fitts/minimum-jerk mouse paths, tremor & typing pacing   |
-| `seed`         | 32-bit integer                         | random       | Fix a Mulberry32 seed for deterministic replay in tests                    |
-| `typing`       | `'auto'` \| `'keys'` \| `'insertText'` | `'auto'`     | `'auto'` sends real key events for US-ASCII and `insertText` for non-ASCII |
-| `scroll`       | `'auto'` \| `'wheel'` \| `'dom'`       | `'auto'`     | Force `'wheel'` for gesture-sensitive pages or `'dom'` for instant jump    |
-| `wheelProfile` | `'trackpad'` \| `'wheel'`              | `'trackpad'` | `'trackpad'` uses momentum curves; `'wheel'` emits discrete notches        |
-| `activateTab`  | `'auto'` \| `'never'`                  | `'auto'`     | Set `'never'` to avoid stealing OS window focus on background tabs         |
-| `fillCadence`  | `'instant'` \| `'chunked'` \| `'auto'` | `'auto'`     | `'chunked'` splits long text into natural segments with `fillDelay`        |
-| `fillDelay`    | `[minMs, maxMs]` (`0..10000`)          | `[12, 36]`   | Inter-chunk pause range (bounded by operation `timeout`)                   |
-| `targetInset`  | `0..0.45`                              | `0.2`        | Inset ratio inside visible client rects when sampling click points         |
+| Option         | Values                                 | Default      | When to Change It                                                                                                         |
+| -------------- | -------------------------------------- | ------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `mode`         | `'instant'` \| `'human'`               | `'instant'`  | Use `'human'` for Fitts/minimum-jerk mouse paths, tremor & typing pacing                                                  |
+| `seed`         | 32-bit integer                         | random       | Fix a Mulberry32 seed for deterministic replay in tests                                                                   |
+| `typing`       | `'auto'` \| `'keys'` \| `'insertText'` | `'auto'`     | In `'human'` mode sends real key events for US-ASCII and `insertText` for non-ASCII; `'instant'` always uses `insertText` |
+| `scroll`       | `'auto'` \| `'wheel'` \| `'dom'`       | `'auto'`     | Force `'wheel'` for gesture-sensitive pages or `'dom'` for instant jump                                                   |
+| `wheelProfile` | `'trackpad'` \| `'wheel'`              | `'trackpad'` | `'trackpad'` uses momentum curves; `'wheel'` emits discrete notches                                                       |
+| `activateTab`  | `'auto'` \| `'never'`                  | `'auto'`     | Set `'never'` to avoid stealing OS window focus on background tabs                                                        |
+| `fillCadence`  | `'instant'` \| `'chunked'` \| `'auto'` | `'instant'`  | `'chunked'` splits long text into natural segments with `fillDelay`; `'auto'` chunks only in `'human'` mode               |
+| `fillDelay`    | `[minMs, maxMs]` (`0..10000`)          | `[12, 36]`   | Inter-chunk pause range (bounded by operation `timeout`)                                                                  |
+| `targetInset`  | `0..0.45`                              | `0.2`        | Inset ratio inside visible client rects when sampling click points                                                        |
 
 ```ts
 import { Browser } from 'stealthcdp';

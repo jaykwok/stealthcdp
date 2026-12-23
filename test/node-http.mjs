@@ -29,7 +29,7 @@ test('built single-endpoint MCP server negotiates 2026-07-28 and both 2025 revis
               })
             : new StdioClientTransport({
                 command: process.execPath,
-                args: [fileURLToPath(new URL('../dist/mcp/cli.js', import.meta.url))],
+                args: [fileURLToPath(new URL('../dist/cli/main.js', import.meta.url))],
                 stderr: 'pipe',
               });
         try {

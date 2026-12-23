@@ -20,7 +20,7 @@ import {
   type BrowserSessionManagerOptions,
 } from '../../src/mcp/server.ts';
 import { BrowserMcpSession, type ActFinalizeContext } from '../../src/mcp/session.ts';
-import { classifyClickObservedChange, scrollReceipt } from '../../src/mcp/step-executor.ts';
+import { classifyClickObservedChange, scrollReceipt } from '../../src/mcp/steps/index.ts';
 import { createInputReport, ScriptedChrome } from '../../src/testing/index.ts';
 import { CONTROL, scriptDom } from '../fixtures/scripted-dom.ts';
 import {
@@ -1211,16 +1211,16 @@ test('newDocument baseline ignores pre-dispatch navigations during beforeAction,
     return { object: { type: 'object', objectId: 'select-obj' } };
   });
   f.chrome.handle('Runtime.callFunctionOn', async (p) => {
-    if (
-      String((p as { functionDeclaration?: string }).functionDeclaration ?? '').includes(
-        'matchedIndices',
-      )
-    ) {
+    const fn = String((p as { functionDeclaration?: string }).functionDeclaration ?? '');
+    if (fn.includes('inspectSelectElement')) {
+      return { result: { type: 'object', value: { ok: true, mode: 'dom' } } };
+    }
+    if (fn.includes('matchedIndices')) {
       if (selectPhase === 'post') await emitNav('child-a1', 'workflow', 'post-select');
       return {
         result: {
           type: 'object',
-          value: { ok: true, mode: 'done', changed: true, values: ['yes'] },
+          value: { ok: true, values: ['yes'] },
         },
       };
     }
@@ -1589,12 +1589,15 @@ test('dynamic select re-checks logical frame uniqueness before its mutating RPC'
         probed = true;
         return { result: { type: 'object', value: [{ ok: true, value: { visible: true } }] } };
       }
+      if (fn.includes('inspectSelectElement')) {
+        return { result: { type: 'object', value: { ok: true, mode: 'dom' } } };
+      }
       if (fn.includes('matchedIndices')) {
         mutated = true;
         return {
           result: {
             type: 'object',
-            value: { ok: true, mode: 'done', changed: true, values: ['yes'] },
+            value: { ok: true, values: ['yes'] },
           },
         };
       }
@@ -1616,7 +1619,8 @@ test('dynamic select re-checks logical frame uniqueness before its mutating RPC'
     assert.equal(mutated, !conflict);
     if (conflict) {
       assert.equal(res.isError, true);
-      assert.equal(reported(res).error, 'ActionabilityError');
+      assert.equal(reported(res).error, 'InputActionError');
+      assert.equal(reported(res).causeError, 'ActionabilityError');
     } else {
       assert.equal(res.isError, undefined);
     }
@@ -1637,17 +1641,17 @@ test('post-dispatch select and upload RPC timeouts report dispatch:sent and retr
   let selectSent = 0;
   f.chrome.handle('DOM.resolveNode', () => ({ object: { type: 'object', objectId: 'select-c1' } }));
   f.chrome.handle('Runtime.callFunctionOn', async (p) => {
-    if (
-      String((p as { functionDeclaration?: string }).functionDeclaration ?? '').includes(
-        'matchedIndices',
-      )
-    ) {
+    const fn = String((p as { functionDeclaration?: string }).functionDeclaration ?? '');
+    if (fn.includes('inspectSelectElement')) {
+      return { result: { type: 'object', value: { ok: true, mode: 'dom' } } };
+    }
+    if (fn.includes('matchedIndices')) {
       selectSent++;
       await tick(300);
       return {
         result: {
           type: 'object',
-          value: { ok: true, mode: 'done', changed: true, values: ['yes'] },
+          value: { ok: true, values: ['yes'] },
         },
       };
     }
@@ -1662,7 +1666,8 @@ test('post-dispatch select and upload RPC timeouts report dispatch:sent and retr
     }),
   );
   assert.equal(selectSent, 1);
-  assert.equal(selRes.error, 'TimeoutError');
+  assert.equal(selRes.error, 'InputActionError');
+  assert.equal(selRes.causeError, 'TimeoutError');
   assert.equal(selRes.retryable, false);
   assert.equal(selRes.dispatch, 'sent');
   assert.equal(selRes.actionCompleted, undefined);
@@ -1826,7 +1831,7 @@ test('human-mode keyboard select re-checks logical frame route after preparation
       if (fn.includes('spec.visible')) {
         return { result: { type: 'object', value: [{ ok: true, value: { visible: true } }] } };
       }
-      if (fn.includes('matchedIndices')) {
+      if (fn.includes('inspectSelectElement')) {
         if (drift) {
           f.chrome.emit(
             'Page.navigatedWithinDocument',
@@ -2016,7 +2021,7 @@ test('human-mode select re-verifies logical frame before final DOM fallback corr
           },
         };
       }
-      if (fn.includes('matchedIndices')) {
+      if (fn.includes('inspectSelectElement')) {
         return {
           result: {
             type: 'object',
@@ -2430,6 +2435,7 @@ test('human-mode select checks focus on each arrow keyDown and aborts before mut
         return { result: { type: 'object', value: [{ ok: true, value: { visible: true } }] } };
       }
       if (
+        fn.includes('inspectSelectElement') ||
         fn.includes('matchedIndices') ||
         fn.includes('targetIndex') ||
         fn.includes('activeElement')
@@ -2501,6 +2507,8 @@ test('HTML5 dragTo re-verifies source and target documents before dragEnter, dra
       const from = new Element(tab.mainFrame, 71, tab.mainFrame.generation, tab.mainFrame.session);
       const to = new Element(childFrame()!, 72, childFrame()!.generation, childFrame()!.session);
       from.clickablePoint = async () => ({ x: 5, y: 10 });
+      (from as unknown as { localPoint: () => Promise<{ x: number; y: number }> }).localPoint =
+        async () => ({ x: 5, y: 10 });
       to.clickablePoint = async () => ({ x: 100, y: 200 });
       f.chrome.handle('Input.setInterceptDrags', () => {
         if (!intercept) throw new ProtocolError('Input.setInterceptDrags', -32601, 'unsupported');
@@ -2528,6 +2536,9 @@ test('HTML5 dragTo re-verifies source and target documents before dragEnter, dra
       });
       const data = reported(res);
       if (reloadAfter) {
+        // Target-frame navigation interrupts the in-flight drag immediately while `dragCancel`
+        // finishes inside the action's tracked cleanup (`browser.input` holds subsequent input).
+        await tab.browser.input.run(async () => {});
         assert.equal(res.isError, true);
         assert.deepEqual(
           dragTrace.map(([type]) => type),
@@ -2669,6 +2680,10 @@ test('select and upload blocked by connect.beforeSend do not falsely report disp
       const el = new Element(tab.mainFrame, 813, tab.mainFrame.generation, tab.mainFrame.session);
       scriptDom(f.chrome, () => tab.mainFrame.id);
       f.chrome.handle('Runtime.callFunctionOn', (p) => {
+        const fn = String((p as { functionDeclaration?: string }).functionDeclaration ?? '');
+        if (fn.includes('inspectSelectElement')) {
+          return { result: { type: 'object', value: { ok: true, mode: 'dom' } } };
+        }
         if (isMutation('Runtime.callFunctionOn', p)) throw new Error('failure after dispatch');
         return { result: { type: 'boolean', value: true } };
       });
@@ -3401,6 +3416,7 @@ test('human select rearms newDocument baseline at first arrow key without overwr
     f.chrome.handle('Runtime.callFunctionOn', async (p) => {
       const fn = String(p.functionDeclaration ?? '');
       if (
+        fn.includes('inspectSelectElement') ||
         fn.includes('matchedIndices') ||
         fn.includes('targetIndex') ||
         fn.includes('activeElement')
@@ -3416,8 +3432,9 @@ test('human select rearms newDocument baseline at first arrow key without overwr
           },
           { timeout: 100 },
         ) as Record<string, unknown>;
-        if (fn.includes('matchedIndices')) {
+        if (fn.includes('inspectSelectElement')) {
           trace.push(String(value.mode ?? ''));
+        } else if (fn.includes('matchedIndices')) {
           if (timing === 'dom') await navChild('new');
         } else if (fn.includes('activeElement') && !trace.includes('focus')) {
           trace.push('focus');

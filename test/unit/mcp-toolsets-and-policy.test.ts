@@ -230,24 +230,21 @@ test('default toolset is agent (10 core + slim opt-in extensions); readOnly/insp
   assert.ok(!inspectNames.includes('browser_capture'));
   assert.ok(!inspectNames.includes('browser_response_body'));
 
-  // 6. Legacy toolset:'classic' and legacy disabledTools names are rejected with migration hints.
+  // 6. Unknown toolset and unknown disabledTools names are rejected.
   assert.throws(
     () => createBrowserMcpServer({ disabledTools: ['browser_devtools'] }),
-    /removed legacy tool name/,
+    /unknown tool name/,
   );
   assert.throws(
     () => createBrowserMcpServer({ disabledTools: ['browser_observe'] }),
-    /removed legacy tool name/,
+    /unknown tool name/,
   );
   assert.throws(
     () => createBrowserMcpServer({ toolset: 'inspect', disabledTools: ['browser_observe'] }),
-    /removed legacy tool name/,
+    /unknown tool name/,
   );
-  assert.throws(
-    () => createBrowserMcpServer({ toolset: 'classic' as never }),
-    /toolset: "classic" was removed/,
-  );
-  assert.throws(() => parseServerArgs(['--toolset', 'classic']), /toolset: "classic" was removed/);
+  assert.throws(() => createBrowserMcpServer({ toolset: 'classic' as never }), /Invalid toolset/);
+  assert.throws(() => parseServerArgs(['--toolset', 'classic']), /Invalid --toolset/);
   assert.throws(
     () => createBrowserMcpServer({ disabledTools: ['browser_eval'] }),
     /unknown tool name/,

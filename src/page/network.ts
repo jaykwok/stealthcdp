@@ -102,7 +102,7 @@ function cdpPatternFromRegExp(re: RegExp): string | undefined {
     const ch = src[i]!;
     if (ch === '\\') {
       const next = src[++i];
-      if (!next || /[dDwWsSbBpP0-9kuxc]/.test(next)) return undefined;
+      if (!next || /[dDwWsSbBpP0-9kuxcfnrtv\\]/.test(next)) return undefined;
       if (next === '*' || next === '?') return undefined;
       out += next;
     } else if (ch === '.' && src[i + 1] === '*') {
@@ -160,6 +160,7 @@ export class Network {
   private cacheEnabled = true;
   private offline = false;
   private configured = new Set<Session>();
+  private sessionCleanups = new Map<Session, () => void>();
   private authAttempts = new Set<string>();
   private tab: Tab;
   constructor(tab: Tab) {
@@ -188,83 +189,98 @@ export class Network {
       }
       return Math.max(0, Math.round(performance.now() - req.startedAt));
     };
-    session.disconnected.on(() => {
-      this.configured.delete(session);
-      this.enabled.delete(session);
-      this.active.delete(session);
-      this.disabling.delete(session);
-      pendingRequests.clear();
-      for (const key of this.authAttempts)
-        if (key.startsWith(`${session.id}:`)) this.authAttempts.delete(key);
-    });
-    session.on('Network.requestWillBeSent', (event) => {
-      pendingRequests.set(event.requestId, {
-        url: event.request.url,
-        method: event.request.method,
-        startedAt: performance.now(),
-        timestamp: event.timestamp,
-      });
-      if (pendingRequests.size > 1000) pendingRequests.delete(pendingRequests.keys().next().value!);
-    });
-    session.on('Network.loadingFinished', (event) => {
-      pendingRequests.delete(event.requestId);
-    });
-    session.on('Network.responseReceived', (event) => {
-      const req = pendingRequests.get(event.requestId);
-      const durationMs = elapsedMs(req, event.timestamp);
-      this.responses.emit({
-        event,
-        method: req?.method,
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        session,
-        body: async () => {
-          const r = await session.send('Network.getResponseBody', { requestId: event.requestId });
-          return Buffer.from(r.body, r.base64Encoded ? 'base64' : 'utf8');
-        },
-      });
-    });
-    session.on('Network.loadingFailed', (event) => {
-      const req = pendingRequests.get(event.requestId);
-      pendingRequests.delete(event.requestId);
-      const durationMs = elapsedMs(req, event.timestamp);
-      this.failures.emit({
-        event,
-        url: req?.url,
-        method: req?.method,
-        ...(durationMs !== undefined ? { durationMs } : {}),
-        session,
-      });
-    });
-    session.on('Fetch.requestPaused', async (event) => {
-      const route = new Route(session, event);
-      try {
-        const match = this.routes.find((r) => r.pattern.test(event.request.url));
-        if (match) await match.handler(route);
-        if (!route.done) await route.continue();
-      } catch (e) {
-        // A request paused while its tab closes cannot be answered; that is not an error.
-        if (!session.closed) this.tab.reportError(e);
-        if (!route.done) await route.abort().catch(() => {});
+    const unsubs: Array<() => void> = [];
+    const cleanupSession = () => {
+      const off = this.sessionCleanups.get(session);
+      if (off) {
+        this.sessionCleanups.delete(session);
+        off();
       }
-    });
-    session.on('Fetch.authRequired', async (event) => {
-      const key = `${session.id}:${event.requestId}`;
-      const tried = this.authAttempts.has(key);
-      this.authAttempts.add(key);
-      if (this.authAttempts.size > 1024)
-        this.authAttempts.delete(this.authAttempts.values().next().value!);
-      try {
-        await session.send('Fetch.continueWithAuth', {
-          requestId: event.requestId,
-          authChallengeResponse:
-            this.credentials && !tried
-              ? { response: 'ProvideCredentials', ...this.credentials }
-              : { response: 'CancelAuth' },
+    };
+    unsubs.push(
+      session.disconnected.on(() => {
+        cleanupSession();
+        this.configured.delete(session);
+        this.enabled.delete(session);
+        this.active.delete(session);
+        this.disabling.delete(session);
+        pendingRequests.clear();
+        for (const key of this.authAttempts)
+          if (key.startsWith(`${session.id}:`)) this.authAttempts.delete(key);
+      }),
+      session.on('Network.requestWillBeSent', (event) => {
+        pendingRequests.set(event.requestId, {
+          url: event.request.url,
+          method: event.request.method,
+          startedAt: performance.now(),
+          timestamp: event.timestamp,
         });
-      } catch (e) {
-        // A challenge pending while its tab closes cannot be answered; that is not an error.
-        if (!session.closed && !isRequestGone(e)) this.tab.reportError(e);
-      }
+        if (pendingRequests.size > 1000)
+          pendingRequests.delete(pendingRequests.keys().next().value!);
+      }),
+      session.on('Network.loadingFinished', (event) => {
+        pendingRequests.delete(event.requestId);
+      }),
+      session.on('Network.responseReceived', (event) => {
+        const req = pendingRequests.get(event.requestId);
+        const durationMs = elapsedMs(req, event.timestamp);
+        this.responses.emit({
+          event,
+          method: req?.method,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          session,
+          body: async () => {
+            const r = await session.send('Network.getResponseBody', { requestId: event.requestId });
+            return Buffer.from(r.body, r.base64Encoded ? 'base64' : 'utf8');
+          },
+        });
+      }),
+      session.on('Network.loadingFailed', (event) => {
+        const req = pendingRequests.get(event.requestId);
+        pendingRequests.delete(event.requestId);
+        const durationMs = elapsedMs(req, event.timestamp);
+        this.failures.emit({
+          event,
+          url: req?.url,
+          method: req?.method,
+          ...(durationMs !== undefined ? { durationMs } : {}),
+          session,
+        });
+      }),
+      session.on('Fetch.requestPaused', async (event) => {
+        const route = new Route(session, event);
+        try {
+          const match = this.routes.find((r) => r.pattern.test(event.request.url));
+          if (match) await match.handler(route);
+          if (!route.done) await route.continue();
+        } catch (e) {
+          // A request paused while its tab closes cannot be answered; that is not an error.
+          if (!session.closed) this.tab.reportError(e);
+          if (!route.done) await route.abort().catch(() => {});
+        }
+      }),
+      session.on('Fetch.authRequired', async (event) => {
+        const key = `${session.id}:${event.requestId}`;
+        const tried = this.authAttempts.has(key);
+        this.authAttempts.add(key);
+        if (this.authAttempts.size > 1024)
+          this.authAttempts.delete(this.authAttempts.values().next().value!);
+        try {
+          await session.send('Fetch.continueWithAuth', {
+            requestId: event.requestId,
+            authChallengeResponse:
+              this.credentials && !tried
+                ? { response: 'ProvideCredentials', ...this.credentials }
+                : { response: 'CancelAuth' },
+          });
+        } catch (e) {
+          // A challenge pending while its tab closes cannot be answered; that is not an error.
+          if (!session.closed && !isRequestGone(e)) this.tab.reportError(e);
+        }
+      }),
+    );
+    this.sessionCleanups.set(session, () => {
+      for (const off of unsubs) off();
     });
     // Independent steps: a refusal must not cost the session the rest of its setup, including
     // the environment and init scripts Tab.configureSession applies next.
@@ -504,7 +520,9 @@ export class Network {
     first: boolean,
   ): { installed: Promise<void>; remove: () => Promise<void> } {
     const item = { pattern: matcher(pattern), handler };
+    let removed = false;
     const take = () => {
+      removed = true;
       this.routes = this.routes.filter((r) => r !== item);
     };
     if (first) this.routes.unshift(item);
@@ -512,6 +530,7 @@ export class Network {
     return {
       installed: this.applyFetch(take),
       remove: async () => {
+        if (removed) return;
         const before = JSON.stringify(this.fetchPatterns());
         take();
         if (
@@ -530,6 +549,19 @@ export class Network {
       this.credentials = previous;
     });
   }
+  private async applyNetworkConfig(
+    needsHold: boolean,
+    apply: (session: Session) => Promise<unknown>,
+    commit: () => void,
+  ): Promise<void> {
+    if (needsHold) this.pendingConfigOps++;
+    try {
+      if (this.wanted || needsHold) await this.enableEach(apply);
+      commit();
+    } finally {
+      if (needsHold) this.finishConfigOp();
+    }
+  }
   async setExtraHeaders(headers: Record<string, string>): Promise<void> {
     const next = { ...headers };
     // Chrome sends values as UTF-8 bytes, so check those: `Headers` refuses non-Latin-1 text.
@@ -539,46 +571,37 @@ export class Network {
         Buffer.from(value).toString('latin1'),
       ]),
     );
-    const needsHold = Object.keys(next).length > 0;
-    if (needsHold) this.pendingConfigOps++;
-    try {
-      if (this.wanted || needsHold)
-        await this.enableEach((s) => s.send('Network.setExtraHTTPHeaders', { headers: next }));
-      this.headers = next;
-    } finally {
-      if (needsHold) this.finishConfigOp();
-    }
+    await this.applyNetworkConfig(
+      Object.keys(next).length > 0,
+      (s) => s.send('Network.setExtraHTTPHeaders', { headers: next }),
+      () => {
+        this.headers = next;
+      },
+    );
   }
   async setCacheEnabled(enabled: boolean): Promise<void> {
-    const needsHold = !enabled;
-    if (needsHold) this.pendingConfigOps++;
-    try {
-      if (this.wanted || needsHold)
-        await this.enableEach((s) =>
-          s.send('Network.setCacheDisabled', { cacheDisabled: !enabled }),
-        );
-      this.cacheEnabled = enabled;
-    } finally {
-      if (needsHold) this.finishConfigOp();
-    }
+    await this.applyNetworkConfig(
+      !enabled,
+      (s) => s.send('Network.setCacheDisabled', { cacheDisabled: !enabled }),
+      () => {
+        this.cacheEnabled = enabled;
+      },
+    );
   }
   async setOffline(offline: boolean): Promise<void> {
-    const needsHold = offline;
-    if (needsHold) this.pendingConfigOps++;
-    try {
-      if (this.wanted || needsHold)
-        await this.enableEach((s) =>
-          s.send('Network.emulateNetworkConditions', {
-            offline,
-            latency: 0,
-            downloadThroughput: -1,
-            uploadThroughput: -1,
-          }),
-        );
-      this.offline = offline;
-    } finally {
-      if (needsHold) this.finishConfigOp();
-    }
+    await this.applyNetworkConfig(
+      offline,
+      (s) =>
+        s.send('Network.emulateNetworkConditions', {
+          offline,
+          latency: 0,
+          downloadThroughput: -1,
+          uploadThroughput: -1,
+        }),
+      () => {
+        this.offline = offline;
+      },
+    );
   }
   waitForResponse(
     predicate: (response: Response) => boolean,
@@ -595,6 +618,8 @@ export class Network {
     this.wanted = false;
     this.responses.clear();
     this.failures.clear();
+    for (const off of this.sessionCleanups.values()) off();
+    this.sessionCleanups.clear();
     this.configured.clear();
     this.enabled.clear();
     this.active.clear();

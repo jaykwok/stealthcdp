@@ -63,7 +63,7 @@ test('legacy boundary requires completed handshake and rejects mixed-era envelop
 });
 
 test('CLI rejects removed --mcp-compat flag since all transports negotiate dual-era protocols natively', () => {
-  const cli = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const cli = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
   const result = spawnSync(
     process.execPath,
     [cli, '--mcp-transport', 'socket', '--socket-path', 'test', '--mcp-compat'],
@@ -85,7 +85,7 @@ test('legacy boundary answers ping during initialization', () => {
 });
 
 test('CLI rejects a missing value and options for another transport', () => {
-  const cli = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+  const cli = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
   for (const [args, message] of [
     [['--executable', '--headless'], /Missing value for --executable/],
     [['--port', '9000'], /--port requires --mcp-transport http/],

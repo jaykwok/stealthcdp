@@ -432,21 +432,25 @@ export async function startBrowserMcpSocketServer(
     if (directory) await rmdir(directory).catch(() => {});
     throw error;
   }
+  const ownedManager = options.manager ? undefined : manager;
   return {
     path: path!,
     manager,
     close() {
       return (closing ??= (async () => {
-        off();
-        const stopped = new Promise<void>((done) => server.close(() => done()));
-        for (const [socket, record] of connections) {
-          if (record.handle) track(record.handle.close());
-          socket.destroy();
+        try {
+          off();
+          const stopped = new Promise<void>((done) => server.close(() => done()));
+          for (const [socket, record] of connections) {
+            if (record.handle) track(record.handle.close());
+            socket.destroy();
+          }
+          await stopped;
+          await Promise.allSettled([...cleanup]);
+          if (ownedManager) await ownedManager.close();
+        } finally {
+          if (directory) await rmdir(directory).catch(() => {});
         }
-        await stopped;
-        await Promise.allSettled([...cleanup]);
-        await manager.close();
-        if (directory) await rmdir(directory);
       })());
     },
   };

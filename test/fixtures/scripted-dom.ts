@@ -144,6 +144,8 @@ export function scriptDom(chrome: ScriptedChrome, frameId: () => string): Script
       }
       return value({ valid: true, u: 0.5, v: 0.5 });
     }
+    if (code.includes('selectContent'))
+      return value({ ok: true, mode: 'dom', hadSelection: false, resolvedToChild: false });
     if (code.includes('setChecked requires checkbox or radio'))
       return value({ ok: true, ...dom.control });
     if (code.includes('getBoundingClientRect') && code.includes('checkVisibility'))

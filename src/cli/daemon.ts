@@ -4,24 +4,16 @@ import { chmod, lstat, mkdir, readdir, readFile, realpath, rm } from 'node:fs/pr
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/client';
 import { isPidAlive, removeIfUnchanged, writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
 import { delay } from '../utils.ts';
-import {
-  BrowserMcpSocketClientTransport,
-  isOwnerOnlyRealDir,
-  socketAuthExchange,
-} from '../mcp/socket.ts';
-import { PACKAGE } from '../version.ts';
+import { isOwnerOnlyRealDir, socketAuthExchange } from '../mcp/socket.ts';
 import { resolveDaemonExtensionFlags, validateDaemonStartFlags } from './server-args.ts';
 
-export interface DaemonRecord {
+interface DaemonRecord {
   pid: number;
   path: string;
   token: string;
   startedAt: number;
-  /** Recorded by v0.5.0+ daemons that support zero-lease `action: "ping"` probes. */
-  ping?: boolean;
 }
 
 export interface CliConnectionOverride {
@@ -87,7 +79,6 @@ async function readRawDaemonRecord(): Promise<DaemonRecord | undefined> {
         path: raw.path,
         token: raw.token,
         startedAt: typeof raw.startedAt === 'number' ? raw.startedAt : 0,
-        ...(raw.ping === true ? { ping: true } : {}),
       };
     }
   } catch {}
@@ -367,46 +358,16 @@ async function requestDaemonShutdown(
   return { acked: false, reason: 'timeout' };
 }
 
-async function probeLegacySocketIdentity(
-  conn: CliConnectionOverride,
-  pidHint?: number,
-): Promise<{ status: 'alive' | 'dead' | 'unresponsive'; pid?: number }> {
-  const transport = new BrowserMcpSocketClientTransport({
-    path: conn.path,
-    token: conn.token,
-    leaseId: conn.leaseId ?? 'cli',
-    handshakeTimeout: 1500,
-  });
-  const client = new Client({ name: 'stealthcdp-cli', version: PACKAGE.version });
-  try {
-    await client.connect(transport);
-    return {
-      status: 'alive',
-      ...(transport.serverPid !== undefined ? { pid: transport.serverPid } : {}),
-    };
-  } catch (error) {
-    if (await isTransientBusyPipeEnoent(conn.path, error, pidHint)) {
-      return { status: 'unresponsive' };
-    }
-    return { status: isEndpointDefinitelyGone(error) ? 'dead' : 'unresponsive' };
-  } finally {
-    await client.close().catch(() => {});
-  }
-}
-
 /**
  * Probes a local socket daemon without allocating or refreshing any browser lease via
- * authenticated `action: "ping"`. Only historical state records without `ping: true` may fall back
- * once to the legacy MCP handshake, and only when the peer immediately closes cleanly with zero
- * reply bytes on `action: "ping"`.
+ * authenticated `action: "ping"`.
  */
 async function probeSocketIdentity(
   conn: CliConnectionOverride,
-  options: { allowLegacyFallback?: boolean; pid?: number; retryBusyPipe?: boolean } = {},
+  options: { pid?: number; retryBusyPipe?: boolean } = {},
 ): Promise<{ status: 'alive' | 'dead' | 'unresponsive'; pid?: number }> {
   const maxAttempts = options.retryBusyPipe === false ? 0 : WIN_BUSY_PIPE_RETRY_DELAYS_MS.length;
   for (let attempt = 0; attempt <= maxAttempts; attempt++) {
-    const startedAt = Date.now();
     try {
       const { socket, reply } = await socketAuthExchange(
         conn.path,
@@ -432,16 +393,7 @@ async function probeSocketIdentity(
         return { status: 'unresponsive' };
       }
       if (isEndpointDefinitelyGone(error)) return { status: 'dead' };
-      const elapsedMs = Date.now() - startedAt;
-      const isImmediateEmptyClose =
-        error instanceof Error &&
-        (error as { emptyClose?: boolean }).emptyClose === true &&
-        elapsedMs < 300;
-      if (!isImmediateEmptyClose || options.allowLegacyFallback === false) {
-        return { status: 'unresponsive' };
-      }
-      // Pre-0.5.0 daemons close immediately with 0 bytes on unrecognized `action: "ping"`.
-      return probeLegacySocketIdentity(conn, options.pid);
+      return { status: 'unresponsive' };
     }
   }
   return { status: 'unresponsive' };
@@ -449,7 +401,7 @@ async function probeSocketIdentity(
 
 async function probeSocketConnection(
   conn: CliConnectionOverride,
-  options?: { allowLegacyFallback?: boolean; pid?: number },
+  options?: { pid?: number },
 ): Promise<boolean> {
   return (await probeSocketIdentity(conn, options)).status === 'alive';
 }
@@ -507,7 +459,7 @@ async function ensureDaemon(
   if (existing) {
     const probe = await probeSocketIdentity(
       { path: existing.path, token: existing.token },
-      { allowLegacyFallback: existing.ping !== true, pid: existing.pid },
+      { pid: existing.pid },
     );
     if (probe.status === 'alive') {
       if (launchFlags.length > 0) throw daemonRunningConflictError(existing.pid);
@@ -527,7 +479,7 @@ async function ensureDaemon(
     if (lockedExisting) {
       const probe = await probeSocketIdentity(
         { path: lockedExisting.path, token: lockedExisting.token },
-        { allowLegacyFallback: lockedExisting.ping !== true, pid: lockedExisting.pid },
+        { pid: lockedExisting.pid },
       );
       if (probe.status === 'alive') {
         if (launchFlags.length > 0) throw daemonRunningConflictError(lockedExisting.pid);
@@ -549,7 +501,7 @@ async function ensureDaemon(
     }
     const token = randomBytes(32).toString('base64url');
     const cliEntry = fileURLToPath(
-      new URL(import.meta.url.endsWith('.ts') ? '../mcp/cli.ts' : '../mcp/cli.js', import.meta.url),
+      new URL(import.meta.url.endsWith('.ts') ? './main.ts' : './main.js', import.meta.url),
     );
     const daemonExtensionFlags = resolveDaemonExtensionFlags(launchFlags);
     const child = spawn(
@@ -577,7 +529,6 @@ async function ensureDaemon(
       path: sockPath,
       token,
       startedAt: Date.now(),
-      ping: true,
     };
     const cleanupSpawnedChild = async (): Promise<void> => {
       const shutdown = await requestDaemonShutdown({ path: sockPath, token }, 1000, child.pid);
@@ -592,20 +543,28 @@ async function ensureDaemon(
     try {
       const deadline = Date.now() + 8000;
       let ready = false;
+      let exitedEarly = false;
       while (Date.now() < deadline) {
         const probe = await probeSocketIdentity(
           { path: sockPath, token },
-          { allowLegacyFallback: false, pid: child.pid, retryBusyPipe: false },
+          { pid: child.pid, retryBusyPipe: false },
         );
         if (probe.status === 'alive') {
           ready = true;
           break;
         }
-        if (!isPidAlive(child.pid)) break;
+        if (!isPidAlive(child.pid)) {
+          exitedEarly = true;
+          break;
+        }
         await delay(80);
       }
       if (!ready) {
-        throw new Error('Timed out waiting for stealthcdp background daemon to listen');
+        throw new Error(
+          exitedEarly
+            ? 'stealthcdp background daemon exited before listening (check launch flags, socket path permissions, or run "stealthcdp --mcp-transport socket" directly to inspect stderr)'
+            : 'Timed out waiting for stealthcdp background daemon to listen',
+        );
       }
       await writeDaemonStateAtomically(record);
       return record;
@@ -625,14 +584,15 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       );
     }
     const rec = await readDaemonRecord();
-    const alive = rec
-      ? await probeSocketConnection(
-          { path: rec.path, token: rec.token },
-          { allowLegacyFallback: rec.ping !== true, pid: rec.pid },
-        )
-      : false;
+    const probe = rec
+      ? await probeSocketIdentity({ path: rec.path, token: rec.token }, { pid: rec.pid })
+      : undefined;
     const info =
-      alive && rec ? { running: true, pid: rec.pid, path: rec.path } : { running: false };
+      rec && probe?.status === 'alive'
+        ? { running: true, pid: rec.pid, path: rec.path }
+        : rec && probe?.status === 'unresponsive'
+          ? { running: true, unresponsive: true, pid: rec.pid, path: rec.path }
+          : { running: false };
     return { exitCode: 0, stdout: JSON.stringify(info), data: info };
   }
   if (sub === 'stop') {
@@ -646,14 +606,16 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       await lstat(dirname(statePath));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-        return { exitCode: 0, stdout: JSON.stringify({ stopped: false }) };
+        const data = { stopped: false };
+        return { exitCode: 0, stdout: JSON.stringify(data), data };
       }
       throw error;
     }
     return withDaemonLock(async () => {
       const clearAndReturn = async (stopped: boolean): Promise<CliOutput> => {
         await rm(statePath, { force: true }).catch(() => {});
-        return { exitCode: 0, stdout: JSON.stringify({ stopped }) };
+        const data = { stopped };
+        return { exitCode: 0, stdout: JSON.stringify(data), data };
       };
       const raw = await readRawDaemonRecord();
       if (!raw || !isPidAlive(raw.pid)) return clearAndReturn(false);
@@ -670,7 +632,7 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
             ? await waitForPidExit(shutdown.pid, 7000)
             : !(await probeSocketConnection(
                 { path: raw.path, token: raw.token },
-                { allowLegacyFallback: raw.ping !== true, pid: raw.pid },
+                { pid: raw.pid },
               ));
         if (exited) return clearAndReturn(true);
         return {
@@ -682,7 +644,7 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       if (shutdown.reason === 'dead') return clearAndReturn(false);
       const probe = await probeSocketIdentity(
         { path: raw.path, token: raw.token },
-        { allowLegacyFallback: raw.ping !== true, pid: raw.pid },
+        { pid: raw.pid },
       );
       if (probe.status === 'dead') return clearAndReturn(false);
       if (probe.status === 'unresponsive') {

@@ -1,14 +1,14 @@
-import { mkdir, realpath } from 'node:fs/promises';
-import { extname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { extname } from 'node:path';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
 import { writeFileAtomic } from '../fs-utils.ts';
 import type { Tab } from '../page/tab.ts';
 import { bounded, type WaitOptions } from '../utils.ts';
+import { assertDirectDownloadDest, resolveContainedDownloadDir } from './artifacts.ts';
 import type { ToolExecution } from './execution.ts';
 import { markedScreenshot, renderMarksLegend, type LegendEntry } from './marks.ts';
-import type { McpOpsContext } from './operations.ts';
-import type { FrameTarget } from './session.ts';
+import type { McpOpsContext } from './ops/index.ts';
+import type { FrameTarget } from './policy.ts';
 import {
   EnrichedStepError,
   hasExplicitFrameTarget,
@@ -174,7 +174,10 @@ export function parseImageDimensions(
 }
 
 /** Validates and resolves `browser_screenshot` arguments into deterministic capture options. */
-export function resolveScreenshotOptions(args: ScreenshotArgs): ResolvedScreenshotOptions {
+export function resolveScreenshotOptions(
+  args: ScreenshotArgs,
+  options?: { fileLabel?: string },
+): ResolvedScreenshotOptions {
   const preset: ScreenshotPreset = args.preset ?? 'preview';
   const returnImage = args.returnImage ?? true;
   if (!returnImage && !args.saveAs) {
@@ -204,6 +207,7 @@ export function resolveScreenshotOptions(args: ScreenshotArgs): ResolvedScreensh
     throw new TypeError('Cannot combine "fullPage" with "ref" or "target"');
   }
 
+  const fileLabel = options?.fileLabel ?? '"saveAs"';
   const extFormat = args.saveAs ? expectedFormatForExtension(args.saveAs) : undefined;
   let format: ScreenshotFormat;
   if (args.marks) {
@@ -212,14 +216,14 @@ export function resolveScreenshotOptions(args: ScreenshotArgs): ResolvedScreensh
     }
     if (extFormat !== undefined && extFormat !== 'png') {
       throw new TypeError(
-        `"saveAs" extension for "${args.saveAs}" conflicts with "marks" (which requires format: "png")`,
+        `${fileLabel} extension for "${args.saveAs}" conflicts with "marks" (which requires format: "png")`,
       );
     }
     format = 'png';
   } else if (args.format !== undefined) {
     if (extFormat !== undefined && extFormat !== args.format) {
       throw new TypeError(
-        `"saveAs" extension for "${args.saveAs}" conflicts with format "${args.format}"`,
+        `${fileLabel} extension for "${args.saveAs}" conflicts with format "${args.format}"`,
       );
     }
     format = args.format;
@@ -292,24 +296,26 @@ async function captureScreenshot(
   tabAlias: string,
   resolved: ResolvedScreenshotOptions,
   waitStep: () => WaitOptions,
+  exec: ToolExecution,
+  signal: AbortSignal,
 ): Promise<CapturedScreenshot> {
   const { session } = ops;
   if (resolved.mode === 'marks') {
-    const marksWait = waitStep();
-    const marked = await bounded(
-      markedScreenshot(
-        session,
-        tabAlias,
-        resolved.marks!,
-        {
-          scale: resolved.scale,
-          maxWidth: resolved.maxWidth ?? null,
-          includeFrames: resolved.includeFrames,
-        },
-        marksWait.signal!,
-      ),
-      marksWait,
+    const marked = await exec.boundedSignal(
+      (marksSignal) =>
+        markedScreenshot(
+          session,
+          tabAlias,
+          resolved.marks!,
+          {
+            scale: resolved.scale,
+            maxWidth: resolved.maxWidth ?? null,
+            includeFrames: resolved.includeFrames,
+          },
+          marksSignal,
+        ),
       'Screenshot',
+      signal,
     );
     return {
       bytes: marked.image,
@@ -395,25 +401,8 @@ async function saveScreenshotFile(
     throw new Error('Saving screenshots requires downloadDir and non-readOnly mode');
   if (!name || sanitizeDownloadFilename(name, '') !== name)
     throw new TypeError('saveAs must be a plain file name');
-  commit?.signal?.throwIfAborted();
-  const resolvedDir = resolve(dir);
-  await mkdir(resolvedDir, { recursive: true });
-  commit?.signal?.throwIfAborted();
-  const realDir = await realpath(resolvedDir);
-  commit?.signal?.throwIfAborted();
-  const dest = resolve(realDir, name);
-  const rel = relative(realDir, dest);
-  if (
-    !rel ||
-    rel === '.' ||
-    rel === '..' ||
-    rel.includes('/') ||
-    rel.includes('\\') ||
-    rel.includes(sep) ||
-    isAbsolute(rel)
-  ) {
-    throw new TypeError('saveAs must be a plain file name');
-  }
+  const realDir = await resolveContainedDownloadDir(dir, () => commit?.signal?.throwIfAborted());
+  const dest = assertDirectDownloadDest(realDir, name, 'saveAs must be a plain file name');
   await writeFileAtomic(dest, bytes, 0o600, commit);
   return name;
 }
@@ -469,6 +458,21 @@ export async function opScreenshot(
   const resolved = resolveScreenshotOptions(args);
   const { session } = ops;
   const config = session.options;
+  if (resolved.saveAs) {
+    if (ops.effectiveReadOnly) {
+      throw new Error('Saving screenshots to disk is disabled in read-only mode');
+    }
+    if (!config.downloadDir) {
+      throw new Error(
+        'Saving screenshots requires the host to configure downloadDir (--download-dir)',
+      );
+    }
+    if (sanitizeDownloadFilename(resolved.saveAs, '') !== resolved.saveAs) {
+      throw new TypeError(
+        'saveAs must be a single safe filename without path separators or reserved characters',
+      );
+    }
+  }
   const tab = await exec.boundedSignal(
     (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
     'Resolving active tab',
@@ -477,7 +481,7 @@ export async function opScreenshot(
   const tabAlias = session.tabAlias(tab.id);
   const waitStep = exec.step(signal);
 
-  const captured = await captureScreenshot(ops, tab, tabAlias, resolved, waitStep);
+  const captured = await captureScreenshot(ops, tab, tabAlias, resolved, waitStep, exec, signal);
 
   if (captured.bytes.byteLength > MAX_ARCHIVE_SCREENSHOT_BYTES) {
     throw new RangeError(

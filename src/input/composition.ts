@@ -105,7 +105,7 @@ export class Composition {
   }
   private async captureFocus(): Promise<void> {
     const group = (this.group = 'scdp-composition-' + randomUUID());
-    this.action.release(() => this.action.releaseObjects(this.session, { objectGroup: group }));
+    this.action.release(() => this.action.releaseReadObjects(this.session, { objectGroup: group }));
     try {
       const { element, kind } = await this.resolveFocus(group, this.sender(false));
       if (!element) throw new ActionabilityError('Composition requires a focused element');
@@ -285,7 +285,7 @@ export class Composition {
         objectId: this.focus,
         returnByValue: true,
         functionDeclaration:
-          'function(){if(!this.isConnected)return false;let el=this,editor=this.isContentEditable;while(el){const root=el.getRootNode(),active=root.activeElement;if(active!==el&&!(editor&&el.contains(active)&&active.isContentEditable))return false;editor=false;if(root.host){el=root.host;continue}const view=root.defaultView;if(!view)return false;try{el=view.frameElement}catch{el=null}if(!el&&view!==view.top)return root.hasFocus()}return true}',
+          'function(){if(!this.isConnected)return false;const isOwnDesc=(host,node)=>{if(!node||node===host||!host.contains(node))return false;if(!node.isContentEditable)return false;for(let c=node;c&&c!==host;c=c.parentElement){if(c.getAttribute&&c.getAttribute("contenteditable")!==null)return false;}return true;};let el=this,editor=this.isContentEditable;while(el){const root=el.getRootNode(),active=root.activeElement;if(active!==el&&!(editor&&isOwnDesc(el,active)))return false;editor=false;if(root.host){el=root.host;continue}const view=root.defaultView;if(!view)return false;try{el=view.frameElement}catch{el=null}if(!el&&view!==view.top)return root.hasFocus()}return true}',
       },
       { mapStale: true },
     );

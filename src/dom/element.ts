@@ -12,13 +12,16 @@ import {
   type Result,
   type LedgerOptions,
 } from '../protocol/connection.ts';
-import { argument, checkException, valueOf, type Frame, type World } from '../page/frames.ts';
+import type { Frame, World } from '../page/frames.ts';
+import { argument } from '../page/js-handle.ts';
 import {
+  decodeRemoteValue,
   formatExceptionDetails,
   releaseObjectGroup,
   releaseRemoteObjects,
   resolveBackendNode,
   resolveBackendNodes,
+  throwEvaluationException,
   type ReleaseGroupRef,
   type ResolveNodeSend,
 } from '../page/runtime.ts';
@@ -29,19 +32,12 @@ import {
   discoverFrameClosedShadowRoots,
   type ClosedShadowRootEntry,
 } from './closed-shadow.ts';
-import {
-  decodeAttributes,
-  isOpaqueFrameHostTag,
-  isWheelMutableTag,
-  SCROLL_GEOMETRY_HELPERS_BODY,
-  viewportPointToPage,
-} from './hit-test.ts';
+import { viewportPointToPage } from './hit-test.ts';
 import {
   abortReason,
   bounded,
   budget,
   delay,
-  GRAPHEME_SEGMENTER,
   narrower,
   poll,
   scaleForMaxWidth,
@@ -56,69 +52,49 @@ import {
   isElementEnabled,
   isElementVisible,
   isInComposedTree,
-  prepareEditableElement,
   readElementControlValue,
   readPostEditControlInPage,
-  resolveEditableChildInPage,
   type CheckableInspection,
   type EditableChildTarget,
   type ElementValueCheck,
   type PostEditControlState,
 } from './browser-runtime.ts';
-import { query, type QueryOptions, type Selector } from './query.ts';
-import {
-  resolveEffectiveFillCadence,
-  validateFillCadence,
-  type FillCadence,
-  type InputCheckpoint,
-  type InputOptions,
-  type InputReport,
-} from '../input/behavior.ts';
+import type { QueryOptions, Selector } from './query.ts';
+import type { InputAction } from '../input/action.ts';
+import type { InputOptions, InputReport } from '../input/behavior.ts';
 export type { FillCadence, FillPolicyCadence } from '../input/behavior.ts';
-import type { KeyboardTypeOptions } from '../input/input.ts';
 import { targetCoordinate } from '../input/human.ts';
-type Point = { x: number; y: number };
+import { project, sessionRoot, unproject, type AncestorLayer, type Point } from './geometry.ts';
+export { project } from './geometry.ts';
+/** @internal */
+export { sessionRoot } from './geometry.ts';
+import {
+  fillElement,
+  selectElement,
+  typeElement,
+  type EditableHost,
+  type EditTargetReceipt,
+  type FillOptions,
+  type TypeOptions,
+} from './editable.ts';
+export type { ClearStrategy, FillOptions, TypeOptions } from './editable.ts';
+/** @internal */
+export { splitFillChunks, type EditTargetReceipt } from './editable.ts';
+import { wheelIntoView, type WheelScrollHost } from './wheel-scroll.ts';
+
 export interface ElementEvaluateOptions extends WaitOptions {
   /** Isolated by default; main exposes page-owned properties on the DOM wrapper. */
   world?: World;
 }
-/**
- * How `fill()` and `type({ replace: true })` clear existing content before writing:
- * - `'auto'` (default): uses DOM selection for standard visible `<input>`/`<textarea>` controls and
- *   platform Select-All (`Meta+a` on macOS, `Control+a` elsewhere) + `Backspace` for visually hidden
- *   or ARIA proxy `<textarea>` editors and `contenteditable` editing hosts.
- * - `'dom'`: always uses `el.select()` / Range selection.
- * - `'shortcut'`: always clears via platform Select-All (`Meta+a` on macOS, `Control+a` elsewhere)
- *   followed by `Backspace`.
- */
-export type ClearStrategy = 'auto' | 'dom' | 'shortcut';
-export interface FillOptions extends InputOptions {
-  /** How existing content is cleared before inserting text. Defaults to `'auto'`. */
-  clearStrategy?: ClearStrategy;
-  /**
-   * Text insertion cadence override (defaults to `tab.inputBehavior.policy.fillCadence`, which
-   * defaults to `'instant'`). `'instant'` issues one `Input.insertText`; `'chunked'` streams
-   * indent-safe word chunks via `Input.insertText` with light seeded jitter (configured via
-   * `InputPolicy.fillDelay`, default `[12, 36]` ms) and mid-insertion focus checks.
-   */
-  cadence?: FillCadence;
-  /** @internal Fail before mutating when wrapper redirection cannot resolve the inner editable node ID. */
-  requireResolvedChildIdentity?: boolean;
-}
-export interface TypeOptions extends KeyboardTypeOptions {
-  /** Select the whole value first, so the typed text replaces it. */
-  replace?: boolean;
-  /** Clearing strategy used when `replace: true`. Defaults to `'auto'`. */
-  clearStrategy?: ClearStrategy;
-  /** @internal Fail before mutating when wrapper redirection cannot resolve the inner editable node ID. */
-  requireResolvedChildIdentity?: boolean;
-}
+
 export interface SetCheckedResult {
   changed: boolean;
   /** What was clicked; absent when the input already had the requested state. */
   clicked?: 'control' | 'label';
 }
+
 export type DragMode = 'auto' | 'pointer' | 'html5';
+
 export interface DragOptions extends InputOptions {
   /**
    * Drag dispatch mode:
@@ -131,139 +107,15 @@ export interface DragOptions extends InputOptions {
   mode?: 'auto' | 'pointer' | 'html5';
   steps?: number;
 }
+
 let objectGroupId = 0;
 /** The budget of an element operation outside an input action, shared by its CDP steps. */
 const operation = new AsyncLocalStorage<() => WaitOptions>();
-/** How long human-mode scrolling wheels toward an element before Chrome finishes. */
-const WHEEL_INTO_VIEW = 3000;
-const DEFAULT_FILL_CHUNK_SIZE: [number, number] = [12, 28];
-const INTRA_LINE_BREAK_RE = /^[ \t,;)}\].]$/;
-const OPEN_DELIMITER_RE = /^[({["'`]$/;
-const isLineBreakCluster = (cluster: string): boolean =>
-  cluster === '\n' || cluster === '\r' || cluster === '\r\n';
-const DEFAULT_MAX_AUTO_CHUNKS = 45;
-/** @internal */
-export function splitFillChunks(
-  text: string,
-  chunkSize: [number, number] = DEFAULT_FILL_CHUNK_SIZE,
-  rand: () => number = Math.random,
-  autoChunkSize = false,
-  maxAutoChunks = DEFAULT_MAX_AUTO_CHUNKS,
-): string[] {
-  const cps = Array.from(GRAPHEME_SEGMENTER.segment(text), (s) => s.segment);
-  const n = cps.length;
-  if (n === 0) return [];
-  let [minSize, maxSize] = chunkSize;
-  if (autoChunkSize && n > 700) {
-    const target = Math.ceil(n / Math.max(1, maxAutoChunks - 5));
-    minSize = Math.max(minSize, Math.round(target * 0.7));
-    maxSize = Math.max(maxSize, Math.round(target * 1.3));
-  }
-  // Precompute leading-indentation positions and last non-whitespace index in O(N) so we never cut
-  // adjacent to a newline, inside leading line indentation (auto-indent stacking), immediately
-  // after an opening bracket/quote (auto-close pairing), or leaving a 1-grapheme tail chunk.
-  const inLeadingIndent = new Uint8Array(n);
-  let leading = true;
-  let lastNonWs = -1;
-  for (let i = 0; i < n; i++) {
-    const ch = cps[i]!;
-    inLeadingIndent[i] = leading ? 1 : 0;
-    if (isLineBreakCluster(ch)) {
-      leading = true;
-    } else if (ch !== ' ' && ch !== '\t') {
-      leading = false;
-      lastNonWs = i;
-    }
-  }
-  const avoidSingleCharChunk = minSize >= 2;
-  const isForbiddenCut = (cut: number): boolean => {
-    if (cut <= 0 || cut >= n || cut > lastNonWs) return true;
-    if (avoidSingleCharChunk && cut >= n - 1) return true;
-    const prev = cps[cut - 1]!;
-    const next = cps[cut]!;
-    if (isLineBreakCluster(prev) || isLineBreakCluster(next)) return true;
-    if (inLeadingIndent[cut]) return true;
-    if (OPEN_DELIMITER_RE.test(prev)) return true;
-    return false;
-  };
-  const chunks: string[] = [];
-  let offset = 0;
-  while (offset < n) {
-    const span = minSize + Math.floor(rand() * (maxSize - minSize + 1));
-    if (offset + span >= n) {
-      chunks.push(cps.slice(offset).join(''));
-      break;
-    }
-    const target = offset + span;
-    const minBreak = offset + Math.max(avoidSingleCharChunk ? 2 : 1, Math.floor(span * 0.6));
-    const maxBreak = Math.min(n - 1, offset + Math.ceil(span * 1.25));
-    let cut = -1;
-    // 1. Prefer an intra-line word/punctuation boundary near target.
-    for (let idx = target; idx <= maxBreak; idx++) {
-      if (INTRA_LINE_BREAK_RE.test(cps[idx - 1]!) && !isForbiddenCut(idx)) {
-        cut = idx;
-        break;
-      }
-    }
-    if (cut === -1) {
-      for (let idx = target - 1; idx >= minBreak; idx--) {
-        if (INTRA_LINE_BREAK_RE.test(cps[idx - 1]!) && !isForbiddenCut(idx)) {
-          cut = idx;
-          break;
-        }
-      }
-    }
-    // 2. Otherwise take target if safe, or advance forward past any newline + leading indent + first token.
-    if (cut === -1) {
-      if (!isForbiddenCut(target)) {
-        cut = target;
-      } else {
-        for (let idx = target + 1; idx < n; idx++) {
-          if (!isForbiddenCut(idx)) {
-            if (INTRA_LINE_BREAK_RE.test(cps[idx - 1]!)) {
-              cut = idx;
-              break;
-            }
-            if (cut === -1) cut = idx;
-            // Keep extending a short distance to finish the current identifier/token if possible.
-            if (idx - cut >= 12) break;
-          }
-        }
-      }
-    }
-    if (cut === -1 || cut <= offset) {
-      chunks.push(cps.slice(offset).join(''));
-      break;
-    }
-    chunks.push(cps.slice(offset, cut).join(''));
-    offset = cut;
-  }
-  if (!autoChunkSize || chunks.length <= maxAutoChunks) return chunks;
-  // Coalesce adjacent chunks (removing boundaries never introduces forbidden cuts).
-  const merged: string[] = [];
-  const targetMerged = Math.max(maxSize, Math.ceil(n / maxAutoChunks));
-  for (const piece of chunks) {
-    const prev = merged.at(-1);
-    if (prev !== undefined && prev.length + piece.length <= targetMerged) {
-      merged[merged.length - 1] = prev + piece;
-    } else {
-      merged.push(piece);
-    }
-  }
-  return merged;
-}
+
 function isNoLayoutActionability(error: unknown): boolean {
   return error instanceof ActionabilityError && isNoLayoutObject(error.cause);
 }
-/** @internal Per-element outcome from `batchEvaluateIsolated()`. */
-type BatchProbeResult<T> = { ok: true; value: T } | { ok: false; stale: true };
-/** @internal Filter-probe fields returned per element by `batchProbeFilterChunks()`. */
-interface ElementFilterProbe {
-  text?: string;
-  visible?: boolean;
-  enabled?: boolean;
-}
-const PROBE_FILTER_DECLARATION = `function(spec,...els){const isVisible=(${isElementVisible.toString()});const isEnabled=(${isElementEnabled.toString()});return els.map(el=>{if(!el||!el.isConnected)return{ok:false,stale:true};const value={};if(spec.text)value.text=el.textContent??'';if(spec.visible)value.visible=isVisible(el);if(spec.enabled)value.enabled=isEnabled(el);return{ok:true,value}})}`;
+
 const HIT_POINT_FAST_DECLARATION = `function(el, { x, y }) { const target = el.nodeType === 3 ? (el.parentElement ?? (el.parentNode && el.parentNode.nodeType === 11 ? el.parentNode.host : null)) : el; if (!target) return false; const hit = target.getRootNode().elementFromPoint(x, y); return (${checkComposedHit.toString()})(hit, el); }`;
 const HIT_OBJECT_FAST_DECLARATION = `function(hit){const check=(${checkComposedHit.toString()});const res=check(hit,this);if(res==="closed-shadow")return "closed-shadow";return res===true}`;
 const LOCAL_POINT_DECLARATION = `function(el, { u, v, requireEnabled, requireHit }) {
@@ -348,19 +200,7 @@ const LOCAL_POINT_DECLARATION = `function(el, { u, v, requireEnabled, requireHit
     v: (y - rect.top) / rect.height,
   };
 }`;
-const READ_WHEEL_BOX_DECLARATION = `function(...__scdp_a){if(!this.isConnected)return null;const __scdp_start=0;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}${SCROLL_GEOMETRY_HELPERS_BODY}const el=this;const r=el.getBoundingClientRect();const doc=el.ownerDocument||document;const scrollingEl=doc.scrollingElement||doc.documentElement||doc.body;const isViewportProp=n=>n===scrollingEl||__scdp_isViewportPropagated(n,doc);let scrollEl=null;let canScrollX=false,canScrollY=false;let escapingFixed=getComputedStyle(el).position==='fixed';for(let n=__scdp_composedParent(el);n;n=__scdp_composedParent(n)){if(n.nodeType!==1)continue;const s=getComputedStyle(n);if(escapingFixed){if(!__scdp_isFixedContainingBlock(s))continue;escapingFixed=false;}if(!isViewportProp(n)){const ox=s.overflowX||s.overflow||'visible';const oy=s.overflowY||s.overflow||'visible';const sx=__scdp_scrollOverflow(ox)&&n.scrollWidth>n.clientWidth+1;const sy=__scdp_scrollOverflow(oy)&&n.scrollHeight>n.clientHeight+1;if(sx||sy){scrollEl=n;canScrollX=sx;canScrollY=sy;break;}}if(s.position==='fixed')escapingFixed=true;}if(!scrollEl){canScrollX=Boolean(scrollingEl&&scrollingEl.scrollWidth>innerWidth+1);canScrollY=Boolean(scrollingEl&&scrollingEl.scrollHeight>innerHeight+1);}let left=0,top=0,right=innerWidth,bottom=innerHeight;if(scrollEl){const cr=scrollEl.getBoundingClientRect();left=Math.max(0,cr.left+(scrollEl.clientLeft||0));top=Math.max(0,cr.top+(scrollEl.clientTop||0));right=Math.min(innerWidth,cr.left+(scrollEl.clientLeft||0)+(scrollEl.clientWidth>0?scrollEl.clientWidth:cr.width));bottom=Math.min(innerHeight,cr.top+(scrollEl.clientTop||0)+(scrollEl.clientHeight>0?scrollEl.clientHeight:cr.height));let clipEscaping=getComputedStyle(scrollEl).position==='fixed';for(let n=__scdp_composedParent(scrollEl);n;n=__scdp_composedParent(n)){if(n.nodeType!==1||isViewportProp(n))continue;const s=getComputedStyle(n);if(clipEscaping){if(!__scdp_isFixedContainingBlock(s))continue;clipEscaping=false;}const ox=s.overflowX||s.overflow||'visible';const oy=s.overflowY||s.overflow||'visible';if(__scdp_clipOverflow(ox)||__scdp_clipOverflow(oy)){const nr=n.getBoundingClientRect();if(__scdp_clipOverflow(ox)){left=Math.max(left,nr.left+(n.clientLeft||0));right=Math.min(right,nr.left+(n.clientLeft||0)+(n.clientWidth>0?n.clientWidth:nr.width));}if(__scdp_clipOverflow(oy)){top=Math.max(top,nr.top+(n.clientTop||0));bottom=Math.min(bottom,nr.top+(n.clientTop||0)+(n.clientHeight>0?n.clientHeight:nr.height));}}if(s.position==='fixed')clipEscaping=true;}}const scrollerClippedOut=Boolean(scrollEl&&(right<=left||bottom<=top));return {x:r.left+r.width/2,y:r.top+r.height/2,w: innerWidth,h: innerHeight,hasBox:r.width>0||r.height>0||el.getClientRects().length>0,canScrollX,canScrollY,scrollerClippedOut,scrollArea:right>left&&bottom>top?{x:left,y:top,w:right-left,h:bottom-top}:{x:0,y:0,w:innerWidth,h:innerHeight}};}`;
-const CHECK_WHEEL_TARGET_SAFE_DECLARATION = `function(...__scdp_a){const hit=__scdp_a[0],dx=__scdp_a[1],dy=__scdp_a[2];const __scdp_start=3;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}${SCROLL_GEOMETRY_HELPERS_BODY}if(!this.isConnected||!hit||!hit.isConnected)return false;const doc=this.ownerDocument||document;const root=doc.scrollingElement||doc.documentElement||doc.body;const canScrollAxis=(el,delta,horizontal)=>{if(!delta)return false;if(el===root){return horizontal?(el.scrollWidth>innerWidth+1):(el.scrollHeight>innerHeight+1);}const s=getComputedStyle(el);const o=horizontal?(s.overflowX||s.overflow||"visible"):(s.overflowY||s.overflow||"visible");if(!__scdp_scrollOverflow(o))return false;const max=horizontal?(el.scrollWidth-el.clientWidth):(el.scrollHeight-el.clientHeight);if(max<=1)return false;const pos=horizontal?el.scrollLeft:el.scrollTop;return delta>0?(pos<max-1):(pos>1);};const scrollerFor=(start,initialEscaping)=>{let escaping=initialEscaping;for(let n=start;n;n=__scdp_composedParent(n)){if(n.nodeType!==1)continue;const s=getComputedStyle(n);if(escaping){if(!__scdp_isFixedContainingBlock(s))continue;escaping=false;}if(n===root)return root;if(canScrollAxis(n,dx,true)||canScrollAxis(n,dy,false))return n;if(s.position==="fixed")escaping=true;}return root;};const targetScroller=scrollerFor(__scdp_composedParent(this),getComputedStyle(this).position==="fixed");const hitStart=hit.nodeType===1?hit:__scdp_composedParent(hit);const hitScroller=scrollerFor(hitStart,false);return hitScroller===targetScroller;}`;
-interface WheelBox {
-  x: number;
-  y: number;
-  w: number;
-  h: number;
-  hasBox?: boolean;
-  canScrollX?: boolean;
-  canScrollY?: boolean;
-  scrollerClippedOut?: boolean;
-  scrollArea?: { x: number; y: number; w: number; h: number };
-}
+
 interface LocalPointState {
   valid: boolean;
   closedShadowHitCheck: boolean;
@@ -370,227 +210,7 @@ interface LocalPointState {
   u: number;
   v: number;
 }
-async function* batchEvaluateDeclarationChunks<T, A>(
-  elements: readonly Element[],
-  functionDeclaration: string,
-  arg: A,
-  options: WaitOptions = {},
-  chunkSize = 256,
-): AsyncGenerator<{ offset: number; results: Array<BatchProbeResult<T>> }, void, void> {
-  if (!elements.length) return;
-  const first = elements[0]!;
-  const { frame, session, generation } = first;
-  for (const el of elements) {
-    el.assertValid();
-    if (el.frame !== frame || el.session !== session || el.generation !== generation)
-      throw new StaleElementError('Element belongs to an expired document/session', {
-        reason: 'context-gone',
-      });
-  }
-  const step = budget(options, 'batch element probe');
-  const context = await frame.context('isolated', step());
-  const resolveSend: ResolveNodeSend = (params, opts) =>
-    session.sendWith('DOM.resolveNode', opts, params);
-  for (let offset = 0; offset < elements.length; offset += chunkSize) {
-    const chunk = elements.slice(offset, offset + chunkSize);
-    const group: ReleaseGroupRef & { released: boolean } = {
-      name: `scdp-batch-${++objectGroupId}`,
-      released: false,
-    };
-    let chunkResults: Array<BatchProbeResult<T>>;
-    try {
-      const resolved = await resolveBackendNodes(
-        resolveSend,
-        chunk.map((el) => el.backendNodeId),
-        { session, wait: step(), group, objectGroup: group.name, executionContextId: context },
-      );
-      const validIndices: number[] = [];
-      const objectIds: string[] = [];
-      for (let i = 0; i < resolved.length; i++) {
-        const objectId = resolved[i];
-        if (objectId) {
-          validIndices.push(i);
-          objectIds.push(objectId);
-        }
-      }
-      chunkResults = Array.from({ length: chunk.length }, () => ({
-        ok: false,
-        stale: true,
-      }));
-      if (objectIds.length) {
-        first.assertValid();
-        const call = await session.sendWith('Runtime.callFunctionOn', step(), {
-          executionContextId: context,
-          objectGroup: group.name,
-          functionDeclaration,
-          arguments: [argument(arg), ...objectIds.map((objectId) => ({ objectId }))],
-          returnByValue: true,
-        });
-        checkException(call);
-        first.assertValid();
-        const values = valueOf(call.result) as Array<BatchProbeResult<T>>;
-        for (let j = 0; j < validIndices.length; j++)
-          chunkResults[validIndices[j]!] = values[j] ?? { ok: false, stale: true };
-      }
-    } finally {
-      group.released = true;
-      void releaseObjectGroup(session, group.name);
-    }
-    yield { offset, results: chunkResults };
-  }
-}
-/**
- * @internal Streams per-chunk isolated-world filter probes (`text`, `visible`, `enabled`) using
- * the single-source-of-truth predicates in `browser-runtime.ts`.
- */
-export function batchProbeFilterChunks(
-  elements: readonly Element[],
-  spec: { text: boolean; visible: boolean; enabled: boolean },
-  options: WaitOptions = {},
-  chunkSize = 256,
-): AsyncGenerator<
-  { offset: number; results: Array<BatchProbeResult<ElementFilterProbe>> },
-  void,
-  void
-> {
-  return batchEvaluateDeclarationChunks<ElementFilterProbe, typeof spec>(
-    elements,
-    PROBE_FILTER_DECLARATION,
-    spec,
-    options,
-    chunkSize,
-  );
-}
-/**
- * @internal Streams per-chunk isolated-world evaluations across `elements` of the same frame so
- * callers that already satisfied their target index (`first()` / `nth()`) or found a visible item
- * stop before resolving later chunks.
- */
-export function batchEvaluateIsolatedChunks<T, A = undefined>(
-  elements: readonly Element[],
-  fn: (element: HTMLElement, arg: A) => T,
-  arg: A,
-  options: WaitOptions = {},
-  chunkSize = 256,
-): AsyncGenerator<{ offset: number; results: Array<BatchProbeResult<T>> }, void, void> {
-  return batchEvaluateDeclarationChunks<T, A>(
-    elements,
-    `function(arg, ...els){const fn=(${fn.toString()});return els.map(el=>!el||!el.isConnected?{ok:false,stale:true}:{ok:true,value:fn(el,arg)})}`,
-    arg,
-    options,
-    chunkSize,
-  );
-}
-/**
- * @internal Evaluates `fn(element, arg)` across elements of the same frame in one isolated-world
- * call per chunk, sharing one objectGroup and one parallel `DOM.resolveNode` wave. Detached or
- * vanished nodes are reported per index rather than discarding valid results in the same batch.
- */
-export async function batchEvaluateIsolated<T, A = undefined>(
-  elements: readonly Element[],
-  fn: (element: HTMLElement, arg: A) => T,
-  arg: A,
-  options: WaitOptions = {},
-): Promise<Array<BatchProbeResult<T>>> {
-  const results: Array<BatchProbeResult<T>> = [];
-  for await (const chunk of batchEvaluateIsolatedChunks(elements, fn, arg, options))
-    results.push(...chunk.results);
-  return results;
-}
-interface QuadHomography {
-  x0: number;
-  y0: number;
-  a: number;
-  b: number;
-  d: number;
-  e: number;
-  g: number;
-  h: number;
-}
-function quadHomography(
-  q: number[],
-  width: number,
-  height: number,
-): QuadHomography | 'invalid' | 'degenerate' {
-  if (q.length !== 8 || width <= 0 || height <= 0) return 'invalid';
-  const [x0, y0, x1, y1, x2, y2, x3, y3] = q as [
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-    number,
-  ];
-  const dx1 = x1 - x2,
-    dx2 = x3 - x2,
-    dx3 = x0 - x1 + x2 - x3,
-    dy1 = y1 - y2,
-    dy2 = y3 - y2,
-    dy3 = y0 - y1 + y2 - y3;
-  const det = dx1 * dy2 - dx2 * dy1;
-  if (!Number.isFinite(det) || Math.abs(det) < 1e-12) return 'degenerate';
-  const affine = Math.abs(dx3) + Math.abs(dy3) < 1e-8;
-  const g = affine ? 0 : (dx3 * dy2 - dx2 * dy3) / det;
-  const h = affine ? 0 : (dx1 * dy3 - dx3 * dy1) / det;
-  return {
-    x0,
-    y0,
-    a: x1 - x0 + g * x1,
-    b: x3 - x0 + h * x3,
-    d: y1 - y0 + g * y1,
-    e: y3 - y0 + h * y3,
-    g,
-    h,
-  };
-}
-/** @internal Walks up in-process ancestors to the root frame sharing `frame.session`. */
-export function sessionRoot(frame: Frame): Frame {
-  let current = frame;
-  while (current.parent?.session === current.session) current = current.parent;
-  return current;
-}
-/** Maps viewport coordinates through a perspective transformed iframe content quad. */
-export function project(point: Point, width: number, height: number, q: number[]): Point {
-  const m = quadHomography(q, width, height);
-  if (m === 'invalid') throw new ActionabilityError('Invalid frame geometry');
-  if (m === 'degenerate') throw new ActionabilityError('Degenerate frame transform');
-  const u = point.x / width,
-    v = point.y / height,
-    z = m.g * u + m.h * v + 1;
-  const result = {
-    x: (m.a * u + m.b * v + m.x0) / z,
-    y: (m.d * u + m.e * v + m.y0) / z,
-  };
-  if (!Number.isFinite(result.x) || !Number.isFinite(result.y))
-    throw new ActionabilityError('Degenerate frame transform');
-  return result;
-}
-/** Inverse of `project()`: maps parent viewport coordinates back into an iframe's viewport. */
-function unproject(point: Point, width: number, height: number, q: number[]): Point | undefined {
-  const m = quadHomography(q, width, height);
-  if (typeof m === 'string') return undefined;
-  const m00 = m.a - m.g * point.x,
-    m01 = m.b - m.h * point.x,
-    m10 = m.d - m.g * point.y,
-    m11 = m.e - m.h * point.y;
-  const invDet = m00 * m11 - m01 * m10;
-  if (!Number.isFinite(invDet) || Math.abs(invDet) < 1e-12) return undefined;
-  const rx = point.x - m.x0,
-    ry = point.y - m.y0;
-  const u = (rx * m11 - m01 * ry) / invDet,
-    v = (m00 * ry - rx * m10) / invDet;
-  if (!Number.isFinite(u) || !Number.isFinite(v)) return undefined;
-  return { x: u * width, y: v * height };
-}
-interface AncestorLayer {
-  root: Frame;
-  parent: Frame;
-  backendNodeId: Protocol.DOM.BackendNodeId;
-  ownerQuad: number[];
-  size: { width: number; height: number };
-}
+
 export class Element {
   readonly frame: Frame;
   readonly backendNodeId: Protocol.DOM.BackendNodeId;
@@ -601,16 +221,7 @@ export class Element {
   /** @internal Document loader ID at element creation (preserved across BFCache restores). */
   readonly loaderId: string;
   private readonly activeGroups = new Map<string, ReleaseGroupRef>();
-  /** @internal True when the most recent `fill()` / `type()` targeted a virtualized proxy `<textarea>`. */
-  lastEditableWasProxy = false;
-  /** @internal Exact DOM path to the child control when the most recent `fill()` / `type()` resolved a wrapper. */
-  lastEditableChildTarget?: EditableChildTarget;
-  /** @internal Exact child `Element` (`backendNodeId`) when the most recent `fill()` / `type()` resolved a wrapper. */
-  lastEditedElement?: Element;
-  /** @internal True when wrapper editing resolved to an inner child whose `backendNodeId` could not be pinned. */
-  lastEditedChildIdentityLost = false;
-  /** @internal True when the most recent `select()` completed without mutating selection or dispatching events. */
-  lastSelectNoOp = false;
+
   constructor(
     frame: Frame,
     backendNodeId: Protocol.DOM.BackendNodeId,
@@ -624,6 +235,7 @@ export class Element {
     this.documentCommit = frame.documentCommit;
     this.loaderId = frame.loaderId;
   }
+
   /** @internal */
   assertValid(): void {
     if (this.frame.detached)
@@ -639,6 +251,7 @@ export class Element {
         reason: 'context-gone',
       });
   }
+
   private send<M extends Command>(
     session: Session,
     method: M,
@@ -651,6 +264,7 @@ export class Element {
     const sending = action.send(session, method, ...params);
     return own ? bounded(sending, own, 'Element read') : sending;
   }
+
   private sendObserved<M extends Command>(
     session: Session,
     method: M,
@@ -664,6 +278,7 @@ export class Element {
     const sending = action.sendObserved(session, method, { onSent }, ...params);
     return own ? bounded(sending, own, 'Element read') : sending;
   }
+
   private async sendNode<M extends Command>(
     method: M,
     params: Params<M>[0],
@@ -693,6 +308,7 @@ export class Element {
       throw error;
     }
   }
+
   private sendResolve(session: Session): ResolveNodeSend {
     return (params, opts) => {
       const action = this.frame.tab.inputBehavior.current;
@@ -705,11 +321,13 @@ export class Element {
       return own ? bounded(sending, own, 'Element read') : sending;
     };
   }
+
   private async releaseGroup(objectGroup: string): Promise<void> {
     const action = this.frame.tab.inputBehavior.current;
     if (action) await action.releaseReadObjects(this.session, { objectGroup });
     else await releaseObjectGroup(this.session, objectGroup);
   }
+
   /**
    * The remaining budget of the current input action and operation. Nested input calls take this,
    * not the caller's options: the action already calls the caller's guard at each checkpoint.
@@ -721,16 +339,22 @@ export class Element {
     const outer = action?.step();
     return outer && own ? narrower(outer, own) : (outer ?? own ?? {});
   }
-  private async input<T>(name: string, options: InputOptions, task: () => Promise<T>): Promise<T> {
+
+  private async input<T>(
+    name: string,
+    options: InputOptions,
+    task: (action: InputAction) => Promise<T>,
+  ): Promise<T> {
     let result!: T;
     await this.frame.tab.inputBehavior.action(name, options, async (action) => {
       this.assertValid();
       for (let frame: Frame | undefined = this.frame; frame; frame = frame.parent)
         action.watch(frame.session, frame.id);
-      result = await task();
+      result = await task(action);
     });
     return result;
   }
+
   /**
    * Runs `fn` with a handle to the element in the selected world (isolated by default). Objects
    * that `fn` creates in `group` are released together with the handle.
@@ -745,6 +369,7 @@ export class Element {
       this.withWorldObject(options.world ?? 'isolated', (objectId, group) => fn(objectId, group)),
     );
   }
+
   /** Internal probes never inherit the world selected by a public evaluation. */
   private withIsolatedObject<T>(
     fn: (objectId: string, group: string, context: number) => Promise<T>,
@@ -752,6 +377,7 @@ export class Element {
   ): Promise<T> {
     return this.withWorldObject('isolated', fn, checkConnected);
   }
+
   private async withWorldObject<T>(
     world: World,
     fn: (objectId: string, group: string, context: number) => Promise<T>,
@@ -798,6 +424,7 @@ export class Element {
       await this.releaseGroup(group.name);
     }
   }
+
   private evaluateDeclaration<T = unknown, A = unknown>(
     declaration: string,
     arg?: A,
@@ -830,14 +457,15 @@ export class Element {
               });
             }
           }
-          checkException(result);
+          throwEvaluationException(result);
           this.assertValid();
-          return valueOf(result.result) as T;
+          return decodeRemoteValue(result.result) as T;
         },
         false,
       ),
     );
   }
+
   async evaluate<T = unknown, A = unknown>(
     fn: (element: HTMLElement, arg: A) => T | Promise<T>,
     arg?: A,
@@ -856,12 +484,14 @@ export class Element {
       options.onSent,
     );
   }
+
   private evaluateIsolated<T = unknown, A = unknown>(
     fn: (element: HTMLElement, arg: A) => T | Promise<T>,
     arg?: A,
   ): Promise<T> {
     return this.evaluate(fn, arg, { world: 'isolated' });
   }
+
   /** Runs a read under one timeout and signal shared by all of its CDP requests. */
   private read<T>(label: string, options: WaitOptions, fn: () => Promise<T>): Promise<T> {
     if (options.timeout === undefined && !options.signal) return fn();
@@ -869,17 +499,21 @@ export class Element {
       outer = operation.getStore();
     return operation.run(outer ? () => narrower(outer(), own()) : own, fn);
   }
+
   async text(options: WaitOptions = {}): Promise<string> {
     return this.read('text', options, () => this.evaluateIsolated((el) => el.textContent ?? ''));
   }
+
   async html(options: WaitOptions = {}): Promise<string> {
     return this.read('html', options, () => this.evaluateIsolated((el) => el.outerHTML));
   }
+
   async attribute(name: string, options: WaitOptions = {}): Promise<string | null> {
     return this.read('attribute', options, () =>
       this.evaluateIsolated((el, key) => el.getAttribute(key), name),
     );
   }
+
   /**
    * Read-only visibility probe aligned with actionability checks (computed `display`/`visibility`,
    * composed-tree `checkVisibility({ visibilityProperty: true })`, and non-empty bounding box).
@@ -887,6 +521,7 @@ export class Element {
   async isVisible(options: WaitOptions = {}): Promise<boolean> {
     return this.read('isVisible', options, () => this.evaluateIsolated(isElementVisible));
   }
+
   /**
    * Read-only enabled probe aligned with `click()` and `setChecked()` (`:disabled`, including
    * ancestor `<fieldset disabled>`, and `aria-disabled="true"`).
@@ -894,11 +529,13 @@ export class Element {
   async isEnabled(options: WaitOptions = {}): Promise<boolean> {
     return this.read('isEnabled', options, () => this.evaluateIsolated(isElementEnabled));
   }
+
   private async inspectCheckable(message: string): Promise<CheckableInspection> {
     const result = await this.evaluateIsolated(inspectCheckableElement);
     if (!result.ok) throw new ActionabilityError(message);
     return result;
   }
+
   /**
    * Read-only checked probe for native checkboxes/radios and ARIA checkable elements
    * (`role="checkbox"|"radio"|"switch"|"menuitemcheckbox"|"menuitemradio"` or explicit
@@ -915,23 +552,29 @@ export class Element {
       ),
     );
   }
+
   /** Reads the current masked/typed value of a form or editable element in one isolated-world call. */
   async readControlValue(options: WaitOptions = {}): Promise<string | boolean | string[] | null> {
     return this.read('readControlValue', options, () =>
       this.evaluateIsolated(readElementControlValue),
     );
   }
-  /** @internal Reads the edited control's value and proxy-buffer state, following the exact edited child identity when fill/type resolved a wrapper. */
-  async readPostEditControlState(options: WaitOptions = {}): Promise<PostEditControlState> {
-    if (this.lastEditedElement) {
-      return this.lastEditedElement.read('readControlValue', options, () =>
-        this.lastEditedElement!.evaluateIsolated(readPostEditControlInPage),
+
+  /** @internal Reads the edited control's value and proxy-buffer state, following `editTarget` when fill/type resolved a wrapper. */
+  async readPostEditControlState(
+    options: WaitOptions = {},
+    editTarget?: EditTargetReceipt,
+  ): Promise<PostEditControlState> {
+    if (editTarget?.editedElement) {
+      return editTarget.editedElement.read('readControlValue', options, () =>
+        editTarget.editedElement!.evaluateIsolated(readPostEditControlInPage),
       );
     }
     return this.read('readControlValue', options, () =>
-      this.evaluateIsolated(readPostEditControlInPage, this.lastEditableChildTarget),
+      this.evaluateIsolated(readPostEditControlInPage, editTarget?.childTarget),
     );
   }
+
   async describe(options: WaitOptions = {}): Promise<Protocol.DOM.Node> {
     return this.read('describe', options, async () => {
       this.assertValid();
@@ -944,13 +587,16 @@ export class Element {
       ).node;
     });
   }
+
   async queryAll(selector: Selector, options?: QueryOptions): Promise<Element[]> {
     this.assertValid();
-    return query(this.frame, selector, options, this.backendNodeId);
+    return this.frame.queryScoped(selector, options, this.backendNodeId);
   }
+
   async query(selector: Selector, options?: QueryOptions): Promise<Element | undefined> {
     return (await this.queryAll(selector, { ...options, limit: 1 }))[0];
   }
+
   /**
    * One input action: the timeout, signal and guard cover reading the state, waiting while the
    * control is disabled, the click and waiting up to 1 s for the requested state. Supports native
@@ -1011,6 +657,7 @@ export class Element {
       return { changed: true, clicked: label ? 'label' : 'control' };
     });
   }
+
   /** The first rendered label of a control that a click at its center would not reach. */
   private labelToClick(): Promise<Element | undefined> {
     const declaration = `function(){const isVisible=(${isElementVisible.toString()});const inside=(${isInComposedTree.toString()});const box=target=>isVisible(target)?target.getBoundingClientRect():undefined;const el=this;const r=box(el);if(r){const x=r.left+r.width/2,y=r.top+r.height/2;const hit=el.getRootNode().elementFromPoint(x,y);if(inside(hit,el))return null;}return Array.from(el.labels??[]).find(label=>box(label))??null;}`;
@@ -1020,7 +667,7 @@ export class Element {
         functionDeclaration: declaration,
         objectGroup,
       });
-      checkException(result);
+      throwEvaluationException(result);
       if (!result.result.objectId) return undefined;
       const { node } = await this.send(this.session, 'DOM.describeNode', {
         objectId: result.result.objectId,
@@ -1028,6 +675,7 @@ export class Element {
       return new Element(this.frame, node.backendNodeId, this.generation, this.session);
     });
   }
+
   async screenshot(
     options: WaitOptions & {
       path?: string;
@@ -1111,6 +759,7 @@ export class Element {
       });
     });
   }
+
   private async projectToTabViewport(
     points: Point[],
     opts: { checkBoundsIndex?: number; requireHit?: boolean; throwNoLayout?: boolean } = {},
@@ -1163,12 +812,14 @@ export class Element {
     }
     return { points: current, layers };
   }
+
   async focus(options: WaitOptions = {}): Promise<void> {
     await this.read('focus', options, async () => {
       this.assertValid();
       await this.sendNode('DOM.focus', { backendNodeId: this.backendNodeId });
     });
   }
+
   async upload(files: string[], options: InputOptions = {}): Promise<void> {
     await this.read('upload', options, async () => {
       if (options.signal?.aborted) throw abortReason(options.signal);
@@ -1190,6 +841,7 @@ export class Element {
       );
     });
   }
+
   private async localPoint(
     u = 0.5,
     v = 0.5,
@@ -1247,6 +899,7 @@ export class Element {
       ),
     };
   }
+
   /**
    * Re-verifies an exact root-viewport press coordinate (such as a `pointerGrid`-snapped
    * `checkpoint`) across every ancestor frame and inside the target OOPIF without moving the mouse.
@@ -1276,6 +929,7 @@ export class Element {
     }
     return this.unobscuredInSession(this.session, current);
   }
+
   /**
    * The topmost node at a viewport point of the session's root frame, possibly inside a shadow
    * tree but never a user-agent one; undefined where there is none.
@@ -1301,6 +955,7 @@ export class Element {
       throw error;
     }
   }
+
   private async readViewportMetrics(fallback: { w: number; h: number }): Promise<{
     metrics: Protocol.Page.GetLayoutMetricsResponse;
     vw: number;
@@ -1315,6 +970,7 @@ export class Element {
       vh: metrics.cssVisualViewport?.clientHeight || fallback.h,
     };
   }
+
   private async receivesPointer(
     point: Point & { targetWidth?: number },
     options: WaitOptions,
@@ -1420,6 +1076,7 @@ export class Element {
       }
     });
   }
+
   /** Root-viewport hit test: true when the point reaches this element (or, in OOPIFs, receives hover). */
   private async unobscured(
     point: Point & { targetWidth?: number },
@@ -1429,6 +1086,7 @@ export class Element {
     if (this.session !== tab.session) return this.receivesPointer(point, options);
     return this.unobscuredInSession(tab.session, point);
   }
+
   /**
    * Shared composed-tree hit check against `this` element, including light-DOM nodes projected
    * into closed shadow `<slot>`s where `hit.assignedSlot` is hidden by DOM encapsulation.
@@ -1448,7 +1106,7 @@ export class Element {
         arguments: [{ objectId: hitObjectId }],
         returnByValue: true,
       });
-      checkException(result);
+      throwEvaluationException(result);
       if (result.result.value === true) return true;
       if (result.result.value !== 'closed-shadow') return false;
     }
@@ -1463,13 +1121,14 @@ export class Element {
     const closedRes = await this.send(session, 'Runtime.callFunctionOn', {
       objectId,
       objectGroup: group,
-      functionDeclaration: `function(...__scdp_a){const __scdp_hit=__scdp_a[0];const __scdp_start=1;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}return __scdp_lookup.isInComposedTree(__scdp_hit,this);}`,
+      functionDeclaration: `function(...__scdp_a){const __scdp_hit=__scdp_a[0];const __scdp_start=1;${BUILD_CLOSED_SHADOW_LOOKUP_BODY}const __scdp_self=this&&this.nodeType===3?(this.parentElement||(this.parentNode&&this.parentNode.nodeType===11?this.parentNode.host:null)||this):this;return __scdp_lookup.isInComposedTree(__scdp_hit,__scdp_self);}`,
       arguments: [{ objectId: hitObjectId }, ...shadowIds.map((id) => ({ objectId: id }))],
       returnByValue: true,
     });
-    checkException(closedRes);
+    throwEvaluationException(closedRes);
     return closedRes.result.value === true;
   }
+
   private async isHitPointInside(
     session: Session,
     point: Point,
@@ -1492,7 +1151,7 @@ export class Element {
         arguments: [{ value: point.x }, { value: point.y }],
         returnByValue: false,
       });
-      checkException(hitRes);
+      throwEvaluationException(hitRes);
       if (!hitRes.result.objectId) return false;
       return this.isHitObjectInside(
         session,
@@ -1504,6 +1163,7 @@ export class Element {
       );
     });
   }
+
   private async unobscuredInSession(session: Session, point: Point): Promise<boolean> {
     const hit = await this.hitTest(session, point);
     if (!hit) return false;
@@ -1536,50 +1196,7 @@ export class Element {
       return this.isHitObjectInside(session, contextId, objectId, hitObjectId, group);
     });
   }
-  private async scrollNodeIntoView(
-    beforeDispatch?: () => void,
-    onSent?: () => void,
-  ): Promise<void> {
-    beforeDispatch?.();
-    this.assertValid();
-    await this.sendNode(
-      'DOM.scrollIntoViewIfNeeded',
-      { backendNodeId: this.backendNodeId },
-      { noLayoutMessage: 'Element does not have a layout object', onSent },
-    );
-  }
-  /**
-   * Scrolls like a user (wheel at the pointer) in human mode when the element is in the main
-   * frame, then lets Chrome finish if needed.
-   */
-  async scrollIntoView(
-    options: WaitOptions & {
-      /** @internal Synchronous guard invoked right before dispatching scroll commands. */
-      beforeDispatch?: () => void;
-      /** @internal Invoked synchronously when the first scroll command reaches the transport. */
-      onSent?: () => void;
-    } = {},
-  ): Promise<void> {
-    // One budget covers the geometry reads, the wheel and Chrome's scroll.
-    await this.read('Scroll into view', options, async () => {
-      this.assertValid();
-      const { mode, scroll } = this.frame.tab.inputBehavior.policy;
-      if (scroll === 'wheel' || (scroll === 'auto' && mode === 'human'))
-        if (this.frame === this.frame.tab.mainFrame)
-          await this.wheelIntoView(options.beforeDispatch, options.onSent);
-      // A no-op when already visible; also covers clipped scroll containers and nested frames.
-      await this.scrollNodeIntoView(options.beforeDispatch, options.onSent);
-    });
-  }
-  private async discoverClosedShadowForWheel(): Promise<readonly ClosedShadowRootEntry[]> {
-    return this.withIsolatedObject((objectId, group) =>
-      discoverFrameClosedShadowRoots(
-        (method, ...params) => this.send(this.session, method, ...params),
-        { objectId, objectGroup: group },
-        { includeOpen: false, ignoreUnsupported: true },
-      ),
-    );
-  }
+
   private async resolveClosedShadowIds(
     contextId: number,
     group: string,
@@ -1599,278 +1216,68 @@ export class Element {
     );
     return resolved.filter((id): id is Protocol.Runtime.RemoteObjectId => Boolean(id));
   }
-  private async waitForFrameBeforeNextNotch(until: number): Promise<boolean> {
-    const left = until - performance.now();
-    if (left <= 0) return false;
-    // Wait two animation frames (bounded by rafCap) so compositor-queued wheel scrolls commit to
-    // the main thread and dispatch scroll listeners (e.g. dynamic modals) before re-probing.
-    const rafCap = Math.min(150, Math.max(1, Math.floor(left)));
-    const hiddenCap = Math.min(16, rafCap);
-    try {
-      return await this.withIsolatedObject(async (objectId) => {
-        const res = await this.send(this.session, 'Runtime.callFunctionOn', {
-          objectId,
-          functionDeclaration:
-            'function(rafCap,hiddenCap){if(!this.isConnected)return false;return new Promise(resolve=>{const vis=typeof document!=="undefined"&&typeof document.visibilityState==="string"?document.visibilityState:"visible";if(vis!=="visible"||typeof requestAnimationFrame!=="function"){setTimeout(()=>resolve(true),hiddenCap);return;}let done=false,rafId=0,remaining=2;const finish=()=>{if(done)return;done=true;clearTimeout(timer);if(rafId&&typeof cancelAnimationFrame==="function"){try{cancelAnimationFrame(rafId);}catch{}}resolve(true);};const tick=()=>{rafId=0;if(done)return;if(--remaining<=0){finish();return;}rafId=requestAnimationFrame(tick);};const timer=setTimeout(finish,rafCap);rafId=requestAnimationFrame(tick);});}',
-          arguments: [{ value: rafCap }, { value: hiddenCap }],
-          awaitPromise: true,
-          returnByValue: true,
-        });
-        checkException(res);
-        return res.result.value !== false;
-      }, false);
-    } catch (error) {
-      if (error instanceof StaleElementError) return false;
-      throw error;
-    }
-  }
-  private async readWheelBox(closedEntries: readonly ClosedShadowRootEntry[]): Promise<WheelBox> {
-    return this.withIsolatedObject(async (objectId, group, contextId) => {
-      const shadowIds = closedEntries.length
-        ? await this.resolveClosedShadowIds(contextId, group, closedEntries)
-        : [];
-      const res = await this.send(this.session, 'Runtime.callFunctionOn', {
-        objectId,
-        objectGroup: group,
-        functionDeclaration: READ_WHEEL_BOX_DECLARATION,
-        arguments: shadowIds.map((id) => ({ objectId: id })),
-        returnByValue: true,
-      });
-      checkException(res);
-      const val = valueOf(res.result) as WheelBox | null | undefined;
-      if (!val) throw new StaleElementError('Node is disconnected', { reason: 'node-detached' });
-      return val;
-    }, false);
-  }
-  private async checkWheelTargetSafe(
-    hitBackendNodeId: Protocol.DOM.BackendNodeId,
-    dx: number,
-    dy: number,
-    closedEntries: readonly ClosedShadowRootEntry[],
-  ): Promise<boolean> {
-    return this.withIsolatedObject(async (objectId, group, contextId) => {
-      const [hitObjectId, shadowIds] = await Promise.all([
-        resolveBackendNode(this.sendResolve(this.session), hitBackendNodeId, {
-          session: this.session,
-          wait: operation.getStore()?.() ?? {},
-          group: this.activeGroups.get(group),
-          objectGroup: group,
-          executionContextId: contextId,
-        }),
-        this.resolveClosedShadowIds(contextId, group, closedEntries),
-      ]);
-      if (!hitObjectId) return false;
-      const res = await this.send(this.session, 'Runtime.callFunctionOn', {
-        objectId,
-        objectGroup: group,
-        functionDeclaration: CHECK_WHEEL_TARGET_SAFE_DECLARATION,
-        arguments: [
-          { objectId: hitObjectId },
-          { value: dx },
-          { value: dy },
-          ...shadowIds.map((id) => ({ objectId: id })),
-        ],
-        returnByValue: true,
-      });
-      checkException(res);
-      return res.result.value === true;
-    }, false);
-  }
-  private async probeWheelPoint(
-    pt: Point,
-    dx: number,
-    dy: number,
-    metrics: Protocol.Page.GetLayoutMetricsResponse,
-    vw: number,
-    vh: number,
-    closedEntries: readonly ClosedShadowRootEntry[],
-  ): Promise<'safe' | 'unsafe' | 'unsupported'> {
-    if (pt.x < 0 || pt.y < 0 || pt.x >= vw || pt.y >= vh) return 'unsafe';
-    const tab = this.frame.tab;
-    let hit: Protocol.DOM.GetNodeForLocationResponse | undefined;
-    try {
-      hit = await this.hitTest(tab.session, pt, metrics);
-    } catch (error) {
-      if (error instanceof ProtocolError && error.code === -32601) return 'unsupported';
-      throw error;
-    }
-    if (!hit || hit.frameId !== this.frame.id) return 'unsafe';
-    let node: Protocol.DOM.Node;
-    try {
-      ({ node } = await this.send(tab.session, 'DOM.describeNode', {
-        backendNodeId: hit.backendNodeId,
-      }));
-    } catch (error) {
-      if (error instanceof ProtocolError && error.code === -32601) return 'unsupported';
-      if (isNodeGone(error)) return 'unsafe';
-      throw error;
-    }
-    const tag = node.nodeType === 1 ? (node.localName || node.nodeName || '').toLowerCase() : '';
-    const attrs = decodeAttributes(node.attributes);
-    if (isOpaqueFrameHostTag(tag) || isWheelMutableTag(tag, attrs)) return 'unsafe';
-    const compatible = await this.checkWheelTargetSafe(hit.backendNodeId, dx, dy, closedEntries);
-    return compatible ? 'safe' : 'unsafe';
-  }
-  private async ensureSafeWheelAnchor(
-    dx: number,
-    dy: number,
-    area: { x: number; y: number; w: number; h: number },
-    viewport: { w: number; h: number },
-    until: number,
-    closedEntries: readonly ClosedShadowRootEntry[],
-  ): Promise<'safe' | 'unsafe' | 'unsupported'> {
-    const tab = this.frame.tab;
-    const { metrics, vw, vh } = await this.readViewportMetrics(viewport);
-    const probePoint = (pt: Point) =>
-      this.probeWheelPoint(pt, dx, dy, metrics, vw, vh, closedEntries);
 
-    if (tab.mouse.placed) {
-      const current = tab.mouse.position;
-      const verdict = await probePoint({ x: current.x, y: current.y });
-      if (verdict !== 'unsafe') return verdict;
-    }
+  private async scrollNodeIntoView(
+    beforeDispatch?: () => void,
+    onSent?: () => void,
+  ): Promise<void> {
+    beforeDispatch?.();
+    this.assertValid();
+    await this.sendNode(
+      'DOM.scrollIntoViewIfNeeded',
+      { backendNodeId: this.backendNodeId },
+      { noLayoutMessage: 'Element does not have a layout object', onSent },
+    );
+  }
 
-    const left = Math.max(1, Math.min(vw - 1, area.x));
-    const top = Math.max(1, Math.min(vh - 1, area.y));
-    const right = Math.max(left, Math.min(vw - 1, area.x + area.w));
-    const bottom = Math.max(top, Math.min(vh - 1, area.y + area.h));
-    const spanW = right - left;
-    const spanH = bottom - top;
-    const candidates: Point[] = [
-      { x: left + spanW * 0.5, y: top + spanH * 0.5 },
-      { x: left + spanW * 0.25, y: top + spanH * 0.5 },
-      { x: left + spanW * 0.75, y: top + spanH * 0.5 },
-      { x: left + spanW * 0.5, y: top + spanH * 0.25 },
-      { x: left + spanW * 0.5, y: top + spanH * 0.75 },
-      { x: left + spanW * 0.18, y: top + spanH * 0.18 },
-      { x: left + spanW * 0.82, y: top + spanH * 0.82 },
-    ];
-    for (const candidate of candidates) {
-      if (performance.now() >= until) return 'unsafe';
-      const verdict = await probePoint(candidate);
-      if (verdict === 'unsupported') return 'unsupported';
-      if (verdict === 'safe') {
-        await tab.mouse.move(candidate.x, candidate.y, this.step());
-        return 'safe';
-      }
-    }
-    return 'unsafe';
+  private wheelHost(): WheelScrollHost {
+    return {
+      frame: this.frame,
+      session: this.session,
+      step: () => this.step(),
+      operationWait: () => operation.getStore()?.() ?? {},
+      activeGroup: (name) => this.activeGroups.get(name),
+      send: (session, method, ...params) => this.send(session, method, ...params),
+      sendResolve: (session) => this.sendResolve(session),
+      withIsolatedObject: (fn, checkConnected) => this.withIsolatedObject(fn, checkConnected),
+      resolveClosedShadowIds: (contextId, group, entries) =>
+        this.resolveClosedShadowIds(contextId, group, entries),
+      hitTest: (session, point, preFetchedMetrics) =>
+        this.hitTest(session, point, preFetchedMetrics),
+      readViewportMetrics: (fallback) => this.readViewportMetrics(fallback),
+    };
   }
-  private async wheelIntoView(beforeDispatch?: () => void, onSent?: () => void): Promise<void> {
-    const tab = this.frame.tab;
-    const random = () => tab.inputBehavior.random();
-    let closedEntries = await this.discoverClosedShadowForWheel();
-    const offset = (center: number, extent: number) =>
-      center >= extent * 0.08 && center <= extent * 0.92
-        ? 0
-        : Math.max(-2 * extent, Math.min(2 * extent, center - extent * (0.3 + 0.3 * random())));
-    let current = await this.readWheelBox(closedEntries);
-    // Skip wheeling when the element has no layout box (e.g. display: none) or its scroll
-    // container is itself clipped outside the viewport; Chrome's scroll step finishes cleanly.
-    if (current.hasBox === false || current.scrollerClippedOut) return;
-    // Distant targets would spend the input budget on wheel packets; Chrome scrolls the rest.
-    const until = performance.now() + WHEEL_INTO_VIEW;
-    let probeUnsupported = false;
-    let consecutiveUnmovedUnsafe = 0;
-    for (let attempt = 0; attempt < 12 && performance.now() < until; attempt++) {
-      const area = current.scrollArea ?? { x: 0, y: 0, w: current.w, h: current.h };
-      const dx = current.canScrollX === false ? 0 : offset(current.x - area.x, area.w),
-        dy = current.canScrollY === false ? 0 : offset(current.y - area.y, area.h);
-      if (!dx && !dy) return;
-      if (!probeUnsupported) {
-        const verdict = await this.ensureSafeWheelAnchor(
-          dx,
-          dy,
-          area,
-          { w: current.w, h: current.h },
-          until,
-          closedEntries,
-        );
-        if (verdict === 'unsafe') return;
-        if (verdict === 'unsupported') probeUnsupported = true;
-      }
-      // The wheel stops at the limit, also within a round; Chrome scrolls the rest. When hit-test
-      // probing is supported, re-verify pointer safety and scroll container ownership between
-      // consecutive physical notches so mid-batch overlays or wheel-mutable controls stop the batch.
-      let notchStoppedUnsafe = false;
-      await tab.mouse.wheel(dx, dy, {
-        ...this.step(),
-        until,
-        ...(onSent ? { onFirstDispatch: onSent } : {}),
-        ...(beforeDispatch
-          ? {
-              guard: (checkpoint: InputCheckpoint) => {
-                if (checkpoint.type === 'wheel') beforeDispatch();
-              },
-            }
-          : {}),
-        ...(probeUnsupported
-          ? {}
-          : {
-              onNotch: async (_index, ctx) => {
-                if (probeUnsupported || ctx.remaining === 0) return;
-                const alive = await this.waitForFrameBeforeNextNotch(until);
-                if (!alive) {
-                  notchStoppedUnsafe = true;
-                  return false;
-                }
-                await ctx.pace();
-                if (performance.now() >= until) return false;
-                // Refresh closed shadow roots after commit + inter-notch pause so overlays that
-                // dynamically call attachShadow({ mode: 'closed' }) on scroll are seen immediately.
-                try {
-                  closedEntries = await this.discoverClosedShadowForWheel();
-                } catch (error) {
-                  if (error instanceof StaleElementError) {
-                    notchStoppedUnsafe = true;
-                    return false;
-                  }
-                  throw error;
-                }
-                const { metrics, vw, vh } = await this.readViewportMetrics(current);
-                const pos = tab.mouse.position;
-                const verdict = await this.probeWheelPoint(
-                  { x: pos.x, y: pos.y },
-                  ctx.remainingX,
-                  ctx.remainingY,
-                  metrics,
-                  vw,
-                  vh,
-                  closedEntries,
-                );
-                if (verdict === 'unsupported') {
-                  probeUnsupported = true;
-                  return;
-                }
-                if (verdict === 'unsafe') {
-                  notchStoppedUnsafe = true;
-                  return false;
-                }
-              },
-            }),
-      });
-      // The pause between rounds spends the same budget; the next read fails once it is spent.
-      if (!notchStoppedUnsafe) {
-        const { timeout = Infinity, signal } = this.step();
-        await delay(Math.min(40 + 60 * random(), timeout + 1), signal);
-      }
-      if (!probeUnsupported) closedEntries = await this.discoverClosedShadowForWheel();
-      const next = await this.readWheelBox(closedEntries);
-      if (next.hasBox === false || next.scrollerClippedOut) return;
-      const unmoved = Math.abs(next.x - current.x) < 1 && Math.abs(next.y - current.y) < 1;
-      if (unmoved) {
-        if (!notchStoppedUnsafe || ++consecutiveUnmovedUnsafe > 1) return;
-      } else {
-        consecutiveUnmovedUnsafe = 0;
-      }
-      current = next;
-    }
+
+  /**
+   * Scrolls like a user (wheel at the pointer) in human mode when the element is in the main
+   * frame, then lets Chrome finish if needed.
+   */
+  async scrollIntoView(
+    options: WaitOptions & {
+      /** @internal Synchronous guard invoked right before dispatching scroll commands. */
+      beforeDispatch?: () => void;
+      /** @internal Invoked synchronously when the first scroll command reaches the transport. */
+      onSent?: () => void;
+    } = {},
+  ): Promise<void> {
+    // One budget covers the geometry reads, the wheel and Chrome's scroll.
+    await this.read('Scroll into view', options, async () => {
+      this.assertValid();
+      const { mode, scroll } = this.frame.tab.inputBehavior.policy;
+      if (scroll === 'wheel' || (scroll === 'auto' && mode === 'human'))
+        if (this.frame === this.frame.tab.mainFrame)
+          await wheelIntoView(this.wheelHost(), options.beforeDispatch, options.onSent);
+      // A no-op when already visible; also covers clipped scroll containers and nested frames.
+      await this.scrollNodeIntoView(options.beforeDispatch, options.onSent);
+    });
   }
+
   async click(
     options: InputOptions & { button?: Protocol.Input.MouseButton; clickCount?: number } = {},
   ): Promise<void> {
     await this.clickElement(options);
   }
+
   private pickTargetUV(): { u: number; v: number } {
     const behavior = this.frame.tab.inputBehavior;
     if (behavior.policy.mode !== 'human') return { u: 0.5, v: 0.5 };
@@ -1881,6 +1288,7 @@ export class Element {
       v: targetCoordinate(rand, inset, 0.45),
     };
   }
+
   private scrollOnce(): (step: WaitOptions) => Promise<boolean> {
     let scrolled = false;
     return async (step: WaitOptions) => {
@@ -1895,98 +1303,7 @@ export class Element {
       return true;
     };
   }
-  private async prepareEditable(
-    op: 'fill' | 'type',
-    selectContent: boolean,
-    strategy: ClearStrategy,
-    requireResolvedChildIdentity = false,
-  ): Promise<{
-    mode: 'none' | 'dom' | 'shortcut';
-    hadSelection: boolean;
-    resolvedToChild: boolean;
-  }> {
-    this.lastEditableWasProxy = false;
-    this.lastEditableChildTarget = undefined;
-    this.lastEditedElement = undefined;
-    this.lastEditedChildIdentityLost = false;
-    const rawOutcome = (await this.evaluateIsolated(prepareEditableElement, {
-      op,
-      selectContent,
-      strategy,
-    })) as unknown;
-    if (typeof rawOutcome === 'string') throw new ActionabilityError(rawOutcome);
-    const parsed =
-      rawOutcome && typeof rawOutcome === 'object'
-        ? (rawOutcome as Record<string, unknown>)
-        : undefined;
-    if (parsed && (parsed.ok === false || typeof parsed.error === 'string'))
-      throw new ActionabilityError(String(parsed.error));
-    const mode =
-      parsed?.mode === 'shortcut' || parsed?.mode === 'dom' || parsed?.mode === 'none'
-        ? parsed.mode
-        : selectContent
-          ? 'dom'
-          : 'none';
-    const hadSelection =
-      typeof parsed?.hadSelection === 'boolean'
-        ? parsed.hadSelection
-        : typeof parsed?.selected === 'boolean'
-          ? parsed.selected
-          : op === 'fill'
-            ? Boolean(rawOutcome)
-            : rawOutcome === true && selectContent;
-    const resolvedToChild = parsed?.resolvedToChild === true;
-    this.lastEditableChildTarget =
-      resolvedToChild && parsed?.childTarget && typeof parsed.childTarget === 'object'
-        ? (parsed.childTarget as EditableChildTarget)
-        : undefined;
-    this.lastEditableWasProxy = parsed?.proxyTextarea === true;
-    let childResolutionCause: unknown;
-    if (resolvedToChild && this.lastEditableChildTarget) {
-      const resolved = await this.resolveEditableChildElement(this.lastEditableChildTarget);
-      this.lastEditedElement = resolved.element;
-      childResolutionCause = resolved.error;
-      if (!this.lastEditedElement) this.lastEditedChildIdentityLost = true;
-    } else if (resolvedToChild) {
-      this.lastEditedChildIdentityLost = true;
-    }
-    if (requireResolvedChildIdentity && this.lastEditedChildIdentityLost) {
-      throw new ActionabilityError(
-        'Cannot edit wrapper control: inner editable element identity could not be resolved',
-        childResolutionCause !== undefined ? { cause: childResolutionCause } : undefined,
-      );
-    }
-    return { mode, hadSelection, resolvedToChild };
-  }
-  private async resolveEditableChildElement(
-    childTarget: EditableChildTarget,
-  ): Promise<{ element?: Element; error?: unknown }> {
-    try {
-      const backendNodeId = await this.withIsolatedObject(async (objectId, group) => {
-        const res = await this.send(this.session, 'Runtime.callFunctionOn', {
-          objectId,
-          objectGroup: group,
-          functionDeclaration: `function(t){return (${resolveEditableChildInPage.toString()})(this,t)}`,
-          arguments: [{ value: childTarget }],
-          returnByValue: false,
-        });
-        const childObjId = res.result.objectId;
-        if (!childObjId) return undefined;
-        const described = await this.send(this.session, 'DOM.describeNode', {
-          objectId: childObjId,
-          depth: 0,
-        });
-        return described.node.backendNodeId;
-      });
-      if (typeof backendNodeId === 'number' && backendNodeId > 0) {
-        return { element: new Element(this.frame, backendNodeId, this.generation, this.session) };
-      }
-      return {};
-    } catch (error) {
-      // Plain edits degrade gracefully via lastEditableChildTarget; textFile fails fast with `error`.
-      return { error };
-    }
-  }
+
   private async runWithActionFocusHandle<T, A>(
     declaration: string,
     arg: A,
@@ -2005,9 +1322,15 @@ export class Element {
       const contextId = await this.frame.context('isolated', step);
       this.assertValid();
       const cacheKey = `${this.session.id}:${this.frame.id}:${this.generation}:${this.backendNodeId}`;
-      let cached = action.getCachedHandle(cacheKey);
+      interface ActionFocusHandle {
+        readonly session: Session;
+        readonly objectId: string;
+        readonly group: { readonly name: string; released: boolean };
+        readonly contextId: number;
+      }
+      let cached = action.getResource<ActionFocusHandle>(cacheKey);
       if (cached && cached.contextId !== contextId) {
-        action.invalidateCachedHandle(cacheKey);
+        action.deleteResource(cacheKey);
         cached = undefined;
       }
       if (!cached) {
@@ -2036,7 +1359,11 @@ export class Element {
         }
         this.activeGroups.delete(group.name);
         cached = { session: this.session, objectId, group, contextId };
-        action.cacheHandle(cacheKey, cached);
+        const session = this.session;
+        action.setResource(cacheKey, cached, (wait) => {
+          group.released = true;
+          return action.releaseReadObjects(session, { objectGroup: group.name }, wait);
+        });
       }
       const detachedSentinel = `__scdp_detached_${randomUUID()}__`;
       let result: Protocol.Runtime.CallFunctionOnResponse;
@@ -2051,7 +1378,7 @@ export class Element {
         });
       } catch (error) {
         if (isObjectGone(error) || isContextGone(error) || isNodeGone(error)) {
-          action.invalidateCachedHandle(cacheKey);
+          action.deleteResource(cacheKey);
           throw new StaleElementError('Element was removed from its document', {
             cause: error,
             reason: isContextGone(error) ? 'context-gone' : 'node-detached',
@@ -2063,17 +1390,18 @@ export class Element {
         const desc = formatExceptionDetails(result.exceptionDetails);
         if (desc.includes(detachedSentinel)) {
           releaseRemoteObjects(this.session, [result.exceptionDetails.exception?.objectId]);
-          action.invalidateCachedHandle(cacheKey);
+          action.deleteResource(cacheKey);
           throw new StaleElementError('Element was removed from its document', {
             reason: 'node-detached',
           });
         }
-        checkException(result, this.session);
+        throwEvaluationException(result, this.session);
       }
       this.assertValid();
-      return valueOf(result.result) as T;
+      return decodeRemoteValue(result.result) as T;
     });
   }
+
   private async checkFocusTarget(
     allowDescendant: boolean,
     options: WaitOptions = {},
@@ -2085,23 +1413,22 @@ export class Element {
     );
     return result === true;
   }
+
   /**
    * @internal Verifies editable focus and, when `expectedValue` is supplied, performs a full
    * no-preview value comparison in the same `Runtime.callFunctionOn` on the action-scoped handle.
    */
   async checkEditTargetBeforeSubmit(
-    options: WaitOptions & { expectedValue?: string } = {},
+    options: WaitOptions & { expectedValue?: string; editTarget?: EditTargetReceipt } = {},
   ): Promise<{ focused: boolean; check?: ElementValueCheck }> {
-    const { expectedValue, ...waitOptions } = options;
-    const focusTarget = this.lastEditedElement ?? this;
-    const allowDescendant = !this.lastEditedElement && this.lastEditedChildIdentityLost;
+    const { expectedValue, editTarget, ...waitOptions } = options;
+    const focusTarget = editTarget?.editedElement ?? this;
+    const allowDescendant = !editTarget?.editedElement && Boolean(editTarget?.childIdentityLost);
     if (expectedValue === undefined) {
       return { focused: await focusTarget.checkFocusTarget(allowDescendant, waitOptions) };
     }
     const childTarget =
-      !this.lastEditedElement && this.lastEditableChildTarget
-        ? this.lastEditableChildTarget
-        : undefined;
+      !editTarget?.editedElement && editTarget?.childTarget ? editTarget.childTarget : undefined;
     const combinedDeclaration = `function(el,a){var f=(${isEditableTargetFocusedInPage.toString()})(el,a.allowDescendant);if(!f)return {focused:false};return {focused:true,check:(${checkElementValueInPage.toString()})(el,a.check)};}`;
     const res = await focusTarget.runWithActionFocusHandle<
       { focused?: unknown; check?: ElementValueCheck } | undefined,
@@ -2126,30 +1453,44 @@ export class Element {
       ...(res?.check ? { check: res.check } : {}),
     };
   }
+
   /** @internal Verifies the active editable control (or resolved inner child) still holds focus. */
   async assertEditTargetFocused(
     options: WaitOptions = {},
     message = 'Edit target lost focus before submit',
+    editTarget?: EditTargetReceipt,
   ): Promise<void> {
-    const focusTarget = this.lastEditedElement ?? this;
-    const allowDescendant = !this.lastEditedElement && this.lastEditedChildIdentityLost;
+    const focusTarget = editTarget?.editedElement ?? this;
+    const allowDescendant = !editTarget?.editedElement && Boolean(editTarget?.childIdentityLost);
     const focused = await focusTarget.checkFocusTarget(allowDescendant, options);
     if (!focused) throw new ActionabilityError(message);
   }
-  private async assertFocused(resolvedToChild: boolean, message: string): Promise<void> {
-    // When a wrapper already resolved its specific inner editable child, verify focus on that
-    // exact child via the shared browser-runtime predicate so sibling or nested controls inside
-    // the same wrapper/contenteditable cannot receive the write.
-    const focusTarget = this.lastEditedElement ?? this;
-    const allowDescendant = !this.lastEditedElement && resolvedToChild;
-    const focused = await focusTarget.checkFocusTarget(allowDescendant);
-    if (!focused) throw new ActionabilityError(message);
+
+  private editableHost(): EditableHost {
+    return {
+      self: this,
+      frame: this.frame,
+      session: this.session,
+      generation: this.generation,
+      assertValid: () => this.assertValid(),
+      step: () => this.step(),
+      createSiblingElement: (backendNodeId) =>
+        new Element(this.frame, backendNodeId, this.generation, this.session),
+      send: (session, method, ...params) => this.send(session, method, ...params),
+      withIsolatedObject: (fn, checkConnected) => this.withIsolatedObject(fn, checkConnected),
+      evaluateIsolated: (fn, arg) => this.evaluateIsolated(fn, arg),
+      evaluateDeclaration: (declaration, arg, options, onBeforeCall, onSent) =>
+        this.evaluateDeclaration(declaration, arg, options, onBeforeCall, onSent),
+      runInput: (name, options, task) => this.input(name, options, task),
+      checkFocusOn: (target, allowDescendant, options) =>
+        target.checkFocusTarget(allowDescendant, options),
+      withFocusTargetObject: (target, fn) =>
+        target.withIsolatedObject((objectId) =>
+          fn(objectId, (session, method, ...params) => target.send(session, method, ...params)),
+        ),
+    };
   }
-  private async clearWithShortcut(options: InputOptions): Promise<void> {
-    const selectAll = this.frame.tab.keyboard.mac ? 'Meta+a' : 'Control+a';
-    await this.frame.tab.keyboard.press(selectAll, options);
-    await this.frame.tab.keyboard.press('Backspace', options);
-  }
+
   /** click(), with `check` run again right before the press. */
   private async clickElement(
     options: InputOptions & { button?: Protocol.Input.MouseButton; clickCount?: number },
@@ -2228,6 +1569,7 @@ export class Element {
       });
     });
   }
+
   /** Moves the pointer over the element (visible and unobscured) without pressing. */
   async hover(options: InputOptions = {}): Promise<Point> {
     return this.input('hover', options, async () => {
@@ -2271,9 +1613,15 @@ export class Element {
       return { x: point.x, y: point.y };
     });
   }
-  /** Viewport point inside the element, scrolling it into view first. */
+
+  /**
+   * Viewport point inside the element, scrolling it into view first and verifying visibility,
+   * enabled state, and in-frame hit-testing.
+   */
   async clickablePoint(options: WaitOptions = {}): Promise<Point> {
-    const step = budget({ ...options, timeout: options.timeout ?? 10_000 }, 'clickablePoint');
+    const own = budget({ ...options, timeout: options.timeout ?? 10_000 }, 'clickablePoint');
+    const outer = operation.getStore();
+    const step = outer ? () => narrower(outer(), own()) : own;
     return operation.run(step, async () => {
       const ensureScrolled = this.scrollOnce();
       const point = await poll(
@@ -2287,411 +1635,24 @@ export class Element {
       return { x: point.x, y: point.y };
     });
   }
-  async fill(text: string, options: FillOptions = {}): Promise<void> {
-    const { clearStrategy = 'auto', cadence, requireResolvedChildIdentity, ...input } = options;
-    if (!['auto', 'dom', 'shortcut'].includes(clearStrategy))
-      throw new TypeError('Invalid clearStrategy');
-    const effectiveCadence = resolveEffectiveFillCadence(
-      this.frame.tab.inputBehavior.policy,
-      cadence,
-      text,
-    );
-    validateFillCadence(effectiveCadence, false);
-    await this.input('fill', input, async () => {
-      this.lastEditableWasProxy = false;
-      this.lastEditableChildTarget = undefined;
-      if (input.signal?.aborted) throw abortReason(input.signal);
-      const { mode, hadSelection, resolvedToChild } = await this.prepareEditable(
-        'fill',
-        true,
-        clearStrategy,
-        requireResolvedChildIdentity === true,
-      );
-      this.assertValid();
-      if (input.signal?.aborted) throw abortReason(input.signal);
-      const fillGuard = () => {
-        this.assertValid();
-      };
-      const checkFocus = () =>
-        this.assertFocused(resolvedToChild, 'Fill target lost focus before insertion');
-      const insertContent = async () => {
-        if (effectiveCadence !== 'chunked') {
-          await this.frame.tab.keyboard.insertText(text, {
-            ...this.step(),
-            guard: fillGuard,
-          });
-          return;
-        }
-        const behavior = this.frame.tab.inputBehavior;
-        const rand = () => behavior.random();
-        const chunks = splitFillChunks(text, DEFAULT_FILL_CHUNK_SIZE, rand, true);
-        if (chunks.length <= 1) {
-          await this.frame.tab.keyboard.insertText(text, {
-            ...this.step(),
-            guard: fillGuard,
-          });
-          return;
-        }
-        const [minDelay, maxDelay] = behavior.policy.fillDelay;
-        const focusTarget = this.lastEditedElement ?? this;
-        const allowDescendant = !this.lastEditedElement && resolvedToChild;
-        await focusTarget.withIsolatedObject(async (objectId) => {
-          const verifyChunkFocus = async (completedChunks: number, insertedChars: number) => {
-            let reply: Protocol.Runtime.CallFunctionOnResponse;
-            try {
-              reply = await focusTarget.send(focusTarget.session, 'Runtime.callFunctionOn', {
-                objectId,
-                functionDeclaration: `function(childAllowed){return (${isEditableTargetFocusedInPage.toString()})(this,childAllowed)}`,
-                arguments: [{ value: allowDescendant }],
-                returnByValue: true,
-              });
-            } catch (error) {
-              if (isNodeGone(error) || isContextGone(error)) {
-                throw new StaleElementError(
-                  completedChunks === 0
-                    ? 'Fill target became detached before insertion'
-                    : `Fill target became detached mid-insertion after ${completedChunks}/${chunks.length} chunks (${insertedChars} chars)`,
-                  { cause: error, reason: isContextGone(error) ? 'context-gone' : 'node-detached' },
-                );
-              }
-              throw error;
-            }
-            if (reply.result.value !== true) {
-              throw new ActionabilityError(
-                completedChunks === 0
-                  ? 'Fill target lost focus before insertion'
-                  : `Fill target lost focus mid-insertion after ${completedChunks}/${chunks.length} chunks (${insertedChars} chars)`,
-              );
-            }
-          };
-          let insertedChars = 0;
-          const activeAction = behavior.current;
-          for (let i = 0; i < chunks.length; i++) {
-            this.assertValid();
-            if (input.signal?.aborted) throw abortReason(input.signal);
-            // Re-verify focus on every chunk including chunk 0 so focus loss during
-            // withIsolatedObject() / DOM.resolveNode cannot misdeliver the first chunk.
-            await verifyChunkFocus(i, insertedChars);
-            const stepWait = this.step();
-            await this.frame.tab.keyboard.insertText(chunks[i]!, {
-              ...stepWait,
-              guard: fillGuard,
-            });
-            insertedChars += Array.from(chunks[i]!).length;
-            if (i < chunks.length - 1) {
-              const waitAfter = this.step();
-              let pause = Math.round(minDelay + rand() * (maxDelay - minDelay));
-              if (waitAfter.timeout !== undefined && Number.isFinite(waitAfter.timeout)) {
-                pause = Math.min(pause, Math.max(0, waitAfter.timeout));
-              }
-              if (pause > 0) {
-                if (activeAction) await activeAction.pace(pause);
-                else await delay(pause, waitAfter.signal ?? input.signal);
-              }
-            }
-          }
-        });
-      };
-      if (mode === 'shortcut') {
-        const clearGuard = async (checkpoint: InputCheckpoint) => {
-          fillGuard();
-          if (checkpoint.type === 'keyDown' || checkpoint.type === 'char') {
-            await this.assertFocused(resolvedToChild, 'Fill target lost focus before clearing');
-            fillGuard();
-          }
-        };
-        await this.clearWithShortcut({ ...this.step(), guard: clearGuard });
-        if (text !== '') {
-          await checkFocus();
-          await insertContent();
-        }
-        if (input.signal?.aborted) throw abortReason(input.signal);
-        return;
-      }
-      await checkFocus();
-      if (text === '') {
-        if (hadSelection) {
-          await this.frame.tab.keyboard.press('Backspace', {
-            ...this.step(),
-            guard: fillGuard,
-          });
-        }
-      } else {
-        await insertContent();
-      }
-      if (input.signal?.aborted) throw abortReason(input.signal);
-    });
+
+  fill(text: string, options: FillOptions = {}): Promise<void> {
+    return fillElement(this.editableHost(), text, options);
   }
+
   /**
    * Types at the current caret/selection one grapheme at a time. With replace: true it first
    * selects the whole value, as fill() does, so the typed text replaces it; an empty text then
    * deletes the value with Backspace.
    */
-  async type(text: string | string[], options: TypeOptions = {}): Promise<InputReport> {
-    const { replace, clearStrategy = 'auto', requireResolvedChildIdentity, ...input } = options;
-    const {
-      guard: _guard,
-      onFirstDispatch: _onFirstDispatch,
-      timeout: _timeout,
-      signal: _signal,
-      commandTimeout: _commandTimeout,
-      cleanupTimeout: _cleanupTimeout,
-      ...keyboardTypeExtra
-    } = input;
-    if (!['auto', 'dom', 'shortcut'].includes(clearStrategy))
-      throw new TypeError('Invalid clearStrategy');
-    return this.input('type', input, async () => {
-      this.lastEditableWasProxy = false;
-      this.lastEditableChildTarget = undefined;
-      if (input.signal?.aborted) throw abortReason(input.signal);
-      this.assertValid();
-      const {
-        mode,
-        hadSelection: selected,
-        resolvedToChild,
-      } = await this.prepareEditable(
-        'type',
-        replace === true,
-        clearStrategy,
-        requireResolvedChildIdentity === true,
-      );
-      const typeGuard = async (checkpoint: InputCheckpoint) => {
-        this.assertValid();
-        if (!['keyDown', 'char', 'text'].includes(checkpoint.type)) return;
-        await this.assertFocused(
-          resolvedToChild,
-          'Typing target lost focus; no further text inserted',
-        );
-        this.assertValid();
-      };
-      const pressOptions = (): InputOptions => ({ ...this.step(), guard: typeGuard });
-      const typeOptions = (): KeyboardTypeOptions => ({
-        ...keyboardTypeExtra,
-        ...this.step(),
-        guard: typeGuard,
-      });
-      const isEmpty = (typeof text === 'string' ? text : text.join('')) === '';
-      if (mode === 'shortcut') {
-        await this.clearWithShortcut(pressOptions());
-        if (isEmpty) return this.frame.tab.keyboard.type('', typeOptions());
-      } else if (selected && isEmpty) {
-        await this.frame.tab.keyboard.press('Backspace', pressOptions());
-      }
-      return this.frame.tab.keyboard.type(text, typeOptions());
-    });
+  type(text: string | string[], options: TypeOptions = {}): Promise<InputReport> {
+    return typeElement(this.editableHost(), text, options);
   }
-  async select(values: string | string[], options: InputOptions = {}): Promise<string[]> {
-    const step = budget(options, 'Selecting options');
-    const wait = step();
-    let acquired!: () => void;
-    let abandoned = false;
-    const entered = new Promise<void>((resolve) => {
-      acquired = resolve;
-    });
-    const work = this.frame.tab.withInput(async () => {
-      if (abandoned) return [];
-      acquired();
-      step();
-      const requested = Array.isArray(values) ? values : [values];
-      const human = this.frame.tab.inputBehavior.policy.mode === 'human';
-      this.lastSelectNoOp = false;
-      const selectInPage = (
-        el: HTMLElement,
-        { requested: req, human: isHuman }: { requested: string[]; human: boolean },
-      ) => {
-        if (!(el instanceof HTMLSelectElement)) {
-          const role = el.getAttribute?.('role')?.trim().toLowerCase();
-          if (role === 'combobox' || role === 'listbox') {
-            return {
-              ok: false as const,
-              error: `select() requires a native <select> element (target has role="${role}"; click the combobox and then click the desired option instead)`,
-            };
-          }
-          return { ok: false as const, error: 'select() requires a select element' };
-        }
-        if (el.matches(':disabled') || el.getAttribute('aria-disabled') === 'true')
-          return { ok: false as const, error: 'select() target is disabled' };
-        const norm = (s: string) => s.replace(/\s+/g, ' ').trim();
-        const optionsList = Array.from(el.options);
-        const matchedIndices = new Set<number>();
-        const missing: string[] = [];
-        for (const item of req) {
-          let found = optionsList.findIndex((o) => o.value === item);
-          if (found < 0) {
-            const targetLabel = norm(item);
-            found = optionsList.findIndex(
-              (o) =>
-                norm(o.label ?? '') === targetLabel || norm(o.textContent ?? '') === targetLabel,
-            );
-          }
-          if (found < 0) missing.push(item);
-          else if (optionsList[found]!.matches(':disabled'))
-            return { ok: false as const, error: `Option "${item}" is disabled` };
-          else matchedIndices.add(found);
-        }
-        if (missing.length > 0) {
-          const available = optionsList
-            .slice(0, 12)
-            .map((o) => JSON.stringify(o.value || norm(o.label || o.textContent || '')))
-            .join(', ');
-          return {
-            ok: false as const,
-            error: `select() option not found: ${missing.map((m) => JSON.stringify(m)).join(', ')}${available ? ` (available: ${available})` : ''}`,
-          };
-        }
-        // In human mode on single-select with 1 target option, navigate with real keyboard
-        // arrows, counting only enabled options (Chromium skips disabled options on Arrow keys).
-        if (isHuman && !el.multiple && matchedIndices.size === 1) {
-          const targetIndex = [...matchedIndices][0]!;
-          const currentIndex = el.selectedIndex;
-          if (currentIndex === targetIndex) {
-            return {
-              ok: true as const,
-              mode: 'done' as const,
-              changed: false as const,
-              values: Array.from(el.selectedOptions, (option) => option.value),
-            };
-          }
-          if (currentIndex >= 0) {
-            const dir = targetIndex > currentIndex ? 1 : -1;
-            let enabledSteps = 0;
-            for (
-              let k = currentIndex + dir;
-              dir > 0 ? k <= targetIndex : k >= targetIndex;
-              k += dir
-            ) {
-              if (!optionsList[k]?.matches(':disabled')) enabledSteps++;
-            }
-            if (enabledSteps > 0 && enabledSteps <= 30) {
-              el.focus();
-              if ((el.getRootNode() as Document | ShadowRoot).activeElement === el) {
-                return {
-                  ok: true as const,
-                  mode: 'keyboard' as const,
-                  delta: dir * enabledSteps,
-                  targetIndex,
-                  targetValue: optionsList[targetIndex]!.value,
-                };
-              }
-            }
-          }
-        }
-        for (let i = 0; i < optionsList.length; i++) {
-          optionsList[i]!.selected = matchedIndices.has(i);
-        }
-        el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-        el.dispatchEvent(new Event('change', { bubbles: true }));
-        return {
-          ok: true as const,
-          mode: 'done' as const,
-          changed: true as const,
-          values: Array.from(el.selectedOptions, (option) => option.value),
-        };
-      };
-      // Re-verify the guard (including logical frame uniqueness) and capture the commit baseline
-      // AFTER acquiring the input lock and resolving the node, right before the mutating selection RPC.
-      const inspected = await operation.run(step, () =>
-        this.evaluateDeclaration<
-          ReturnType<typeof selectInPage>,
-          { requested: string[]; human: boolean }
-        >(
-          selectInPage.toString(),
-          { requested, human },
-          { world: 'isolated' },
-          async () => {
-            await options.guard?.({ type: 'step', phase: 'before' });
-            this.assertValid();
-          },
-          options.onFirstDispatch ? () => options.onFirstDispatch?.() : undefined,
-        ),
-      );
-      if (!inspected.ok) {
-        this.lastSelectNoOp = true;
-        throw new ActionabilityError(inspected.error);
-      }
-      if (inspected.mode === 'keyboard') {
-        const key = inspected.delta > 0 ? 'ArrowDown' : 'ArrowUp';
-        const stepsCount = Math.abs(inspected.delta);
-        let keyboardRearmed = false;
-        for (let i = 0; i < stepsCount; i++) {
-          await this.frame.tab.keyboard.press(key, {
-            ...options,
-            ...step(),
-            onFirstDispatch: options.onFirstDispatch
-              ? () => {
-                  if (!keyboardRearmed) {
-                    keyboardRearmed = true;
-                    options.onFirstDispatch?.(true);
-                  }
-                }
-              : undefined,
-            guard: async (checkpoint) => {
-              this.assertValid();
-              // Re-verify focus on every keyDown before invoking the caller guard once so a
-              // sibling control taking focus stops keyboard selection and skips DOM fallback.
-              if (checkpoint.type === 'keyDown') {
-                await this.assertFocused(
-                  false,
-                  'Select target lost focus before keyboard selection',
-                );
-                this.assertValid();
-              }
-              await options.guard?.(checkpoint);
-              this.assertValid();
-            },
-          });
-        }
-        const applyFallbackSelect = (
-          el: HTMLElement,
-          { targetValue, targetIndex }: { targetValue: string; targetIndex: number },
-        ) => {
-          if (!(el instanceof HTMLSelectElement)) return undefined;
-          const option = el.options[targetIndex];
-          if (
-            !option ||
-            option.value !== targetValue ||
-            option.matches(':disabled') ||
-            el.matches(':disabled')
-          )
-            return undefined;
-          if (el.selectedIndex !== targetIndex) {
-            option.selected = true;
-            el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
-          }
-          return Array.from(el.selectedOptions, (option) => option.value);
-        };
-        const verified = await operation.run(step, () =>
-          this.evaluateDeclaration<
-            string[] | undefined,
-            { targetValue: string; targetIndex: number }
-          >(
-            applyFallbackSelect.toString(),
-            { targetValue: inspected.targetValue, targetIndex: inspected.targetIndex },
-            { world: 'isolated' },
-            async () => {
-              await options.guard?.({ type: 'step', phase: 'before' });
-              this.assertValid();
-            },
-          ),
-        );
-        if (!verified)
-          throw new ActionabilityError('Requested select option changed or became disabled');
-        return verified;
-      }
-      if (inspected.changed === false) this.lastSelectNoOp = true;
-      return inspected.values;
-    });
-    // Bound lock acquisition separately so an in-flight input retains its own cleanup and error report.
-    try {
-      await bounded(Promise.race([entered, work]), wait, 'Selecting options');
-    } catch (error) {
-      abandoned = true;
-      work.catch(() => {});
-      throw error;
-    }
-    return work;
+
+  select(values: string | string[], options: InputOptions = {}): Promise<string[]> {
+    return selectElement(this.editableHost(), values, options);
   }
+
   /**
    * Drags this element to another `Element` or viewport `{ x, y }` coordinate. Supports pointer
    * dragging (`mode: 'pointer'`), explicit HTML5 drag-and-drop (`mode: 'html5'`), or `'auto'`
@@ -2703,13 +1664,30 @@ export class Element {
   ): Promise<{ from: Point; to: Point; html5: boolean }> {
     const { mode = 'auto', steps, ...input } = options;
     if (!['auto', 'pointer', 'html5'].includes(mode)) throw new TypeError('Invalid drag mode');
-    return this.input('drag', input, async () => {
+    return this.input('drag', input, async (action) => {
+      if (target instanceof Element) {
+        target.assertValid();
+        for (let frame: Frame | undefined = target.frame; frame; frame = frame.parent)
+          action.watch(frame.session, frame.id);
+      }
       const tab = this.frame.tab;
-      const from = await this.clickablePoint(this.step());
+      let from = await this.clickablePoint(this.step());
       const to =
         target instanceof Element
           ? await target.clickablePoint(this.step())
           : { x: target.x, y: target.y };
+      // If scrolling `target` into view shifted `this`, re-read `this`'s current viewport point
+      // without scrolling `target` back out of view. Fail before pressing the mouse button when
+      // `this` is no longer visible or hittable rather than clicking stale coordinates.
+      if (target instanceof Element) {
+        const refreshed = await this.localPoint();
+        if (!refreshed) {
+          throw new ActionabilityError(
+            'Drag source is no longer visible or hittable after scrolling target into view',
+          );
+        }
+        from = { x: refreshed.x, y: refreshed.y };
+      }
       if (mode === 'pointer') {
         await tab.mouse.drag(from, to, steps, this.step());
         return { from, to, html5: false };
@@ -2778,7 +1756,6 @@ export class Element {
               'Input.dispatchDragEvent',
               () => {
                 dragDispatched = true;
-                input.onFirstDispatch?.();
               },
               {
                 type: 'dragEnter',

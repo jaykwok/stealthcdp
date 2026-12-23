@@ -66,7 +66,6 @@ export class InputScope {
   ): Promise<InputReport> {
     return this.behavior.action('scope', options, async (action) => {
       action.watch(this.session);
-      action.trackPointer(this.pointer);
       if (this.pageEvents) await action.send(this.session, 'Page.enable');
       const input: ScopedInput = {
         mouse: new Mouse(this.session, this.behavior, action, this.pointer),

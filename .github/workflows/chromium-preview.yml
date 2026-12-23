@@ -12,6 +12,7 @@ on:
       - 'src/raw/**'
       - 'src/testing/**'
       - 'src/errors.ts'
+      - 'src/fs-utils.ts'
       - 'src/utils.ts'
       - 'src/browser/**'
       - 'src/dom/**'

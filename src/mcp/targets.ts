@@ -6,7 +6,9 @@ import type { Session } from '../protocol/connection.ts';
 import type { Element } from '../dom/element.ts';
 import { query, type Selector } from '../dom/query.ts';
 import { matchGlob, type WaitOptions } from '../utils.ts';
-import type { BrowserMcpSession, FrameLocator, FrameTarget, RefMeta } from './session.ts';
+import type { FrameLocator, FrameTarget } from './policy.ts';
+import type { RefMeta } from './registry.ts';
+import type { BrowserMcpSession } from './session.ts';
 
 /** Wrapper preserving an underlying action error alongside structured diagnostic fields. */
 export class EnrichedStepError extends Error {
@@ -47,6 +49,15 @@ export type NormalizedLocator =
   | { kind: 'css'; css: string }
   | { kind: 'text'; text: string; exact?: boolean }
   | { kind: 'xpath'; xpath: string };
+
+/** Converts a non-role `NormalizedLocator` into a DOM `query()` selector. */
+export function locatorToSelector(
+  target: Exclude<NormalizedLocator, { kind: 'role' }>,
+): Exclude<Selector, { role: string }> {
+  if (target.kind === 'css') return { css: target.css };
+  if (target.kind === 'xpath') return { xpath: target.xpath };
+  return { text: target.text, ...(target.exact !== undefined ? { exact: target.exact } : {}) };
+}
 
 export function hasExplicitFrameTarget(target: FrameTarget): boolean {
   return target.frameId !== undefined || target.frame !== undefined;
@@ -105,14 +116,19 @@ export function normalizeLocator(input: LocatorInput, label = 'target'): Normali
       ...(input.exact !== undefined ? { exact: input.exact } : {}),
     };
   }
-  if (input.css !== undefined) return { kind: 'css', css: input.css };
+  if (input.css !== undefined) {
+    if (!input.css.trim()) throw new TypeError(`${label}.css requires a non-empty selector`);
+    return { kind: 'css', css: input.css };
+  }
   if (input.text !== undefined) {
+    if (!input.text.trim()) throw new TypeError(`${label}.text requires non-empty text`);
     return {
       kind: 'text',
       text: input.text,
       ...(input.exact !== undefined ? { exact: input.exact } : {}),
     };
   }
+  if (!input.xpath!.trim()) throw new TypeError(`${label}.xpath requires a non-empty expression`);
   return { kind: 'xpath', xpath: input.xpath! };
 }
 
@@ -303,13 +319,11 @@ export async function resolveUniqueTarget(
       visibleElements.push(m.element);
     }
   } else {
-    const selector: Exclude<Selector, { role: string }> =
-      target.kind === 'css'
-        ? { css: target.css }
-        : target.kind === 'xpath'
-          ? { xpath: target.xpath }
-          : { text: target.text, ...(target.exact !== undefined ? { exact: target.exact } : {}) };
-    visibleElements = await query(frame, selector, { limit: 2, visible: true, ...wait });
+    visibleElements = await query(frame, locatorToSelector(target), {
+      limit: 2,
+      visible: true,
+      ...wait,
+    });
     assertDocumentPin(session, tab, pin, 'resolving dynamic target');
   }
 
@@ -359,16 +373,15 @@ export async function resolveUniqueTarget(
       );
       hiddenCount = attached.length;
     } else {
-      const selector: Exclude<Selector, { role: string }> =
-        target.kind === 'css'
-          ? { css: target.css }
-          : target.kind === 'xpath'
-            ? { xpath: target.xpath }
-            : { text: target.text, ...(target.exact !== undefined ? { exact: target.exact } : {}) };
-      const attached = await query(frame, selector, { limit: 2, ...probeWait });
+      const attached = await query(frame, locatorToSelector(target), {
+        limit: 2,
+        visible: false,
+        ...probeWait,
+      });
       hiddenCount = attached.length;
     }
-  } catch {
+  } catch (error) {
+    if (wait.signal?.aborted) throw error;
     hiddenCount = 0;
   }
   if (hiddenCount > 0) {

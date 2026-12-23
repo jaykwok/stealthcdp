@@ -1,11 +1,11 @@
 import { Browser } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
 import { DisconnectedError } from '../errors.ts';
-import type { BrowserMcpOptions } from './session.ts';
+import type { BrowserMcpOptions } from './policy.ts';
 import { OperationQueue } from './queue.ts';
 import { BrowserScheduler, DEFAULT_MAX_CONCURRENT_TABS } from './scheduler.ts';
 import { defaultMcpLaunchOptions, validateMcpProxyOption } from './auth.ts';
-import { bounded, positiveInt, settleAll } from '../utils.ts';
+import { abortReason, bounded, positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserAllocation {
   browser: Browser;
@@ -26,6 +26,7 @@ export class BrowserPool {
   private entries = new Set<Entry>();
   private pendingClose = new Set<Browser>();
   private closingBrowsers = new Map<Browser, Promise<void>>();
+  private draining = new Map<Browser, Promise<void>>();
   private gate = new OperationQueue(128);
   private closed = false;
   readonly exclusive: boolean;
@@ -80,163 +81,215 @@ export class BrowserPool {
     this.closingBrowsers.set(browser, closing);
     return closing;
   }
-  private async closeEntry(entry: Entry): Promise<void> {
+  private closeTracked(browser: Browser): Promise<void> {
+    return this.draining.get(browser) ?? this.closeBrowser(browser);
+  }
+  private closeEntry(entry: Entry): Promise<void> {
+    const existing = this.draining.get(entry.browser);
+    if (existing) return existing;
     this.entries.delete(entry);
+    this.pendingClose.add(entry.browser);
     entry.scheduler.retireAll(new DisconnectedError('Browser closed'));
-    await entry.scheduler.runExclusive(
-      new AbortController().signal,
-      () => this.closeBrowser(entry.browser),
-      { bypassLimit: true, blockInterrupts: true },
-    );
+    let task!: Promise<void>;
+    task = entry.scheduler
+      .runExclusive(new AbortController().signal, () => this.closeBrowser(entry.browser), {
+        bypassLimit: true,
+        blockInterrupts: true,
+      })
+      .finally(() => {
+        if (this.draining.get(entry.browser) === task) this.draining.delete(entry.browser);
+      });
+    this.draining.set(entry.browser, task);
+    void task.catch(() => {});
+    return task;
   }
   private async closeWithSignal(task: Promise<void>, signal: AbortSignal): Promise<void> {
     this.gate.hold(task);
     await bounded(task, { signal }, 'Browser cleanup');
   }
   async acquire(signal: AbortSignal): Promise<BrowserAllocation> {
-    return this.gate.run(signal, async () => {
-      if (this.closed) throw new Error('Browser pool closed');
-      const findReusable = () =>
-        [...this.entries].find(
-          (e) => !unusable(e) && e.users < (this.exclusive ? 1 : this.contextsPerBrowser),
-        );
-      if (this.exclusive) {
-        // Exclusive pools share a single persistent profile or external endpoint, so dead entries
-        // and pending closes must finish tearing down before a replacement launches.
-        for (const entry of [...this.entries])
-          if (unusable(entry) && !entry.users) {
-            signal.throwIfAborted();
-            await this.closeWithSignal(this.closeEntry(entry), signal);
-          }
-        for (const browser of [...this.pendingClose]) {
-          signal.throwIfAborted();
-          await this.closeWithSignal(this.closeBrowser(browser), signal);
-        }
-        signal.throwIfAborted();
-      }
-      let entry = findReusable();
-      if (!entry) {
-        if (!this.exclusive) {
-          // Shared pools reuse healthy browsers above without waiting on unrelated cleanup.
-          // When a new browser is needed, close dead idle entries first (failing immediately only
-          // if an error cannot be tracked in pendingClose), then retry pending closes only while
-          // at maxBrowsers capacity — stopping as soon as one slot opens up.
-          let cleanupError: unknown;
-          let unreportedCloseError: unknown;
-          const triedThisCall = new Set<Browser>();
-          for (const candidate of [...this.entries])
-            if (unusable(candidate) && !candidate.users) {
+    let cleanupError: unknown;
+    const triedThisCall = new Set<Browser>();
+    while (true) {
+      signal.throwIfAborted();
+      let waitOutsideGate:
+        { browser: Browser; task: Promise<void>; checkUnreported: boolean } | undefined;
+      const allocation = await this.gate.run(
+        signal,
+        async (): Promise<BrowserAllocation | undefined> => {
+          if (this.closed) throw new Error('Browser pool closed');
+          const findReusable = () =>
+            [...this.entries].find(
+              (e) => !unusable(e) && e.users < (this.exclusive ? 1 : this.contextsPerBrowser),
+            );
+          if (this.exclusive) {
+            // Exclusive pools share a single persistent profile or external endpoint, so dead entries
+            // and pending closes must finish tearing down before a replacement launches.
+            for (const entry of [...this.entries])
+              if (unusable(entry) && !entry.users) {
+                signal.throwIfAborted();
+                await this.closeWithSignal(this.closeEntry(entry), signal);
+              }
+            for (const browser of [...this.pendingClose]) {
               signal.throwIfAborted();
-              try {
-                await this.closeWithSignal(this.closeEntry(candidate), signal);
-              } catch (error) {
-                if (signal.aborted) throw error;
-                cleanupError ??= error;
-                triedThisCall.add(candidate.browser);
-                if (!this.pendingClose.has(candidate.browser)) unreportedCloseError ??= error;
+              await this.closeWithSignal(this.closeTracked(browser), signal);
+            }
+            signal.throwIfAborted();
+          }
+          let entry = findReusable();
+          if (!entry) {
+            if (!this.exclusive) {
+              // Shared pools reuse healthy browsers above without waiting on unrelated cleanup.
+              // When capacity cleanup is needed, detach/select one close task and await it OUTSIDE
+              // the global pool gate so cancelling or slow cleanup never blocks releasing or
+              // reusing healthy browsers.
+              for (const candidate of [...this.entries])
+                if (unusable(candidate) && !candidate.users) {
+                  waitOutsideGate = {
+                    browser: candidate.browser,
+                    task: this.closeEntry(candidate),
+                    checkUnreported: true,
+                  };
+                  return undefined;
+                }
+              if (this.entries.size + this.pendingClose.size >= this.maxBrowsers) {
+                for (const browser of [...this.pendingClose]) {
+                  if (triedThisCall.has(browser)) continue;
+                  const task = this.closeTracked(browser);
+                  void task.catch(() => {});
+                  waitOutsideGate = { browser, task, checkUnreported: false };
+                  return undefined;
+                }
+                throw cleanupError ?? new Error('Browser pool capacity reached');
+              }
+            } else if (this.entries.size + this.pendingClose.size >= 1) {
+              throw new Error('Browser pool capacity reached');
+            }
+            const browser = this.options.connect
+              ? await Browser.connect({
+                  ...this.options.connect,
+                  attach:
+                    this.options.connect.attach ??
+                    (this.options.exposeExistingTabs ? 'all' : 'created'),
+                  signal,
+                })
+              : await Browser.launch({ ...this.launchOptions(), signal });
+            entry = {
+              browser,
+              users: 0,
+              lastUsed: Date.now(),
+              scheduler: new BrowserScheduler({
+                maxConcurrentTabs: this.maxConcurrentTabs,
+                queueLimit: this.queueLimit,
+              }),
+            };
+            this.entries.add(entry);
+          }
+          const selected = entry;
+          let context: BrowserContext | undefined;
+          if (!this.exclusive) {
+            const creating = selected.browser.newContext(this.contextOptions());
+            let adopted = false;
+            try {
+              context = await bounded(creating, { signal }, 'Creating browser context');
+              if (signal.aborted) {
+                await context.close().catch(() => {});
+                throw abortReason(signal);
+              }
+              adopted = true;
+            } finally {
+              if (!adopted) {
+                void creating.then(
+                  (late) => {
+                    if (late !== context) return late.close().catch(() => {});
+                  },
+                  () => {},
+                );
               }
             }
-          if (unreportedCloseError !== undefined) throw unreportedCloseError;
-          for (const browser of [...this.pendingClose]) {
-            if (this.entries.size + this.pendingClose.size < this.maxBrowsers) break;
-            if (triedThisCall.has(browser)) continue;
-            signal.throwIfAborted();
-            try {
-              await this.closeWithSignal(this.closeBrowser(browser), signal);
-            } catch (error) {
-              if (signal.aborted) throw error;
-              cleanupError ??= error;
-            }
+          } else if (signal.aborted) {
+            throw abortReason(signal);
           }
-          signal.throwIfAborted();
-          if (this.entries.size + this.pendingClose.size >= this.maxBrowsers) {
-            throw cleanupError ?? new Error('Browser pool capacity reached');
-          }
-        } else if (this.entries.size + this.pendingClose.size >= 1) {
-          throw new Error('Browser pool capacity reached');
-        }
-        const browser = this.options.connect
-          ? await Browser.connect({
-              ...this.options.connect,
-              attach:
-                this.options.connect.attach ??
-                (this.options.exposeExistingTabs ? 'all' : 'created'),
-              signal,
-            })
-          : await Browser.launch({ ...this.launchOptions(), signal });
-        entry = {
-          browser,
-          users: 0,
-          lastUsed: Date.now(),
-          scheduler: new BrowserScheduler({
-            maxConcurrentTabs: this.maxConcurrentTabs,
-            queueLimit: this.queueLimit,
-          }),
-        };
-        this.entries.add(entry);
-      }
-      const selected = entry;
-      const context = this.exclusive
-        ? undefined
-        : await selected.browser.newContext(this.contextOptions());
-      selected.users++;
-      let released = false;
-      return {
-        browser: selected.browser,
-        context,
-        scheduler: selected.scheduler,
-        release: async () => {
-          if (released) return;
-          released = true;
-          try {
-            await context?.close();
-          } finally {
-            await this.gate.run(
-              new AbortController().signal,
-              async () => {
-                selected.users--;
-                selected.lastUsed = Date.now();
-                if (
-                  this.exclusive ||
-                  selected.browser.closed ||
-                  (unusable(selected) && !selected.users)
-                ) {
-                  await this.closeEntry(selected);
-                }
-              },
-              undefined,
-              { bypassLimit: true },
-            );
-          }
+          selected.users++;
+          let released = false;
+          return {
+            browser: selected.browser,
+            context,
+            scheduler: selected.scheduler,
+            release: async () => {
+              if (released) return;
+              released = true;
+              try {
+                await context?.close();
+              } finally {
+                let sharedClose: Promise<void> | undefined;
+                await this.gate.run(
+                  new AbortController().signal,
+                  async () => {
+                    selected.users--;
+                    selected.lastUsed = Date.now();
+                    if (this.exclusive) {
+                      await this.closeEntry(selected);
+                    } else if (unusable(selected) && !selected.users) {
+                      // Detach and begin draining outside the global pool gate so unrelated healthy
+                      // browsers remain immediately acquirable while still counting against capacity.
+                      sharedClose = this.closeEntry(selected);
+                    }
+                  },
+                  undefined,
+                  { bypassLimit: true },
+                );
+                if (sharedClose) await sharedClose;
+              }
+            },
+          };
         },
-      };
-    });
+      );
+      if (allocation) return allocation;
+      if (!waitOutsideGate) continue;
+      const { browser, task, checkUnreported } = waitOutsideGate;
+      triedThisCall.add(browser);
+      try {
+        await bounded(task, { signal }, 'Browser cleanup');
+      } catch (error) {
+        if (signal.aborted) throw error;
+        if (checkUnreported && !this.pendingClose.has(browser)) throw error;
+        cleanupError ??= error;
+      }
+    }
   }
   async reap(idleMs: number): Promise<void> {
+    const tasks = new Set<Promise<void>>();
     await this.gate.run(
       new AbortController().signal,
       async () => {
-        let firstError: unknown;
+        const now = Date.now();
         for (const entry of [...this.entries])
-          if (!entry.users && Date.now() - entry.lastUsed >= idleMs) {
-            try {
-              await this.closeEntry(entry);
-            } catch (error) {
-              firstError ??= error;
-            }
+          if (!entry.users && now - entry.lastUsed >= idleMs) {
+            const task = this.closeEntry(entry);
+            void task.catch(() => {});
+            tasks.add(task);
+            if (this.exclusive) await task.catch(() => {});
           }
         for (const browser of [...this.pendingClose]) {
-          try {
-            await this.closeBrowser(browser);
-          } catch (error) {
-            firstError ??= error;
-          }
+          const task = this.closeTracked(browser);
+          void task.catch(() => {});
+          tasks.add(task);
+          if (this.exclusive) await task.catch(() => {});
         }
-        if (firstError !== undefined) throw firstError;
       },
       undefined,
       { bypassLimit: true },
     );
+    let firstError: unknown;
+    for (const task of tasks) {
+      try {
+        await task;
+      } catch (error) {
+        firstError ??= error;
+      }
+    }
+    if (firstError !== undefined) throw firstError;
   }
   stats() {
     return {
@@ -256,7 +309,7 @@ export class BrowserPool {
           browsers.add(entry.browser);
         }
         this.entries.clear();
-        await settleAll([...browsers].map((b) => this.closeBrowser(b)));
+        await settleAll([...browsers].map((b) => this.closeTracked(b)));
       },
       undefined,
       { bypassLimit: true },

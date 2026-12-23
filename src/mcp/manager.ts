@@ -1,7 +1,8 @@
 import { randomUUID } from 'node:crypto';
 import { checkedInputPolicy } from '../input/behavior.ts';
 import { EventHub, positiveInt } from '../utils.ts';
-import { BrowserMcpSession, resolveToolsetPolicy, type BrowserMcpOptions } from './session.ts';
+import { resolveToolsetPolicy, type BrowserMcpOptions } from './policy.ts';
+import { BrowserMcpSession } from './session.ts';
 import { BrowserPool } from './pool.ts';
 import { DEFAULT_MAX_CONCURRENT_TABS } from './scheduler.ts';
 import { HandoffRegistry } from './handoff.ts';
@@ -205,9 +206,10 @@ export class BrowserSessionManager {
   }
   async sweep(): Promise<void> {
     this.handoffs.sweep();
-    for (const lease of this.leases.values())
-      if (!lease.active && Date.now() - lease.lastUsed >= this.limits.leaseIdleMs)
-        await this.retire(lease);
+    const expired = [...this.leases.values()].filter(
+      (lease) => !lease.active && Date.now() - lease.lastUsed >= this.limits.leaseIdleMs,
+    );
+    await Promise.allSettled(expired.map((lease) => this.retire(lease)));
     await this.pool.reap(this.limits.browserIdleMs);
   }
   stats() {

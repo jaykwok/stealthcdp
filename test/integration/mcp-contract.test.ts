@@ -27,7 +27,7 @@ import { fixtureServer } from '../fixtures/server.ts';
 import { forbiddenAutomaticCommands, recordWire } from '../fixtures/wire.ts';
 import { poll } from '../../src/utils.ts';
 
-const cli = fileURLToPath(new URL('../../src/mcp/cli.ts', import.meta.url));
+const cli = fileURLToPath(new URL('../../src/cli/main.ts', import.meta.url));
 const token = 'contract-secret-'.repeat(4);
 const meta = {
   'io.modelcontextprotocol/protocolVersion': MCP_PROTOCOL_VERSION,

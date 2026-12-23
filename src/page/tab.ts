@@ -18,7 +18,7 @@ import { Keyboard, Mouse } from '../input/input.ts';
 import { InputBehavior, type InputPolicy } from '../input/behavior.ts';
 import type { FetchOptions, FetchResponse } from './fetch.ts';
 import { Locator } from '../dom/locator.ts';
-import { StealthCdpError, StaleElementError, TimeoutError } from '../errors.ts';
+import { StealthCdpError, StaleElementError } from '../errors.ts';
 import type { Selector, QueryOptions } from '../dom/query.ts';
 import type { Element } from '../dom/element.ts';
 import {
@@ -26,7 +26,6 @@ import {
   budget,
   EventHub,
   httpOrigin,
-  poll,
   scaleForMaxWidth,
   timeoutValue,
   validateMaxWidth,
@@ -54,62 +53,8 @@ export interface TabNavigationEvent {
   readonly restored: boolean;
   readonly isMainFrame: boolean;
 }
-export interface WindowBoundsOptions extends WaitOptions {
-  /**
-   * When `bounds.windowState` is set, poll `Browser.getWindowBounds` until the OS window manager
-   * reports that `windowState` (avoids transient Windows DWM / macOS WM races). Defaults to
-   * `false` (single read-back, no polling).
-   */
-  waitForState?: boolean;
-  /** Poll interval in milliseconds when `waitForState` is true. Defaults to 50 ms. */
-  pollIntervalMs?: number;
-}
-/**
- * Updates browser window bounds/state for `targetId` through the root browser CDP session.
- * With `waitForState: true` and an explicit `bounds.windowState`, polls `Browser.getWindowBounds`
- * within the budget (default 5 s) until `windowState` settles.
- */
-export async function setWindowState(
-  cdp: Session,
-  targetId: string,
-  bounds: Protocol.Browser.Bounds,
-  options: WindowBoundsOptions = {},
-): Promise<Protocol.Browser.Bounds> {
-  const interval =
-    options.pollIntervalMs === undefined
-      ? 50
-      : timeoutValue(options.pollIntervalMs, 'pollIntervalMs');
-  const wait = options.waitForState === true && bounds.windowState !== undefined;
-  const step = budget(
-    wait ? { ...options, timeout: options.timeout ?? 5000 } : options,
-    'windowBounds',
-  );
-  const { windowId } = await cdp.sendWith('Browser.getWindowForTarget', step(), { targetId });
-  await cdp.sendWith('Browser.setWindowBounds', step(), { windowId, bounds });
-  if (!wait) return (await cdp.sendWith('Browser.getWindowBounds', step(), { windowId })).bounds;
-  const targetState = bounds.windowState!;
-  const label = `windowState "${targetState}"`;
-  try {
-    return await poll(
-      async (remaining) => {
-        const { bounds: current } = await cdp.sendWith('Browser.getWindowBounds', remaining, {
-          windowId,
-        });
-        return current.windowState === targetState ? current : undefined;
-      },
-      step(),
-      label,
-      interval,
-    );
-  } catch (error) {
-    if (
-      error instanceof TimeoutError &&
-      !error.message.startsWith(`Timed out waiting for ${label}`)
-    )
-      throw new TimeoutError(`Timed out waiting for ${label}`, { cause: error });
-    throw error;
-  }
-}
+import { setWindowState, type WindowBoundsOptions } from '../protocol/window.ts';
+export { setWindowState, type WindowBoundsOptions } from '../protocol/window.ts';
 export interface Environment {
   viewport?: {
     width: number;
@@ -133,15 +78,6 @@ interface InitScript {
   /** Each session's registration, settling with the identifier Chrome returned. */
   sessions: Map<Session, Promise<string>>;
   removed: boolean;
-}
-/** Whether a budget has run out or its signal has aborted. */
-function spent(step: () => WaitOptions): boolean {
-  try {
-    step();
-    return false;
-  } catch {
-    return true;
-  }
 }
 export class Tab {
   /** @internal */
@@ -276,7 +212,7 @@ export class Tab {
     // ran out of time or was aborted.
     await this.environmentTurn;
     await this.applyEnvironment(session, this.environment).catch((e: unknown) => failures.push(e));
-    for (const script of this.scripts)
+    for (const script of [...this.scripts])
       await this.registerScript(script, session).catch((e: unknown) => failures.push(e));
     if (failures.length) throw failures[0];
   }
@@ -382,8 +318,8 @@ export class Tab {
       watcher.expect(result.loaderId);
     });
   }
-  waitForNavigation(options: NavigationOptions = {}): Promise<string> {
-    return new NavigationWatcher(this, options).promise;
+  async waitForNavigation(options: NavigationOptions = {}): Promise<string> {
+    return await new NavigationWatcher(this, options).promise;
   }
   reload(options: NavigationOptions = {}): Promise<string> {
     // Only the new document completes a reload.
@@ -422,9 +358,9 @@ export class Tab {
   waitForLoadState(state: LoadState = 'load', options: WaitOptions = {}): Promise<void> {
     return this.mainFrame.waitForLoadState(state, options);
   }
-  async bringToFront(): Promise<void> {
+  async bringToFront(options: WaitOptions = {}): Promise<void> {
     const epoch = this.browser.beginFrontTab();
-    await this.session.send('Page.bringToFront');
+    await this.session.sendWith('Page.bringToFront', options);
     this.browser.commitFrontTab(this, epoch);
   }
   /**
@@ -432,9 +368,9 @@ export class Tab {
    * `'never'`, avoiding a focus/visibility round trip (and window activation) before every input
    * action.
    */
-  async activate(): Promise<void> {
+  async activate(options: WaitOptions = {}): Promise<void> {
     if (this.inputBehavior.policy.activateTab === 'never') return;
-    if (this.browser.frontTab !== this) await this.bringToFront();
+    if (this.browser.frontTab !== this) await this.bringToFront(options);
   }
   evaluate<T = unknown, A = unknown>(
     fn: string | ((arg: EvaluationInput<A>) => T | Promise<T>),
@@ -575,7 +511,10 @@ export class Tab {
       captureBeyondViewport: options.captureBeyondViewport ?? options.fullPage ?? false,
     });
     const bytes = Buffer.from(data, 'base64');
-    if (options.path) await writeFile(options.path, bytes);
+    if (options.path) {
+      step();
+      await writeFile(options.path, bytes, { signal: options.signal });
+    }
     return bytes;
   }
   async pdf(options: Protocol.Page.PrintToPDFRequest & { path?: string } = {}): Promise<Buffer> {
@@ -647,9 +586,9 @@ export class Tab {
             }
           }
       } catch (error) {
-        // Sessions attached from now on get the configuration from before a call that ran out of
-        // time or was aborted; overrides it already sent stay.
-        if (spent(step)) this.environment = previous;
+        // Restore the last committed configuration so subsequent updates do not replay rejected
+        // or timed-out overrides; overrides already sent remain recorded in `environmentApplications`.
+        this.environment = previous;
         throw error;
       }
     } finally {
@@ -697,6 +636,8 @@ export class Tab {
     source: string,
     options: { world?: 'main' | 'isolated' } = {},
   ): Promise<() => Promise<void>> {
+    if (options.world !== undefined && options.world !== 'main' && options.world !== 'isolated')
+      throw new TypeError(`Invalid init script world: ${String(options.world)}`);
     const script: InitScript = {
       source,
       worldName: options.world === 'isolated' ? this.scriptWorld : undefined,
@@ -778,6 +719,7 @@ export class Tab {
     if (this.browser.frontTab === this) this.browser.frontTab = undefined;
     this.framesManager.dispose();
     this.network.dispose();
+    this.scripts = [];
     this.downloads.clear();
     this.navigated.clear();
     const shouldNotify = this.ready;

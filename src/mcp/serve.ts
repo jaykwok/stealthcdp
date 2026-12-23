@@ -5,7 +5,7 @@ import { pipeline } from 'node:stream/promises';
 interface FetchServerOptions {
   hostname: string;
   port: number;
-  fetch: (request: Request, port: number) => Promise<Response> | Response;
+  fetch: (request: Request) => Promise<Response> | Response;
 }
 interface FetchServer {
   readonly port: number;
@@ -67,7 +67,7 @@ export async function serveFetch(options: FetchServerOptions): Promise<FetchServ
       }
       throw cause;
     }
-    const response = await options.fetch(request, port);
+    const response = await options.fetch(request);
     // Disconnect may precede the response (and any response-body abort listener).
     if (controller.signal.aborted || res.destroyed) {
       await response.body?.cancel(controller.signal.reason);

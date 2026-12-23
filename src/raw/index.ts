@@ -1,4 +1,5 @@
-export { Connection, Session, TargetSession, SessionEndedError } from '../protocol/connection.ts';
+export { Connection, Session, TargetSession } from '../protocol/connection.ts';
+export { SessionEndedError, type EndReason, type SessionEndReason } from '../errors.ts';
 export type {
   Command,
   Event,
@@ -9,8 +10,6 @@ export type {
   ConnectionOptions,
   DrainOptions,
   TraceEntry,
-  EndReason,
-  SessionEndReason,
   ConnectionObserver,
   ResponseObservation,
 } from '../protocol/connection.ts';
@@ -119,9 +118,8 @@ export type {
   HitTestPointOptions,
   HitTestResult,
 } from '../dom/hit-test.ts';
-export { setWindowState } from '../page/tab.ts';
-export type { WindowBoundsOptions } from '../page/tab.ts';
-export { isContextGone } from '../page/execution-context.ts';
-export { isFrameGone } from '../protocol/errors.ts';
+export { setWindowState } from '../protocol/window.ts';
+export type { WindowBoundsOptions } from '../protocol/window.ts';
+export { isContextGone, isFrameGone } from '../protocol/errors.ts';
 export type { EventHub, Listener, WaitOptions } from '../utils.ts';
 export type { Protocol } from 'devtools-protocol';

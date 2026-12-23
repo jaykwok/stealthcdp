@@ -29,13 +29,13 @@ import type { InputPage } from './targets.ts';
 import {
   InputBlockedError,
   inputCoordinator,
-  type InputBehavior,
   type InputCheckpoint,
   type InputOptions,
   type InputReport,
   type InputCleanupReport,
   type InputSent,
-} from './behavior.ts';
+} from './coordinator.ts';
+import type { InputBehavior } from './behavior.ts';
 import { PresentationRecovery } from './recovery.ts';
 export interface InputRelease {
   run(cleanup?: boolean): Promise<void>;
@@ -92,15 +92,15 @@ class CleanupDeadline {
   private readonly controller = new AbortController();
   private readonly budget: number;
   private readonly paused: () => boolean;
-  private readonly watch: (listener: () => void) => () => void;
   private end: number;
   private timer?: ReturnType<typeof setTimeout>;
   private unwatch?: () => void;
+  private wasPaused = false;
   constructor(budget: number, paused: () => boolean, watch: (listener: () => void) => () => void) {
     this.budget = budget;
     this.paused = paused;
-    this.watch = watch;
     this.end = performance.now() + budget;
+    this.unwatch = watch(this.check);
     this.check();
   }
   get signal(): AbortSignal {
@@ -112,15 +112,15 @@ class CleanupDeadline {
   }
   private readonly check = (): void => {
     clearTimeout(this.timer);
-    this.unwatch?.();
-    this.unwatch = undefined;
+    this.timer = undefined;
     if (this.controller.signal.aborted) return;
     if (this.paused()) {
-      this.unwatch = this.watch(() => {
-        this.end = performance.now() + this.budget;
-        this.check();
-      });
+      this.wasPaused = true;
       return;
+    }
+    if (this.wasPaused) {
+      this.wasPaused = false;
+      this.end = performance.now() + this.budget;
     }
     const left = this.end - performance.now();
     if (left > 0) this.timer = setTimeout(this.check, left);
@@ -128,7 +128,9 @@ class CleanupDeadline {
   };
   dispose(): void {
     clearTimeout(this.timer);
+    this.timer = undefined;
     this.unwatch?.();
+    this.unwatch = undefined;
   }
 }
 /**
@@ -185,7 +187,10 @@ export class InputAction {
         this.sending(method, params);
         if (session && method.startsWith('Input.')) this.recovery?.watch(connection, id, session);
       },
-      replied: this.replied,
+      replied: (late) => {
+        this.recovery?.replied(id);
+        this.replied(late);
+      },
     };
   };
   private readonly replied = (late: boolean): void => {
@@ -194,6 +199,12 @@ export class InputAction {
   private failures: CleanupFailure[] = [];
   /** Caller-side timeout/abort errors for a normal-phase release still in flight on the wire. */
   private pendingReleases = new WeakSet<object>();
+  /** Normal-phase release errors thrown before bytes reached the wire (retryable during cleanup). */
+  private unsentReleases = new WeakSet<object>();
+  /** @internal True when `error` came from a normal-phase `sendRelease` that never reached the wire. */
+  isUnsentRelease(error: unknown): boolean {
+    return !!error && typeof error === 'object' && this.unsentReleases.has(error);
+  }
   private finishing?: Promise<InputCleanupReport>;
   private finished = false;
   private readonly cleanupBudget: number;
@@ -202,13 +213,11 @@ export class InputAction {
   private cleanupDeadline?: CleanupDeadline;
   private firstDispatchNotified = false;
   private moveDispatchDepth = 0;
-  private readonly cachedHandles = new Map<
+  private readonly resources = new Map<
     string,
     {
-      readonly session: Session;
-      readonly objectId: string;
-      readonly group: { readonly name: string; released: boolean };
-      readonly contextId: number;
+      readonly value: unknown;
+      readonly cleanup: (wait?: WaitOptions) => Promise<void> | void;
     }
   >();
   /** Trace notes recorded once per action. */
@@ -220,6 +229,7 @@ export class InputAction {
   private stepCommandBudget?: number;
   private pointer?: Readonly<{ x: number; y: number; placed: boolean }>;
   private disposers: Array<() => void> = [];
+  private inputDisposers: Array<() => void> = [];
   private watchedFrames = new Map<Session, Set<string | undefined>>();
   private tasks = new Set<Promise<unknown>>();
   track(task: Promise<unknown>): void {
@@ -356,6 +366,7 @@ export class InputAction {
   private inputEnded(): void {
     if (this.report.phase === 'running') this.report.actualMs = performance.now() - this.started;
     this.report.phase = 'cleaning';
+    for (const dispose of this.inputDisposers.splice(0)) dispose();
   }
   /** The first cleanup failure that stands, as the cause of "Input cleanup failed". */
   get cleanupError(): unknown {
@@ -384,7 +395,7 @@ export class InputAction {
     }
   }
   /** Checks that the action may go on, calling its guards with the checkpoint reached. */
-  async check(checkpoint: InputCheckpoint = { type: 'step' }): Promise<void> {
+  async check(checkpoint: InputCheckpoint = { type: 'step', phase: 'before' }): Promise<void> {
     this.step();
     this.behavior.guard();
     this.documentGuard();
@@ -512,6 +523,10 @@ export class InputAction {
       settled = true;
       return result;
     } catch (error) {
+      if (!sent && error && typeof error === 'object') {
+        this.unsentReleases.add(error);
+        throw error;
+      }
       const waitEndedAfterSend =
         sent &&
         !replied &&
@@ -544,44 +559,49 @@ export class InputAction {
       this.moveDispatchDepth--;
     }
   }
-  /** @internal Retrieves a reusable isolated-world element handle scoped to this action. */
-  getCachedHandle(key: string):
-    | {
-        readonly session: Session;
-        readonly objectId: string;
-        readonly group: { readonly name: string; released: boolean };
-        readonly contextId: number;
-      }
-    | undefined {
-    return this.cachedHandles.get(key);
+  /** @internal Notifies `onFirstDispatch` once for non-`Input.*` mutating RPCs executed inside this action. */
+  notifyExternalDispatch(): void {
+    if (this.firstDispatchNotified) return;
+    this.firstDispatchNotified = true;
+    this.options.onFirstDispatch?.();
+    this.stepOptions?.onFirstDispatch?.();
   }
-  /** @internal Stores an isolated-world handle to be released once this action finishes. */
-  cacheHandle(
+  /** @internal Retrieves a reusable resource scoped to this action. */
+  getResource<T>(key: string): T | undefined {
+    return this.resources.get(key)?.value as T | undefined;
+  }
+  /** @internal Stores an action-scoped resource whose `cleanup` runs on replace, delete, or finish. */
+  setResource<T>(
     key: string,
-    handle: {
-      readonly session: Session;
-      readonly objectId: string;
-      readonly group: { readonly name: string; released: boolean };
-      readonly contextId: number;
-    },
+    value: T,
+    cleanup: (wait?: WaitOptions) => Promise<void> | void,
   ): void {
-    const prev = this.cachedHandles.get(key);
-    if (prev && prev.group !== handle.group) {
-      prev.group.released = true;
-      void this.releaseReadObjects(prev.session, { objectGroup: prev.group.name });
-    }
-    this.cachedHandles.set(key, handle);
+    const prev = this.resources.get(key);
+    this.resources.set(key, { value, cleanup });
+    if (prev && prev.value !== value) void Promise.resolve(prev.cleanup()).catch(() => {});
   }
-  /** @internal Releases and drops a single cached handle after object/context invalidation. */
-  invalidateCachedHandle(key: string): void {
-    const prev = this.cachedHandles.get(key);
+  /** @internal Removes a scoped resource and invokes its cleanup callback. */
+  deleteResource(key: string): void {
+    const prev = this.resources.get(key);
     if (!prev) return;
-    this.cachedHandles.delete(key);
-    prev.group.released = true;
-    void this.releaseReadObjects(prev.session, { objectGroup: prev.group.name });
+    this.resources.delete(key);
+    void Promise.resolve(prev.cleanup()).catch(() => {});
   }
   /** Counts an input command as it is sent; the next planned delay counts from now. */
   private sending(method: string, params: unknown): void {
+    if (method === 'Input.dispatchDragEvent') {
+      const dragType = (params as Protocol.Input.DispatchDragEventRequest | undefined)?.type;
+      if (dragType && dragType !== 'dragCancel') {
+        this.report.dispatched++;
+        if (!this.firstDispatchNotified) {
+          this.firstDispatchNotified = true;
+          this.options.onFirstDispatch?.();
+          this.stepOptions?.onFirstDispatch?.();
+        }
+      }
+      this.paced = performance.now();
+      return;
+    }
     const kind = inputKind(method, params);
     if (!kind) return;
     this.report.sent[kind]++;
@@ -609,34 +629,31 @@ export class InputAction {
    */
   async releaseObjects(
     session: Session,
-    objects: { objectId: string } | { objectGroup: string },
+    objects: { objectGroup: string },
     bestEffort = false,
     wait?: WaitOptions,
   ): Promise<void> {
     if (bestEffort) {
       if (session.closed) return;
-      const sending = (
-        'objectId' in objects
-          ? requestLedger.exit(() =>
-              session.sendWith('Runtime.releaseObject', { timeout: this.cleanupBudget }, objects),
-            )
-          : requestLedger.exit(() =>
-              session.sendWith(
-                'Runtime.releaseObjectGroup',
-                { timeout: this.cleanupBudget },
-                objects,
-              ),
-            )
-      ).catch(() => {});
+      const sending = requestLedger
+        .exit(() =>
+          session.sendWith('Runtime.releaseObjectGroup', { timeout: this.cleanupBudget }, objects),
+        )
+        .catch(() => {});
       // Do not keep an interrupted action's task promise alive waiting on best-effort GC cleanup
       // unless the caller supplies an explicit cleanup budget (such as `finish()`'s shared deadline).
-      const waitBudget = wait ?? (this.cleaning ? undefined : { signal: this.controller.signal });
+      const waitBudget =
+        wait ??
+        (this.controller.signal.aborted
+          ? undefined
+          : this.cleaning
+            ? this.cleanupDeadline?.options
+            : { signal: this.controller.signal });
       if (waitBudget) await bounded(sending, waitBudget).catch(() => {});
       return;
     }
     try {
-      if ('objectId' in objects) await this.sendCleanup(session, 'Runtime.releaseObject', objects);
-      else await this.sendCleanup(session, 'Runtime.releaseObjectGroup', objects);
+      await this.sendCleanup(session, 'Runtime.releaseObjectGroup', objects);
     } catch (error) {
       if (!session.closed && !isObjectGone(error)) this.cleanupFailed(error, session);
     }
@@ -649,7 +666,7 @@ export class InputAction {
    */
   releaseReadObjects(
     session: Session,
-    objects: { objectId: string } | { objectGroup: string },
+    objects: { objectGroup: string },
     wait?: WaitOptions,
   ): Promise<void> {
     return this.releaseObjects(session, objects, true, wait);
@@ -742,6 +759,10 @@ export class InputAction {
             try {
               await task(inCleanup);
             } catch (error) {
+              if (!inCleanup && this.isUnsentRelease(error)) {
+                pending = undefined;
+                throw error;
+              }
               const inFlight =
                 !inCleanup &&
                 !!error &&
@@ -936,44 +957,45 @@ export class InputAction {
   disposeWith(task: () => void): void {
     this.disposers.push(task);
   }
-  /** @internal Watches `session` only if no frame on it is already watched by this action. */
-  watchIfUnwatched(session: Session): void {
-    if (!this.watchedFrames.has(session)) this.watch(session);
-  }
   /**
-   * Watches `session` for navigation/detach. When `frameId` is omitted (raw sessions), ignores
-   * unrelated child-frame navigations/detaches while still interrupting when the session's own
-   * root/top document navigates or detaches.
+   * Watches `session` for navigation/detach with a single listener pair per session. When
+   * `frameId` is omitted (raw sessions), ignores unrelated child-frame navigations/detaches while
+   * still interrupting when the session's own root/top document navigates or detaches.
    */
-  watch(session: Session, frameId?: string): void {
+  watch(session: Session, frameId?: string, options?: { onlyIfUnwatched?: boolean }): void {
     let frames = this.watchedFrames.get(session);
-    if (frames?.has(frameId)) return;
-    if (!frames) {
-      this.watchedFrames.set(session, (frames = new Set()));
-      this.disposeWith(session.disconnected.on((error) => this.interrupt(error)));
+    if (frames) {
+      if (options?.onlyIfUnwatched || frames.has(frameId)) return;
+      this.observe(session);
+      frames.add(frameId);
+      return;
     }
-    frames.add(frameId);
     this.observe(session);
+    this.watchedFrames.set(session, (frames = new Set([frameId])));
     const matchesRawRoot = (candidateId: string, parentId?: string): boolean =>
       session instanceof TargetSession ? candidateId === session.targetId || !parentId : !parentId;
-    this.disposeWith(
+    this.inputDisposers.push(
+      session.disconnected.on((error) => this.interrupt(error)),
       session.on('Page.frameNavigated', ({ frame }) => {
-        if (frameId === undefined ? matchesRawRoot(frame.id, frame.parentId) : frame.id === frameId)
+        if (
+          frames!.has(frame.id) ||
+          (frames!.has(undefined) && matchesRawRoot(frame.id, frame.parentId))
+        ) {
           this.interrupt(
             new StaleElementError('Document changed during input', { reason: 'context-gone' }),
           );
+        }
       }),
-    );
-    this.disposeWith(
       session.on('Page.frameDetached', (event) => {
         if (
-          frameId === undefined
-            ? !(session instanceof TargetSession) || event.frameId === session.targetId
-            : event.frameId === frameId
-        )
+          frames!.has(event.frameId) ||
+          (frames!.has(undefined) &&
+            (!(session instanceof TargetSession) || event.frameId === session.targetId))
+        ) {
           this.interrupt(
             new StaleElementError('Frame detached during input', { reason: 'frame-detached' }),
           );
+        }
       }),
     );
   }
@@ -998,18 +1020,13 @@ export class InputAction {
         }
         for (const release of [...this.releases].reverse())
           if (!this.retained.has(release) || !keep()) await release.run(true);
-        if (this.cachedHandles.size) {
-          const handles = [...this.cachedHandles.values()];
-          this.cachedHandles.clear();
+        if (this.resources.size) {
+          const entries = [...this.resources.values()];
+          this.resources.clear();
           await Promise.all(
-            handles.map((handle) => {
-              handle.group.released = true;
-              return this.releaseReadObjects(
-                handle.session,
-                { objectGroup: handle.group.name },
-                deadline.options,
-              );
-            }),
+            entries.map((entry) =>
+              Promise.resolve(entry.cleanup(deadline.options)).catch(() => {}),
+            ),
           );
         }
         for (const connection of this.connections) await this.drain(connection, deadline);
