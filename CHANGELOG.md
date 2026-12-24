@@ -13,6 +13,24 @@ All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The proj
 - **Removed historical v0.3.1 / v0.5.0 rejection tombstones**:
   - Removed special-case legacy error stubs for already-removed inputs (`toolset: 'classic'` / `--toolset classic`, `browser_observe` / `browser_devtools` in `disabledTools`, `stealthcdp batch`, and positional `--role` name hints); they now report standard invalid-option or unknown-command errors.
 
+### Added
+
+- **Tab metadata, ownership, protection & guarded closes (`src/mcp/registry.ts`, `src/mcp/ops/navigate.ts`, `src/cli/commands/navigation.ts`)**:
+  - Exposed `sessionId`, `owned`, `tag`, and `protected` metadata in `browser_tabs` (with `tag` filtering), added `tag` / `protected` options to `browser_navigate({ action: "open" })`, and added `browser_navigate({ action: "tab_meta" })` (CLI `stealthcdp tab-meta`) for tagging and protecting/unprotecting tabs.
+  - Hardened `browser_close_tab` to refuse `protected` tabs unless `force: true` and added lock-checked `expectedTag`, `expectedSessionId`, and `onlyOwned` guards (re-verified after async `beforeAction`), enabling safe batch cleanup via `stealthcdp close --tag <tag> [--force]`.
+- **Single-connection CLI chaining (`stealthcdp chain`) (`src/cli/commands/protocol.ts`, `src/cli/client.ts`)**:
+  - Added `stealthcdp chain` to execute 1–20 sequential MCP tool calls over a single socket connection (inline JSON, `--stdin`, or `--file`), stopping fail-fast on tool/transport errors (preserving prior `stepResults` and `completedSteps`), `expectation: "interrupted"`, `interruptedByDialog: true`, `stoppedEarly: true`, `browser_act` returning `pending: true` / `pendingSteps > 0`, or `browser_wait` returning `matched: false` (with `--continue-on-interrupted` to proceed past interruption signals while keeping affected steps marked `ok: false, interrupted: true`).
+- **Snapshot CSS subtree scoping (`rootCss`) and role filtering (`roles` / `excludeRoles`) (`src/mcp/snapshot/`, `src/cli/flags/snapshot.ts`)**:
+  - Added `rootCss` (CLI `--root-css`) to scope `browser_snapshot` strictly to a unique CSS match without falling back to the full page or clobbering the `diff` baseline.
+  - Added `roles` and `excludeRoles` (CLI `--roles` / `--exclude-roles`) applied before pagination with normalized cache keys and child-control retention when parent roles are excluded.
+- **Flat script argument flags (`--arg-kv` / `--arg-text`) & post-script `snapshot` (`src/cli/flags/script-args.ts`, `src/mcp/ops/evaluate.ts`)**:
+  - Added repeatable `--arg-kv key=value` (strictly raw string values without type coercion) and `--arg-text key=<file>` (local UTF-8 file content) to `stealthcdp run` and `stealthcdp eval`, composable with `--arg` / `--arg-file` / `--arg-stdin`.
+  - Added optional follow-up `snapshot` support to `browser_evaluate` and `browser_run_script` (CLI `--snap` / `--diff` / `--snapshot`) with preflight validation and `snapshotError` isolation.
+- **CLI navigation wait shorthands (`src/cli/flags/condition.ts`, `src/cli/commands/navigation.ts`)**:
+  - Added `--wait-text`, `--wait-css`, `--wait-frame-name`, and `--wait-frame-url` to `open`, `goto`, `back`, `forward`, and `reload` so agents can wait for SPA readiness without quoting inline `--expect` JSON.
+- **Long value truncation telemetry & tail-edit diffing (`src/mcp/snapshot/values.ts`, `src/mcp/ops/observe.ts`)**:
+  - Exposed `valueTruncated` and `valueLength` in `browser_snapshot` and `browser_read` when control values exceed 1,000 characters, detected equal-length tail edits in `browser_snapshot({ mode: "diff" })` via digests, and kept password values masked.
+
 ### Changed
 
 - **Modular architecture with zero runtime circular dependencies**: Split monolithic modules across `src/mcp/{ops,snapshot,steps,conditions}/`, `src/cli/{commands,flags,main,types}.ts`, `src/dom/{editable,geometry,batch,wheel-scroll}.ts`, `src/input/{coordinator,keyboard,keys,mouse,shared}.ts`, `src/browser/{executable,profile-lock,site-data,storage-state}.ts`, `src/page/{isolated-world-guard,js-handle,world-registry}.ts`, and `src/protocol/{session,window}.ts`. Moved the CLI entry point to `src/cli/main.ts` (`dist/cli/main.js`), decoupled `stealthcdp/raw` from `Tab`, and consolidated version-numbered unit test files into feature-scoped suites.
