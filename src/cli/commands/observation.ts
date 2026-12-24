@@ -42,7 +42,7 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
         '--exclude-roles <r1,r2>          omit matching ARIA roles (mutually exclusive with --roles)',
         '--boxes | --no-boxes             explicitly include or omit bounding boxes',
         '--exclude-disabled               omit disabled controls',
-        '--exclude-readonly               omit readonly controls',
+        '--exclude-readonly               omit readonly controls except likely enabled picker triggers',
         '--include-viewport-churn         include offscreen/in-viewport flips in diffs',
         '--limit <N> / --offset <N>       paginate snapshot nodes',
       ],

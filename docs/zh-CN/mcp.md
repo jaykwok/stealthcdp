@@ -213,10 +213,13 @@ stealthcdp shot --save-as preview.jpg --preview    # 压缩预览仅在服务端
 | 观察       | `snap`、`find`、`read`、`wait`、`shot`                                                                    | `--root-css`、`--roles`/`--exclude-roles`、`--frame`/`--frame-name`/`--frame-url`、`--since`、`--marks`、`--preview`/`--original`         |
 | 交互       | `click`、`fill`、`type`、`press`、`select`、`check`、`hover`、`drag`、`scroll`、`upload`、`dialog`、`act` | 动态 `--css`/`--role`/`--name`/`--text`/`--xpath`、`--text-file`、`--wait-for`、`--expect`、`--stdin`、`--file`                           |
 | 脚本与诊断 | `eval`、`run`、`downloads`、`net`、`console`                                                              | `--arg`/`--arg-file`/`--arg-stdin`、`--arg-kv`、`--arg-text`、`--snap`/`--diff`、`--save-as`、`--resource-types`、`--levels`              |
-| 通用 MCP   | `tools`、`describe <tool>`、`call <tool>`、`chain`、`resource list\|read <uri>`                           | `--stdin`、`--file`、`--continue-on-interrupted`、`--json`、`--lease`、`--socket-path`、`--token-env`                                     |
+| 通用 MCP   | `tools`、`describe <tool>`、`call <tool>`、`chain`、`resource list\|read <uri>`                           | `--stdin`、`--file`、`--timeout`、`--continue-on-interrupted`、`--json`、`--lease`、`--socket-path`、`--token-env`                        |
 
 核心行为约定：
 
+- **每步超时**可用 `stealthcdp chain --file steps.json --timeout 60000` 设置，也可在 JSON 对象中指定 `{"stepTimeout":60000,"steps":[{"tool":"browser_tabs"},{"tool":"browser_downloads","args":{"action":"wait"}}]}`。两种写法互斥。每次工具调用单独计时，`args.timeout` 优先。CLI 只给声明支持 `timeout` 的工具补默认值，示例中只有下载等待会收到 `60000`。
+- **超时上限**由守护进程的 `--operation-timeout` 控制，默认 30,000 毫秒。要使用上面的 60 秒示例，启动守护进程时请将上限设为至少 `60000`。CLI 发起工具请求时，若指定了工具超时（包括继承值），客户端会在此基础上多等 15 秒，最短等待 60 秒，最长受 Node.js 定时器上限约束。这段余量只用于等待回复。
+- **只读筛选**可用 `browser_snapshot` 的 `excludeReadonly: true` 或 `snap --exclude-readonly`。未禁用的组合框、带弹出或展开状态（含折叠）的控件，以及单独显示手型光标的只读输入框会保留 `readonly` 状态和引用。输入框继承手型光标时，快照最多向上检查 16 层，查找同样显示手型光标且只包含一个可见字段的可点击容器，遇到 `label`、表单或表格行等边界就停止。仅凭 `isClickable` 无法区分普通输入框和选择器。旧式选择器若缺少上述信号，可关闭筛选或用 `browser_find` 定位。
 - **默认守护进程扩展**：未显式传 `--toolset`、`--extensions` 或 `--read-only` 时自动启用 `downloads,evaluate,network,console,admin`。仅传 `--script-dir` **不会**自动启用 `run_script`，需显式传 `--script-dir ./scripts --extensions run_script`。
 - **严格启动与探活**：带显式参数调用 `stealthcdp daemon start` 会先预检所有服务端配置，并拒绝静默复用已运行的守护进程（请先 `daemon stop` 或通过 `STEALTHCDP_CLI_STATE` 隔离）。探活采用零租约鉴权 `ping` 握手，即使连接满载也绝不回退至占用租约的握手。
 - **解析、帮助与大小限制**：`--help` / `<cmd> --help` 输出至 `stdout`（退出码 `0`，不拉起守护进程），错误输出至 `stderr`。支持 `--`、`--key=value`（`--flag=true|false`）、`SIGINT` 取消与本地 `shot <file>` 原子写入。原始 JSON 输入上限 **1 MiB**（至多移除一个 BOM + 严格 RFC 8259 空白），`eval`/`run` 连接前按 **32,768 个 UTF-16 码元**预检 `arg`，客户端发送前校验 **256 KiB** 默认 Socket UTF-8 帧长而不破坏健康连接。

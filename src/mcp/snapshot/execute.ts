@@ -163,6 +163,7 @@ export async function executeSnapshot(
     session.sendWith('Accessibility.getFullAXTree', step(), { frameId: frame.id }),
     frameGeometry(frame, step(), {
       selectedClassPattern: host.selectedClassPattern,
+      excludeReadonly: filters.excludeReadonly,
     }).catch((error: unknown): FrameGeometry => {
       if (wait.signal?.aborted || error instanceof TimeoutError || query.viewportOnly) throw error;
       return {

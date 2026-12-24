@@ -204,6 +204,20 @@ export function selectNodes(
   };
   const isPointerCandidate = (node: AXNode) => isHintCandidate(node, hints?.pointerCursorNodes);
   const isDomClickableCandidate = (node: AXNode) => isHintCandidate(node, hints?.clickableNodes);
+  const isReadonlyPicker = (node: AXNode, role: string): boolean => {
+    if (axProperty(node, 'disabled') === true) return false;
+    const popup = axProperty(node, 'hasPopup');
+    if (
+      role === 'combobox' ||
+      (popup && popup !== 'false') ||
+      axProperty(node, 'expanded') !== undefined
+    )
+      return true;
+    return (
+      (role === 'textbox' || role === 'searchbox' || role === 'spinbutton') &&
+      (isPointerCandidate(node) || isHintCandidate(node, hints?.wrappedPickerInputs))
+    );
+  };
 
   const promoted = new Set<string>();
   const syntheticNames = new Map<string, string>();
@@ -475,7 +489,8 @@ export function selectNodes(
         !DIALOG_ROLES.has(role) &&
         !entersFeedback &&
         role !== 'Iframe' &&
-        axProperty(node, 'readonly') === true
+        axProperty(node, 'readonly') === true &&
+        !isReadonlyPicker(node, role)
       ) {
         include = false;
       }

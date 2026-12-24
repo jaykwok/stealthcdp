@@ -218,6 +218,7 @@ export interface FrameGeometry {
   snapshotFrameIds?: Map<number, string>;
   clickableNodes?: Set<number>;
   pointerCursorNodes?: Set<number>;
+  wrappedPickerInputs?: Set<number>;
   editableNodes?: Set<number>;
   selectedNodes?: Set<number>;
   nonElementNodes?: Set<number>;
@@ -232,7 +233,12 @@ export interface SelectNodesOptions {
   excludeRoles?: readonly string[] | ReadonlySet<string>;
   domHints?: Pick<
     FrameGeometry,
-    'boxes' | 'clickableNodes' | 'pointerCursorNodes' | 'editableNodes' | 'selectedNodes'
+    | 'boxes'
+    | 'clickableNodes'
+    | 'pointerCursorNodes'
+    | 'wrappedPickerInputs'
+    | 'editableNodes'
+    | 'selectedNodes'
   >;
 }
 

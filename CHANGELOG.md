@@ -2,6 +2,23 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.7.2 — 2026-12-24
+
+### Added
+
+- **Per-step default timeout for `stealthcdp chain` (`src/cli/commands/protocol.ts`, `src/cli/client.ts`)**:
+  - Added top-level `--timeout <ms>` and JSON `stepTimeout` (mutually exclusive, validated as a positive integer within `MAX_TIMEOUT` before connecting) to set the default timeout for each chained tool call whose exposed schema declares `timeout`. Explicit step `args.timeout` takes precedence, and tool schema discovery (`listTools`) is skipped when no default is set or every step already specifies `timeout`.
+
+### Changed
+
+- **Read-only snapshot filtering preserves likely enabled picker triggers (`src/mcp/snapshot/capture.ts`, `src/mcp/snapshot/select.ts`)**:
+  - `browser_snapshot({ excludeReadonly: true })` (CLI `snap --exclude-readonly`) now retains enabled `combobox` controls, controls with active `aria-haspopup` or `aria-expanded` (including collapsed `expanded: false`), and readonly text inputs with a direct `cursor: pointer` or an inherited `cursor: pointer` inside a single-field clickable pointer wrapper (walking up to 16 ancestors and stopping at boundaries such as `label`, `form`, and table rows) while keeping their refs and `readonly` state. Plain readonly inputs, `<label>`-wrapped readonly inputs, and focus-forwarding wrappers without `cursor: pointer` remain filtered.
+
+### Fixed
+
+- **CLI MCP client request timeout ceiling for long-running tool calls (`src/cli/client.ts`)**:
+  - Derived the `@modelcontextprotocol/client` request timeout in `callSingleTool()` from `toolArgs.timeout` (`Math.min(MAX_TIMEOUT, Math.max(60_000, timeout + 15_000))`) so single commands and `chain` steps with timeouts at or above 60 seconds (such as large file downloads when the daemon runs with a higher `--operation-timeout`) do not hit the SDK's default 60-second client timeout prematurely or overflow Node.js timers.
+
 ## 0.7.1 — 2026-12-24
 
 ### Fixed

@@ -51,6 +51,139 @@ function axNode(
   };
 }
 
+test('excludeReadonly keeps enabled popup triggers, including collapsed controls without DOM hints', () => {
+  const field = (id: string, extra: Record<string, unknown>, role = 'textbox') =>
+    axNode(id, role, {
+      properties: Object.entries({ readonly: true, ...extra }).map(([name, value]) => ({
+        name,
+        value: { type: typeof value, value },
+      })),
+    });
+  const nodes = [
+    field('plain', {}),
+    field('combo', {}, 'combobox'),
+    field('popup', { hasPopup: 'listbox' }),
+    field('collapsed', { expanded: false }),
+    field('open', { expanded: true }),
+    field('disabled', { disabled: true, hasPopup: true }, 'combobox'),
+    field('no-popup', { hasPopup: 'false' }),
+    field('false', { hasPopup: false }),
+  ];
+  for (const interactiveOnly of [true, false]) {
+    const { selected } = selectNodes(nodes, { interactiveOnly, excludeReadonly: true });
+    assert.deepEqual(
+      selected.map(({ node }) => node.nodeId),
+      ['combo', 'popup', 'collapsed', 'open'],
+    );
+  }
+});
+
+test('excludeReadonly keeps picker input refs without promoting wrappers or trusting global cursors', async (t) => {
+  const f = await createAgentFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const frameId = f.session.tab(tabId).mainFrame.id;
+  const layout = makeLayoutSnapshot([frameId], [[]]);
+  const doc = layout.documents[0]!;
+  doc.nodes.parentIndex = [];
+  doc.nodes.nodeType = [];
+  doc.nodes.nodeName = [];
+  doc.nodes.attributes = [];
+  doc.nodes.isClickable = { index: [] };
+  doc.layout.styles = [];
+  const nodes: AXNode[] = [];
+  type ElementOptions = {
+    parent?: number;
+    cursor?: string;
+    clickable?: boolean;
+    blocked?: boolean;
+  };
+  function element(
+    tag: string,
+    { parent = -1, cursor = 'auto', clickable, blocked }: ElementOptions = {},
+  ) {
+    const index = doc.nodes.backendNodeId!.length;
+    doc.nodes.backendNodeId!.push(index + 10);
+    doc.nodes.nodeType!.push(1);
+    doc.nodes.nodeName!.push(layout.strings.push(tag) - 1);
+    doc.nodes.parentIndex!.push(parent);
+    doc.nodes.attributes!.push([]);
+    if (clickable) doc.nodes.isClickable!.index.push(index);
+    doc.layout.nodeIndex.push(index);
+    doc.layout.bounds.push([0, 0, 120, 30]);
+    doc.layout.styles.push([
+      layout.strings.push(cursor) - 1,
+      layout.strings.push(blocked ? 'none' : 'auto') - 1,
+    ]);
+    return index;
+  }
+  function input(
+    name: string,
+    options: Omit<ElementOptions, 'clickable'> & { disabled?: boolean } = {},
+  ) {
+    // Blink reports every enabled input as clickable, even without a listener.
+    const index = element('INPUT', { ...options, clickable: !options.disabled });
+    const field = axNode(String(index), 'textbox', {
+      backendDOMNodeId: index + 10,
+      name,
+      properties: [
+        { name: 'readonly', value: { type: 'boolean', value: true } },
+        { name: 'disabled', value: { type: 'boolean', value: options.disabled ?? false } },
+      ],
+    });
+    nodes.push(field);
+    return field;
+  }
+
+  const wrapper = element('DIV', { cursor: 'pointer', clickable: true });
+  // A multi-select with several rows of tags around a narrow input.
+  doc.layout.bounds[wrapper] = [0, 0, 480, 100];
+  let parent = wrapper;
+  for (let i = 0; i < 3; i++) parent = element('DIV', { parent, cursor: 'pointer' });
+  const city = input('City', { parent, cursor: 'pointer' });
+  city.parentId = 'wrapper';
+  nodes.unshift(axNode('wrapper', 'generic', { backendDOMNodeId: 10, childIds: [city.nodeId] }));
+  input('Date', { cursor: 'pointer' });
+  input('Plain', { cursor: 'text' });
+  input('Focus forwarding wrapper', {
+    parent: element('DIV', { clickable: true }),
+    cursor: 'text',
+  });
+  input('Labelled', { parent: element('LABEL', { clickable: true }) });
+  input('Pointer label', {
+    parent: element('LABEL', { clickable: true, cursor: 'pointer' }),
+    cursor: 'pointer',
+  });
+  input('Static', { parent: element('DIV', { cursor: 'pointer' }), cursor: 'pointer' });
+  input('Pointer events disabled', { cursor: 'pointer', blocked: true });
+  input('Disabled', { cursor: 'pointer', disabled: true });
+  input('Form listener', {
+    parent: element('FORM', { clickable: true, cursor: 'pointer' }),
+    cursor: 'pointer',
+  });
+  input('Blocked wrapper', { parent: element('DIV', { clickable: true, blocked: true }) });
+  const wide = element('DIV', { clickable: true });
+  doc.layout.bounds[wide] = [0, 0, 1000, 400];
+  input('Page listener', { parent: wide });
+  const shared = element('DIV', { clickable: true, cursor: 'pointer' });
+  input('Shared listener', { parent: shared, cursor: 'pointer' });
+  element('INPUT', { parent: shared, clickable: true }); // Even an editable sibling outside the AX subtree counts.
+
+  f.chrome.handle('Page.getLayoutMetrics', () => layoutMetrics(1280, 720, 800));
+  f.chrome.handle('DOMSnapshot.captureSnapshot', () => layout);
+  f.chrome.handle('Accessibility.getFullAXTree', () => ({ nodes }));
+  const snap = reported(
+    await f.tool('browser_snapshot', { tabId, excludeReadonly: true }),
+  ) as unknown as Snapshot;
+  assert.deepEqual(
+    snap.nodes.map((n) => n.name),
+    ['City', 'Date'],
+  );
+  assert.ok(snap.nodes.every((n) => n.ref && n.states.readonly === true));
+  const { diff } = reported(await f.tool('browser_snapshot', { tabId, since: snap.snapshotId }));
+  assert.deepEqual(diff.added, []);
+  assert.deepEqual(diff.removed, []);
+});
+
 test('U-3: role filtering runs before pagination, keeps child controls when parent role excluded, and normalizes cache keys', async (t) => {
   // 1. Offline selectNodes simulation: 240 clickable table cells ahead of a textbox and submit button.
   const cellIds: string[] = [];

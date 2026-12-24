@@ -24,6 +24,7 @@ export type CliPlan =
   | {
       kind: 'chain';
       steps: readonly ChainStepPlan[];
+      stepTimeout?: number;
       stopOnInterrupted: boolean;
     }
   | { kind: 'tools' }

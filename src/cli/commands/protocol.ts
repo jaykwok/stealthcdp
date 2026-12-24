@@ -1,3 +1,4 @@
+import { positiveMs } from '../../mcp/auth.ts';
 import { CONN_BOOL, CONN_VALUE } from '../flags/connection.ts';
 import { isPlainObject, readJsonInput, takeBoolFlag, takeStringFlag } from '../parse.ts';
 import type { ChainStepPlan, CommandDefinition } from '../types.ts';
@@ -146,24 +147,35 @@ export const PROTOCOL_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Execute 1-20 MCP tool calls sequentially over a single daemon socket connection (fail-fast)',
       usage:
-        'stealthcdp chain (<jsonSteps> | --stdin | --file <path>) [--continue-on-interrupted] [--json]',
+        'stealthcdp chain (<jsonSteps> | --stdin | --file <path>) [--timeout <ms>] [--continue-on-interrupted] [--json]',
       options: [
-        '--stdin | --file <path>       read JSON array [{tool,args?}] or {steps,stopOnInterrupted?}',
+        '--stdin | --file <path>       read JSON array [{tool,args?}] or {steps,stepTimeout?,stopOnInterrupted?}',
         '--continue-on-interrupted     do not stop early when a step reports expectation:"interrupted", interruptedByDialog:true, stoppedEarly:true, pending steps, wait matched:false, or an unguarded dialog/tabClosed',
         '--lease / --socket-path / --token-env / --json  connection and output options',
       ],
       notes: [
         'Reuses one local socket MCP connection across steps without extending browser_act.',
+        'Set either --timeout or JSON stepTimeout as the default for each tool that accepts timeout. Explicit args.timeout wins. The daemon operation limit still applies.',
         'Stops fail-fast on tool errors, dialog/tabClosed interruptions, pending act steps, unmet wait results, or stoppedEarly batches unless --continue-on-interrupted is set.',
       ],
-      examples: [['chain', '[{"tool":"browser_tabs","args":{}}]', '--json']],
+      examples: [
+        [
+          'chain',
+          '[{"tool":"browser_tabs"},{"tool":"browser_snapshot"}]',
+          '--timeout',
+          '15000',
+          '--json',
+        ],
+      ],
       boolFlags: [...CONN_BOOL, '--stdin', '--continue-on-interrupted'],
-      valueFlags: [...CONN_VALUE, '--file'],
+      valueFlags: [...CONN_VALUE, '--file', '--timeout'],
     },
     async build(ctx) {
       const fromStdin = takeBoolFlag(ctx.flags, '--stdin') === true;
       const filePath = takeStringFlag(ctx.flags, '--file');
       const continueOnInterrupted = takeBoolFlag(ctx.flags, '--continue-on-interrupted');
+      let stepTimeout =
+        ctx.timeout === undefined ? undefined : positiveMs(ctx.timeout, '--timeout');
       ctx.assertMaxPositionals(1, 'stealthcdp chain (<jsonSteps> | --stdin | --file <path>)');
       ctx.assertNoRemainingFlags('chain');
       const parsed = await readJsonInput({
@@ -181,11 +193,22 @@ export const PROTOCOL_COMMANDS: readonly CommandDefinition[] = [
         rawSteps = parsed;
       } else if (isPlainObject(parsed)) {
         for (const key of Object.keys(parsed)) {
-          if (key !== 'steps' && key !== 'stopOnInterrupted') {
+          if (key !== 'steps' && key !== 'stopOnInterrupted' && key !== 'stepTimeout') {
             throw new TypeError(`Unrecognized key "${key}" in stealthcdp chain payload`);
           }
         }
         rawSteps = parsed.steps;
+        if (parsed.stepTimeout !== undefined) {
+          if (stepTimeout !== undefined) {
+            throw new TypeError(
+              'Conflict in stealthcdp chain: --timeout cannot be combined with JSON field "stepTimeout"',
+            );
+          }
+          if (typeof parsed.stepTimeout !== 'number') {
+            throw new TypeError('stealthcdp chain "stepTimeout" must be a positive integer');
+          }
+          stepTimeout = positiveMs(parsed.stepTimeout, 'stepTimeout');
+        }
         if (parsed.stopOnInterrupted !== undefined) {
           if (typeof parsed.stopOnInterrupted !== 'boolean') {
             throw new TypeError('stealthcdp chain "stopOnInterrupted" must be a boolean');
@@ -206,7 +229,12 @@ export const PROTOCOL_COMMANDS: readonly CommandDefinition[] = [
         stopOnInterrupted = !continueOnInterrupted;
       }
       const steps = parseChainSteps(rawSteps);
-      return { kind: 'chain', steps, stopOnInterrupted };
+      return {
+        kind: 'chain',
+        steps,
+        stopOnInterrupted,
+        ...(stepTimeout !== undefined ? { stepTimeout } : {}),
+      };
     },
   },
   {

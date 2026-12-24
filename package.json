@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Low-trace Chrome & Edge automation over CDP without Runtime.enable — TypeScript SDK, MCP server, and daemon CLI for AI agents",
   "keywords": [
     "stealthcdp",

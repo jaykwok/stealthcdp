@@ -1,9 +1,15 @@
 import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import { Client, SdkError, SdkErrorCode } from '@modelcontextprotocol/client';
+import {
+  Client,
+  DEFAULT_REQUEST_TIMEOUT_MSEC,
+  SdkError,
+  SdkErrorCode,
+} from '@modelcontextprotocol/client';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { writeFileAtomic } from '../fs-utils.ts';
 import { BrowserMcpSocketClientTransport } from '../mcp/socket.ts';
+import { MAX_TIMEOUT } from '../utils.ts';
 import { PACKAGE } from '../version.ts';
 import type { BuiltCliCommand } from './commands.ts';
 import {
@@ -139,18 +145,25 @@ function isUncertainCallError(error: unknown, signal?: AbortSignal): boolean {
   return !/does not expose|Invalid arguments|not found/i.test(msg);
 }
 
+// Allow time for the daemon to finish writing artifacts and return its receipt.
+const TOOL_REPLY_GRACE_MS = 15_000;
+
 async function callSingleTool(
   client: Client,
   toolName: string,
   toolArgs: Record<string, unknown>,
   sourceCommand: string,
-  reqOpts: { signal: AbortSignal } | undefined,
   signal?: AbortSignal,
 ): Promise<CallToolResult> {
+  const timeout = toolArgs.timeout;
+  const requestTimeout =
+    typeof timeout === 'number' && Number.isSafeInteger(timeout) && timeout > 0
+      ? Math.min(MAX_TIMEOUT, Math.max(DEFAULT_REQUEST_TIMEOUT_MSEC, timeout + TOOL_REPLY_GRACE_MS))
+      : undefined;
   try {
     return (await client.callTool(
       { name: toolName, arguments: toolArgs },
-      reqOpts,
+      { signal, timeout: requestTimeout },
     )) as CallToolResult;
   } catch (callError) {
     if (isAbortError(callError, signal)) {
@@ -272,7 +285,7 @@ export async function executeCliCommand(
     }
 
     if (plan.kind === 'close_by_tag') {
-      const tabsReply = await callSingleTool(client, 'browser_tabs', {}, 'close', reqOpts, signal);
+      const tabsReply = await callSingleTool(client, 'browser_tabs', {}, 'close', signal);
       if (tabsReply.isError) {
         const errText =
           extractReplyText(tabsReply) || JSON.stringify(tabsReply.structuredContent ?? {});
@@ -334,7 +347,6 @@ export async function executeCliCommand(
             'browser_close_tab',
             closeArgs,
             'close',
-            reqOpts,
             signal,
           );
         } catch (callErr) {
@@ -436,6 +448,19 @@ export async function executeCliCommand(
     }
 
     if (plan.kind === 'chain') {
+      const timeoutTools = new Set<string>();
+      if (
+        plan.stepTimeout !== undefined &&
+        plan.steps.some((step) => !Object.hasOwn(step.args, 'timeout'))
+      ) {
+        // Tool schemas are strict and depend on the connected daemon's toolset.
+        const { tools } = await client.listTools(undefined, reqOpts);
+        for (const { name, inputSchema } of tools) {
+          if (inputSchema.properties && Object.hasOwn(inputSchema.properties, 'timeout')) {
+            timeoutTools.add(name);
+          }
+        }
+      }
       const stepResults: Array<Record<string, unknown>> = [];
       let failedStepIndex: number | undefined;
       let stopReason: string | undefined;
@@ -458,7 +483,11 @@ export async function executeCliCommand(
         }
         let reply: CallToolResult;
         try {
-          reply = await callSingleTool(client, step.tool, step.args, 'chain', reqOpts, signal);
+          const args =
+            timeoutTools.has(step.tool) && !Object.hasOwn(step.args, 'timeout')
+              ? { ...step.args, timeout: plan.stepTimeout }
+              : step.args;
+          reply = await callSingleTool(client, step.tool, args, 'chain', signal);
         } catch (callErr) {
           const isCancel = Boolean(signal?.aborted) || isAbortError(callErr, signal);
           failedStepIndex = i;
@@ -533,7 +562,6 @@ export async function executeCliCommand(
       plan.toolName,
       plan.toolArgs,
       plan.sourceCommand,
-      reqOpts,
       signal,
     );
 

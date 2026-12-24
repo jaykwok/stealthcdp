@@ -4,11 +4,90 @@ import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { Client } from '@modelcontextprotocol/client';
 import { buildCliPlan, runCliSubcommand } from '../../src/cli/index.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
-import { removeTree } from '../../src/utils.ts';
+import { MAX_TIMEOUT, removeTree } from '../../src/utils.ts';
 import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
+
+test('chain validates the per-step default before connecting', async () => {
+  const steps = [{ tool: 'browser_tabs' }];
+  const payload = (stepTimeout: unknown) => JSON.stringify({ steps, stepTimeout });
+  await assert.rejects(
+    buildCliPlan(['chain', payload(5000), '--timeout', '5000'], ''),
+    /Conflict.*--timeout.*stepTimeout/,
+  );
+  for (const value of [0, -1, 1.5, MAX_TIMEOUT + 1]) {
+    await assert.rejects(
+      buildCliPlan(['chain', JSON.stringify(steps), '--timeout', String(value)], ''),
+      /--timeout/,
+    );
+    await assert.rejects(buildCliPlan(['chain', payload(value)], ''), /stepTimeout/);
+  }
+  for (const value of [null, '5000', true]) {
+    await assert.rejects(buildCliPlan(['chain', payload(value)], ''), /stepTimeout/);
+  }
+});
+
+test('chain discovers timeout support once and the CLI allows time for each tool reply', async (t) => {
+  const conn = {
+    path:
+      process.platform === 'win32'
+        ? '\\\\.\\pipe\\stealthcdp-unused'
+        : '/tmp/stealthcdp-unused.sock',
+    token: randomBytes(24).toString('hex'),
+  };
+  const { signal } = new AbortController();
+  t.mock.method(Client.prototype, 'connect', async () => {});
+  t.mock.method(Client.prototype, 'close', async () => {});
+  const list = t.mock.method(Client.prototype, 'listTools', async () => ({
+    tools: [
+      { name: 'browser_tabs', inputSchema: { type: 'object', properties: {} } },
+      {
+        name: 'custom',
+        inputSchema: { type: 'object', properties: { timeout: { type: 'integer' } } },
+      },
+    ],
+  }));
+  const call = t.mock.method(Client.prototype, 'callTool', async () => ({ content: [] }));
+  const steps = [
+    { tool: 'browser_tabs' },
+    { tool: 'custom', args: { key: 'value' } },
+    { tool: 'custom', args: { timeout: 5000 } },
+    { tool: 'custom', args: { timeout: 120000 } },
+  ];
+  const result = await runCliSubcommand(
+    ['chain', '--stdin'],
+    conn,
+    JSON.stringify({ steps, stepTimeout: 60000 }),
+    signal,
+  );
+  assert.equal(result.exitCode, 0, result.stderr);
+  assert.equal(list.mock.callCount(), 1);
+  assert.equal(list.mock.calls[0]!.arguments[1]?.signal, signal);
+  assert.deepEqual(
+    call.mock.calls.map(({ arguments: [params] }) => params),
+    [
+      { name: 'browser_tabs', arguments: {} },
+      { name: 'custom', arguments: { key: 'value', timeout: 60000 } },
+      { name: 'custom', arguments: { timeout: 5000 } },
+      { name: 'custom', arguments: { timeout: 120000 } },
+    ],
+  );
+  assert.deepEqual(
+    call.mock.calls.map(({ arguments: [, opts] }) => opts?.timeout),
+    [undefined, 75000, 60000, 135000],
+  );
+  assert.ok(call.mock.calls.every(({ arguments: [, opts] }) => opts?.signal === signal));
+
+  await runCliSubcommand(['chain', JSON.stringify(steps.slice(0, 2))], conn);
+  assert.deepEqual(call.mock.calls.at(-1)!.arguments[0]?.arguments, { key: 'value' });
+  await runCliSubcommand(['chain', JSON.stringify(steps.slice(2)), '--timeout', '60000'], conn);
+  await runCliSubcommand(['call', 'custom', JSON.stringify({ timeout: MAX_TIMEOUT })], conn);
+  assert.equal(call.mock.calls.at(-1)!.arguments[1]?.timeout, MAX_TIMEOUT);
+  assert.equal(list.mock.callCount(), 1);
+});
 
 test('U-4 & U-2: CLI tab-meta, close --tag/--force, and single-connection chain (including dialog-interrupted stop) work end-to-end', async (t) => {
   const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-cli-e2e-'));
@@ -160,6 +239,8 @@ test('U-4 & U-2: CLI tab-meta, close --tag/--force, and single-connection chain 
         },
         { tool: 'browser_snapshot', args: { tabId: homeTab.tabId, roles: ['button'] } },
       ]),
+      '--timeout',
+      '15000',
       '--json',
     ],
     conn,

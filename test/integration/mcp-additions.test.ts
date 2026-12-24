@@ -9,6 +9,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import type { Snapshot } from '../../src/mcp/snapshot/index.ts';
 import { poll, removeTree } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 
@@ -154,7 +155,7 @@ for (const transport of ['pipe', 'websocket'] as const)
     }
   });
 
-test('MCP snapshots mask a password field whose other attributes mention "type"', async () => {
+test('MCP form snapshots mask passwords and distinguish readonly fields from picker triggers', async () => {
   const site = await serve({
     hostname: '127.0.0.1',
     fetch: () =>
@@ -162,7 +163,14 @@ test('MCP snapshots mask a password field whose other attributes mention "type"'
         `<!doctype html><title>Forms</title>
 <input aria-label="secret" name="type" type="password" value="hunter2">
 <input aria-label="reversed" type="password" name="type" value="swordfish">
-<input aria-label="visible" name="type" value="plain-value">`,
+<input aria-label="visible" name="type" value="plain-value">
+<input readonly aria-label="Plain">
+<label>Labelled<input readonly></label>
+<div style="display:inline-block" onmousedown="this.firstElementChild.focus()"><input readonly aria-label="Focus forwarding"></div>
+<div style="cursor:pointer;width:400px" onclick="this.dataset.open='true'">
+  <div><div><div><input readonly aria-label="City" style="cursor:inherit;width:40px"></div></div></div>
+</div>
+<input readonly aria-label="Date" style="cursor:pointer">`,
         { headers: { 'content-type': 'text/html' } },
       ),
   });
@@ -190,11 +198,26 @@ test('MCP snapshots mask a password field whose other attributes mention "type"'
     expect(text).not.toContain('hunter2');
     expect(text).not.toContain('swordfish');
     expect(text).toContain('plain-value');
-    const { nodes } = snapshot.structuredContent as {
-      nodes: Array<{ name: string; value?: string }>;
-    };
+    const { nodes } = snapshot.structuredContent as Snapshot;
     expect(nodes.find((node) => node.name === 'secret')?.value).toBe('••••');
     expect(nodes.find((node) => node.name === 'reversed')?.value).toBe('••••');
+
+    // Compare the same controls before and after filtering in a real Blink snapshot.
+    const filtered = await client.callTool({
+      name: 'browser_snapshot',
+      arguments: { tabId, excludeReadonly: true },
+    });
+    expect(filtered.isError).not.toBe(true);
+    const kept = (filtered.structuredContent as Snapshot).nodes;
+    for (const name of ['Plain', 'Labelled', 'Focus forwarding']) {
+      expect(nodes.some((node) => node.role === 'textbox' && node.name === name)).toBe(true);
+      expect(kept.some((node) => node.role === 'textbox' && node.name === name)).toBe(false);
+    }
+    for (const name of ['City', 'Date']) {
+      const picker = kept.find((node) => node.name === name);
+      expect(picker?.ref).toBeTruthy();
+      expect(picker?.states.readonly).toBe(true);
+    }
   } finally {
     await client.close();
     await server.close();

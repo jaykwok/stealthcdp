@@ -324,7 +324,10 @@ export function registerAgentTools(ctx: AgentToolsetRegistrationContext): void {
             .optional()
             .describe('Diff against prior snapshotId (e.g. "s1")'),
           excludeDisabled: z.boolean().optional().describe('Omit disabled controls'),
-          excludeReadonly: z.boolean().optional().describe('Omit readonly controls'),
+          excludeReadonly: z
+            .boolean()
+            .optional()
+            .describe('Omit readonly controls except likely enabled picker triggers'),
           roles: snapshotRoleListSchema.optional().describe('Include only these ARIA roles'),
           excludeRoles: snapshotRoleListSchema.optional().describe('Omit these ARIA roles'),
           includeViewportChurn: z

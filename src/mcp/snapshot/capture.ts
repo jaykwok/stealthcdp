@@ -1,11 +1,12 @@
 import type { Frame } from '../../page/frames.ts';
-import { parseDOMSnapshot } from '../../dom/snapshot.ts';
+import { parseDOMSnapshot, type DOMSnapshotNodeView } from '../../dom/snapshot.ts';
 import { budget, deviceScaleFactorFromMetrics, type WaitOptions } from '../../utils.ts';
 import { frameOrigin, type Box } from '../geometry.ts';
 import type { FrameGeometry, SnapshotScroll } from './types.ts';
 
 interface FrameGeometryOptions {
   selectedClassPattern?: RegExp | false;
+  excludeReadonly?: boolean;
 }
 
 const SNAPSHOT_COMPUTED_STYLES = ['cursor', 'pointer-events'] as const;
@@ -44,7 +45,7 @@ const ROOT_OR_NON_INTERACTIVE_TAGS = new Set([
   'link',
   'title',
 ]);
-const SELECTED_PROPAGATION_STOP_TAGS = new Set([
+const CONTAINER_TAGS = new Set([
   'ul',
   'ol',
   'form',
@@ -59,6 +60,17 @@ const SELECTED_PROPAGATION_STOP_TAGS = new Set([
   'table',
   'tbody',
 ]);
+const PICKER_BOUNDARIES = new Set([
+  ...CONTAINER_TAGS,
+  ...NATIVE_INTERACTIVE_TAGS,
+  'label',
+  'fieldset',
+  'tr',
+  'td',
+  'th',
+  'li',
+]);
+const MAX_PICKER_ANCESTORS = 16;
 
 function normalizeSelectedPattern(pattern: RegExp | false | undefined): RegExp | false | undefined {
   if (!(pattern instanceof RegExp)) return pattern;
@@ -96,12 +108,37 @@ function hasDomSelectedSignal(
   return Boolean(cls && matchesSelectedClass(cls, pattern));
 }
 
+// Blink marks enabled inputs and their labels clickable by default. A wrapper
+// can also just forward focus. Require a pointer cursor on both the field and
+// its clickable wrapper, and count all visible fields to reject shared wrappers.
+function recordPickerWrappers(
+  wrappers: Map<number, number | null>,
+  node: DOMSnapshotNodeView,
+  id: number,
+): void {
+  const candidate = node.style('cursor') === 'pointer' && node.style('pointer-events') !== 'none';
+  let parent = node.parent;
+  for (let depth = 1; parent && depth <= MAX_PICKER_ANCESTORS; depth++, parent = parent.parent) {
+    const tag = parent.tag;
+    if (ROOT_OR_NON_INTERACTIVE_TAGS.has(tag) || PICKER_BOUNDARIES.has(tag)) break;
+    if (
+      !parent.isClickable ||
+      parent.style('cursor') !== 'pointer' ||
+      parent.style('pointer-events') === 'none'
+    )
+      continue;
+    const key = parent.nodeIndex;
+    wrappers.set(key, candidate && !wrappers.has(key) ? id : null);
+  }
+}
+
 export function extractDocumentLayout(
   parsed: ReturnType<typeof parseDOMSnapshot> | undefined,
   document: ReturnType<ReturnType<typeof parseDOMSnapshot>['documentByFrameId']>,
   origin: { x: number; y: number },
   scroll?: { x: number; y: number },
   selectedClassPattern?: RegExp | false,
+  collectPickerHints = true,
 ): {
   boxes: Map<number, Box>;
   snapshotInputTypes?: Map<number, string | null>;
@@ -110,6 +147,7 @@ export function extractDocumentLayout(
   snapshotFrameIds?: Map<number, string>;
   clickableNodes?: Set<number>;
   pointerCursorNodes?: Set<number>;
+  wrappedPickerInputs?: Set<number>;
   editableNodes?: Set<number>;
   selectedNodes?: Set<number>;
   nonElementNodes?: Set<number>;
@@ -127,6 +165,10 @@ export function extractDocumentLayout(
   const snapshotFrameIds = new Map<number, string>();
   const clickableNodes = new Set<number>();
   const pointerCursorNodes = new Set<number>();
+  const pickerWrappers =
+    collectPickerHints && document.raw.nodes.isClickable?.index.length
+      ? new Map<number, number | null>()
+      : undefined;
   const editableNodes = new Set<number>();
   const normalizedPattern = normalizeSelectedPattern(selectedClassPattern);
   const selectedNodes = normalizedPattern !== false ? new Set<number>() : undefined;
@@ -171,6 +213,10 @@ export function extractDocumentLayout(
       editableNodes.add(id);
     }
     if (ROOT_OR_NON_INTERACTIVE_TAGS.has(tag)) continue;
+    if (pickerWrappers && (tag === 'input' || tag === 'textarea' || tag === 'select')) {
+      const box = boxes.get(id);
+      if (box && box.width > 0 && box.height > 0) recordPickerWrappers(pickerWrappers, node, id);
+    }
     let isPointer = false;
     let isDomClick = false;
     if (node.style('pointer-events') !== 'none') {
@@ -222,7 +268,7 @@ export function extractDocumentLayout(
         let ancestor = node.parent;
         for (let hops = 0; hops < 3 && ancestor; hops++, ancestor = ancestor.parent) {
           const aTag = ancestor.tag;
-          if (ROOT_OR_NON_INTERACTIVE_TAGS.has(aTag) || SELECTED_PROPAGATION_STOP_TAGS.has(aTag)) {
+          if (ROOT_OR_NON_INTERACTIVE_TAGS.has(aTag) || CONTAINER_TAGS.has(aTag)) {
             break;
           }
           const aId = ancestor.backendNodeId;
@@ -239,6 +285,12 @@ export function extractDocumentLayout(
       }
     }
   }
+  const wrappedPickerInputs = new Set<number>();
+  if (pickerWrappers) {
+    for (const id of pickerWrappers.values()) {
+      if (id !== null) wrappedPickerInputs.add(id);
+    }
+  }
   return {
     boxes,
     snapshotInputTypes,
@@ -247,6 +299,7 @@ export function extractDocumentLayout(
     ...(snapshotFrameIds.size ? { snapshotFrameIds } : {}),
     ...(clickableNodes.size ? { clickableNodes } : {}),
     ...(pointerCursorNodes.size ? { pointerCursorNodes } : {}),
+    ...(wrappedPickerInputs.size ? { wrappedPickerInputs } : {}),
     ...(editableNodes.size ? { editableNodes } : {}),
     ...(selectedNodes?.size ? { selectedNodes } : {}),
     ...(nonElementNodes.size ? { nonElementNodes } : {}),
@@ -288,6 +341,7 @@ export async function frameGeometry(
     origin,
     scrollOverride,
     options?.selectedClassPattern,
+    options?.excludeReadonly === true,
   );
   let scroll: SnapshotScroll | null = null;
   if (frame === main) {
