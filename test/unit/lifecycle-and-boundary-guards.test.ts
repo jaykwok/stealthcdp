@@ -593,6 +593,25 @@ test('BrowserMcpSession closes late cancelled ProxyForwarder and isolates fresh 
   gate.resolve();
   assert.equal(await second, 2);
   assert.equal(calls, 2);
+
+  // 3. Interrupt-lane queries (such as browser_tabs) do not count themselves in queuedOperations.
+  const idleQueued = await session.interrupt(signal, async () => session.status().queuedOperations);
+  assert.equal(idleQueued, 0);
+  const opEntered = deferred();
+  const opGate = deferred();
+  const activeOp = session.run(
+    signal,
+    async () => {
+      opEntered.resolve();
+      await opGate.promise;
+    },
+    { mode: 'read' },
+  );
+  await opEntered.promise;
+  const busyQueued = await session.interrupt(signal, async () => session.status().queuedOperations);
+  assert.equal(busyQueued, 1);
+  opGate.resolve();
+  await activeOp;
 });
 
 test('CLI snap --since omits mode to preserve MCP baseline full/viewport scope and filters', async () => {

@@ -385,6 +385,7 @@ export class BrowserMcpSession {
     const withSessionHandoff = async (
       releaseSession: () => void,
       invoke: (hooks: { onStart: () => void; onDone: () => void }) => Promise<T>,
+      countActive = true,
     ): Promise<T> => {
       let handedOff = false;
       let endActive: (() => void) | undefined;
@@ -393,10 +394,11 @@ export class BrowserMcpSession {
           onStart: () => {
             handedOff = true;
             timerDelegated = true;
-            endActive = markActive();
+            if (countActive) endActive = markActive();
           },
           onDone: () => {
-            endActive?.();
+            if (endActive) endActive();
+            else clearOpTimer();
             releaseSession();
           },
         });
@@ -409,12 +411,15 @@ export class BrowserMcpSession {
       switch (mode) {
         case 'interrupt': {
           const releaseSession = await this.lifecycle.acquireInterrupt(queueSignal);
-          return withSessionHandoff(releaseSession, (hooks) =>
-            this.browserScheduler().runInterrupt(
-              queueSignal,
-              (op) => this.opContext.run({ hold: op.hold }, () => task(cancelSignal)),
-              hooks,
-            ),
+          return withSessionHandoff(
+            releaseSession,
+            (hooks) =>
+              this.browserScheduler().runInterrupt(
+                queueSignal,
+                (op) => this.opContext.run({ hold: op.hold }, () => task(cancelSignal)),
+                hooks,
+              ),
+            false,
           );
         }
 
