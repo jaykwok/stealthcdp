@@ -267,8 +267,6 @@ test('concurrent BrowserMcpSession cold-launch aborts only the cancelled waiter 
 });
 
 test('HTTP and socket MCP servers preserve caller-owned BrowserSessionManager on close()', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'scdp-owned-mgr-'));
-  t.after(() => removeTree(dir));
   const token = 't'.repeat(40);
   const manager = new BrowserSessionManager({});
   t.after(async () => {
@@ -280,11 +278,12 @@ test('HTTP and socket MCP servers preserve caller-owned BrowserSessionManager on
     tokens: { [token]: 'tester' },
     port: 0,
   });
+  t.after(() => httpServer.close().catch(() => {}));
   const socketServer = await startBrowserMcpSocketServer({
     manager,
     tokens: { [token]: 'tester' },
-    path: process.platform === 'win32' ? undefined : join(dir, 'mcp.sock'),
   });
+  t.after(() => socketServer.close().catch(() => {}));
 
   await httpServer.close();
   await socketServer.close();
