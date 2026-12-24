@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { checkAudit, type AuditEvidence } from '../../benchmarks/audit-checks.ts';
+import { TimeoutError } from '../../src/errors.ts';
 import type { BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
 import { encodePng } from '../../src/mcp/png.ts';
-import { ScriptedChrome } from '../../src/testing/index.ts';
-import { poll } from '../../src/utils.ts';
+import { NO_REPLY, ScriptedChrome } from '../../src/testing/index.ts';
+import { budget, poll, type WaitOptions } from '../../src/utils.ts';
 import { forbiddenAutomaticCommands } from '../fixtures/wire.ts';
 import {
   createLaunchedMcpFixture,
@@ -908,5 +909,46 @@ test('maskHeadless probes chrome://version inside an ephemeral BrowserContext wi
   await assert.rejects(
     () => (browser as unknown as { maskHeadless(): Promise<void> }).maskHeadless(),
     /context creation forbidden/,
+  );
+
+  // maskHeadless(step) bounds Target.createBrowserContext and cleans up any late-resolved context,
+  // and forwards step into withTempTab so a hung Target.createTarget fails promptly.
+  let resolveLateContext!: (res: { browserContextId: string }) => void;
+  chrome.replyOnce(
+    'Target.createBrowserContext',
+    () =>
+      new Promise<{ browserContextId: string }>((resolve) => {
+        resolveLateContext = resolve;
+      }),
+  );
+  await assert.rejects(
+    () =>
+      (
+        browser as unknown as { maskHeadless(step?: () => WaitOptions): Promise<void> }
+      ).maskHeadless(budget({ timeout: 50 }, 'Headless configuration')),
+    TimeoutError,
+  );
+  chrome.commands.length = 0;
+  resolveLateContext({ browserContextId: 'LATE-MASK-CTX' });
+  await poll(
+    async () =>
+      chrome.commands.some(
+        (c) =>
+          c.method === 'Target.disposeBrowserContext' &&
+          (c.params as { browserContextId?: string }).browserContextId === 'LATE-MASK-CTX',
+      )
+        ? true
+        : undefined,
+    { timeout: 500 },
+    'late maskHeadless context disposal',
+  );
+
+  chrome.replyOnce('Target.createTarget', () => NO_REPLY);
+  await assert.rejects(
+    () =>
+      (
+        browser as unknown as { maskHeadless(step?: () => WaitOptions): Promise<void> }
+      ).maskHeadless(budget({ timeout: 50 }, 'Headless configuration')),
+    TimeoutError,
   );
 });

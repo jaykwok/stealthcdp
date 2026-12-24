@@ -358,6 +358,24 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   assert.match(stdoutLines[0]!, /\.mask/);
   assert.doesNotMatch(stdoutLines[0]!, /Server mode \(when invoked without a subcommand\)/);
 
+  // `-h` after CLI subcommand boolean flags (and unknown server flags) prints help instead of being
+  // swallowed as a flag value or executed as a positional argument.
+  for (const [argv, pattern] of [
+    [['snap', '--diff', '-h'], /^stealthcdp snap —/],
+    [['tabs', '--json', '-h'], /^stealthcdp tabs —/],
+    [['type', '--submit', '-h'], /^stealthcdp type —/],
+    [['open', '--background', '-h'], /^stealthcdp open —/],
+    [['daemon', 'start', '--headful', '-h'], /^stealthcdp daemon —/],
+    [['--unknown-flag', '-h'], /Server mode \(when invoked without a subcommand/],
+  ] as const) {
+    stdoutLines.length = 0;
+    stderrLines.length = 0;
+    await main([...argv]);
+    assert.equal(stderrLines.length, 0, argv.join(' '));
+    assert.equal(stdoutLines.length, 1, argv.join(' '));
+    assert.match(stdoutLines[0]!, pattern, argv.join(' '));
+  }
+
   // `--help` on `wait` also includes CSS overlay note; `formatCommandHelp` works for every subcommand
   // and documents every declared flag across COMMAND_SPECS and server-args.ts.
   assert.match(formatCommandHelp('wait'), /\.mask/);

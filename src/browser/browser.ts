@@ -280,7 +280,7 @@ export class Browser {
             !options.userAgent
           ) {
             startup.enter('environment-configuration');
-            await browser.maskHeadless(step);
+            await bounded(browser.maskHeadless(step), step(), 'Headless configuration');
           }
           if (launched.nativeEnvironment) {
             step();
@@ -325,23 +325,24 @@ export class Browser {
     // UA-CH is SecureContext-only and about:blank is not secure; read the native values from
     // a short-lived WebUI tab inside an isolated ephemeral BrowserContext so persistent profiles
     // never record chrome://version in browsing history or recently-closed tabs.
-    const probeContext = await this.newContext();
+    const creating = this.newContext();
+    let probeContext: BrowserContext | undefined;
+    try {
+      probeContext = await (step ? bounded(creating, step(), 'Headless configuration') : creating);
+    } catch (error) {
+      void creating.then(
+        (late) => late.close().catch(() => {}),
+        () => {},
+      );
+      throw error;
+    }
     let ch: Record<string, unknown> | undefined;
     try {
-      const probeWait = step?.();
-      ch = await (probeWait
-        ? bounded(
-            probeContext.withTempTab(
-              async (probe) => (await probe.inspectEnvironment(step?.())).document.userAgentData,
-              'chrome://version',
-            ),
-            probeWait,
-            'Headless configuration',
-          )
-        : probeContext.withTempTab(
-            async (probe) => (await probe.inspectEnvironment()).document.userAgentData,
-            'chrome://version',
-          ));
+      ch = await probeContext.withTempTab(
+        async (probe) => (await probe.inspectEnvironment(step?.())).document.userAgentData,
+        'chrome://version',
+        step,
+      );
     } finally {
       await probeContext.close().catch((error: unknown) => {
         if (!this.closed) this.reportError(error);

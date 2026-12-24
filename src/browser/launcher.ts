@@ -527,11 +527,13 @@ export class BrowserProcess {
       args.push(...extraArgs, 'about:blank');
       startup.enter('process-launch');
       // Under a guardian the display belongs to it, so that it ends even if this process dies.
+      const displayWait = virtualDisplay && !options.supervised ? step() : undefined;
       display =
         virtualDisplay && !options.supervised
           ? await XvfbSession.start({
               ...virtualDisplay,
-              ...step(),
+              signal: displayWait!.signal,
+              timeout: Math.min(virtualDisplay.timeout ?? 10_000, displayWait!.timeout ?? Infinity),
               bound: options.detached !== true,
             })
           : undefined;

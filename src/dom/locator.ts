@@ -406,6 +406,7 @@ export class Locator {
     options: O,
     action: (element: Element, options: O) => Promise<T>,
     preferVisible = false,
+    shouldRetry: (error: unknown) => boolean = retryable,
   ): Promise<T> {
     const step = budget({ ...options, timeout: options.timeout ?? 10_000 }, label);
     for (;;) {
@@ -413,7 +414,7 @@ export class Locator {
       try {
         return await action(element, { ...options, ...step() });
       } catch (error) {
-        if (!retryable(error)) throw error;
+        if (!shouldRetry(error)) throw error;
         const { timeout = 0, signal } = step();
         if (signal?.aborted) throw abortReason(signal);
         const waitMs = Math.min(20, Math.max(0, timeout));
@@ -439,30 +440,27 @@ export class Locator {
   hover(options: InputOptions = {}): ReturnType<Element['hover']> {
     return this.act('hover', options, (element, o) => element.hover(o), true);
   }
-  dragTo(
+  async dragTo(
     target: Element | { x: number; y: number },
     options: DragOptions = {},
   ): ReturnType<Element['dragTo']> {
+    if ('frame' in target) target.assertValid();
+    const targetStale = () => {
+      if (!('frame' in target)) return false;
+      try {
+        target.assertValid();
+        return false;
+      } catch {
+        return true;
+      }
+    };
     return this.act(
       'drag',
       options,
-      async (element, o) => {
-        if ('frame' in target) target.assertValid();
-        try {
-          return await element.dragTo(target, o);
-        } catch (error) {
-          // Do not spin retrying the source locator when the caller-supplied target Element went stale.
-          if ('frame' in target && error instanceof StaleElementError) {
-            try {
-              target.assertValid();
-            } catch {
-              throw error;
-            }
-          }
-          throw error;
-        }
-      },
+      (element, o) => element.dragTo(target, o),
       true,
+      // Do not spin retrying the source locator when the caller-supplied target Element went stale.
+      (error) => retryable(error) && !targetStale(),
     );
   }
   fill(text: string, options: FillOptions = {}): Promise<void> {

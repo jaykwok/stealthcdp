@@ -206,7 +206,7 @@ export async function opNavigate(
         return toolError(expectError, {
           ...extraFields,
           ...(tab.closed ? { tabClosed: true } : session.tabInfo(tab, 'compact')),
-          ...ledger.errorFields({ includePhase: true }),
+          ...ledger.errorFields({ includePhase: true, includeCompleted: true }),
           expectation: expectError instanceof TimeoutError ? 'timeout' : 'failed',
         });
       }

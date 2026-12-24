@@ -7,9 +7,10 @@ import { startBrowserMcpHttpServer } from '../mcp/http.ts';
 import { startBrowserMcpSocketServer } from '../mcp/socket.ts';
 import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS } from '../mcp/protocol.ts';
 import { PACKAGE } from '../version.ts';
-import { parseServerArgs, SERVER_BOOL_FLAGS } from './server-args.ts';
+import { parseServerArgs, SERVER_VALUE_FLAGS } from './server-args.ts';
 import {
   CLI_SUBCOMMANDS,
+  COMMAND_SPECS,
   formatCliSummaryHelp,
   formatCommandHelp,
   runCliSubcommand,
@@ -52,22 +53,34 @@ ${formatCliSummaryHelp()}`;
 
 const HELP_FLAGS = new Set(['--help', '-h']);
 const VERSION_FLAGS = new Set(['--version', '-v']);
+const SUBCOMMAND_VALUE_FLAGS = new Map<string, ReadonlySet<string>>(
+  COMMAND_SPECS.map((spec) => [
+    spec.name,
+    spec.name === 'daemon'
+      ? SERVER_VALUE_FLAGS
+      : new Set([...spec.valueFlags, ...(spec.multiValueFlags ?? [])]),
+  ]),
+);
 
-function hasTopLevelFlag(args: readonly string[], names: ReadonlySet<string>): boolean {
+function hasTopLevelFlag(
+  args: readonly string[],
+  names: ReadonlySet<string>,
+  valueFlags: ReadonlySet<string>,
+): boolean {
   for (let i = 0; i < args.length; i++) {
     const arg = args[i]!;
     if (arg === '--') break;
     if (names.has(arg)) return true;
-    // Skip values of `--flag value` pairs so e.g. `--user-agent -v` does not trigger --version.
+    // Skip values of known `--flag value` pairs so e.g. `--user-agent -v` does not trigger --version.
     if (
       arg.startsWith('--') &&
       !arg.includes('=') &&
+      valueFlags.has(arg) &&
       args[i + 1] !== undefined &&
       !args[i + 1]!.startsWith('--')
     ) {
       const next = args[i + 1]!;
-      if (next !== '-h' && next !== '-v') continue;
-      if (!SERVER_BOOL_FLAGS.has(arg)) i++;
+      if (next === '-h' || next === '-v') i++;
     }
   }
   return false;
@@ -76,15 +89,18 @@ function hasTopLevelFlag(args: readonly string[], names: ReadonlySet<string>): b
 export async function main(args: string[]): Promise<void> {
   const first = args[0];
   const isSubcommand = first !== undefined && CLI_SUBCOMMANDS.has(first);
-  if (!isSubcommand && hasTopLevelFlag(args, HELP_FLAGS)) {
+  if (!isSubcommand && hasTopLevelFlag(args, HELP_FLAGS, SERVER_VALUE_FLAGS)) {
     console.log(SERVER_HELP);
     return;
   }
-  if (isSubcommand && hasTopLevelFlag(args.slice(1), HELP_FLAGS)) {
+  if (
+    isSubcommand &&
+    hasTopLevelFlag(args.slice(1), HELP_FLAGS, SUBCOMMAND_VALUE_FLAGS.get(first)!)
+  ) {
     console.log(formatCommandHelp(first));
     return;
   }
-  if (!isSubcommand && hasTopLevelFlag(args, VERSION_FLAGS)) {
+  if (!isSubcommand && hasTopLevelFlag(args, VERSION_FLAGS, SERVER_VALUE_FLAGS)) {
     console.log(PACKAGE.version);
     return;
   }

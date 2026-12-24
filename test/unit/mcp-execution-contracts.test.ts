@@ -376,6 +376,7 @@ test('Contract C3 & C5: post-expect metadata refreshes after settlement and zero
         assert.equal(res.isError, true, ev);
         assert.equal(r.error, 'TimeoutError', ev);
         assert.equal(r.failedPhase, 'expect', ev);
+        assert.equal(r.actionCompleted, true, ev);
       } else {
         assert.equal(r.expectation, 'met', ev);
       }

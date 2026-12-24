@@ -35,6 +35,7 @@ import { removeTree } from '../../src/utils.ts';
 import { PACKAGE } from '../../src/version.ts';
 import type { Protocol } from 'devtools-protocol';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { renderNpmReadme } from '../../scripts/npm-readme.ts';
 import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
 
 const ROOT = resolve(import.meta.dirname, '../..');
@@ -1242,4 +1243,32 @@ test('CLI HTTP startup log prints effective leaseIdleMs, sessionIdleMs, source, 
   });
   assert.equal(shutdownRes.status, 202);
   await new Promise<void>((done) => child.once('exit', () => done()));
+});
+
+test('npm packaging keeps Mermaid on GitHub while shipping English Mermaid-free README with GitHub URLs to npm', async () => {
+  const pkg = JSON.parse(await readFile(join(ROOT, 'package.json'), 'utf8')) as {
+    files?: string[];
+  };
+  assert.ok(pkg.files?.includes('README.md'));
+  assert.equal(pkg.files?.includes('README.zh-CN.md'), false);
+
+  const githubReadme = await readFile(join(ROOT, 'README.md'), 'utf8');
+  assert.match(githubReadme, /^```mermaid\b/m);
+
+  const npmReadme = renderNpmReadme(githubReadme);
+  assert.doesNotMatch(npmReadme, /^```mermaid\b/m);
+  assert.match(npmReadme, /\| Layer \| Package \/ Binary \| Responsibility \|/);
+  assert.match(
+    npmReadme,
+    /\[简体中文\]\(https:\/\/github\.com\/jaykwok\/stealthcdp\/blob\/main\/README\.zh-CN\.md\)/,
+  );
+  assert.match(
+    npmReadme,
+    /\[Core API\]\(https:\/\/github\.com\/jaykwok\/stealthcdp\/blob\/main\/docs\/api\.md\)/,
+  );
+  assert.match(
+    npmReadme,
+    /\[CHANGELOG\.md\]\(https:\/\/github\.com\/jaykwok\/stealthcdp\/blob\/main\/CHANGELOG\.md\)/,
+  );
+  assert.match(npmReadme, /await using browser = await Browser\.launch/);
 });

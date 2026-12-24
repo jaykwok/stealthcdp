@@ -153,3 +153,24 @@ test('a server that ignores SIGTERM is killed', { skip: !linux }, async (t) => {
   await session.stop();
   assert.ok(!alive(Number(await readFile(`${record}.pid`, 'utf8'))));
 });
+
+test(
+  'Browser.launch preserves tighter virtualDisplay.timeout instead of overwriting it with launch timeout',
+  { skip: !linux },
+  async (t) => {
+    const { executable } = await fake(t, 'exec sleep 60');
+    const start = performance.now();
+    await assert.rejects(
+      Browser.launch({
+        executablePath: executable,
+        virtualDisplay: { executable, timeout: 250 },
+        timeout: 15_000,
+      }),
+      TimeoutError,
+    );
+    assert.ok(
+      performance.now() - start < 5_000,
+      'virtualDisplay.timeout should fail promptly rather than waiting for Browser.launch timeout',
+    );
+  },
+);

@@ -14,6 +14,7 @@ import {
   FetchCancelledError,
   InputActionError,
   ProtocolError,
+  StaleElementError,
   TimeoutError,
 } from '../../src/index.ts';
 import { IsolatedWorld, WebSocketTransport } from '../../src/raw/index.ts';
@@ -753,6 +754,63 @@ test('Element.dragTo fails before press when source becomes unhittable, watches 
   packets.length = 0;
   await assert.rejects(src3.dragTo(dst3, { mode: 'pointer', timeout: 500 }), InputActionError);
   assert.equal(packets.includes('mousePressed'), false);
+
+  // 4. Locator.dragTo fails fast when the caller-supplied target Element is already stale or goes
+  // stale mid-attempt instead of spinning retrying the source locator until timeout.
+  const staleTarget = new Element(tab.mainFrame, 777, tab.mainFrame.generation - 1, tab.session);
+  let queryCalls = 0;
+  const origQueryAll = tab.mainFrame.queryAll.bind(tab.mainFrame);
+  tab.mainFrame.queryAll = async (...args) => {
+    queryCalls++;
+    return origQueryAll(...args);
+  };
+  const t0 = performance.now();
+  await assert.rejects(
+    tab.mainFrame.locator('#src').dragTo(staleTarget, { timeout: 2_000 }),
+    StaleElementError,
+  );
+  assert.equal(queryCalls, 0);
+  assert.ok(performance.now() - t0 < 500);
+
+  const liveSource = new Element(tab.mainFrame, 501, tab.mainFrame.generation, tab.session);
+  const liveChildTarget = new Element(child, 502, child.generation, child.session);
+  liveSource.dragTo = async (dst) => {
+    chrome.emit(
+      'Page.frameNavigated',
+      {
+        frame: {
+          id: 'drag-child',
+          parentId: tab.mainFrame.id,
+          loaderId: 'child-3',
+          url: 'https://example.test/child-nav-3',
+          domainAndRegistry: 'example.test',
+          securityOrigin: 'https://example.test',
+          mimeType: 'text/html',
+          secureContextType: 'Secure',
+          crossOriginIsolatedContextType: 'NotIsolated',
+          gatedAPIFeatures: [],
+        },
+        type: 'Navigation',
+      },
+      tab.session.id,
+    );
+    for (let i = 0; i < 80 && child.loaderId !== 'child-3'; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    if ('frame' in dst) dst.assertValid();
+    return { from: { x: 0, y: 0 }, to: { x: 1, y: 1 }, html5: false };
+  };
+  tab.mainFrame.queryAll = async () => {
+    queryCalls++;
+    return [liveSource];
+  };
+  const t1 = performance.now();
+  await assert.rejects(
+    tab.mainFrame.locator('#src').dragTo(liveChildTarget, { timeout: 2_000 }),
+    StaleElementError,
+  );
+  assert.equal(queryCalls, 1);
+  assert.ok(performance.now() - t1 < 500);
 });
 
 test('Tab.setEnvironment surfaces worker auto-attach failures and rolls back rejected protocol overrides', async (t) => {

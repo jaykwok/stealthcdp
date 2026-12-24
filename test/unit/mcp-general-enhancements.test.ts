@@ -1549,6 +1549,55 @@ test('session.ensureStarted connects browser, creates an initial tab only when e
   expect(status2.tabs).toHaveLength(1);
   expect(status2.activeTabId).toBe(status2.tabs[0]!.tabId);
   expect(status2.tabs[0]!.active).toBe(true);
+
+  // Hot reconnect to an existing browser with exposeExistingTabs: true connects BEFORE checking
+  // tabs().length === 0, keeping the pre-existing page untouched with zero Target.createTarget calls.
+  const existingChrome = await ScriptedChrome.start({
+    pages: [{ url: 'https://exam.example/q1', title: 'Exam Q1' }],
+  });
+  existingChrome.handle('Page.bringToFront', () => {});
+  existingChrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  existingChrome.handle('Runtime.evaluate', () => ({
+    result: { type: 'object', value: { visible: true, focused: true } },
+  }));
+  const coldChrome = await ScriptedChrome.start({
+    pages: [{ url: 'https://exam.example/q1', title: 'Exam Q1' }],
+  });
+  const hotManager = new BrowserSessionManager({
+    connect: { endpoint: existingChrome.endpoint },
+    exposeExistingTabs: true,
+  });
+  const coldNoTabManager = new BrowserSessionManager({
+    connect: { endpoint: coldChrome.endpoint },
+    exposeExistingTabs: false,
+  });
+  t.after(async () => {
+    await hotManager.close().catch(() => {});
+    await coldNoTabManager.close().catch(() => {});
+    await existingChrome.close();
+    await coldChrome.close();
+  });
+
+  const hotSession = hotManager.session('host', hotManager.create('host').id);
+  const hotStatus = await hotSession.ensureStarted();
+  expect(hotStatus.connected).toBe(true);
+  expect(hotStatus.tabs).toHaveLength(1);
+  expect(hotStatus.activeTabId).toBe('t1');
+  expect(hotStatus.tabs[0]!.url).toBe('https://exam.example/q1');
+  expect(existingChrome.commands.filter((c) => c.method === 'Target.createTarget')).toHaveLength(0);
+
+  // Repeat ensureStarted() on the connected session remains idempotent.
+  const hotStatus2 = await hotSession.ensureStarted();
+  expect(hotStatus2.tabs).toHaveLength(1);
+  expect(existingChrome.commands.filter((c) => c.method === 'Target.createTarget')).toHaveLength(0);
+
+  // Cold ensureStarted({ ensureTab: false }) connects the browser without creating a tab.
+  const coldSession = coldNoTabManager.session('host', coldNoTabManager.create('host').id);
+  const coldStatus = await coldSession.ensureStarted(undefined, { ensureTab: false });
+  expect(coldStatus.connected).toBe(true);
+  expect(coldStatus.tabs).toHaveLength(0);
+  expect(coldStatus.activeTabId).toBeNull();
+  expect(coldChrome.commands.filter((c) => c.method === 'Target.createTarget')).toHaveLength(0);
 });
 
 test('selectNodes folds atomic MathML subtrees into single ref-less lines while preserving math notation and interactive descendants', async (t) => {

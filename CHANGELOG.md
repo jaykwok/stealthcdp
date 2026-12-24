@@ -2,6 +2,26 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.7.1 — 2026-12-24
+
+### Fixed
+
+- **`BrowserMcpSession.ensureStarted()` hot-reconnect & `{ ensureTab: false }` regression (`src/mcp/session.ts`)**:
+  - Restored `open: true` on `ensureStarted()`'s `{ mode: 'exclusive', open: true }` scheduling call (and added an abort check after `getBrowser()` in `case 'exclusive'`) so cold and reconnecting sessions attach existing browser tabs before evaluating `tabs().length === 0`. Hot reconnections with `exposeExistingTabs: true` no longer open an unwanted foreground `about:blank` tab over existing pages, and `ensureStarted(signal, { ensureTab: false })` now establishes the browser connection before returning status.
+- **`browser_navigate` post-navigation `expect` failure receipts (`src/mcp/ops/navigate.ts`)**:
+  - Restored `includeCompleted: true` in `finishWithExpect()`'s `ledger.errorFields()` call so `browser_navigate` error receipts report `actionCompleted: true` when navigation succeeded and post-navigation `expect` timed out or failed, matching `v0.6.0` and `browser_act`.
+- **CLI `-h` help parsing after subcommand boolean flags (`src/cli/main.ts`)**:
+  - Scoped `-h`/`-v` flag-value skipping to each mode's declared value-flag set (`SERVER_VALUE_FLAGS` for server/`daemon`, `valueFlags`/`multiValueFlags` for CLI subcommands) so invocations like `stealthcdp snap --diff -h` or `stealthcdp type --submit -h` print targeted subcommand help instead of throwing or executing `"-h"` as a positional argument.
+- **Startup & drag-and-drop boundary guards (`src/browser/launcher.ts`, `src/browser/browser.ts`, `src/dom/locator.ts`)**:
+  - `Browser.launch()` now narrows `virtualDisplay.timeout` against the remaining launch budget (`Math.min(virtualDisplay.timeout ?? 10_000, ...)`) rather than overwriting it with the outer launch timeout.
+  - `Browser.maskHeadless()` now enforces the launch timeout/signal across `Target.createBrowserContext` (disposing late-resolved contexts), `withTempTab()`, and the outer `Browser.launch()` call.
+  - `Locator.dragTo()` now fails fast when a caller-supplied target `Element` is already stale or goes stale mid-attempt instead of spinning the source-locator retry loop until timeout.
+
+### Changed
+
+- **npm package README rendering (`package.json`, `scripts/npm-readme.ts`)**:
+  - Added `prepack`/`postpack` hooks to ship an npmjs.com-compatible English `README.md` (replacing Mermaid diagrams with a Markdown architecture table, rewriting relative links to absolute GitHub URLs, and omitting `README.zh-CN.md` from the published tarball while keeping the repository files intact).
+
 ## 0.7.0 — 2026-12-24
 
 ### Breaking Changes

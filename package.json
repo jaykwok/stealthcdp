@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Low-trace Chrome & Edge automation over CDP without Runtime.enable — TypeScript SDK, MCP server, and daemon CLI for AI agents",
   "keywords": [
     "stealthcdp",
@@ -66,7 +66,6 @@
   "files": [
     "dist",
     "README.md",
-    "README.zh-CN.md",
     "CHANGELOG.md",
     "LICENSE",
     "docs/*.md",
@@ -88,7 +87,8 @@
     "bench:mcp": "node benchmarks/mcp.ts",
     "format": "prettier --write src scripts test examples benchmarks \"*.md\" \"docs/*.md\" \"docs/zh-CN/*.md\"",
     "format:check": "prettier --check src scripts test examples benchmarks \"*.md\" \"docs/*.md\" \"docs/zh-CN/*.md\"",
-    "prepack": "npm run check && npm run build",
+    "prepack": "npm run check && npm run build && node scripts/npm-readme.ts prepare",
+    "postpack": "node scripts/npm-readme.ts restore",
     "bench:audit": "node benchmarks/audit.ts",
     "bench:audit:manual": "node benchmarks/audit-manual.ts",
     "bench:handoff:manual": "node benchmarks/handoff-manual.ts",

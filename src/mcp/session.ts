@@ -450,6 +450,7 @@ export class BrowserMcpSession {
                   try {
                     this.assertNoRemoteHandoff();
                     await this.getBrowser(queueSignal);
+                    queueSignal.throwIfAborted();
                     return await startHeld();
                   } finally {
                     if (!delegated) releaseSession();
@@ -1164,7 +1165,7 @@ export class BrowserMcpSession {
         }
         return this.statusWithActivity(combined);
       },
-      { mode: 'exclusive' },
+      { mode: 'exclusive', open: true },
     );
   }
 
