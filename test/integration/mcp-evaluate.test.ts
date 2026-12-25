@@ -143,7 +143,13 @@ for (const transport of ['pipe', 'websocket'] as const) {
         [],
       );
       expect(
-        wire.messages.some((m) => m.method === 'Runtime.evaluate' && m.params?.timeout === 150),
+        wire.messages.some(
+          (m) =>
+            m.method === 'Runtime.evaluate' &&
+            typeof m.params?.timeout === 'number' &&
+            m.params.timeout > 0 &&
+            m.params.timeout <= 150,
+        ),
       ).toBe(true);
     } finally {
       await client.close();

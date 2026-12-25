@@ -433,8 +433,11 @@ test('text locator exact/state fidelity and dialog-interrupted step skips expect
     condition: { target: { text: 'HiddenNote' }, state: 'attached' },
   });
   assert.equal(waitAttachedFail.isError, true);
-  assert.ok(seenQuerySpecs.length > 0, 'expected element query call for attached text wait');
-  assert.equal(seenQuerySpecs[0]?.visibleArg, false);
+  const attachedCalls = seenQuerySpecs.filter(
+    (entry) => (entry.spec as { text?: string } | undefined)?.text === 'HiddenNote',
+  );
+  assert.ok(attachedCalls.length > 0, 'expected element query call for attached text wait');
+  assert.equal(attachedCalls[0]?.visibleArg, false);
 
   // P1-7b: When a step is interrupted by a native JS dialog (pendingSteps=1), expect MUST NOT run.
   const tab = f.session.tab(tabId);

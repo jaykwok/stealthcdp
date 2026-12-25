@@ -501,7 +501,7 @@ test('daemon status uses zero-lease ping, falls back for legacy daemons without 
 });
 
 test('STEALTHCDP_DAEMON_MODE=existing blocks implicit auto-start without side effects while preserving daemon/explicit/unresponsive paths', async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-daemon-mode-'));
+  const dir = await mkdtemp(join(tmpdir(), 'scdp-dm-'));
   const origState = process.env.STEALTHCDP_CLI_STATE;
   const origMode = process.env.STEALTHCDP_DAEMON_MODE;
   const origToken = process.env.STEALTHCDP_MCP_TOKEN;
