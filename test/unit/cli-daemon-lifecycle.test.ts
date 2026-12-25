@@ -40,7 +40,21 @@ test('daemon status uses zero-lease ping, falls back for legacy daemons without 
 
   const st1 = await runCliSubcommand(['daemon', 'status']);
   assert.equal(st1.exitCode, 0);
-  assert.deepEqual(JSON.parse(st1.stdout), { running: true, pid: process.pid, path: server.path });
+  const st1Json = JSON.parse(st1.stdout) as {
+    running: boolean;
+    pid: number;
+    path: string;
+    statePath: string;
+    version: string;
+    config: { maxLeases: number; maxConcurrentTabs: number };
+  };
+  assert.equal(st1Json.running, true);
+  assert.equal(st1Json.pid, process.pid);
+  assert.equal(st1Json.path, server.path);
+  assert.equal(st1Json.statePath, state1);
+  assert.equal(typeof st1Json.version, 'string');
+  assert.equal(st1Json.config.maxLeases, 1);
+  assert.equal(st1Json.config.maxConcurrentTabs, 4);
   assert.equal(server.manager.stats().leases, 0);
 
   const toolsOut = await runCliSubcommand(['tools', '--lease', 'work'], {
@@ -671,7 +685,7 @@ test('STEALTHCDP_DAEMON_MODE=existing blocks implicit auto-start without side ef
     // daemon status, --help, and --version work unaffected under STEALTHCDP_DAEMON_MODE=existing.
     const stMissing = await runCliSubcommand(['daemon', 'status']);
     assert.equal(stMissing.exitCode, 0);
-    assert.deepEqual(JSON.parse(stMissing.stdout), { running: false });
+    assert.deepEqual(JSON.parse(stMissing.stdout), { running: false, statePath: missingState });
     const helpOut: string[] = [];
     const logMock = t.mock.method(console, 'log', (m?: unknown) => helpOut.push(String(m ?? '')));
     try {

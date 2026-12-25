@@ -3,11 +3,11 @@ import { join } from 'node:path';
 import type { RemoteHandoffOptions } from '../mcp/handoff.ts';
 import {
   BROWSER_MCP_TOOLSETS,
+  resolveToolsetPolicy,
   type BrowserMcpExtension,
   type BrowserMcpOptions,
   type BrowserMcpToolset,
-} from '../mcp/server.ts';
-import { resolveToolsetPolicy } from '../mcp/session.ts';
+} from '../mcp/policy.ts';
 import type { BrowserSessionManagerOptions } from '../mcp/manager.ts';
 import type { LaunchOptions } from '../browser/launcher.ts';
 import {
@@ -21,6 +21,11 @@ import {
 } from '../mcp/auth.ts';
 import { isProxyProtocol } from '../optional/proxy.ts';
 import { positiveInt } from '../utils.ts';
+import {
+  DAEMON_DEFAULT_EXTENSIONS,
+  summarizeEffectiveConfig,
+  type EffectiveRuntimeConfig,
+} from '../runtime/config.ts';
 
 interface ParsedServerCliOptions {
   browser: BrowserSessionManagerOptions;
@@ -32,7 +37,7 @@ interface ParsedServerCliOptions {
   sessionIdleMs?: number;
 }
 
-const DAEMON_DEFAULT_EXTENSIONS = 'downloads,evaluate,network,console,admin';
+const DAEMON_DEFAULT_EXTENSIONS_CSV = DAEMON_DEFAULT_EXTENSIONS.join(',');
 
 const DAEMON_MANAGED_FLAGS = new Set([
   '--mcp-transport',
@@ -91,6 +96,7 @@ const OPTION_STRINGS: Record<string, 'uploadDir' | 'downloadDir' | 'stateDir' | 
 const VALID_EXTENSIONS = new Set<string>([
   'downloads',
   'evaluate',
+  'fetch',
   'run_script',
   'network',
   'console',
@@ -173,7 +179,7 @@ export function resolveDaemonExtensionFlags(launchFlags: readonly string[]): str
   }
   return hasCustomExtensions || hasReadOnlyOrInspect
     ? []
-    : ['--extensions', DAEMON_DEFAULT_EXTENSIONS];
+    : ['--extensions', DAEMON_DEFAULT_EXTENSIONS_CSV];
 }
 
 export function validateDaemonStartFlags(launchFlags: readonly string[]): ParsedServerCliOptions {
@@ -192,6 +198,12 @@ export function validateDaemonStartFlags(launchFlags: readonly string[]): Parsed
     ...launchFlags,
   ];
   return parseServerArgs(effectiveArgs);
+}
+
+/** Computes the exact effective runtime config a daemon launched with `launchFlags` will run under. */
+export function summarizeDaemonStartConfig(launchFlags: readonly string[]): EffectiveRuntimeConfig {
+  const parsed = validateDaemonStartFlags(launchFlags);
+  return summarizeEffectiveConfig(parsed.browser);
 }
 
 export function parseServerArgs(args: readonly string[]): ParsedServerCliOptions {

@@ -7,11 +7,13 @@ import {
   type JSONRPCMessage,
   type ScopeChallengeHandler,
 } from '@modelcontextprotocol/server';
+import {
+  MCP_COMPATIBLE_VERSIONS,
+  MCP_PROTOCOL_VERSION,
+  MCP_SUPPORTED_VERSIONS,
+} from '../version.ts';
 
-/** Deliberately pinned, independent of the SDK's wider compatibility list. */
-export const MCP_PROTOCOL_VERSION = '2026-07-28';
-export const MCP_COMPATIBLE_VERSIONS = ['2025-11-25', '2025-06-18'] as const;
-export const MCP_SUPPORTED_VERSIONS = [MCP_PROTOCOL_VERSION, ...MCP_COMPATIBLE_VERSIONS] as const;
+export { MCP_COMPATIBLE_VERSIONS, MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS };
 export type McpProtocolProfile = 'modern' | '2025' | 'auto';
 
 /** A JSON-RPC error that answers a gated request; a gated notification is dropped. */

@@ -1,6 +1,6 @@
 {
   "name": "stealthcdp",
-  "version": "0.7.2",
+  "version": "0.8.0",
   "description": "Low-trace Chrome & Edge automation over CDP without Runtime.enable — TypeScript SDK, MCP server, and daemon CLI for AI agents",
   "keywords": [
     "stealthcdp",
@@ -46,6 +46,10 @@
       "types": "./dist/testing/index.d.ts",
       "import": "./dist/testing/index.js"
     },
+    "./client": {
+      "types": "./dist/client/index.d.ts",
+      "import": "./dist/client/index.js"
+    },
     "./mcp": {
       "types": "./dist/mcp/server.d.ts",
       "import": "./dist/mcp/server.js"
@@ -73,7 +77,7 @@
   ],
   "scripts": {
     "mcp": "node src/cli/main.ts",
-    "check": "tsc --noEmit && tsc -p tsconfig.test.json && node scripts/check-browser-runtime.ts && node scripts/check-docs.ts",
+    "check": "tsc --noEmit && tsc -p tsconfig.test.json && node scripts/check-browser-runtime.ts && node scripts/check-architecture.ts && node scripts/check-docs.ts",
     "build": "node -e \"require('node:fs').rmSync('dist',{recursive:true,force:true})\" && tsc && node scripts/copy-assets.ts",
     "test": "node --test --test-timeout=60000 \"test/unit/*.test.ts\"",
     "test:integration": "node --test --test-concurrency=1 --test-timeout=60000 \"test/integration/*.test.ts\"",

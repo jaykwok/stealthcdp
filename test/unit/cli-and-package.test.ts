@@ -930,7 +930,10 @@ test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and
     };
     assert.equal(parsed.completedSteps, 1);
     assert.ok(parsed.snapshotDiff, 'expected incremental snapshotDiff when --diff follows --snap');
-    const hovered = await runCliSubcommand(['hover', '10,10', '--diff', '--json'], conn);
+    const hovered = await runCliSubcommand(
+      ['act', '{"steps":[{"action":"hover","x":10,"y":10}]}', '--diff', '--json'],
+      conn,
+    );
     assert.equal(hovered.exitCode, 0, hovered.stderr);
   } finally {
     await server.close();
@@ -1079,7 +1082,7 @@ test('daemon start rejects managed flags, preserves explicit run_script opt-in, 
   assert.equal(defaultTools.includes('browser_evaluate'), false);
   assert.deepEqual(resolveDaemonExtensionFlags(['--script-dir', '/tmp/scripts']), [
     '--extensions',
-    'downloads,evaluate,network,console,admin',
+    'downloads,evaluate,fetch,network,console,admin',
   ]);
 
   const scriptDirExplicit = validateDaemonStartFlags([

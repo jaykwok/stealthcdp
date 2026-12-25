@@ -36,11 +36,17 @@ export interface FetchResponse<T = unknown> {
   headers: Record<string, string>;
   body: T;
 }
+/** @internal Lifecycle hooks used by runtime `opFetch` to record transport dispatch without changing public `Frame.fetch()`. */
+export interface FrameFetchHooks {
+  beforeDispatch?: () => void;
+  onSent?: () => void;
+}
 /** @internal See Frame.fetch(). */
 export async function frameFetch<T>(
   frame: Frame,
   url: string,
   options: FetchOptions,
+  hooks?: FrameFetchHooks,
 ): Promise<FetchResponse<T>> {
   const {
     timeout = 30_000,
@@ -83,10 +89,12 @@ export async function frameFetch<T>(
           preDispatchCancelled = true;
           throw new Error('Page fetch cancelled before dispatch');
         }
+        hooks?.beforeDispatch?.();
       },
       onSent: () => {
         dispatched = true;
         detachAbort();
+        hooks?.onSent?.();
       },
     },
   );

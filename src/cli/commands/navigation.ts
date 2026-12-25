@@ -13,6 +13,7 @@ const OPEN_VALUE = [
   '--wait-until',
   '--expect',
   '--tag',
+  '--ephemeral',
   ...NAV_WAIT_VALUE,
   ...POST_SNAP_VALUE,
 ] as const;
@@ -49,6 +50,7 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
         '--background                open tab without stealing focus',
         '--tag <tag>                 attach a session-scoped tag to the new tab',
         '--protect                   protect tab from closing unless --force is passed',
+        '--ephemeral <connection>    auto-close tab when a persistent connection closes',
         `--wait-until <state>        ${WAIT_UNTIL_CHOICES}`,
         ...NAV_WAIT_HELP_OPTIONS,
         '--expect <json>             verify destination condition after navigation',
@@ -70,6 +72,13 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       if (takeBoolFlag(ctx.flags, '--protect')) toolArgs.protected = true;
       const tag = takeStringFlag(ctx.flags, '--tag');
       if (tag !== undefined) toolArgs.tag = tag;
+      const ephemeral = takeStringFlag(ctx.flags, '--ephemeral');
+      if (ephemeral !== undefined) {
+        if (ephemeral !== 'connection') {
+          throw new TypeError(`Invalid --ephemeral value: ${ephemeral} (expected "connection")`);
+        }
+        toolArgs.ephemeral = ephemeral;
+      }
       applyNavTopFlags(ctx.flags, toolArgs, 'open');
       ctx.assertNoRemainingFlags();
       return { kind: 'tool', toolName: 'browser_navigate', toolArgs, sourceCommand: 'open' };

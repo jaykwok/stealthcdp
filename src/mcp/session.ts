@@ -97,6 +97,7 @@ import {
   type SnapshotQuery,
 } from './snapshot/index.ts';
 import { TabLifecycleTracker, type NewTabAttributionScope } from './tab-lifecycle.ts';
+import { ClientScopeTracker } from '../runtime/scope.ts';
 
 export {
   AGENT_EXTENSION_TOOLS,
@@ -193,6 +194,7 @@ export class BrowserMcpSession {
   private readonly tabLifecycle = new TabLifecycleTracker((targetId) =>
     this.changed('tab-opened', targetId),
   );
+  private readonly scopes = new ClientScopeTracker();
   private tasks = new Set<Promise<unknown>>();
   private allocation?: BrowserAllocation;
   private lifetime = new AbortController();
@@ -580,7 +582,9 @@ export class BrowserMcpSession {
           throw new DisconnectedError('Browser disconnected during open recovery');
         }
 
-        case 'tab': {
+        case 'tab':
+        case 'tab_shared': {
+          const isShared = mode === 'tab_shared';
           const releaseSession = await this.lifecycle.acquireRead(queueSignal, {
             waitBudgets: [this.waitBudget],
             bypassLimit: normalized.bypassLimit,
@@ -600,32 +604,36 @@ export class BrowserMcpSession {
             if (targetTab.closed) {
               throw new DisconnectedError(`Tab "${normalized.tabId ?? 'active'}" is closed`);
             }
-            return this.browserScheduler().runOnTab(
-              targetTab.id,
-              queueSignal,
-              async (op) => {
-                if (targetTab.closed || !this.tabs().includes(targetTab)) {
-                  throw new DisconnectedError(
-                    `Tab "${this.registry.peekTabAlias(targetTab.id) ?? targetTab.id}" closed before operation started`,
-                  );
-                }
-                if (targetTab.context) {
-                  await bounded(
-                    this.downloadTracker.prepareContext(targetTab.context),
-                    { signal: queueSignal },
-                    'Preparing download context',
-                  );
-                }
-                return this.opContext.run({ hold: op.hold, boundTab: targetTab }, () =>
-                  task(cancelSignal),
+            const tabTask = async (op: { hold: (work: Promise<unknown>) => void }) => {
+              if (targetTab.closed || !this.tabs().includes(targetTab)) {
+                throw new DisconnectedError(
+                  `Tab "${this.registry.peekTabAlias(targetTab.id) ?? targetTab.id}" closed before operation started`,
                 );
-              },
-              {
-                sessionWaitBudget: this.waitBudget,
-                bypassLimit: normalized.bypassLimit,
-                ...hooks,
-              },
-            );
+              }
+              if (targetTab.context) {
+                await bounded(
+                  this.downloadTracker.prepareContext(targetTab.context),
+                  { signal: queueSignal },
+                  'Preparing download context',
+                );
+              }
+              return this.opContext.run({ hold: op.hold, boundTab: targetTab }, () =>
+                task(cancelSignal),
+              );
+            };
+            const scheduleOpts = {
+              sessionWaitBudget: this.waitBudget,
+              bypassLimit: normalized.bypassLimit,
+              ...hooks,
+            };
+            return isShared
+              ? this.browserScheduler().runOnTabShared(
+                  targetTab.id,
+                  queueSignal,
+                  tabTask,
+                  scheduleOpts,
+                )
+              : this.browserScheduler().runOnTab(targetTab.id, queueSignal, tabTask, scheduleOpts);
           });
         }
       }
@@ -875,6 +883,7 @@ export class BrowserMcpSession {
             openedScheduler.retireTab(tab.id, new DisconnectedError('Tab closed'));
             if (this.browserGeneration !== allocGen) return;
             const closedAlias = this.registry.peekTabAlias(tab.id);
+            this.scopes.unbindTab(tab.id);
             this.tabLifecycle.onTabClosed(tab.id);
             this.dialogs.delete(tab.id);
             this.dialogFrames.delete(tab.id);
@@ -1182,9 +1191,13 @@ export class BrowserMcpSession {
   async newTab(
     signal: AbortSignal,
     url = 'about:blank',
-    options: NewTabOptions & { tag?: string; protected?: boolean } = {},
+    options: NewTabOptions & {
+      tag?: string;
+      protected?: boolean;
+      ephemeralScopeId?: string;
+    } = {},
   ): Promise<Tab> {
-    const { tag, protected: isProtected, ...newTabOpts } = options;
+    const { tag, protected: isProtected, ephemeralScopeId, ...newTabOpts } = options;
     const baseSignal =
       newTabOpts.signal && newTabOpts.signal !== signal
         ? AbortSignal.any([signal, newTabOpts.signal])
@@ -1223,6 +1236,9 @@ export class BrowserMcpSession {
       ...(tag !== undefined ? { tag } : {}),
       ...(isProtected !== undefined ? { protected: isProtected } : {}),
     });
+    if (ephemeralScopeId !== undefined) {
+      this.scopes.bind(ephemeralScopeId, tab.id);
+    }
     if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
     const hasLiveActive =
       this.lastActiveTabId !== undefined &&
@@ -1293,11 +1309,66 @@ export class BrowserMcpSession {
     return this.tabs().find((t) => t.id === openerRaw && !t.closed);
   }
 
+  /** Returns true when `tabId` is bound to a connection-scoped ephemeral lifetime. */
+  isEphemeralTab(tabId: string): boolean {
+    return this.scopes.scopeOf(this.resolveTabId(tabId)) !== undefined;
+  }
+
+  /**
+   * Automatically initiates cleanup of all still-open tabs bound to `scopeId` when its persistent
+   * client connection closes. Retains scope ownership and records a diagnostic event if closing a
+   * tab fails. Returns `undefined` synchronously if no tabs are bound to `scopeId`.
+   */
+  reapScope(scopeId: string): Promise<void> | undefined {
+    const rawIds = this.scopes.tabsOf(scopeId);
+    if (rawIds.length === 0) return undefined;
+    if (this.closing || !this.browser || this.browser.closed) {
+      for (const rawId of rawIds) this.scopes.unbindTab(rawId);
+      return undefined;
+    }
+    const closingTask = (async () => {
+      await Promise.allSettled(
+        rawIds.map(async (rawId) => {
+          const live = this.tabs().find((t) => t.id === rawId && !t.closed);
+          if (!live) {
+            this.scopes.unbindTab(rawId);
+            return;
+          }
+          try {
+            await this.run(
+              new AbortController().signal,
+              async () => {
+                if (live.closed) return;
+                const closing = live.close();
+                this.holdTab(live.id, closing);
+                await closing;
+              },
+              { mode: 'tab', tabId: rawId, bypassLimit: true },
+            );
+            this.scopes.unbindTab(rawId);
+          } catch (error) {
+            if (live.closed) {
+              this.scopes.unbindTab(rawId);
+            } else {
+              this.changed(
+                'ephemeral-reap-failed',
+                rawId,
+                error instanceof Error ? error.message : String(error),
+              );
+            }
+          }
+        }),
+      );
+    })();
+    return this.track(closingTask);
+  }
+
   tabInfo(tab: Tab, detail: TabInfoDetail = 'full'): TabInfo {
     const input = tab.inputBehavior.lastReport;
     const title = this.registry.tabTitle(tab);
     const openerTabId = this.openerAlias(tab);
     const meta = this.registry.getTabMeta(tab.id);
+    const isEphemeral = this.scopes.scopeOf(tab.id) !== undefined;
     return {
       tabId: this.tabAlias(tab.id),
       url: tab.url,
@@ -1306,6 +1377,7 @@ export class BrowserMcpSession {
       ...(meta.tag !== undefined ? { tag: meta.tag } : {}),
       protected: meta.protected,
       owned: meta.owned,
+      ...(isEphemeral ? { ephemeral: 'connection' as const } : {}),
       ...(detail === 'full'
         ? {
             inputPolicy: cloneInputPolicy(tab.inputBehavior.policy),
@@ -1857,6 +1929,7 @@ export class BrowserMcpSession {
           scheduler.retireTab(tab.id, new DisconnectedError('Browser session released'));
         }
         this.registry.clear();
+        this.scopes.clear();
         this.tabLifecycle.reset();
         for (const pool of this.worldPools.values()) pool.dispose();
         this.worldPools.clear();

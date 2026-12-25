@@ -9,8 +9,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { Client } from '@modelcontextprotocol/client';
 import { Browser } from '../../src/browser/browser.ts';
+import { DaemonClient } from '../../src/client/index.ts';
 import {
   buildCliPlan,
   COMMAND_SPECS,
@@ -122,6 +122,7 @@ test('tools, describe, resource, run, and call align dynamically across inspect,
         extensions: [
           'downloads',
           'evaluate',
+          'fetch',
           'run_script',
           'network',
           'console',
@@ -130,8 +131,8 @@ test('tools, describe, resource, run, and call align dynamically across inspect,
         ],
       },
       expectedCount: 19,
-      mustHave: ['browser_run_script', 'browser_response_body', 'browser_handoff', 'browser_admin'],
-      mustLack: [],
+      mustHave: ['browser_fetch', 'browser_run_script', 'browser_response_body', 'browser_admin'],
+      mustLack: ['browser_handoff'],
     },
     {
       name: 'disabled-tool',
@@ -216,9 +217,9 @@ test('tools, describe, resource, run, and call align dynamically across inspect,
         );
       }
       if (cfg.name === 'full-extensions') {
-        const handoffDesc = await runCliSubcommand(['describe', 'browser_handoff', '--json'], conn);
-        assert.equal(handoffDesc.exitCode, 0);
-        assert.equal((handoffDesc.data as { name: string }).name, 'browser_handoff');
+        const fetchDesc = await runCliSubcommand(['describe', 'browser_fetch', '--json'], conn);
+        assert.equal(fetchDesc.exitCode, 0);
+        assert.equal((fetchDesc.data as { name: string }).name, 'browser_fetch');
         await assert.rejects(
           () => runCliSubcommand(['call', 'browser_handoff', '{}'], conn),
           /elicitation/i,
@@ -338,7 +339,7 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
       scriptDir,
       allowNetworkBody: true,
       allowConsoleRuntime: true,
-      extensions: ['downloads', 'evaluate', 'run_script', 'network', 'console', 'admin'],
+      extensions: ['downloads', 'evaluate', 'fetch', 'run_script', 'network', 'console', 'admin'],
     },
   });
   t.after(() => server.close());
@@ -564,36 +565,36 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
     promptText: 'yes',
     snapshot: { mode: 'interactive', root: 'activeDialog' },
   });
-  const selectDyn = await buildCliPlan(
-    ['select', '--css', '#country', '--frame-url', '*checkout*', 'US', 'CA', '--wait-for', 'none'],
+  const fetchPlan = await buildCliPlan(
+    [
+      'fetch',
+      '/api/doc?id=1',
+      '--method',
+      'post',
+      '--header',
+      'X-Test: 1',
+      '--save-as',
+      'doc.pdf',
+      '--overwrite',
+    ],
     '',
   );
-  assert.equal(selectDyn.plan.kind, 'tool');
-  assert.deepEqual(selectDyn.plan.toolArgs, {
-    steps: [
-      {
-        action: 'select',
-        target: { css: '#country' },
-        frame: { url: '*checkout*' },
-        values: ['US', 'CA'],
-      },
-    ],
-    waitFor: 'none',
+  assert.equal(fetchPlan.plan.kind, 'tool');
+  assert.deepEqual(fetchPlan.plan.toolArgs, {
+    url: '/api/doc?id=1',
+    method: 'POST',
+    headers: { 'X-Test': '1' },
+    saveAs: { name: 'doc.pdf', overwrite: true },
   });
-  const checkDyn = await buildCliPlan(
-    ['check', '--role', 'checkbox', '--name', 'Agree', '--frame-name', 'checkout', '--uncheck'],
+  const ephPlan = await buildCliPlan(
+    ['open', 'https://example.test', '--ephemeral', 'connection'],
     '',
   );
-  assert.equal(checkDyn.plan.kind, 'tool');
-  assert.deepEqual(checkDyn.plan.toolArgs, {
-    steps: [
-      {
-        action: 'check',
-        target: { role: 'checkbox', name: 'Agree' },
-        frame: { name: 'checkout' },
-        checked: false,
-      },
-    ],
+  assert.equal(ephPlan.plan.kind, 'tool');
+  assert.deepEqual(ephPlan.plan.toolArgs, {
+    action: 'open',
+    url: 'https://example.test',
+    ephemeral: 'connection',
   });
 
   // 7. Schema-valid but business-invalid `act` payload fails server preflight with ZERO input dispatched.
@@ -645,7 +646,10 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   // Verify CLI never expanded file content into `text`.
   assert.doesNotMatch(JSON.stringify(fillTextFile.plan.toolArgs), /upload-secret-body/);
 
-  const uploadPlan = await buildCliPlan(['upload', 'e7', 'doc.pdf', 'note.txt', '--diff'], '');
+  const uploadPlan = await buildCliPlan(
+    ['act', '{"steps":[{"action":"upload","ref":"e7","files":["doc.pdf","note.txt"]}]}', '--diff'],
+    '',
+  );
   assert.equal(uploadPlan.plan.kind, 'tool');
   assert.deepEqual(uploadPlan.plan.toolArgs, {
     steps: [{ action: 'upload', ref: 'e7', files: ['doc.pdf', 'note.txt'] }],
@@ -744,19 +748,19 @@ test('CLI hardening: empty socket-path, shot & stdin abort, schema-derived help 
     const target = join(shotDir, hasExisting ? 'existing.png' : 'fresh.png');
     if (hasExisting) await writeFile(target, 'original');
     const ac = new AbortController();
-    const connectMock = t.mock.method(Client.prototype, 'connect', async () => {});
-    const closeMock = t.mock.method(Client.prototype, 'close', async () => {});
-    const callMock = t.mock.method(Client.prototype, 'callTool', async () => ({
-      content: [
-        {
-          type: 'image' as const,
+    const fakeClient = {
+      callRaw: async () => ({
+        isError: false,
+        image: {
           data: Buffer.from('replacement').toString('base64'),
           mimeType: 'image/png',
         },
-      ],
-    }));
+      }),
+      close: async () => {},
+    } as unknown as DaemonClient;
+    const openMock = t.mock.method(DaemonClient, 'openConnection', async () => fakeClient);
     const origOpen = fsPromises.open;
-    const openMock = t.mock.method(fsPromises, 'open', async (p: unknown, ...args: unknown[]) => {
+    const fsOpenMock = t.mock.method(fsPromises, 'open', async (p: unknown, ...args: unknown[]) => {
       const handle = await (origOpen as (...a: unknown[]) => Promise<unknown>)(p, ...args);
       if (args[0] === 'wx' && String(p).endsWith('.tmp')) {
         ac.abort(new Error('Interrupted (SIGINT)'));
@@ -781,10 +785,8 @@ test('CLI hardening: empty socket-path, shot & stdin abort, schema-derived help 
       const leftovers = (await readdir(shotDir)).filter((f) => f.endsWith('.tmp'));
       assert.deepEqual(leftovers, []);
     } finally {
+      fsOpenMock.mock.restore();
       openMock.mock.restore();
-      callMock.mock.restore();
-      closeMock.mock.restore();
-      connectMock.mock.restore();
       syncBuiltinESMExports();
     }
   }
@@ -1007,8 +1009,9 @@ test('tool names and screenshot I/O errors cannot masquerade as cancellation', a
 
   const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-shot-errors-'));
   t.after(() => removeTree(dir));
-  t.mock.method(Client.prototype, 'callTool', async () => ({
-    content: [{ type: 'image', data: PNG_RGBA_BASE64, mimeType: 'image/png' }],
+  t.mock.method(DaemonClient.prototype, 'callRaw', async () => ({
+    isError: false,
+    image: { data: PNG_RGBA_BASE64, mimeType: 'image/png' },
   }));
   for (const lateAbort of [false, true]) {
     const target = join(dir, lateAbort ? 'image.png' : 'cancelled.png');

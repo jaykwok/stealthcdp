@@ -53,6 +53,7 @@ export type NavigateArgs = {
   background?: boolean;
   tag?: string | null;
   protected?: boolean;
+  ephemeral?: 'connection';
   waitUntil: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
   reloadIfSameDocument?: boolean;
   expect?: ConditionInput;
@@ -68,6 +69,7 @@ export function validateNavigateArgs(args: {
   reloadIfSameDocument?: boolean;
   tag?: string | null;
   protected?: boolean;
+  ephemeral?: 'connection';
   expect?: ConditionInput;
   snapshot?: SnapshotArg;
 }): {
@@ -87,6 +89,14 @@ export function validateNavigateArgs(args: {
   }
   if (args.background !== undefined && args.action !== 'open') {
     throw new TypeError('background is only supported with action="open"');
+  }
+  if (args.ephemeral !== undefined) {
+    if (args.action !== 'open') {
+      throw new TypeError('ephemeral is only supported with action="open"');
+    }
+    if (args.protected === true) {
+      throw new TypeError('ephemeral="connection" cannot be combined with protected=true');
+    }
   }
   if (
     (args.tag !== undefined || args.protected !== undefined) &&
@@ -226,6 +236,11 @@ export async function opNavigate(
   switch (navAction) {
     case 'open': {
       const targetUrl = args.url ?? 'about:blank';
+      if (args.ephemeral === 'connection' && !ops.connectionId) {
+        throw new TypeError(
+          'ephemeral="connection" requires a persistent socket or stdio connection',
+        );
+      }
       if (!options?.openGuarded) await guardNav({ action: 'open', args });
       const tab = await runNav(undefined, (navWait) =>
         session.newTab(signal, targetUrl, {
@@ -233,6 +248,7 @@ export async function opNavigate(
           ...(args.background ? { background: true } : {}),
           ...(typeof args.tag === 'string' ? { tag: args.tag } : {}),
           ...(args.protected !== undefined ? { protected: args.protected } : {}),
+          ...(args.ephemeral === 'connection' ? { ephemeralScopeId: ops.connectionId } : {}),
           onUnrecoveredClose: () => ledger.markUnrecoveredResource(),
           ...navWait,
         }),
@@ -251,6 +267,11 @@ export async function opNavigate(
       const alias = session.tabAlias(tab.id);
       await guardNav({ action: 'tab_meta', tabId: alias, tab, args });
       if (tab.closed) throw new DisconnectedError(`Tab "${alias}" is closed`);
+      if (args.protected === true && session.isEphemeralTab(tab.id)) {
+        throw new TypeError(
+          `Tab "${alias}" is connection-ephemeral and cannot be marked protected: true`,
+        );
+      }
       session.setTabMeta(tab.id, {
         ...(args.tag !== undefined ? { tag: args.tag } : {}),
         ...(args.protected !== undefined ? { protected: args.protected } : {}),

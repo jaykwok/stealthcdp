@@ -5,9 +5,19 @@ import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isPidAlive, removeIfUnchanged, writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
-import { delay } from '../utils.ts';
-import { isOwnerOnlyRealDir, socketAuthExchange } from '../mcp/socket.ts';
-import { resolveDaemonExtensionFlags, validateDaemonStartFlags } from './server-args.ts';
+import { abortReason, delay } from '../utils.ts';
+import { isOwnerOnlyRealDir, socketAuthExchange } from '../daemon/ipc.ts';
+import {
+  diffEffectiveConfigs,
+  isEffectiveRuntimeConfig,
+  type EffectiveRuntimeConfig,
+  type RuntimeConfigDiff,
+} from '../runtime/config.ts';
+import {
+  resolveDaemonExtensionFlags,
+  summarizeDaemonStartConfig,
+  validateDaemonStartFlags,
+} from './server-args.ts';
 
 interface DaemonRecord {
   pid: number;
@@ -50,7 +60,7 @@ function daemonDir(): string {
   return join(base, 'stealthcdp');
 }
 
-function daemonStatePath(): string {
+export function daemonStatePath(): string {
   return process.env.STEALTHCDP_CLI_STATE || join(daemonDir(), 'daemon.json');
 }
 
@@ -182,18 +192,21 @@ async function removeStaleUnixSocket(sockPath: string): Promise<void> {
   }
 }
 
-async function withDaemonLock<T>(task: () => Promise<T>): Promise<T> {
+async function withDaemonLock<T>(task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  signal?.throwIfAborted();
   const statePath = daemonStatePath();
   await ensureStateParentDir(statePath);
   const lockPath = `${statePath}.lock`;
   const lockToken = `${process.pid}\n${Date.now()}\n${randomUUID()}\n`;
   const deadline = Date.now() + 10_000;
   const checkDeadline = () => {
+    signal?.throwIfAborted();
     if (Date.now() >= deadline) {
       throw new Error('Timed out waiting for stealthcdp daemon lock');
     }
   };
   while (true) {
+    signal?.throwIfAborted();
     try {
       await writeExclusiveFile(lockPath, lockToken, 0o600);
       break;
@@ -358,21 +371,34 @@ async function requestDaemonShutdown(
   return { acked: false, reason: 'timeout' };
 }
 
+export interface DaemonProbeResult {
+  status: 'alive' | 'dead' | 'unresponsive';
+  pid?: number;
+  version?: string;
+  config?: EffectiveRuntimeConfig;
+}
+
 /**
  * Probes a local socket daemon without allocating or refreshing any browser lease via
  * authenticated `action: "ping"`.
  */
 async function probeSocketIdentity(
   conn: CliConnectionOverride,
-  options: { pid?: number; retryBusyPipe?: boolean } = {},
-): Promise<{ status: 'alive' | 'dead' | 'unresponsive'; pid?: number }> {
+  options: { pid?: number; retryBusyPipe?: boolean; signal?: AbortSignal } = {},
+): Promise<DaemonProbeResult> {
+  const signal = options.signal;
+  if (signal?.aborted) throw abortReason(signal);
   const maxAttempts = options.retryBusyPipe === false ? 0 : WIN_BUSY_PIPE_RETRY_DELAYS_MS.length;
   for (let attempt = 0; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted) throw abortReason(signal);
     try {
       const { socket, reply } = await socketAuthExchange(
         conn.path,
         { type: 'stealthcdp-auth', token: conn.token, action: 'ping' },
         1500,
+        undefined,
+        undefined,
+        signal,
       );
       socket.destroy();
       if (reply && reply.type === 'stealthcdp-auth' && reply.ok === true) {
@@ -380,14 +406,23 @@ async function probeSocketIdentity(
           typeof reply.pid === 'number' && Number.isInteger(reply.pid) && reply.pid > 0
             ? reply.pid
             : undefined;
-        return { status: 'alive', ...(pid !== undefined ? { pid } : {}) };
+        const version = typeof reply.version === 'string' ? reply.version : undefined;
+        const config = isEffectiveRuntimeConfig(reply.config) ? reply.config : undefined;
+        return {
+          status: 'alive',
+          ...(pid !== undefined ? { pid } : {}),
+          ...(version !== undefined ? { version } : {}),
+          ...(config !== undefined ? { config } : {}),
+        };
       }
       return { status: 'unresponsive' };
     } catch (error) {
+      if (signal?.aborted) throw abortReason(signal);
       if (await isTransientBusyPipeEnoent(conn.path, error, options.pid)) {
+        if (signal?.aborted) throw abortReason(signal);
         const waitMs = attempt < maxAttempts ? WIN_BUSY_PIPE_RETRY_DELAYS_MS[attempt] : undefined;
         if (waitMs !== undefined) {
-          await delay(waitMs);
+          await delay(waitMs, signal);
           continue;
         }
         return { status: 'unresponsive' };
@@ -448,18 +483,150 @@ function resolveDaemonMode(): DaemonMode {
   );
 }
 
+async function spawnAndWaitDaemonLocked(
+  launchFlags: readonly string[],
+  signal?: AbortSignal,
+): Promise<{ record: DaemonRecord; probe: DaemonProbeResult }> {
+  signal?.throwIfAborted();
+  const dir = daemonDir();
+  await ensureLibraryPrivateDir(dir);
+  const resolvedDir = process.platform === 'win32' ? dir : await realpath(dir);
+  let sockPath: string;
+  if (process.platform === 'win32') {
+    sockPath = `\\\\.\\pipe\\stealthcdp-cli-${randomUUID().slice(0, 12)}`;
+  } else {
+    sockPath = await chooseUnixSocketPath(daemonStatePath(), resolvedDir);
+    await removeStaleUnixSocket(sockPath);
+  }
+  const token = randomBytes(32).toString('base64url');
+  const cliEntry = fileURLToPath(
+    new URL(import.meta.url.endsWith('.ts') ? './main.ts' : './main.js', import.meta.url),
+  );
+  const daemonExtensionFlags = resolveDaemonExtensionFlags(launchFlags);
+  signal?.throwIfAborted();
+  const child = spawn(
+    process.execPath,
+    [
+      cliEntry,
+      '--mcp-transport',
+      'socket',
+      '--socket-path',
+      sockPath,
+      ...daemonExtensionFlags,
+      ...launchFlags,
+    ],
+    {
+      detached: true,
+      windowsHide: true,
+      stdio: 'ignore',
+      env: { ...process.env, STEALTHCDP_MCP_TOKEN: token },
+    },
+  );
+  child.unref();
+  if (!child.pid) throw new Error('Failed to start stealthcdp daemon');
+  const record: DaemonRecord = {
+    pid: child.pid,
+    path: sockPath,
+    token,
+    startedAt: Date.now(),
+  };
+  const cleanupSpawnedChild = async (): Promise<void> => {
+    const shutdown = await requestDaemonShutdown({ path: sockPath, token }, 1000, child.pid);
+    if (!shutdown.acked || !(await waitForPidExit(child.pid!, 2000))) {
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill();
+        } catch {}
+      }
+    }
+  };
+  try {
+    const deadline = Date.now() + 8000;
+    let readyProbe: DaemonProbeResult | undefined;
+    let exitedEarly = false;
+    while (Date.now() < deadline) {
+      const probe = await probeSocketIdentity(
+        { path: sockPath, token },
+        { pid: child.pid, retryBusyPipe: false },
+      );
+      if (probe.status === 'alive') {
+        readyProbe = probe;
+        break;
+      }
+      if (!isPidAlive(child.pid)) {
+        exitedEarly = true;
+        break;
+      }
+      await delay(80);
+    }
+    if (!readyProbe) {
+      throw new Error(
+        exitedEarly
+          ? 'stealthcdp background daemon exited before listening (check launch flags, socket path permissions, or run "stealthcdp --mcp-transport socket" directly to inspect stderr)'
+          : 'Timed out waiting for stealthcdp background daemon to listen',
+      );
+    }
+    await writeDaemonStateAtomically(record);
+    return { record, probe: readyProbe };
+  } catch (error) {
+    await cleanupSpawnedChild();
+    throw error;
+  }
+}
+
+async function stopDaemonLocked(
+  statePath: string,
+): Promise<{ ok: true; stopped: boolean; previousPid?: number } | { ok: false; error: string }> {
+  const clearAndReturn = async (stopped: boolean, previousPid?: number) => {
+    await rm(statePath, { force: true }).catch(() => {});
+    return { ok: true as const, stopped, ...(previousPid !== undefined ? { previousPid } : {}) };
+  };
+  const raw = await readRawDaemonRecord();
+  if (!raw || !isPidAlive(raw.pid)) return clearAndReturn(false);
+  // Always shut down via the authenticated socket channel; never send an OS signal to an
+  // unverified PID from a state file, because PIDs can be recycled between checks.
+  const shutdown = await requestDaemonShutdown({ path: raw.path, token: raw.token }, 2000, raw.pid);
+  if (shutdown.acked) {
+    const exited =
+      shutdown.pid !== undefined
+        ? await waitForPidExit(shutdown.pid, 7000)
+        : !(await probeSocketConnection({ path: raw.path, token: raw.token }, { pid: raw.pid }));
+    if (exited) return clearAndReturn(true, shutdown.pid ?? raw.pid);
+    return {
+      ok: false,
+      error: `stealthcdp daemon (pid ${shutdown.pid ?? raw.pid}) acknowledged shutdown but did not exit within 7000ms`,
+    };
+  }
+  if (shutdown.reason === 'dead') return clearAndReturn(false);
+  const probe = await probeSocketIdentity({ path: raw.path, token: raw.token }, { pid: raw.pid });
+  if (probe.status === 'dead') return clearAndReturn(false);
+  if (probe.status === 'unresponsive') {
+    return {
+      ok: false,
+      error: `stealthcdp daemon at ${raw.path} (pid ${raw.pid}) did not respond before timeout; state file preserved for retry`,
+    };
+  }
+  return {
+    ok: false,
+    error: `stealthcdp socket at ${raw.path} is alive${probe.pid !== undefined ? ` (pid ${probe.pid})` : ''} but did not accept authenticated shutdown; stop the hosting process directly`,
+  };
+}
+
 async function ensureDaemon(
   launchFlags: readonly string[] = [],
-  options?: { mode?: DaemonMode },
+  options?: { mode?: DaemonMode; signal?: AbortSignal },
 ): Promise<DaemonRecord> {
+  const signal = options?.signal;
+  signal?.throwIfAborted();
   if (launchFlags.length > 0) {
     validateDaemonStartFlags(launchFlags);
   }
   const existing = await readDaemonRecord();
   if (existing) {
+    signal?.throwIfAborted();
     const probe = await probeSocketIdentity(
       { path: existing.path, token: existing.token },
-      { pid: existing.pid },
+      { pid: existing.pid, signal },
     );
     if (probe.status === 'alive') {
       if (launchFlags.length > 0) throw daemonRunningConflictError(existing.pid);
@@ -469,17 +636,20 @@ async function ensureDaemon(
       throw daemonUnresponsiveError(existing);
     }
   }
+  signal?.throwIfAborted();
   if (options?.mode === 'existing') {
     throw new Error(
       `No running stealthcdp daemon found at ${daemonStatePath()} (STEALTHCDP_DAEMON_MODE=existing). Run "stealthcdp daemon start" first, or pass --socket-path.`,
     );
   }
   return withDaemonLock(async () => {
+    signal?.throwIfAborted();
     const lockedExisting = await readDaemonRecord();
     if (lockedExisting) {
+      signal?.throwIfAborted();
       const probe = await probeSocketIdentity(
         { path: lockedExisting.path, token: lockedExisting.token },
-        { pid: lockedExisting.pid },
+        { pid: lockedExisting.pid, signal },
       );
       if (probe.status === 'alive') {
         if (launchFlags.length > 0) throw daemonRunningConflictError(lockedExisting.pid);
@@ -489,98 +659,189 @@ async function ensureDaemon(
         throw daemonUnresponsiveError(lockedExisting);
       }
     }
-    const dir = daemonDir();
-    await ensureLibraryPrivateDir(dir);
-    const resolvedDir = process.platform === 'win32' ? dir : await realpath(dir);
-    let sockPath: string;
-    if (process.platform === 'win32') {
-      sockPath = `\\\\.\\pipe\\stealthcdp-cli-${randomUUID().slice(0, 12)}`;
-    } else {
-      sockPath = await chooseUnixSocketPath(daemonStatePath(), resolvedDir);
-      await removeStaleUnixSocket(sockPath);
-    }
-    const token = randomBytes(32).toString('base64url');
-    const cliEntry = fileURLToPath(
-      new URL(import.meta.url.endsWith('.ts') ? './main.ts' : './main.js', import.meta.url),
+    signal?.throwIfAborted();
+    const { record } = await spawnAndWaitDaemonLocked(launchFlags, signal);
+    return record;
+  }, signal);
+}
+
+export interface DaemonEnsureResult {
+  action: 'started' | 'reused' | 'restarted' | 'mismatch';
+  running: boolean;
+  pid: number;
+  previousPid?: number;
+  path: string;
+  statePath: string;
+  version?: string;
+  config?: EffectiveRuntimeConfig;
+  diff?: RuntimeConfigDiff;
+}
+
+/**
+ * Idempotently ensures the local daemon matches `launchFlags`:
+ * - Starts a daemon if none is running (`action: "started"`).
+ * - Reuses a running daemon without interruption when effective configs match (`action: "reused"`).
+ * - Reports exact `diff` on mismatch (`action: "mismatch"`), or restarts cleanly when
+ *   `restartOnMismatch: true` (`action: "restarted"`).
+ */
+export async function ensureDaemonWithConfig(
+  launchFlags: readonly string[] = [],
+  options: { restartOnMismatch?: boolean; signal?: AbortSignal } = {},
+): Promise<{ result: DaemonEnsureResult; record: DaemonRecord }> {
+  const signal = options.signal;
+  signal?.throwIfAborted();
+  const desired = summarizeDaemonStartConfig(launchFlags);
+  const statePath = daemonStatePath();
+  const computeDiff = (probe: DaemonProbeResult): RuntimeConfigDiff =>
+    probe.config
+      ? diffEffectiveConfigs(probe.config, desired)
+      : { config: { current: null, desired } };
+
+  const existing = await readDaemonRecord();
+  if (existing) {
+    const probe = await probeSocketIdentity(
+      { path: existing.path, token: existing.token },
+      { pid: existing.pid, signal },
     );
-    const daemonExtensionFlags = resolveDaemonExtensionFlags(launchFlags);
-    const child = spawn(
-      process.execPath,
-      [
-        cliEntry,
-        '--mcp-transport',
-        'socket',
-        '--socket-path',
-        sockPath,
-        ...daemonExtensionFlags,
-        ...launchFlags,
-      ],
-      {
-        detached: true,
-        windowsHide: true,
-        stdio: 'ignore',
-        env: { ...process.env, STEALTHCDP_MCP_TOKEN: token },
+    if (probe.status === 'alive') {
+      const diff = computeDiff(probe);
+      if (Object.keys(diff).length === 0) {
+        return {
+          record: existing,
+          result: {
+            action: 'reused',
+            running: true,
+            pid: existing.pid,
+            path: existing.path,
+            statePath,
+            ...(probe.version !== undefined ? { version: probe.version } : {}),
+            ...(probe.config !== undefined ? { config: probe.config } : {}),
+          },
+        };
+      }
+      if (!options.restartOnMismatch) {
+        return {
+          record: existing,
+          result: {
+            action: 'mismatch',
+            running: true,
+            pid: existing.pid,
+            path: existing.path,
+            statePath,
+            ...(probe.version !== undefined ? { version: probe.version } : {}),
+            ...(probe.config !== undefined ? { config: probe.config } : {}),
+            diff,
+          },
+        };
+      }
+    } else if (probe.status === 'unresponsive') {
+      throw daemonUnresponsiveError(existing);
+    }
+  }
+
+  return withDaemonLock(async () => {
+    signal?.throwIfAborted();
+    const lockedExisting = await readDaemonRecord();
+    if (lockedExisting) {
+      const probe = await probeSocketIdentity(
+        { path: lockedExisting.path, token: lockedExisting.token },
+        { pid: lockedExisting.pid, signal },
+      );
+      if (probe.status === 'alive') {
+        const diff = computeDiff(probe);
+        if (Object.keys(diff).length === 0) {
+          return {
+            record: lockedExisting,
+            result: {
+              action: 'reused',
+              running: true,
+              pid: lockedExisting.pid,
+              path: lockedExisting.path,
+              statePath,
+              ...(probe.version !== undefined ? { version: probe.version } : {}),
+              ...(probe.config !== undefined ? { config: probe.config } : {}),
+            },
+          };
+        }
+        if (!options.restartOnMismatch) {
+          return {
+            record: lockedExisting,
+            result: {
+              action: 'mismatch',
+              running: true,
+              pid: lockedExisting.pid,
+              path: lockedExisting.path,
+              statePath,
+              ...(probe.version !== undefined ? { version: probe.version } : {}),
+              ...(probe.config !== undefined ? { config: probe.config } : {}),
+              diff,
+            },
+          };
+        }
+        signal?.throwIfAborted();
+        const stopped = await stopDaemonLocked(statePath);
+        if (!stopped.ok) throw new Error(stopped.error);
+        signal?.throwIfAborted();
+        const { record, probe: newProbe } = await spawnAndWaitDaemonLocked(launchFlags, signal);
+        return {
+          record,
+          result: {
+            action: 'restarted',
+            running: true,
+            previousPid: stopped.previousPid ?? lockedExisting.pid,
+            pid: record.pid,
+            path: record.path,
+            statePath,
+            ...(newProbe.version !== undefined ? { version: newProbe.version } : {}),
+            ...(newProbe.config !== undefined ? { config: newProbe.config } : {}),
+            diff,
+          },
+        };
+      }
+      if (probe.status === 'unresponsive') {
+        throw daemonUnresponsiveError(lockedExisting);
+      }
+    }
+    signal?.throwIfAborted();
+    const { record, probe } = await spawnAndWaitDaemonLocked(launchFlags, signal);
+    return {
+      record,
+      result: {
+        action: 'started',
+        running: true,
+        pid: record.pid,
+        path: record.path,
+        statePath,
+        ...(probe.version !== undefined ? { version: probe.version } : {}),
+        ...(probe.config !== undefined ? { config: probe.config } : {}),
       },
-    );
-    child.unref();
-    if (!child.pid) throw new Error('Failed to start stealthcdp daemon');
-    const record: DaemonRecord = {
-      pid: child.pid,
-      path: sockPath,
-      token,
-      startedAt: Date.now(),
     };
-    const cleanupSpawnedChild = async (): Promise<void> => {
-      const shutdown = await requestDaemonShutdown({ path: sockPath, token }, 1000, child.pid);
-      if (!shutdown.acked || !(await waitForPidExit(child.pid!, 2000))) {
-        if (child.exitCode === null && child.signalCode === null) {
-          try {
-            child.kill();
-          } catch {}
-        }
-      }
-    };
-    try {
-      const deadline = Date.now() + 8000;
-      let ready = false;
-      let exitedEarly = false;
-      while (Date.now() < deadline) {
-        const probe = await probeSocketIdentity(
-          { path: sockPath, token },
-          { pid: child.pid, retryBusyPipe: false },
-        );
-        if (probe.status === 'alive') {
-          ready = true;
-          break;
-        }
-        if (!isPidAlive(child.pid)) {
-          exitedEarly = true;
-          break;
-        }
-        await delay(80);
-      }
-      if (!ready) {
-        throw new Error(
-          exitedEarly
-            ? 'stealthcdp background daemon exited before listening (check launch flags, socket path permissions, or run "stealthcdp --mcp-transport socket" directly to inspect stderr)'
-            : 'Timed out waiting for stealthcdp background daemon to listen',
-        );
-      }
-      await writeDaemonStateAtomically(record);
-      return record;
-    } catch (error) {
-      await cleanupSpawnedChild();
-      throw error;
+  }, signal);
+}
+
+function stripOptionalJsonFlag(args: readonly string[], subcommand: string): string[] {
+  const rest: string[] = [];
+  let sawJson = false;
+  for (const arg of args) {
+    if (arg === '--json') {
+      if (sawJson)
+        throw new TypeError(`Duplicate option --json in stealthcdp daemon ${subcommand}`);
+      sawJson = true;
+      continue;
     }
-  });
+    rest.push(arg);
+  }
+  return rest;
 }
 
 export async function handleDaemonCommand(rest: readonly string[]): Promise<CliOutput> {
   const sub = rest[0] ?? 'status';
+  const statePath = daemonStatePath();
   if (sub === 'status') {
-    if (rest.length > 1) {
+    const extra = stripOptionalJsonFlag(rest.slice(1), 'status');
+    if (extra.length > 0) {
       throw new TypeError(
-        `stealthcdp daemon status does not accept extra arguments: ${rest.slice(1).join(' ')}`,
+        `stealthcdp daemon status does not accept extra arguments: ${extra.join(' ')}`,
       );
     }
     const rec = await readDaemonRecord();
@@ -589,19 +850,26 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       : undefined;
     const info =
       rec && probe?.status === 'alive'
-        ? { running: true, pid: rec.pid, path: rec.path }
+        ? {
+            running: true,
+            pid: rec.pid,
+            path: rec.path,
+            statePath,
+            ...(probe.version !== undefined ? { version: probe.version } : {}),
+            ...(probe.config !== undefined ? { config: probe.config } : {}),
+          }
         : rec && probe?.status === 'unresponsive'
-          ? { running: true, unresponsive: true, pid: rec.pid, path: rec.path }
-          : { running: false };
+          ? { running: true, unresponsive: true, pid: rec.pid, path: rec.path, statePath }
+          : { running: false, statePath };
     return { exitCode: 0, stdout: JSON.stringify(info), data: info };
   }
   if (sub === 'stop') {
-    if (rest.length > 1) {
+    const extra = stripOptionalJsonFlag(rest.slice(1), 'stop');
+    if (extra.length > 0) {
       throw new TypeError(
-        `stealthcdp daemon stop does not accept extra arguments: ${rest.slice(1).join(' ')}`,
+        `stealthcdp daemon stop does not accept extra arguments: ${extra.join(' ')}`,
       );
     }
-    const statePath = daemonStatePath();
     try {
       await lstat(dirname(statePath));
     } catch (error) {
@@ -612,67 +880,61 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       throw error;
     }
     return withDaemonLock(async () => {
-      const clearAndReturn = async (stopped: boolean): Promise<CliOutput> => {
-        await rm(statePath, { force: true }).catch(() => {});
-        const data = { stopped };
-        return { exitCode: 0, stdout: JSON.stringify(data), data };
-      };
-      const raw = await readRawDaemonRecord();
-      if (!raw || !isPidAlive(raw.pid)) return clearAndReturn(false);
-      // Always shut down via the authenticated socket channel; never send an OS signal to an
-      // unverified PID from a state file, because PIDs can be recycled between checks.
-      const shutdown = await requestDaemonShutdown(
-        { path: raw.path, token: raw.token },
-        2000,
-        raw.pid,
-      );
-      if (shutdown.acked) {
-        const exited =
-          shutdown.pid !== undefined
-            ? await waitForPidExit(shutdown.pid, 7000)
-            : !(await probeSocketConnection(
-                { path: raw.path, token: raw.token },
-                { pid: raw.pid },
-              ));
-        if (exited) return clearAndReturn(true);
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: `stealthcdp daemon (pid ${shutdown.pid ?? raw.pid}) acknowledged shutdown but did not exit within 7000ms`,
-        };
+      const outcome = await stopDaemonLocked(statePath);
+      if (!outcome.ok) {
+        return { exitCode: 1, stdout: '', stderr: outcome.error };
       }
-      if (shutdown.reason === 'dead') return clearAndReturn(false);
-      const probe = await probeSocketIdentity(
-        { path: raw.path, token: raw.token },
-        { pid: raw.pid },
-      );
-      if (probe.status === 'dead') return clearAndReturn(false);
-      if (probe.status === 'unresponsive') {
-        return {
-          exitCode: 1,
-          stdout: '',
-          stderr: `stealthcdp daemon at ${raw.path} (pid ${raw.pid}) did not respond before timeout; state file preserved for retry`,
-        };
-      }
-      return {
-        exitCode: 1,
-        stdout: '',
-        stderr: `stealthcdp socket at ${raw.path} is alive${probe.pid !== undefined ? ` (pid ${probe.pid})` : ''} but did not accept authenticated shutdown; stop the hosting process directly`,
-      };
+      const data = { stopped: outcome.stopped };
+      return { exitCode: 0, stdout: JSON.stringify(data), data };
     });
   }
   if (sub === 'start') {
-    const rec = await ensureDaemon(rest.slice(1));
-    const info = { running: true, pid: rec.pid, path: rec.path };
+    const launchFlags = stripOptionalJsonFlag(rest.slice(1), 'start');
+    const rec = await ensureDaemon(launchFlags);
+    const probe = await probeSocketIdentity({ path: rec.path, token: rec.token }, { pid: rec.pid });
+    const info = {
+      running: true,
+      pid: rec.pid,
+      path: rec.path,
+      statePath,
+      ...(probe.version !== undefined ? { version: probe.version } : {}),
+      ...(probe.config !== undefined ? { config: probe.config } : {}),
+    };
     return { exitCode: 0, stdout: JSON.stringify(info), data: info };
   }
-  throw new TypeError(`Unknown daemon subcommand: ${sub} (use start|stop|status)`);
+  if (sub === 'ensure') {
+    let restartOnMismatch = false;
+    const rawFlags = stripOptionalJsonFlag(rest.slice(1), 'ensure');
+    const launchFlags: string[] = [];
+    for (const arg of rawFlags) {
+      if (arg === '--restart-on-mismatch') {
+        if (restartOnMismatch) {
+          throw new TypeError('Duplicate option --restart-on-mismatch in stealthcdp daemon ensure');
+        }
+        restartOnMismatch = true;
+        continue;
+      }
+      launchFlags.push(arg);
+    }
+    const { result: ensured } = await ensureDaemonWithConfig(launchFlags, { restartOnMismatch });
+    const rendered = JSON.stringify(ensured);
+    const ok = ensured.action !== 'mismatch';
+    return {
+      exitCode: ok ? 0 : 1,
+      stdout: ok ? rendered : '',
+      ...(ok ? {} : { stderr: rendered }),
+      data: ensured,
+    };
+  }
+  throw new TypeError(`Unknown daemon subcommand: ${sub} (use start|ensure|stop|status)`);
 }
 
 export async function resolveCliConnection(
   connFlags: CliConnectionFlags,
   override?: CliConnectionOverride,
+  signal?: AbortSignal,
 ): Promise<CliConnectionOverride> {
+  signal?.throwIfAborted();
   if (override) {
     return { ...override, leaseId: connFlags.leaseId };
   }
@@ -687,6 +949,6 @@ export async function resolveCliConnection(
     return { path: connFlags.socketPath, token, leaseId: connFlags.leaseId };
   }
   const mode = resolveDaemonMode();
-  const daemon = await ensureDaemon([], { mode });
+  const daemon = await ensureDaemon([], { mode, signal });
   return { path: daemon.path, token: daemon.token, leaseId: connFlags.leaseId };
 }

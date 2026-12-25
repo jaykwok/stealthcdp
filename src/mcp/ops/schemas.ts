@@ -460,6 +460,7 @@ export function toolError(
 export interface McpOpsContext {
   session: BrowserMcpSession;
   principal: string;
+  connectionId?: string;
   effectiveReadOnly: boolean;
   canCapture: boolean;
   defaultToolTimeout: number;

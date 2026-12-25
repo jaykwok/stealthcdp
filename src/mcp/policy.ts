@@ -47,6 +47,7 @@ export type BrowserActionName =
   | 'close_tab'
   | 'close_browser'
   | 'evaluate'
+  | 'fetch'
   | 'click'
   | 'click_at'
   | 'hover'
@@ -78,7 +79,7 @@ export interface BrowserActionContext {
 
 export type BrowserMcpToolset = 'agent' | 'inspect';
 export type BrowserMcpExtension =
-  'downloads' | 'evaluate' | 'run_script' | 'network' | 'console' | 'handoff' | 'admin';
+  'downloads' | 'evaluate' | 'fetch' | 'run_script' | 'network' | 'console' | 'handoff' | 'admin';
 
 /** Case-insensitive substring match, or anchored `*` glob when `pattern` contains `*`. */
 export function matchesPattern(value: string, pattern: string): boolean {
@@ -108,6 +109,7 @@ export const AGENT_MCP_TOOLS = [
 export const AGENT_EXTENSION_TOOLS = [
   'browser_downloads',
   'browser_evaluate',
+  'browser_fetch',
   'browser_run_script',
   'browser_network',
   'browser_console',
@@ -252,6 +254,7 @@ export type TabInfo = {
   tag?: string;
   protected: boolean;
   owned: boolean;
+  ephemeral?: 'connection';
   inputPolicy?: InputPolicy;
   lastInput?: TabLastInputSummary;
   dialog: { type: string; message: string; defaultPrompt: string } | null;
@@ -430,13 +433,14 @@ export interface RunBrowserOptions {
 export interface RunScheduleOptions extends RunBrowserOptions {
   /**
    * Execution lane:
-   * - `'tab'`: Level 1 read -> bind `tabId`/`active` -> Level 2 read -> Level 3 Tab FIFO -> Level 4 permit
+   * - `'tab'`: Level 1 read -> bind `tabId`/`active` -> Level 2 read -> Level 3 Tab exclusive FIFO -> Level 4 permit
+   * - `'tab_shared'`: Level 1 read -> bind `tabId`/`active` -> Level 2 read -> Level 3 Tab shared (writer-preferring) -> Level 4 permit
    * - `'open'`: approval -> recovery (Level 1 write if needed) -> Level 1 read -> Level 2 read -> Level 4 permit -> claimNewTab
    * - `'read'`: Level 1 read -> Level 2 read (metadata queries such as `browser_tabs`)
    * - `'interrupt'`: Level 1 interrupt -> Level 2 interrupt (bypasses Levels 3/4, and bypasses waiting destructive writers while active readers exist)
    * - `'exclusive'`: Level 1 write (session lifecycle: `close_browser`, `handoff request`, `storage_*`, `release`)
    */
-  mode?: 'tab' | 'open' | 'read' | 'interrupt' | 'exclusive';
+  mode?: 'tab' | 'tab_shared' | 'open' | 'read' | 'interrupt' | 'exclusive';
   /** Target tab alias, CDP targetId, or `'active'` for `mode: 'tab'`. */
   tabId?: string;
   /** Skip queue-limit checks (reserved for teardown/close). */

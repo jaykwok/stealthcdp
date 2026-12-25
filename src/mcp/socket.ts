@@ -1,9 +1,9 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { chmod, lstat, mkdtemp, realpath, rmdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
-import { createConnection, createServer, type Socket } from 'node:net';
-import { once } from 'node:events';
+import { dirname, join } from 'node:path';
+import { createServer, type Socket } from 'node:net';
 import { StdioServerTransport, type StdioServerHandle } from '@modelcontextprotocol/server/stdio';
 import {
   isJSONRPCRequest,
@@ -22,8 +22,18 @@ import {
   validateCredentials,
 } from './auth.ts';
 import { positiveInt } from '../utils.ts';
+import { PACKAGE } from '../version.ts';
+import {
+  DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
+  isOwnerOnlyRealDir,
+  localPath,
+  MAX_AUTH_REQUEST_LINE_BYTES,
+  readAuthLine,
+  socketAuthExchange,
+} from '../daemon/ipc.ts';
+import { serveDaemonRpcConnection, type DaemonRpcHandle } from '../daemon/rpc.ts';
 
-export const DEFAULT_SOCKET_MAX_MESSAGE_BYTES = 256 * 1024;
+export { DEFAULT_SOCKET_MAX_MESSAGE_BYTES };
 
 /** Computes the exact UTF-8 NDJSON wire frame size (including trailing newline) for an MCP message. */
 export function socketJsonRpcFrameBytes(message: JSONRPCMessage): number {
@@ -58,97 +68,6 @@ export interface BrowserMcpSocketClientOptions {
   leaseId?: string;
   handshakeTimeout?: number;
   maxMessageSize?: number;
-}
-function localPath(path: string) {
-  if (process.platform === 'win32') {
-    if (!/^\\\\\.\\pipe\\stealthcdp-[A-Za-z0-9._-]{1,80}$/.test(path))
-      throw new TypeError('Use a local \\.\\pipe\\stealthcdp-NAME path');
-  } else if (!isAbsolute(path) || Buffer.byteLength(path) > 100 || path.includes('\0'))
-    throw new TypeError('Use an absolute Unix socket path of at most 100 bytes');
-}
-/** Only this application preamble is custom. Subsequent framing/parsing is SDK NDJSON. */
-async function line(socket: Socket, timeout: number): Promise<unknown> {
-  return new Promise((done, reject) => {
-    let buffer = Buffer.alloc(0);
-    const timer = setTimeout(() => fail(new Error('Socket authentication timed out')), timeout);
-    const cleanup = () => {
-      clearTimeout(timer);
-      socket.off('data', data);
-      socket.off('error', fail);
-      socket.off('end', onClose);
-      socket.off('close', onClose);
-    };
-    const fail = (cause?: Error, emptyClose = false) => {
-      cleanup();
-      const err = new Error('Socket authentication failed or timed out', { cause });
-      if (emptyClose) Object.assign(err, { emptyClose: true });
-      reject(err);
-    };
-    const stop = () => fail();
-    const onClose = () => fail(undefined, buffer.length === 0);
-    const data = (chunk: Buffer) => {
-      const newline = chunk.indexOf(10);
-      const part = newline < 0 ? chunk : chunk.subarray(0, newline);
-      if (buffer.length + part.length > 4096) return stop();
-      buffer = Buffer.concat([buffer, part]);
-      if (newline < 0) return;
-      socket.pause();
-      cleanup();
-      try {
-        const parsed: unknown = JSON.parse(buffer.toString('utf8'));
-        if (newline + 1 < chunk.length) socket.unshift(chunk.subarray(newline + 1));
-        done(parsed);
-      } catch {
-        // No cause: a parse error quotes the raw line, which may hold a credential.
-        stop();
-      }
-    };
-    socket.on('data', data).once('error', fail).once('end', onClose).once('close', onClose);
-    socket.resume();
-  });
-}
-
-/** @internal Returns true on Windows or when `dir` is a real directory owned by the current uid with zero group/other permission bits (`(mode & 0o077) === 0`). */
-export async function isOwnerOnlyRealDir(dir: string): Promise<boolean> {
-  if (process.platform === 'win32') return true;
-  try {
-    const info = await lstat(dir);
-    return (
-      info.isDirectory() &&
-      info.uid === process.getuid?.() &&
-      (info.mode & 0o077) === 0 &&
-      (await realpath(dir)) === resolve(dir)
-    );
-  } catch {
-    return false;
-  }
-}
-
-/** @internal Connects to a local IPC socket, writes one JSON auth line, and reads one bounded JSON reply line. */
-export async function socketAuthExchange(
-  path: string,
-  payload: Record<string, unknown>,
-  timeoutMs: number,
-  onSocket?: (socket: Socket) => void,
-): Promise<{ socket: Socket; reply: Record<string, unknown> | null }> {
-  const socket = createConnection(path);
-  onSocket?.(socket);
-  socket.on('error', () => {});
-  const timer = setTimeout(
-    () => socket.destroy(new Error('Socket connect deadline exceeded')),
-    timeoutMs,
-  );
-  try {
-    await once(socket, 'connect');
-    socket.write(JSON.stringify(payload) + '\n');
-    const reply = (await line(socket, timeoutMs)) as Record<string, unknown> | null;
-    return { socket, reply };
-  } catch (error) {
-    socket.destroy();
-    throw error;
-  } finally {
-    clearTimeout(timer);
-  }
 }
 
 /** SDK byte framing plus bounded pending requests/output. No alternate MCP handshake. */
@@ -270,10 +189,9 @@ export async function startBrowserMcpSocketServer(
     options.maxOutputBufferSize ?? 8 * 1024 * 1024,
     'maxOutputBufferSize',
   );
-  const requestsLimit = positiveInt(
-    options.maxRequestsPerConnection ?? 16,
-    'maxRequestsPerConnection',
-  );
+  if (options.maxRequestsPerConnection !== undefined) {
+    positiveInt(options.maxRequestsPerConnection, 'maxRequestsPerConnection');
+  }
   if (options.writeTimeout !== undefined) positiveMs(options.writeTimeout, 'writeTimeout');
   const expectedOperationTimeout = options.manager
     ? options.manager.limits.operationTimeout
@@ -295,6 +213,11 @@ export async function startBrowserMcpSocketServer(
   // As long as what mkdtemp will create.
   if (temporary) localPath(join(temporary, 'stealthcdp-mcp-000000', 'mcp.sock'));
   const manager = options.manager ?? new BrowserSessionManager(options.browser);
+  const requestsLimit = positiveInt(
+    options.maxRequestsPerConnection ??
+      Math.max(64, manager.limits.queueLimit + manager.limits.maxConcurrentTabs),
+    'maxRequestsPerConnection',
+  );
   const limits = {
     messages: messagesLimit,
     output: outputLimit,
@@ -304,7 +227,13 @@ export async function startBrowserMcpSocketServer(
   let directory: string | undefined;
   const connections = new Map<
     Socket,
-    { leaseId?: string; handle?: StdioServerHandle; release?: () => void }
+    {
+      principal?: string;
+      leaseId?: string;
+      connectionId?: string;
+      handle?: StdioServerHandle | DaemonRpcHandle;
+      release?: () => void;
+    }
   >();
   const cleanup = new Set<Promise<void>>();
   let closing: Promise<void> | undefined;
@@ -319,28 +248,58 @@ export async function startBrowserMcpSocketServer(
       socket.destroy();
       return;
     }
-    const record: { leaseId?: string; handle?: StdioServerHandle; release?: () => void } = {};
+    const record: {
+      principal?: string;
+      leaseId?: string;
+      connectionId?: string;
+      handle?: StdioServerHandle | DaemonRpcHandle;
+      release?: () => void;
+    } = {};
     connections.set(socket, record);
     socket.once('close', () => {
       connections.delete(socket);
-      record.release?.();
+      const release = record.release;
       record.release = undefined;
+      let reapTask: Promise<void> | undefined;
+      if (record.principal && record.leaseId && record.connectionId) {
+        try {
+          reapTask = manager
+            .session(record.principal, record.leaseId)
+            .reapScope(record.connectionId);
+        } catch {}
+      }
+      if (reapTask) {
+        track(
+          reapTask.finally(() => {
+            release?.();
+          }),
+        );
+      } else {
+        release?.();
+      }
       if (record.handle) track(record.handle.close());
     });
     track(
       (async () => {
         try {
-          const auth = (await line(socket, handshakeTimeout)) as Record<string, unknown> | null;
+          const auth = (await readAuthLine(
+            socket,
+            handshakeTimeout,
+            MAX_AUTH_REQUEST_LINE_BYTES,
+          )) as Record<string, unknown> | null;
           const isPing = auth !== null && auth.action === 'ping' && auth.leaseId === undefined;
           const isShutdown =
             auth !== null &&
             auth.action === 'shutdown' &&
             auth.leaseId === undefined &&
             typeof options.onShutdown === 'function';
+          const isRpc = auth !== null && auth.action === 'rpc';
           const isControl = isPing || isShutdown;
           const allowedKeys = isControl
             ? ['type', 'token', 'action']
-            : ['type', 'token', 'leaseId'];
+            : isRpc
+              ? ['type', 'token', 'action', 'leaseId']
+              : ['type', 'token', 'leaseId'];
           if (
             !auth ||
             auth.type !== 'stealthcdp-auth' ||
@@ -356,7 +315,13 @@ export async function startBrowserMcpSocketServer(
             throw new Error('Socket authentication failed');
           if (isPing) {
             socket.end(
-              JSON.stringify({ type: 'stealthcdp-auth', ok: true, pid: process.pid }) + '\n',
+              JSON.stringify({
+                type: 'stealthcdp-auth',
+                ok: true,
+                pid: process.pid,
+                version: PACKAGE.version,
+                config: manager.effectiveConfig,
+              }) + '\n',
             );
             return;
           }
@@ -369,9 +334,44 @@ export async function startBrowserMcpSocketServer(
           }
           const id = auth.leaseId as string | undefined;
           // A lease ID reconnects; a lease name is created on first use (see resolve()).
+          record.principal = principal;
           record.leaseId =
             id !== undefined ? manager.resolve(principal, id).id : manager.create(principal).id;
+          record.connectionId = randomUUID();
           record.release = manager.retain(principal, record.leaseId);
+          if (isRpc) {
+            const rpcHandle = await serveDaemonRpcConnection(socket, {
+              manager,
+              principal,
+              leaseId: record.leaseId,
+              connectionId: record.connectionId,
+              limits,
+              beforeResume: () => {
+                if (closing || socket.destroyed) {
+                  socket.destroy();
+                  return;
+                }
+                socket.write(
+                  JSON.stringify({
+                    type: 'stealthcdp-auth',
+                    ok: true,
+                    mode: 'rpc',
+                    leaseId: record.leaseId,
+                    pid: process.pid,
+                    version: PACKAGE.version,
+                    config: manager.effectiveConfig,
+                  }) + '\n',
+                );
+              },
+              onError: report,
+            });
+            if (closing || socket.destroyed) {
+              await rpcHandle.close();
+              return;
+            }
+            record.handle = rpcHandle;
+            return;
+          }
           socket.write(
             JSON.stringify({
               type: 'stealthcdp-auth',
@@ -384,7 +384,13 @@ export async function startBrowserMcpSocketServer(
             (era) =>
               createBrowserMcpServer(
                 {},
-                { manager, principal, leaseId: record.leaseId!, advertiseDualEra: true },
+                {
+                  manager,
+                  principal,
+                  leaseId: record.leaseId!,
+                  connectionId: record.connectionId,
+                  advertiseDualEra: true,
+                },
                 era,
               ),
             transport,
@@ -511,7 +517,7 @@ export class BrowserMcpSocketClientTransport implements Transport {
       this.wire = new SocketTransport(socket, {
         messages: 8 * 1024 * 1024,
         output: this.maxMessageSize,
-        requests: 64,
+        requests: 256,
         write: 60000,
       });
       this.wire.onmessage = (message) => this.onmessage?.(message);

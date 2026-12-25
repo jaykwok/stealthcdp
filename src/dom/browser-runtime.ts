@@ -1070,6 +1070,97 @@ export function abortPageFetch(id: string): boolean {
   return !!controller;
 }
 
+/**
+ * Runs an authenticated `fetch()` in the isolated world and keeps the response body as a `Blob`
+ * (or `Uint8Array`) inside Chrome so the host can stream large downloads in chunks without
+ * hitting inline JSON/base64 limits. Supports abort via `abortPageFetch(id)`.
+ */
+export async function pageFetchBlob({
+  id,
+  url,
+  init,
+  maxBytes,
+  requireOk,
+}: {
+  id: string;
+  url: string;
+  init: Record<string, unknown>;
+  maxBytes: number;
+  requireOk: boolean;
+}): Promise<{
+  url: string;
+  status: number;
+  statusText: string;
+  ok: boolean;
+  redirected: boolean;
+  type: string;
+  headers: Record<string, string>;
+  mediaType: string;
+  size: number;
+  kind: 'none' | 'blob' | 'buffer';
+  data: Blob | Uint8Array | null;
+}> {
+  const registry = ((
+    globalThis as { __scdpFetches?: Map<string, AbortController> }
+  ).__scdpFetches ??= new Map());
+  const controller = new AbortController();
+  registry.set(id, controller);
+  try {
+    const response = await fetch(url, { ...init, signal: controller.signal } as RequestInit);
+    const headers = Object.fromEntries(response.headers);
+    const rawContentType = response.headers.get('content-type') || '';
+    const mediaType = rawContentType.split(';')[0]?.trim() || '';
+    const base = {
+      url: response.url,
+      status: response.status,
+      statusText: response.statusText,
+      ok: response.ok,
+      redirected: response.redirected,
+      type: response.type,
+      headers,
+      mediaType,
+    };
+    if (requireOk && !response.ok) {
+      try {
+        await response.body?.cancel?.();
+      } catch {}
+      return { ...base, size: 0, kind: 'none', data: null };
+    }
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    const reader = response.body?.getReader();
+    if (reader) {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        size += value.length;
+        if (size > maxBytes) {
+          controller.abort();
+          throw new Error(`Response body exceeds ${maxBytes} bytes`);
+        }
+        chunks.push(value);
+      }
+    }
+    if (typeof Blob !== 'undefined') {
+      return {
+        ...base,
+        size,
+        kind: 'blob',
+        data: new Blob(chunks as BlobPart[], mediaType ? { type: mediaType } : undefined),
+      };
+    }
+    const bytes = new Uint8Array(size);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return { ...base, size, kind: 'buffer', data: bytes };
+  } finally {
+    registry.delete(id);
+  }
+}
+
 /** Bounded frame-commit helper (background-tab and occluded-window safe). */
 export function waitForFrameInPage(arg: {
   frames: number;

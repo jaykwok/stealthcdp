@@ -166,34 +166,32 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
       'browser_act',
       { steps: [{ action: 'fill', ref: 'e2', text: 'hello world', submit: true }] },
     ],
-    [
-      ['type', 'e2', 'abc', '--replace', '--submit'],
-      'browser_act',
-      { steps: [{ action: 'type', ref: 'e2', text: 'abc', replace: true, submit: true }] },
-    ],
     [['press', 'Enter'], 'browser_act', { steps: [{ action: 'press_key', key: 'Enter' }] }],
-    [
-      ['select', 'e3', 'US', 'CA'],
-      'browser_act',
-      { steps: [{ action: 'select', ref: 'e3', values: ['US', 'CA'] }] },
-    ],
-    [
-      ['check', 'e4', '--uncheck'],
-      'browser_act',
-      { steps: [{ action: 'check', ref: 'e4', checked: false }] },
-    ],
-    [['hover', 'e5'], 'browser_act', { steps: [{ action: 'hover', ref: 'e5' }] }],
-    [
-      ['drag', 'e1', '10,20', '--mode', 'html5'],
-      'browser_act',
-      { steps: [{ action: 'drag', from: { ref: 'e1' }, to: { x: 10, y: 20 }, mode: 'html5' }] },
-    ],
-    [
-      ['scroll', 'down', '--ref', 'e6', '--amount', '200'],
-      'browser_act',
-      { steps: [{ action: 'scroll', direction: 'down', ref: 'e6', amount: 200 }] },
-    ],
     [['dialog', 'accept', 'yes'], 'browser_dialog', { accept: true, promptText: 'yes' }],
+    [
+      ['run', 'extract.js', '--parallel', '--arg-kv', 'id=42'],
+      'browser_run_script',
+      { scriptFile: 'extract.js', concurrency: 'parallel', arg: { id: '42' } },
+    ],
+    [
+      [
+        'fetch',
+        '/api/items',
+        '--method',
+        'post',
+        '--header',
+        'Accept: application/json',
+        '--response-type',
+        'json',
+      ],
+      'browser_fetch',
+      {
+        url: '/api/items',
+        method: 'POST',
+        headers: { Accept: 'application/json' },
+        responseType: 'json',
+      },
+    ],
     [
       [
         'eval',
@@ -363,7 +361,7 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   for (const [argv, pattern] of [
     [['snap', '--diff', '-h'], /^stealthcdp snap —/],
     [['tabs', '--json', '-h'], /^stealthcdp tabs —/],
-    [['type', '--submit', '-h'], /^stealthcdp type —/],
+    [['fill', '--submit', '-h'], /^stealthcdp fill —/],
     [['open', '--background', '-h'], /^stealthcdp open —/],
     [['daemon', 'start', '--headful', '-h'], /^stealthcdp daemon —/],
     [['--unknown-flag', '-h'], /Server mode \(when invoked without a subcommand/],
@@ -613,12 +611,7 @@ test('CLI and MCP reject previously ignored option combinations and empty positi
     [['downloads', 'get', '--id', '1', '--tab', 't1'], /not supported by stealthcdp downloads get/],
     [['console', 'stop', '--runtime'], /not supported by stealthcdp console stop/],
     [['console', 'clear', '--runtime'], /not supported by stealthcdp console clear/],
-    [['scroll', 'top', '--amount', '100'], /not supported by stealthcdp scroll top/],
-    [['scroll', 'bottom', '--amount', '100'], /not supported by stealthcdp scroll bottom/],
-    [
-      ['scroll', 'intoView', '--ref', 'e1', '--amount', '100'],
-      /not supported by stealthcdp scroll intoView/,
-    ],
+    [['fetch', '/a', '--overwrite'], /require --save-as/],
     [['wait', '', '--css', 'div'], /Specify only one locator/],
     [
       ['shot', '--marks', 'interactive', '--format', 'jpeg'],

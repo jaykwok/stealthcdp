@@ -37,6 +37,7 @@ export interface EvaluateArgs {
   scriptFile?: string;
   arg: unknown;
   world: 'isolated' | 'main';
+  concurrency?: 'serial' | 'parallel';
   saveAs?: SaveArtifactOptions;
   snapshot?: SnapshotArg;
   allowInline: boolean;
@@ -51,7 +52,15 @@ export function validateEvaluateArgs(
   ops: Pick<McpOpsContext, 'effectiveReadOnly' | 'session'>,
   args: Pick<
     EvaluateArgs,
-    'frameId' | 'frame' | 'snapshot' | 'allowInline' | 'script' | 'scriptFile' | 'saveAs'
+    | 'frameId'
+    | 'frame'
+    | 'ref'
+    | 'snapshot'
+    | 'allowInline'
+    | 'script'
+    | 'scriptFile'
+    | 'saveAs'
+    | 'concurrency'
   >,
 ): ValidatedEvaluateArgs {
   if (ops.effectiveReadOnly) {
@@ -63,8 +72,19 @@ export function validateEvaluateArgs(
     if ((args.script === undefined) === (args.scriptFile === undefined)) {
       throw new TypeError('Provide exactly one of "script" or "scriptFile"');
     }
+    if (args.concurrency === 'parallel') {
+      throw new TypeError('concurrency="parallel" is only supported by browser_run_script');
+    }
   } else if (args.scriptFile === undefined) {
     throw new TypeError('"scriptFile" is required');
+  }
+  if (args.concurrency === 'parallel') {
+    if (args.ref !== undefined) {
+      throw new TypeError('concurrency="parallel" cannot be combined with ref');
+    }
+    if (snapReq.enabled) {
+      throw new TypeError('concurrency="parallel" cannot be combined with snapshot');
+    }
   }
   if (args.saveAs) {
     validateSaveArtifactOptions(

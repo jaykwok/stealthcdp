@@ -1,8 +1,64 @@
-// Exercise the published subpath export, rather than a source-relative import.
+// Exercise the published subpath exports, rather than source-relative imports.
 import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
 import { ScriptedChrome, createInputReport } from 'stealthcdp/testing';
 import { InputActionError } from 'stealthcdp';
 import { createInputScope, InputScope, Composition, PresentationLease } from 'stealthcdp/raw';
+
+// Verify `stealthcdp/client` loads cleanly in an isolated process without loading MCP server/client packages.
+const clientProbeOut = execFileSync(
+  process.execPath,
+  [
+    '--input-type=module',
+    '-e',
+    [
+      "import { registerHooks } from 'node:module';",
+      'const loaded = [];',
+      'registerHooks({ load(url, ctx, next) { loaded.push(url); return next(url, ctx); } });',
+      "const mod = await import('stealthcdp/client');",
+      'const forbidden = loaded.filter((u) => /modelcontextprotocol|\\/(?:mcp)\\/(?:socket|server|http|handoff|handoff-tool|agent-tools)\\.js/.test(u));',
+      'console.log(JSON.stringify({ exports: Object.keys(mod).sort(), forbidden }));',
+    ].join(' '),
+  ],
+  { encoding: 'utf8' },
+);
+const clientProbe = JSON.parse(clientProbeOut.trim());
+assert.deepEqual(clientProbe.exports, [
+  'DaemonClient',
+  'ToolCallError',
+  'connectDaemon',
+  'daemonStatus',
+  'ensureDaemon',
+]);
+assert.deepEqual(
+  clientProbe.forbidden,
+  [],
+  `stealthcdp/client unexpectedly loaded MCP modules: ${clientProbe.forbidden.join(', ')}`,
+);
+
+// Verify CLI entrypoint static load also avoids loading MCP server/client packages until server mode is entered.
+const cliProbeOut = execFileSync(
+  process.execPath,
+  [
+    '--input-type=module',
+    '-e',
+    [
+      "import { registerHooks } from 'node:module';",
+      'const loaded = [];',
+      'registerHooks({ load(url, ctx, next) { loaded.push(url); return next(url, ctx); } });',
+      "await import('./dist/cli/main.js');",
+      'const forbidden = loaded.filter((u) => /modelcontextprotocol|\\/(?:mcp)\\/(?:socket|server|http|handoff|handoff-tool|agent-tools|protocol)\\.js/.test(u));',
+      'console.log(JSON.stringify({ forbidden }));',
+    ].join(' '),
+  ],
+  { encoding: 'utf8' },
+);
+const cliProbe = JSON.parse(cliProbeOut.trim());
+assert.deepEqual(
+  cliProbe.forbidden,
+  [],
+  `dist/cli/main.js unexpectedly loaded MCP modules on client path: ${cliProbe.forbidden.join(', ')}`,
+);
 
 const chrome = await ScriptedChrome.start();
 try {

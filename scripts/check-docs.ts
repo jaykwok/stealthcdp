@@ -2,6 +2,7 @@ import { execFileSync } from 'node:child_process';
 import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, extname, join, posix, relative, resolve } from 'node:path';
+import * as clientApi from '../src/client/index.ts';
 import * as mcpApi from '../src/mcp/server.ts';
 import * as mcpHttpApi from '../src/mcp/http.ts';
 import * as mcpSocketApi from '../src/mcp/socket.ts';
@@ -238,6 +239,7 @@ const requiredSymbols = new Set<string>([
   ...Object.keys(rootApi),
   ...Object.keys(rawApi),
   ...Object.keys(testingApi),
+  ...Object.keys(clientApi),
   ...Object.keys(mcpApi).filter((k) => !INTERNAL_MCP_EXPORTS.has(k)),
   ...Object.keys(mcpHttpApi).filter((k) => !INTERNAL_MCP_EXPORTS.has(k)),
   ...Object.keys(mcpSocketApi).filter((k) => !INTERNAL_MCP_EXPORTS.has(k)),
@@ -326,6 +328,7 @@ try {
           stealthcdp: [join(ROOT, 'src', 'index.ts')],
           'stealthcdp/raw': [join(ROOT, 'src', 'raw', 'index.ts')],
           'stealthcdp/testing': [join(ROOT, 'src', 'testing', 'index.ts')],
+          'stealthcdp/client': [join(ROOT, 'src', 'client', 'index.ts')],
           'stealthcdp/mcp': [join(ROOT, 'src', 'mcp', 'server.ts')],
           'stealthcdp/mcp/http': [join(ROOT, 'src', 'mcp', 'http.ts')],
           'stealthcdp/mcp/socket': [join(ROOT, 'src', 'mcp', 'socket.ts')],

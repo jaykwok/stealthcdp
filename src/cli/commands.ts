@@ -9,14 +9,13 @@ import { takeConnectionFlags } from './flags/connection.ts';
 import { parseArgv, type CliStdin } from './parse.ts';
 import type {
   BuiltCliCommand,
-  ChainStepPlan,
   CliPlan,
   CommandContext,
   CommandDefinition,
   CommandHelpSpec,
 } from './types.ts';
 
-export type { BuiltCliCommand, ChainStepPlan, CliPlan, CommandHelpSpec };
+export type { BuiltCliCommand, CliPlan, CommandHelpSpec };
 
 const ALL_COMMANDS: readonly CommandDefinition[] = [
   ...NAVIGATION_COMMANDS,

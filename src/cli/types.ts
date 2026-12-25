@@ -1,11 +1,6 @@
 import type { CliConnectionFlags } from './daemon.ts';
 import type { CliStdin } from './parse.ts';
 
-export interface ChainStepPlan {
-  readonly tool: string;
-  readonly args: Record<string, unknown>;
-}
-
 export type CliPlan =
   | { kind: 'daemon'; rest: readonly string[] }
   | {
@@ -20,12 +15,6 @@ export type CliPlan =
       tag: string;
       force: boolean;
       timeout?: number;
-    }
-  | {
-      kind: 'chain';
-      steps: readonly ChainStepPlan[];
-      stepTimeout?: number;
-      stopOnInterrupted: boolean;
     }
   | { kind: 'tools' }
   | { kind: 'describe'; toolName: string }

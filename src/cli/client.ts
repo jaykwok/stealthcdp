@@ -1,15 +1,8 @@
 import { mkdir } from 'node:fs/promises';
 import { dirname, resolve } from 'node:path';
-import {
-  Client,
-  DEFAULT_REQUEST_TIMEOUT_MSEC,
-  SdkError,
-  SdkErrorCode,
-} from '@modelcontextprotocol/client';
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import { DaemonClient } from '../client/index.ts';
 import { writeFileAtomic } from '../fs-utils.ts';
-import { BrowserMcpSocketClientTransport } from '../mcp/socket.ts';
-import { MAX_TIMEOUT } from '../utils.ts';
+import type { RuntimeOpOutcome } from '../runtime/dispatcher.ts';
 import { PACKAGE } from '../version.ts';
 import type { BuiltCliCommand } from './commands.ts';
 import {
@@ -41,7 +34,15 @@ function formatMissingToolError(
   if (toolName === 'browser_run_script') {
     return markPreDispatchError(
       new Error(
-        'Connected daemon does not expose "browser_run_script". Start the daemon with --script-dir <dir> --extensions run_script (run "stealthcdp daemon stop" first if a daemon is already running).',
+        'Connected daemon does not expose "browser_run_script". Start the daemon with --script-dir <dir> --extensions run_script (or run "stealthcdp daemon ensure --script-dir <dir> --extensions downloads,evaluate,fetch,run_script,network,console,admin --restart-on-mismatch").',
+        { cause },
+      ),
+    );
+  }
+  if (toolName === 'browser_fetch') {
+    return markPreDispatchError(
+      new Error(
+        'Connected daemon does not expose "browser_fetch". Start the daemon with the fetch extension enabled (run "stealthcdp daemon ensure --restart-on-mismatch").',
         { cause },
       ),
     );
@@ -74,65 +75,8 @@ function isAbortError(error: unknown, signal?: AbortSignal): boolean {
   if (!signal?.aborted) return false;
   return (
     error === signal.reason ||
-    (error instanceof Error && error.name === 'AbortError') ||
-    (error instanceof SdkError &&
-      error.code === SdkErrorCode.RequestTimeout &&
-      error.message === String(signal.reason))
+    (error instanceof Error && (error.name === 'AbortError' || /cancelled/i.test(error.message)))
   );
-}
-
-function extractReplyText(reply: CallToolResult): string {
-  return reply.content
-    .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
-    .map((c) => c.text)
-    .join('\n');
-}
-
-type ChainStepOutcome =
-  | { readonly kind: 'success' }
-  | { readonly kind: 'error'; readonly reason: 'error' }
-  | { readonly kind: 'interrupted'; readonly reason: string }
-  | { readonly kind: 'stopped-early'; readonly reason: string };
-
-function classifyChainStepOutcome(tool: string, reply: CallToolResult): ChainStepOutcome {
-  if (reply.isError === true) return { kind: 'error', reason: 'error' };
-  const data = reply.structuredContent as Record<string, unknown> | undefined;
-  if (!data) return { kind: 'success' };
-  if (data.expectation === 'interrupted') {
-    return { kind: 'interrupted', reason: 'interrupted' };
-  }
-  if (data.interruptedByDialog === true) {
-    return { kind: 'interrupted', reason: 'dialog' };
-  }
-  if (data.stoppedEarly === true) {
-    return { kind: 'stopped-early', reason: String(data.stopReason ?? 'stoppedEarly') };
-  }
-  if (
-    tool === 'browser_act' &&
-    (data.pending === true || (typeof data.pendingSteps === 'number' && data.pendingSteps > 0))
-  ) {
-    return { kind: 'interrupted', reason: 'pending' };
-  }
-  if (tool === 'browser_wait' && data.matched === false) {
-    return { kind: 'interrupted', reason: 'wait-unmet' };
-  }
-  if (
-    (tool === 'browser_act' ||
-      (tool === 'browser_navigate' && data.navigated !== undefined) ||
-      tool === 'browser_evaluate' ||
-      tool === 'browser_run_script') &&
-    (data.tabClosed === true ||
-      data.snapshotSkipped === 'tabClosed' ||
-      data.snapshotSkipped === 'dialog' ||
-      (data.dialog !== undefined && data.dialog !== null))
-  ) {
-    return {
-      kind: 'interrupted',
-      reason:
-        data.tabClosed === true || data.snapshotSkipped === 'tabClosed' ? 'tabClosed' : 'dialog',
-    };
-  }
-  return { kind: 'success' };
 }
 
 function isUncertainCallError(error: unknown, signal?: AbortSignal): boolean {
@@ -145,26 +89,15 @@ function isUncertainCallError(error: unknown, signal?: AbortSignal): boolean {
   return !/does not expose|Invalid arguments|not found/i.test(msg);
 }
 
-// Allow time for the daemon to finish writing artifacts and return its receipt.
-const TOOL_REPLY_GRACE_MS = 15_000;
-
 async function callSingleTool(
-  client: Client,
+  client: DaemonClient,
   toolName: string,
   toolArgs: Record<string, unknown>,
   sourceCommand: string,
   signal?: AbortSignal,
-): Promise<CallToolResult> {
-  const timeout = toolArgs.timeout;
-  const requestTimeout =
-    typeof timeout === 'number' && Number.isSafeInteger(timeout) && timeout > 0
-      ? Math.min(MAX_TIMEOUT, Math.max(DEFAULT_REQUEST_TIMEOUT_MSEC, timeout + TOOL_REPLY_GRACE_MS))
-      : undefined;
+): Promise<RuntimeOpOutcome> {
   try {
-    return (await client.callTool(
-      { name: toolName, arguments: toolArgs },
-      { signal, timeout: requestTimeout },
-    )) as CallToolResult;
+    return await client.callRaw(toolName, toolArgs, { signal });
   } catch (callError) {
     if (isAbortError(callError, signal)) {
       throw new Error(
@@ -201,20 +134,17 @@ export async function executeCliCommand(
     throw new Error('CLI request cancelled before connecting');
   }
 
-  const resolvedConn = await resolveCliConnection(built.connection, connection);
-  const transport = new BrowserMcpSocketClientTransport({
+  const resolvedConn = await resolveCliConnection(built.connection, connection, signal);
+  const client = await DaemonClient.openConnection({
     path: resolvedConn.path,
     token: resolvedConn.token,
     leaseId: resolvedConn.leaseId,
+    signal,
   });
-  const client = new Client({ name: 'stealthcdp-cli', version: PACKAGE.version });
-  const reqOpts = signal ? { signal } : undefined;
 
   try {
-    await client.connect(transport);
-
     if (plan.kind === 'tools') {
-      const { tools } = await client.listTools(undefined, reqOpts);
+      const tools = await client.listTools({ signal });
       const compact = tools.map((tool) => ({
         name: tool.name,
         description: tool.description ?? '',
@@ -227,7 +157,7 @@ export async function executeCliCommand(
     }
 
     if (plan.kind === 'describe') {
-      const { tools } = await client.listTools(undefined, reqOpts);
+      const tools = await client.listTools({ signal });
       const found = tools.find((tool) => tool.name === plan.toolName);
       if (!found) {
         const available = tools.map((t) => t.name).join(', ');
@@ -260,25 +190,26 @@ export async function executeCliCommand(
     }
 
     if (plan.kind === 'resource_list') {
-      const [{ resources }, { resourceTemplates }] = await Promise.all([
-        client.listResources(undefined, reqOpts),
-        client.listResourceTemplates(undefined, reqOpts),
-      ]);
+      const { resources, resourceTemplates } = await client.listResources({ signal });
       const data = { resources, resourceTemplates };
       const stdout = jsonOut
         ? JSON.stringify(data)
         : [
-            ...resources.map((r) => `${r.uri}\t${r.description ?? r.name}`),
-            ...resourceTemplates.map((t) => `${t.uriTemplate}\t${t.description ?? t.name}`),
+            ...resources.map((r) => `${String(r.uri)}\t${String(r.description ?? r.name ?? '')}`),
+            ...resourceTemplates.map(
+              (t) => `${String(t.uriTemplate)}\t${String(t.description ?? t.name ?? '')}`,
+            ),
           ].join('\n');
       return { exitCode: 0, stdout, data };
     }
 
     if (plan.kind === 'resource_read') {
-      const res = await client.readResource({ uri: plan.uri }, reqOpts);
+      const res = await client.readResource(plan.uri, { signal });
       const data = { contents: res.contents };
       const text = res.contents
-        .map((item) => ('text' in item ? item.text : `[binary ${item.mimeType ?? 'blob'}]`))
+        .map((item) =>
+          typeof item.text === 'string' ? item.text : `[binary ${String(item.mimeType ?? 'blob')}]`,
+        )
         .join('\n');
       const stdout = jsonOut ? JSON.stringify(data) : text;
       return { exitCode: 0, stdout, data };
@@ -287,18 +218,15 @@ export async function executeCliCommand(
     if (plan.kind === 'close_by_tag') {
       const tabsReply = await callSingleTool(client, 'browser_tabs', {}, 'close', signal);
       if (tabsReply.isError) {
-        const errText =
-          extractReplyText(tabsReply) || JSON.stringify(tabsReply.structuredContent ?? {});
+        const errText = tabsReply.text || JSON.stringify(tabsReply.data ?? {});
         return {
           exitCode: 1,
           stdout: '',
-          stderr: jsonOut
-            ? JSON.stringify(tabsReply.structuredContent ?? { text: errText })
-            : errText,
-          data: tabsReply.structuredContent,
+          stderr: jsonOut ? JSON.stringify(tabsReply.data ?? { text: errText }) : errText,
+          data: tabsReply.data,
         };
       }
-      const statusData = (tabsReply.structuredContent ?? {}) as {
+      const statusData = (tabsReply.data ?? {}) as {
         sessionId?: string;
         tabs?: Array<{ tabId: string; tag?: string; protected?: boolean; owned?: boolean }>;
       };
@@ -340,7 +268,7 @@ export async function executeCliCommand(
         if (plan.force) closeArgs.force = true;
         if (plan.timeout !== undefined) closeArgs.timeout = plan.timeout;
 
-        let closeReply: CallToolResult;
+        let closeReply: RuntimeOpOutcome;
         try {
           closeReply = await callSingleTool(
             client,
@@ -364,7 +292,7 @@ export async function executeCliCommand(
         }
 
         if (closeReply.isError) {
-          const errPayload = closeReply.structuredContent as
+          const errPayload = closeReply.data as
             | {
                 reason?: string;
                 message?: string;
@@ -374,8 +302,7 @@ export async function executeCliCommand(
               }
             | undefined;
           const reason = errPayload?.reason;
-          const errMsg =
-            errPayload?.message ?? (extractReplyText(closeReply) || 'Failed to close tab');
+          const errMsg = errPayload?.message ?? (closeReply.text || 'Failed to close tab');
           if (reason === 'tab-tag-mismatch' || reason === 'session-mismatch') {
             skippedChanged.push({ tabId: tab.tabId, reason, error: errMsg });
           } else if (reason === 'tab-unowned') {
@@ -447,115 +374,6 @@ export async function executeCliCommand(
       };
     }
 
-    if (plan.kind === 'chain') {
-      const timeoutTools = new Set<string>();
-      if (
-        plan.stepTimeout !== undefined &&
-        plan.steps.some((step) => !Object.hasOwn(step.args, 'timeout'))
-      ) {
-        // Tool schemas are strict and depend on the connected daemon's toolset.
-        const { tools } = await client.listTools(undefined, reqOpts);
-        for (const { name, inputSchema } of tools) {
-          if (inputSchema.properties && Object.hasOwn(inputSchema.properties, 'timeout')) {
-            timeoutTools.add(name);
-          }
-        }
-      }
-      const stepResults: Array<Record<string, unknown>> = [];
-      let failedStepIndex: number | undefined;
-      let stopReason: string | undefined;
-      let interruptedSteps = 0;
-
-      for (let i = 0; i < plan.steps.length; i++) {
-        const step = plan.steps[i]!;
-        if (signal?.aborted) {
-          failedStepIndex = i;
-          stopReason = 'cancelled';
-          stepResults.push({
-            index: i,
-            tool: step.tool,
-            ok: false,
-            isError: true,
-            error: `Request cancelled before chain step ${i} ("${step.tool}")`,
-            uncertain: false,
-          });
-          break;
-        }
-        let reply: CallToolResult;
-        try {
-          const args =
-            timeoutTools.has(step.tool) && !Object.hasOwn(step.args, 'timeout')
-              ? { ...step.args, timeout: plan.stepTimeout }
-              : step.args;
-          reply = await callSingleTool(client, step.tool, args, 'chain', signal);
-        } catch (callErr) {
-          const isCancel = Boolean(signal?.aborted) || isAbortError(callErr, signal);
-          failedStepIndex = i;
-          stopReason = isCancel ? 'cancelled' : 'call_error';
-          stepResults.push({
-            index: i,
-            tool: step.tool,
-            ok: false,
-            isError: true,
-            error: callErr instanceof Error ? callErr.message : String(callErr),
-            uncertain: isUncertainCallError(callErr, signal),
-          });
-          break;
-        }
-
-        const text = extractReplyText(reply);
-        const data = reply.structuredContent as Record<string, unknown> | undefined;
-        const outcome = classifyChainStepOutcome(step.tool, reply);
-        const isInterruptedLike =
-          outcome.kind === 'interrupted' || outcome.kind === 'stopped-early';
-        if (isInterruptedLike) interruptedSteps++;
-
-        const stepEntry: Record<string, unknown> = {
-          index: i,
-          tool: step.tool,
-          ok: outcome.kind === 'success',
-          ...(outcome.kind === 'error' ? { isError: true } : {}),
-          ...(isInterruptedLike ? { interrupted: true, interruptReason: outcome.reason } : {}),
-          ...(data !== undefined ? { result: data } : text ? { text } : {}),
-        };
-        stepResults.push(stepEntry);
-
-        if (outcome.kind === 'error') {
-          failedStepIndex = i;
-          stopReason = 'error';
-          break;
-        }
-        if (isInterruptedLike && plan.stopOnInterrupted) {
-          failedStepIndex = i;
-          stopReason = outcome.reason;
-          break;
-        }
-      }
-
-      const ok = stopReason === undefined;
-      const completedSteps = stepResults.filter((r) => r.ok === true).length;
-      const summary: Record<string, unknown> = {
-        ok,
-        completedSteps,
-        executedSteps: stepResults.length,
-        ...(interruptedSteps > 0 ? { interruptedSteps } : {}),
-        totalSteps: plan.steps.length,
-        ...(failedStepIndex !== undefined ? { failedStepIndex, stopReason } : {}),
-        stepResults,
-      };
-      const rendered = jsonOut
-        ? JSON.stringify(summary)
-        : ok
-          ? `Chain completed (${completedSteps}/${plan.steps.length} steps succeeded${interruptedSteps ? `, ${interruptedSteps} interrupted` : ''}).\n${JSON.stringify(summary)}`
-          : `Chain stopped at step ${failedStepIndex} (${stopReason}; ${completedSteps}/${plan.steps.length} completed).\n${JSON.stringify(summary)}`;
-      return {
-        exitCode: ok ? 0 : 1,
-        stdout: ok ? rendered : '',
-        ...(ok ? {} : { stderr: rendered }),
-        data: summary,
-      };
-    }
-
     // plan.kind === 'tool'
     const reply = await callSingleTool(
       client,
@@ -565,9 +383,7 @@ export async function executeCliCommand(
       signal,
     );
 
-    const imageBlock = reply.content.find(
-      (c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image',
-    );
+    const imageBlock = reply.image;
     let savedReceipt: { path: string; bytes: number; mimeType: string } | undefined;
     if (imageBlock && plan.shotOutputPath) {
       const targetFile = resolve(plan.shotOutputPath);
@@ -607,12 +423,12 @@ export async function executeCliCommand(
       };
     }
 
-    const textBlocks = extractReplyText(reply);
-    const baseData = reply.structuredContent;
+    const textBlocks = reply.text ?? '';
+    const baseData = reply.data;
     const mergedData =
       savedReceipt !== undefined
         ? baseData && typeof baseData === 'object' && !Array.isArray(baseData)
-          ? { ...(baseData as Record<string, unknown>), saved: savedReceipt }
+          ? { ...baseData, saved: savedReceipt }
           : { ...(textBlocks ? { text: textBlocks } : {}), saved: savedReceipt }
         : baseData;
 

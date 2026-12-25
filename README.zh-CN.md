@@ -63,7 +63,7 @@ stealthcdp daemon stop
 - **默认静默 CDP。** 默认使用 `transport: 'pipe'` 启动（不暴露本地 TCP 调试端口），禁用 `AutomationControlled`，默认路径绝不发送 `Runtime.enable`、`Runtime.addBinding`、`Console.enable`、`Debugger.enable` 或 `DOM.getDocument`。
 - **完整 iframe 与闭合 Shadow DOM 穿透。** 同进程与跨进程 `<iframe>`（OOPIF）路由至独立 CDP 会话；CSS（含 `>>>` 穿透组合符）、XPath、文本与原生 ARIA `{ role, name }` 查询均支持穿透 open 与 closed Shadow DOM。
 - **可信且拟人的交互输入。** 每次操作前校验可见性、稳定性与命中测试，已发出的输入绝不重放。可选 32 位 Mulberry32 种子驱动的 `human` 模式，提供可复现的 Fitts/最小加加速度曲线、微颤、HTML5/指针拖拽与字素级打字。
-- **精简 MCP 工具集 + 零 Token CLI + 原生多标签页并发。** 默认 10 工具 `agent` 核心加按需扩展，严格只读的 6 工具 `--read-only` `inspect` 模式，三层 CLI（`open`/`snap`/`click`/`shot`/`tab-meta` 高频快捷命令及 `--root-css`/`--roles`/`--arg-kv`/`--arg-text`/`--wait-text`、完整 `act --stdin`、通用 `tools`/`describe`/`call`/`chain`/`resource`），以及默认开启的有界多标签页并行调度（`--max-concurrent-tabs`，默认 `4`）：不同标签页并发执行，同标签页严格 FIFO，键鼠输入共享连接级互斥锁。
+- **统一运行时内核 + 长连接强类型客户端 + 精简 MCP/CLI 薄壳。** 默认 10 工具 `agent` 核心加按需扩展（含原生并发 `browser_fetch`、`browser_run_script` 等），严格只读的 6 工具 `--read-only` `inspect` 模式，一等公民本地长连接客户端 `stealthcdp/client`（`connectDaemon`、`ensureDaemon`、`daemonStatus`、`DaemonClient`、`ToolCallError`）彻底消除 CLI 冷启动与 Windows `cmd.exe` 转义坑，直连 RPC 精简 CLI（`daemon ensure|status`、`open --ephemeral`、`fetch --save-as`、`run --parallel`、`act`、`call`），以及支持写者优先共享读车道的有界多标签页并行调度（`--max-concurrent-tabs`，默认 `4`）。
 
 ```mermaid
 flowchart TD
@@ -112,13 +112,14 @@ stealthcdp shot marks.png --marks interactive --include-frames
 
 ## 包入口与 MCP 工具集
 
-| 入口 / 命令          | 用途说明                                                                                                                                             | 详细指南                                                          |
-| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------- |
-| `stealthcdp`         | 高层 `Browser`、`BrowserContext`、`Tab`、`TabScope`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download`、`encryptState`/`decryptState`    | [核心 API 指南](docs/zh-CN/api.md)                                |
-| `stealthcdp/raw`     | 非托管 `attach: 'none'`、`TargetSession`、`IsolatedWorldPool`、`parseDOMSnapshot`、`hitTestPoint`、`InputScope`、`Composition`、`createCommandGuard` | [原始 CDP 会话](docs/zh-CN/raw-sessions.md)                       |
-| `stealthcdp/testing` | 无需启动浏览器的离线测试桩 `ScriptedChrome`                                                                                                          | [离线测试](docs/zh-CN/api.md#错误体系与离线测试stealthcdptesting) |
-| `stealthcdp-mcp`     | 双时代 MCP 服务端（`stdio`、Streamable HTTP `/mcp`、本地 `socket`）                                                                                  | [MCP 与 CLI 指南](docs/zh-CN/mcp.md)                              |
-| `stealthcdp`（CLI）  | 共用同一 MCP 内核的零 Token 本地终端与守护进程管理工具                                                                                               | [MCP 与 CLI 指南](docs/zh-CN/mcp.md)                              |
+| 入口 / 命令          | 用途说明                                                                                                                                             | 详细指南                                                               |
+| -------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------- |
+| `stealthcdp`         | 高层 `Browser`、`BrowserContext`、`Tab`、`TabScope`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download`、`encryptState`/`decryptState`    | [核心 API 指南](docs/zh-CN/api.md)                                     |
+| `stealthcdp/raw`     | 非托管 `attach: 'none'`、`TargetSession`、`IsolatedWorldPool`、`parseDOMSnapshot`、`hitTestPoint`、`InputScope`、`Composition`、`createCommandGuard` | [原始 CDP 会话](docs/zh-CN/raw-sessions.md)                            |
+| `stealthcdp/testing` | 无需启动浏览器的离线测试桩 `ScriptedChrome`                                                                                                          | [离线测试](docs/zh-CN/api.md#错误体系与离线测试stealthcdptesting)      |
+| `stealthcdp/client`  | 本地守护进程多路复用长连接客户端（`connectDaemon`、`ensureDaemon`、`daemonStatus`、`DaemonClient`、`ToolCallError`）                                 | [长连接客户端](docs/zh-CN/mcp.md#长连接守护进程客户端stealthcdpclient) |
+| `stealthcdp-mcp`     | 双时代 MCP 服务端（`stdio`、Streamable HTTP `/mcp`、本地 `socket`）                                                                                  | [MCP 与 CLI 指南](docs/zh-CN/mcp.md)                                   |
+| `stealthcdp`（CLI）  | 共用同一 MCP 内核的零 Token 本地终端与守护进程管理工具                                                                                               | [MCP 与 CLI 指南](docs/zh-CN/mcp.md)                                   |
 
 默认 **`agent` 工具集**（`AGENT_MCP_TOOLS` 与 `BROWSER_MCP_TOOLS` 宿主门控扩展）：
 

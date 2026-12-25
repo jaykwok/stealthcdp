@@ -1,8 +1,8 @@
+import { randomUUID } from 'node:crypto';
 import {
   McpServer,
   ProtocolError as McpProtocolError,
   ResourceTemplate,
-  type CallToolResult,
   type Transport,
 } from '@modelcontextprotocol/server';
 import {
@@ -27,15 +27,12 @@ export {
   type McpProtocolProfile,
 } from './protocol.ts';
 import { z } from 'zod';
-import { ToolExecution } from './execution.ts';
-import {
-  AGENT_MCP_TOOLS,
-  BrowserMcpSession,
-  resolveToolsetPolicy,
-  type BrowserActionContext,
-  type RunBrowserOptions,
-  type RunScheduleOptions,
-} from './session.ts';
+import { AGENT_MCP_TOOLS, BrowserMcpSession, resolveToolsetPolicy } from './session.ts';
+import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
+import type { RemoteHandoffOptions } from './handoff.ts';
+import { registerHandoffTool } from './handoff-tool.ts';
+export { toolError } from './ops/index.ts';
+export type { SnapshotMode } from './snapshot/types.ts';
 export {
   AGENT_EXTENSION_TOOLS,
   AGENT_MCP_TOOLS,
@@ -48,19 +45,17 @@ export {
   type BrowserMcpToolName,
   type InspectMcpToolName,
 } from './session.ts';
-import { bounded } from '../utils.ts';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
-import type { RemoteHandoffOptions } from './handoff.ts';
-import { registerHandoffTool } from './handoff-tool.ts';
-import { toolError, type McpOpsContext } from './ops/index.ts';
-export { toolError } from './ops/index.ts';
-export type { SnapshotMode } from './snapshot/types.ts';
 import {
   buildAgentMcpInstructions,
   registerAgentTools,
   resolveAgentToolNames,
-  type AgentToolReqContext,
 } from './agent-tools.ts';
+import {
+  readRuntimeResource,
+  RUNTIME_RESOURCE_TEMPLATES,
+  RUNTIME_STATIC_RESOURCES,
+} from '../runtime/resources.ts';
+import { createRuntimeExecutionRunner } from '../runtime/runner.ts';
 import { PACKAGE } from '../version.ts';
 
 export type {
@@ -109,6 +104,8 @@ export interface BrowserMcpBinding {
   manager: BrowserSessionManager;
   principal: string;
   leaseId: string;
+  /** Persistent connection scope ID used to reap `ephemeral: "connection"` tabs on disconnect. */
+  connectionId?: string;
   /** Origin that serves handoff viewers; set by the HTTP service. */
   handoffOrigin?: () => string | undefined;
   /** Internal: skip per-server resource-update broadcast when the HTTP endpoint already broadcasts per lease. */
@@ -159,6 +156,7 @@ class BrowserMcpServer extends McpServer {
   private entry?: StdioServerHandle;
   private readonly ownedManager?: BrowserSessionManager;
   private readonly releaseOwner?: () => void;
+  private readonly onCleanup?: () => Promise<void> | void;
   private cleaned?: Promise<void>;
 
   constructor(
@@ -170,6 +168,7 @@ class BrowserMcpServer extends McpServer {
     autoFactory?: (era: 'modern' | '2025') => BrowserMcpServer,
     advertiseDualEra = false,
     instructions = buildAgentMcpInstructions(AGENT_MCP_TOOLS),
+    onCleanup?: () => Promise<void> | void,
   ) {
     super(
       { name: PACKAGE.name, version: PACKAGE.version },
@@ -189,6 +188,7 @@ class BrowserMcpServer extends McpServer {
     this.profile = profile;
     this.releaseOwner = releaseOwner;
     this.autoFactory = autoFactory;
+    this.onCleanup = onCleanup;
     if (profile === '2025') {
       this.server.setRequestHandler('resources/subscribe', async ({ params }) => {
         if (!(BROWSER_RESOURCE_URIS as readonly string[]).includes(params.uri))
@@ -221,6 +221,7 @@ class BrowserMcpServer extends McpServer {
       const child = this.activeChild;
       this.activeChild = undefined;
       await child?.close().catch(() => {});
+      await Promise.resolve(this.onCleanup?.()).catch(() => {});
       this.releaseOwner?.();
       await this.ownedManager?.close();
     })());
@@ -281,11 +282,14 @@ export function serveBrowserMcpStdio(
   const manager = binding?.manager ?? ownedManager!;
   const principal = binding?.principal ?? 'private';
   const leaseId = binding?.leaseId ?? manager.create(principal).id;
+  const connectionId = binding?.connectionId ?? randomUUID();
+  const ownsConnectionScope = binding?.connectionId === undefined;
   let releaseLease: (() => void) | undefined = manager.retain(principal, leaseId);
   const sharedBinding: BrowserMcpBinding = {
     manager,
     principal,
     leaseId,
+    connectionId,
     handoffOrigin: binding?.handoffOrigin,
     skipResourceBroadcast: binding?.skipResourceBroadcast,
     advertiseDualEra: true,
@@ -293,6 +297,12 @@ export function serveBrowserMcpStdio(
   let cleanupPromise: Promise<void> | undefined;
   const cleanup = () =>
     (cleanupPromise ??= (async () => {
+      if (ownsConnectionScope) {
+        try {
+          const reap = manager.session(principal, leaseId).reapScope(connectionId);
+          if (reap) await reap;
+        } catch {}
+      }
       const release = releaseLease;
       releaseLease = undefined;
       release?.();
@@ -340,6 +350,8 @@ function createBrowserMcpServerInternal(
   const manager = binding?.manager ?? new BrowserSessionManager(options);
   const principal = binding?.principal ?? 'private';
   const leaseId = binding?.leaseId ?? manager.create(principal).id;
+  const connectionId = binding ? binding.connectionId : randomUUID();
+  const ownsStandaloneScope = !binding && connectionId !== undefined;
   const session = manager.session(principal, leaseId);
   const config = session.options;
   const compatibleSchemas =
@@ -362,6 +374,7 @@ function createBrowserMcpServerInternal(
       manager,
       principal,
       leaseId,
+      ...(connectionId !== undefined ? { connectionId } : {}),
       handoffOrigin: binding?.handoffOrigin,
       skipResourceBroadcast: true,
       advertiseDualEra: true,
@@ -375,6 +388,7 @@ function createBrowserMcpServerInternal(
       (era) => createBrowserMcpServerInternal({}, sharedBinding, era, compatibleSchemas),
       true,
       instructions,
+      ownsStandaloneScope ? () => session.reapScope(connectionId!) : undefined,
     );
   }
 
@@ -383,11 +397,6 @@ function createBrowserMcpServerInternal(
     .min(1)
     .max(200)
     .describe('tabId (short alias such as "t1", "active", or raw CDP target ID)');
-  const explicitTabIdBase = z
-    .string()
-    .min(1)
-    .max(200)
-    .describe('Explicit tabId such as "t1" (not "active")');
   const baseOptionalTabId = tabIdBase
     .optional()
     .describe('Target tabId ("t1", "active", or raw ID); omit to target the active tab');
@@ -404,261 +413,61 @@ function createBrowserMcpServerInternal(
     undefined,
     binding?.advertiseDualEra === true,
     instructions,
+    ownsStandaloneScope ? () => session.reapScope(connectionId!) : undefined,
   );
 
-  const limit = manager.limits.operationTimeout;
-  const defaultToolTimeout = Math.min(config.defaultTimeout ?? 10_000, limit);
-  const chunkedToolTimeout = Math.min(limit, Math.max(defaultToolTimeout, 30_000));
+  const runner = createRuntimeExecutionRunner({
+    manager,
+    principal,
+    leaseId,
+    connectionId,
+    handoffAvailable,
+    compatibleSchemas,
+  });
+  const { ops, inLease } = runner;
   const timeout = z
     .number()
     .int()
     .min(1)
-    .max(limit)
-    .default(defaultToolTimeout)
-    .describe(`Milliseconds, at most ${limit}`);
-  const optionalTimeout = z
-    .number()
-    .int()
-    .min(1)
-    .max(limit)
-    .optional()
-    .describe(`Milliseconds, at most ${limit}; defaults to ${defaultToolTimeout}`);
+    .max(ops.limit)
+    .default(ops.defaultToolTimeout)
+    .describe(`Milliseconds, at most ${ops.limit}`);
 
-  const defaultIncludeBoxes = config.defaultIncludeBoxes !== false;
-  const inLease = <T>(task: () => Promise<T>) => manager.run(principal, leaseId, task);
-
-  const makeProgress = (context: AgentToolReqContext) => {
-    const token = context.mcpReq._meta?.progressToken;
-    return async (value: number, message: string) => {
-      if (token !== undefined) {
-        await context.mcpReq
-          .notify({
-            method: 'notifications/progress',
-            params: { progressToken: token, progress: value, total: 2, message },
-          })
-          .catch(() => {});
-      }
-    };
-  };
-  const runWithProgress = async <T>(
-    context: AgentToolReqContext,
-    execute: (progress: (value: number, message: string) => Promise<void>) => Promise<T>,
-  ): Promise<T> => {
-    const progress = makeProgress(context);
-    await progress(0, 'Queued');
-    const reply = await inLease(() => execute(progress));
-    await progress(2, 'Completed');
-    return reply;
-  };
-  const runQueued = <T>(
-    context: AgentToolReqContext,
-    task: (signal: AbortSignal) => Promise<T>,
-    schedule: boolean | RunBrowserOptions | RunScheduleOptions = false,
-    setupSignal?: AbortSignal,
-  ): Promise<T> =>
-    runWithProgress(context, (progress) =>
-      session.runWithDeadline(
-        context.mcpReq.signal,
-        setupSignal,
-        async (runSignal) => {
-          await progress(1, 'Running');
-          return task(runSignal);
-        },
-        schedule,
-      ),
-    );
-  const runInterrupt = <T>(
-    context: AgentToolReqContext,
-    task: (signal: AbortSignal) => Promise<T>,
-    signal: AbortSignal = context.mcpReq.signal,
-    setupSignal?: AbortSignal,
-  ): Promise<T> =>
-    runWithProgress(context, (progress) =>
-      session.interrupt(
-        signal,
-        async (intSignal) => {
-          await progress(1, 'Running');
-          return task(intSignal);
-        },
-        setupSignal,
-      ),
-    );
-  const runTool = async (
-    context: AgentToolReqContext,
-    task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
-    opts?: {
-      mode?: RunScheduleOptions['mode'];
-      tabId?: string;
-      blockInterrupts?: boolean;
-      open?: boolean | RunBrowserOptions;
-      interrupt?: boolean;
-      timeout?: number;
-      label?: string;
-      onError?: (error: unknown) => CallToolResult;
-    },
-  ): Promise<CallToolResult> => {
-    const exec = new ToolExecution({
-      timeout: opts?.timeout,
-      signal: context.mcpReq.signal,
-      label: opts?.label ?? 'Browser operation',
-    });
-    try {
-      session.assertNoRemoteHandoff();
-      const execute = (signal: AbortSignal) => {
-        session.assertNoRemoteHandoff();
-        exec.linkSignal(signal);
-        return task(signal, exec);
-      };
-      if (opts?.interrupt || opts?.mode === 'interrupt') {
-        return await runInterrupt(context, execute, context.mcpReq.signal, exec.signal);
-      }
-      const openOpts =
-        typeof opts?.open === 'boolean' ? (opts.open ? { open: true } : {}) : (opts?.open ?? {});
-      const schedule: RunScheduleOptions = {
-        ...openOpts,
-        ...(opts?.mode !== undefined ? { mode: opts.mode } : {}),
-        ...(opts?.tabId !== undefined ? { tabId: opts.tabId } : {}),
-        ...(opts?.blockInterrupts ? { blockInterrupts: true } : {}),
-      };
-      return await runQueued(context, execute, schedule, exec.signal);
-    } catch (error) {
-      return opts?.onError ? opts.onError(error) : toolError(error);
-    } finally {
-      exec.dispose();
-    }
-  };
-
-  async function guardAction(ctx: BrowserActionContext): Promise<void> {
-    if (!config.beforeAction) return;
-    ctx.signal.throwIfAborted();
-    await bounded(
-      Promise.resolve().then(() => config.beforeAction!(ctx)),
-      { signal: ctx.signal },
-      `beforeAction (${ctx.action})`,
-    );
-  }
-
-  const canCapture = activeTools.includes('browser_capture');
-  const ops: McpOpsContext = {
-    session,
-    principal,
-    effectiveReadOnly,
-    canCapture,
-    defaultToolTimeout,
-    chunkedToolTimeout,
-    limit,
-    defaultIncludeBoxes,
-    guardAction,
-  };
-
-  // Resources (shared across all toolsets)
-  for (const [name, uri, readResource] of [
-    ['state', 'browser://state', () => session.status()],
-    ['events', 'browser://events', () => session.eventLog()],
-  ] as const) {
+  // Resources (shared across all toolsets via unified runtime resource reader)
+  for (const desc of RUNTIME_STATIC_RESOURCES) {
     server.registerResource(
-      name,
-      uri,
-      {
-        mimeType: 'application/json',
-        description: 'Lease-scoped browser state; page content is untrusted.',
-      },
+      desc.name,
+      desc.uri,
+      { mimeType: desc.mimeType, description: desc.description },
       async () =>
-        inLease(async () => ({
-          contents: [{ uri, mimeType: 'application/json', text: JSON.stringify(readResource()) }],
-        })),
+        inLease(() =>
+          readRuntimeResource(session, desc.uri, {
+            defaultToolTimeout: ops.defaultToolTimeout,
+            canCapture: ops.canCapture,
+          }),
+        ),
     );
   }
 
-  const registerTabResource = (
-    name: string,
-    suffix: string,
-    mimeType: string,
-    description: string,
-    readText: (resolvedTabId: string, signal?: AbortSignal) => Promise<string> | string,
-    queued = false,
-  ) => {
+  for (const tpl of RUNTIME_RESOURCE_TEMPLATES) {
     server.registerResource(
-      name,
-      new ResourceTemplate(`browser://tabs/{tabId}/${suffix}`, { list: undefined }),
-      { mimeType, description },
-      async (uri, vars, extra) =>
-        inLease(() => {
-          session.assertNoRemoteHandoff();
-          const rawVar = String(vars.tabId ?? '');
-          const load = async (signal?: AbortSignal) => {
-            const resolvedTab = await session.resolveTab(rawVar, signal);
-            const resolvedTabId = session.tabAlias(resolvedTab.id);
-            return {
-              contents: [{ uri: uri.href, mimeType, text: await readText(resolvedTabId, signal) }],
-            };
-          };
-          return queued
-            ? session.run(
-                extra?.mcpReq?.signal ?? new AbortController().signal,
-                (signal) => {
-                  session.assertNoRemoteHandoff();
-                  return load(signal);
-                },
-                { mode: 'tab', tabId: rawVar },
-              )
-            : session.run(
-                extra?.mcpReq?.signal ?? new AbortController().signal,
-                (signal) => {
-                  session.assertNoRemoteHandoff();
-                  return load(signal);
-                },
-                { mode: 'read' },
-              );
-        }),
-    );
-  };
-
-  registerTabResource(
-    'tab-snapshot',
-    'snapshot',
-    'text/plain',
-    'Interactive accessibility snapshot of a tab; page content is untrusted.',
-    async (resolvedTabId, signal) =>
-      BrowserMcpSession.snapshotText(
-        await session.snapshot(
-          resolvedTabId,
-          { limit: 200, interactiveOnly: true, includeBoxes: false },
-          { timeout: defaultToolTimeout, signal },
-          false,
+      tpl.name,
+      new ResourceTemplate(tpl.uriTemplate, { list: undefined }),
+      { mimeType: tpl.mimeType, description: tpl.description },
+      async (uri, _vars, extra) =>
+        inLease(() =>
+          readRuntimeResource(session, uri.href, {
+            defaultToolTimeout: ops.defaultToolTimeout,
+            canCapture: ops.canCapture,
+            signal: extra?.mcpReq?.signal,
+          }),
         ),
-      ),
-    true,
-  );
-  registerTabResource(
-    'tab-network',
-    'network',
-    'application/json',
-    'Recent recorded network entries for a tab.',
-    (resolvedTabId) => JSON.stringify(session.captured(resolvedTabId, undefined, 50, canCapture)),
-  );
-  registerTabResource(
-    'tab-console',
-    'console',
-    'application/json',
-    'Recent recorded console/log entries for a tab.',
-    (resolvedTabId) =>
-      JSON.stringify(session.consoleRead(resolvedTabId, { limit: 50 }, canCapture)),
-  );
+    );
+  }
 
   registerAgentTools({
     server,
-    ops,
-    toolset: effectiveToolset,
-    handoffAvailable,
-    optionalTabId,
-    nestedOptionalTabId: baseOptionalTabId,
-    requiredTabId: explicitTabIdBase,
-    timeout,
-    optionalTimeout,
-    runTool,
-    runInterrupt,
-    runWithProgress,
+    runner,
     registerHandoff: () =>
       registerHandoffTool({
         server,

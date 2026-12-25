@@ -42,6 +42,7 @@ const ALLOWED_BROWSER_GLOBALS = new Set([
   'performance',
   'location',
   'AbortController',
+  'Blob',
   'fetch',
   'Uint8Array',
   'btoa',
@@ -453,6 +454,16 @@ for (const [name, fn] of exportedEntries) {
       maxBytes: 1024,
     });
     assert.equal(res.status, 200);
+  } else if (name === 'pageFetchBlob') {
+    const res = await compiled({
+      id: 'fb1',
+      url: 'https://example.test/',
+      init: {},
+      maxBytes: 1024,
+      requireOk: true,
+    });
+    assert.equal(res.status, 200);
+    assert.equal(res.size, 0);
   } else if (name === 'abortPageFetch') {
     assert.equal(compiled('missing'), false);
   } else if (name === 'waitForFrameInPage') {

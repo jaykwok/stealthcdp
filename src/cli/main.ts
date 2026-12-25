@@ -2,11 +2,7 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { serveBrowserMcpStdio } from '../mcp/server.ts';
-import { startBrowserMcpHttpServer } from '../mcp/http.ts';
-import { startBrowserMcpSocketServer } from '../mcp/socket.ts';
-import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS } from '../mcp/protocol.ts';
-import { PACKAGE } from '../version.ts';
+import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS, PACKAGE } from '../version.ts';
 import { parseServerArgs, SERVER_VALUE_FLAGS } from './server-args.ts';
 import {
   CLI_SUBCOMMANDS,
@@ -38,7 +34,7 @@ Server mode (when invoked without a subcommand, or via "mcp" / "serve"):
   --input-policy instant|human        default per-tab input policy (alias: --input-mode)
   --input-activate-tab auto|never     bring tab to front before managed input (default auto; use never for silent background interaction)
   --toolset agent|inspect             MCP toolset (default agent; read-only defaults to inspect)
-  --extensions NAME[,NAME]|none       agent extensions (default: downloads,evaluate,handoff; opt-in: run_script,network,console,admin; use "none" for core 10 only)
+  --extensions NAME[,NAME]|none       agent extensions (default: downloads,evaluate,handoff; opt-in: fetch,run_script,network,console,admin; use "none" for core 10 only)
   --read-only                         strictly read-only (defaults to inspect toolset)
   --disable-tool NAME[,NAME]          omit specific tools
   --upload-dir DIR | --download-dir DIR (default ~/Downloads/stealthcdp for launched browsers) | --no-download-dir
@@ -147,6 +143,7 @@ export async function main(args: string[]): Promise<void> {
     );
   };
   if (options.transport === 'socket') {
+    const { startBrowserMcpSocketServer } = await import('../mcp/socket.ts');
     const server = await startBrowserMcpSocketServer({
       tokens: { [token!]: 'local-operator' },
       browser: options.browser,
@@ -157,6 +154,7 @@ export async function main(args: string[]): Promise<void> {
     logListening('socket', server.path);
     handle = server;
   } else if (options.transport === 'http') {
+    const { startBrowserMcpHttpServer } = await import('../mcp/http.ts');
     const server = await startBrowserMcpHttpServer({
       tokens: { [token!]: 'local-operator' },
       browser: options.browser,
@@ -176,6 +174,7 @@ export async function main(args: string[]): Promise<void> {
     );
     handle = server;
   } else {
+    const { serveBrowserMcpStdio } = await import('../mcp/server.ts');
     handle = serveBrowserMcpStdio(options.browser, undefined, onError);
   }
   process.once('SIGINT', close);

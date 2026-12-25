@@ -613,6 +613,67 @@ export class BrowserScheduler {
     }
   }
 
+  /** Level 2 read -> Level 3 per-targetId shared (writer-preferring) -> Level 4 browser concurrency permit. */
+  async runOnTabShared<T>(
+    targetId: string,
+    signal: AbortSignal,
+    task: (op: OperationHandle) => Promise<T>,
+    options: ScheduleCallOptions = {},
+  ): Promise<T> {
+    signal.throwIfAborted();
+    const budgets = options.bypassLimit ? undefined : [options.sessionWaitBudget, this.waitBudget];
+    const releaseBrowserRead = await this.lifecycle.acquireRead(signal, {
+      waitBudgets: budgets,
+      bypassLimit: options.bypassLimit,
+    });
+    let releasedRead = false;
+    const finishRead = () => {
+      if (releasedRead) return;
+      releasedRead = true;
+      releaseBrowserRead();
+    };
+    const queue = this.getOrCreateTabQueue(targetId);
+    let delegated = false;
+    try {
+      return await queue.runShared(
+        signal,
+        async (holdSlot) => {
+          signal.throwIfAborted();
+          const permitSignal = AbortSignal.any([signal, queue.retireSignal]);
+          const releasePermit = await this.permits.acquire(permitSignal, budgets);
+          let started = false;
+          try {
+            permitSignal.throwIfAborted();
+            delegated = true;
+            started = true;
+            options.onStart?.();
+            const { result, done } = runWithOperationHold(
+              (hold) => ({ hold }),
+              task,
+              () => {
+                releasePermit();
+                finishRead();
+                options.onDone?.();
+              },
+            );
+            holdSlot(done);
+            return await result;
+          } catch (error) {
+            if (!started) releasePermit();
+            throw error;
+          }
+        },
+        () => this.cleanupTabQueue(targetId, queue),
+        {
+          bypassLimit: true,
+          onWait: budgets ? () => reserveWaitBudgets(budgets)! : undefined,
+        },
+      );
+    } finally {
+      if (!delegated) finishRead();
+    }
+  }
+
   /**
    * Level 2 read -> Level 4 browser concurrency permit (no pre-acquired Level 3).
    * Calling `op.claimNewTab(targetId)` synchronously reserves the new target's Level 3 FIFO slot

@@ -2,6 +2,39 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.8.0 — 2026-12-25
+
+### Breaking Changes
+
+- **Removed `stealthcdp chain` and 7 redundant single-step CLI mirrors (`type`, `select`, `check`, `hover`, `drag`, `scroll`, `upload`)**:
+  - Replaced JSON CLI chaining with the official persistent multiplexed client entrypoint `stealthcdp/client` (`connectDaemon`, `ensureDaemon`, `DaemonClient`), which eliminates per-command Node.js cold start and Windows `cmd.exe` escaping while using standard JavaScript `async/await` and `Promise.all` instead of a JSON workflow DSL.
+  - Kept the high-frequency CLI interaction shortcuts (`click`, `fill`, `press`, `dialog`, `act`) and added `stealthcdp fetch`; all 12 `browser_act` step actions remain available via `stealthcdp act` or `client.act(...)`:
+    - Before: `stealthcdp select e5 US` / `stealthcdp chain '[{"tool":"browser_tabs"},{"tool":"browser_snapshot"}]'`
+    - After: `stealthcdp act '{"steps":[{"action":"select","ref":"e5","values":["US"]}]}'` and `await using client = await connectDaemon(); const [tabs, snap] = await Promise.all([client.tabs(), client.snapshot()]);`.
+- **Direct daemon RPC replaces MCP client framing in CLI (`src/cli/client.ts`)**:
+  - Local CLI commands now connect over the daemon's zero-handshake direct NDJSON RPC channel (`action: "rpc"`). `browser_handoff` remains an MCP-only tool (not listed by local CLI `tools`/`describe`, and still rejected fast by `call`).
+
+### Added
+
+- **Persistent typed daemon client (`stealthcdp/client`, `src/client/index.ts`, `src/daemon/rpc.ts`)**:
+  - Exported `connectDaemon`, `ensureDaemon`, `daemonStatus`, `DaemonClient` (with `Symbol.asyncDispose`), and `ToolCallError` over a direct multiplexed local socket protocol (`action: "rpc"`), eliminating child-process cold start and Windows shell escaping.
+  - Raised default per-connection concurrent request limits on the local socket server (`Math.max(64, queueLimit + maxConcurrentTabs)`) so a single client connection drives high-concurrency multi-tab and shared-lane workloads cleanly.
+- **Native authenticated `browser_fetch` & streaming `fetchToFile` on a writer-preferring shared read lane (`src/runtime/fetch.ts`, `src/dom/browser-runtime.ts`, `src/mcp/queue.ts`, `src/mcp/scheduler.ts`)**:
+  - Added `browser_fetch` (opt-in `fetch` extension; enabled by default in the local daemon; CLI `stealthcdp fetch`) running in the frame's isolated world on a new Level-3 writer-preferring shared per-tab read lane (`mode: "tab_shared"`). Multiple `browser_fetch` / `client.fetchToFile` calls execute concurrently on the **same tab** while mutually excluding navigations/DOM writes and respecting `maxConcurrentTabs`.
+  - Streaming binary `saveAs` downloads responses up to 100 MiB directly to `downloadDir` via chunked `RemoteObject` transfer (`pageFetchBlob`) with incremental SHA-256 verification, `requireOk: true` HTTP status gating by default, and real `AbortController` cancellation (`abortPageFetch`).
+  - Added `concurrency: "parallel"` (CLI `stealthcdp run --parallel`) to host-whitelisted `browser_run_script` calls when `ref` and `snapshot` are omitted.
+- **Connection-scoped ephemeral tabs (`ephemeral: "connection"`) (`src/runtime/scope.ts`, `src/mcp/session.ts`, `src/mcp/ops/navigate.ts`)**:
+  - Added `ephemeral: "connection"` to `browser_navigate({ action: "open" })` (CLI `stealthcdp open --ephemeral connection`), binding temporary helper tabs to the persistent socket/stdio connection's `ClientScope` so cleanup is automatically initiated on disconnect or process crash (`SIGKILL`), retaining scope ownership and recording an `ephemeral-reap-failed` diagnostic event if CDP fails to close a tab. Mutually exclusive with `protected: true` across both `open` and `tab_meta`; explicitly rejected on stateless HTTP transports.
+- **Effective daemon config introspection & idempotent `daemon ensure` (`src/runtime/config.ts`, `src/cli/daemon.ts`, `src/daemon/ipc.ts`, `src/mcp/socket.ts`)**:
+  - Extended authenticated `ping` and `stealthcdp daemon status [--json]` to return `statePath`, `version`, and the canonical redacted effective `config` (`RuntimeConfig`, hashing `stateKey`, proxy credentials, and full `connect.endpoint` URLs into fingerprints while exposing only origin hosts and never echoing raw secrets or invalid URLs).
+  - Added `stealthcdp daemon ensure [serverFlags...] [--restart-on-mismatch]` (and programmatic `ensureDaemon()`, strictly scoped to local state-file daemon management): starts when absent, reuses without interruption on exact match (`action: "reused"`), reports an exact field diff (exit `1`) on mismatch, or cleanly restarts when `--restart-on-mismatch` is specified.
+
+### Changed
+
+- **Kernel-first runtime unification & thin MCP/CLI shells (`src/runtime/`, `src/daemon/ipc.ts`, `src/mcp/agent-tools.ts`, `src/mcp/server.ts`, `scripts/check-architecture.ts`)**:
+  - Extracted single-source-of-truth runtime modules (`src/runtime/config.ts`, `scope.ts`, `fetch.ts`, `operations.ts`, `resources.ts`, `runner.ts`, `dispatcher.ts`) and pure local IPC helpers (`src/daemon/ipc.ts`) consumed directly by `stealthcdp/client`, the CLI, the daemon RPC server, and the slimmed MCP adapter (`src/mcp/agent-tools.ts` reduced from ~1,250 lines to ~68 lines) — ensuring `stealthcdp/client` loads zero `@modelcontextprotocol/*` or MCP server modules at runtime.
+  - Added `scripts/check-architecture.ts` to `npm run check` to enforce direct and transitive layer boundaries, config secret redaction, and operation registry completeness.
+
 ## 0.7.2 — 2026-12-24
 
 ### Added

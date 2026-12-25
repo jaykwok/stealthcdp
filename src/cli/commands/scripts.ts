@@ -1,12 +1,20 @@
 import { scriptSourceSchema } from '../../mcp/ops/index.ts';
 import { validateScriptFilePath } from '../../mcp/scripts.ts';
+import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from '../flags/connection.ts';
+import { FRAME_VALUE, takeFrameFlags } from '../flags/locator.ts';
 import {
   applyScriptExecutionFlags,
   SCRIPT_BOOL,
   SCRIPT_MULTI,
   SCRIPT_VALUE,
 } from '../flags/script-args.ts';
-import { takeStringFlag } from '../parse.ts';
+import {
+  parseNumberFlag,
+  takeBoolFlag,
+  takeMultiStringFlag,
+  takeStringFlag,
+  takeTriStateBool,
+} from '../parse.ts';
 import type { CommandDefinition } from '../types.ts';
 
 const SCRIPT_ARG_OPTIONS = [
@@ -92,8 +100,11 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Run a host-whitelisted script from --script-dir via browser_run_script (never falls back to eval)',
       usage:
-        'stealthcdp run <scriptFile> [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--arg-kv k=v]... [--arg-text k=file]... [--main] [--save-as <name> ...] [--snap|--diff|--snapshot <json>]',
-      options: [...SCRIPT_ARG_OPTIONS],
+        'stealthcdp run <scriptFile> [--parallel] [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--arg-kv k=v]... [--arg-text k=file]... [--main] [--save-as <name> ...] [--snap|--diff|--snapshot <json>]',
+      options: [
+        '--parallel                    run on the shared per-tab read lane concurrently with other parallel run calls (requires no --ref and no post-snapshot)',
+        ...SCRIPT_ARG_OPTIONS,
+      ],
       notes: [
         'Requires the daemon/server to enable --script-dir <dir> --extensions run_script explicitly.',
         'Prefer --arg-kv, --arg-text <key=localFile>, --arg-file <path>, or --arg-stdin over inline --arg when quoting JSON in Windows PowerShell 5.1.',
@@ -112,7 +123,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
           '10',
         ],
       ],
-      boolFlags: [...SCRIPT_BOOL],
+      boolFlags: [...SCRIPT_BOOL, '--parallel'],
       valueFlags: [...SCRIPT_VALUE],
       multiValueFlags: [...SCRIPT_MULTI],
     },
@@ -125,6 +136,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       const toolArgs: Record<string, unknown> = { scriptFile };
       if (ctx.tabId !== undefined) toolArgs.tabId = ctx.tabId;
       if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
+      if (takeBoolFlag(ctx.flags, '--parallel')) toolArgs.concurrency = 'parallel';
       await applyScriptExecutionFlags(
         ctx.flags,
         ctx.multiFlags,
@@ -135,6 +147,111 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         ctx.signal,
       );
       return { kind: 'tool', toolName: 'browser_run_script', toolArgs, sourceCommand: 'run' };
+    },
+  },
+  {
+    spec: {
+      name: 'fetch',
+      group: 'scripts',
+      summary:
+        'Execute an authenticated fetch() on the shared per-tab read lane (inline or streaming --save-as into downloadDir)',
+      usage:
+        'stealthcdp fetch <url> [--method GET|POST|...] [--header "Name: Value"]... [--body <text>] [--response-type text|json|base64] [--save-as <name> [--overwrite] [--min-bytes N] [--expected-bytes N]] [--require-ok|--allow-error] [--frame...]',
+      options: [
+        '--method <verb>               HTTP method (default GET)',
+        '--header <Name: Value>        repeatable request header',
+        '--body <text>                 UTF-8 request body',
+        '--credentials <mode>          omit | same-origin (default) | include',
+        '--response-type <type>        text (default) | json | base64 (cannot combine with --save-as)',
+        '--save-as <name>              stream response bytes directly into server downloadDir',
+        '--overwrite / --min-bytes / --expected-bytes  require --save-as',
+        '--require-ok | --allow-error  fail or allow non-2xx HTTP responses (defaults to require-ok with --save-as)',
+        '--max-bytes <N>               maximum response body size in bytes',
+        '--frame / --frame-name / --frame-url  run inside a child iframe',
+      ],
+      examples: [
+        ['fetch', '/api/orders', '--response-type', 'json', '--json'],
+        ['fetch', '/api/download?id=1', '--save-as', 'order.pdf', '--overwrite'],
+      ],
+      boolFlags: [...CONN_BOOL, '--overwrite', '--require-ok', '--allow-error'],
+      valueFlags: [
+        ...CONN_VALUE,
+        ...TAB_TIMEOUT_VALUE,
+        ...FRAME_VALUE,
+        '--method',
+        '--body',
+        '--credentials',
+        '--response-type',
+        '--save-as',
+        '--min-bytes',
+        '--expected-bytes',
+        '--max-bytes',
+      ],
+      multiValueFlags: ['--header'],
+    },
+    build(ctx) {
+      if (ctx.positionals.length !== 1) {
+        throw new TypeError('Usage: stealthcdp fetch <url> [options]');
+      }
+      const toolArgs: Record<string, unknown> = { url: ctx.positionals[0]! };
+      if (ctx.tabId !== undefined) toolArgs.tabId = ctx.tabId;
+      if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
+      Object.assign(toolArgs, takeFrameFlags(ctx.flags));
+      const method = takeStringFlag(ctx.flags, '--method');
+      if (method !== undefined) toolArgs.method = method.toUpperCase();
+      const body = takeStringFlag(ctx.flags, '--body');
+      if (body !== undefined) toolArgs.body = body;
+      const credentials = takeStringFlag(ctx.flags, '--credentials');
+      if (credentials !== undefined) toolArgs.credentials = credentials;
+      const responseType = takeStringFlag(ctx.flags, '--response-type');
+      if (responseType !== undefined) toolArgs.responseType = responseType;
+      const maxBytesRaw = takeStringFlag(ctx.flags, '--max-bytes');
+      if (maxBytesRaw !== undefined)
+        toolArgs.maxBytes = parseNumberFlag('--max-bytes', maxBytesRaw);
+      const requireOk = takeTriStateBool(ctx.flags, '--require-ok', '--allow-error');
+      if (requireOk !== undefined) toolArgs.requireOk = requireOk;
+
+      const rawHeaders = takeMultiStringFlag(ctx.multiFlags, '--header');
+      if (rawHeaders.length > 0) {
+        const headers: Record<string, string> = {};
+        for (const entry of rawHeaders) {
+          const sep = entry.indexOf(':');
+          if (sep <= 0) {
+            throw new TypeError(`Option --header expects "Name: Value", got: ${entry}`);
+          }
+          const name = entry.slice(0, sep).trim();
+          const val = entry.slice(sep + 1).trim();
+          if (!name) throw new TypeError(`Option --header requires a non-empty name: ${entry}`);
+          headers[name] = val;
+        }
+        toolArgs.headers = headers;
+      }
+
+      const saveAsName = takeStringFlag(ctx.flags, '--save-as');
+      const overwrite = takeBoolFlag(ctx.flags, '--overwrite');
+      const minBytesRaw = takeStringFlag(ctx.flags, '--min-bytes');
+      const expectedBytesRaw = takeStringFlag(ctx.flags, '--expected-bytes');
+      if (
+        (overwrite !== undefined || minBytesRaw !== undefined || expectedBytesRaw !== undefined) &&
+        saveAsName === undefined
+      ) {
+        throw new TypeError(
+          '--overwrite, --min-bytes, and --expected-bytes require --save-as <name>',
+        );
+      }
+      if (saveAsName !== undefined) {
+        const saveAs: Record<string, unknown> = { name: saveAsName };
+        if (overwrite !== undefined) saveAs.overwrite = overwrite;
+        if (minBytesRaw !== undefined) {
+          saveAs.minBytes = parseNumberFlag('--min-bytes', minBytesRaw);
+        }
+        if (expectedBytesRaw !== undefined) {
+          saveAs.expectedBytes = parseNumberFlag('--expected-bytes', expectedBytesRaw);
+        }
+        toolArgs.saveAs = saveAs;
+      }
+      ctx.assertNoRemainingFlags('fetch');
+      return { kind: 'tool', toolName: 'browser_fetch', toolArgs, sourceCommand: 'fetch' };
     },
   },
 ];
