@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import type { Element } from '../../dom/element.ts';
 import { StaleElementError, TimeoutError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';
@@ -102,7 +102,7 @@ export async function opEvaluate(
   signal: AbortSignal,
   exec: ToolExecution,
   validated?: ValidatedEvaluateArgs,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, guardAction } = ops;
   const config = session.options;
   const ledger = new DispatchLedger();
@@ -328,7 +328,7 @@ export async function opDownloads(
   args: DownloadsArgs,
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   validateDownloadsArgs(args);
   const { session } = ops;
   if (args.action === 'list') {

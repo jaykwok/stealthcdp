@@ -8,9 +8,15 @@ import {
 } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { waitForHandoff, type RemoteHandoffOptions } from './handoff.ts';
+import { toMcpCallToolResult } from './internal.ts';
 import type { BrowserSessionManager } from './manager.ts';
-import { result, toolError, writeAnnotations } from './ops/index.ts';
+import { result as opResult, toolError as opToolError, writeAnnotations } from './ops/index.ts';
 import type { BrowserMcpSession } from './session.ts';
+
+const result = (data: Record<string, unknown>, text?: string): CallToolResult =>
+  toMcpCallToolResult(opResult(data, text));
+const toolError = (error: unknown, extra?: Record<string, unknown>): CallToolResult =>
+  toMcpCallToolResult(opToolError(error, extra));
 
 export interface HandoffToolRegistrationContext {
   readonly server: McpServer;

@@ -9,6 +9,7 @@ import {
   type RuntimeToolSummary,
 } from '../runtime/dispatcher.ts';
 import { PACKAGE } from '../version.ts';
+import { createNdjsonLineReader } from './ipc.ts';
 
 export type DaemonRpcRequest =
   | { id: number; method: 'op'; op: string; args?: Record<string, unknown> }
@@ -34,7 +35,6 @@ export interface DaemonRpcFailure {
     name: string;
     message: string;
     code?: number;
-    data?: unknown;
   };
 }
 
@@ -89,7 +89,6 @@ export async function serveDaemonRpcConnection(
 
   const inFlight = new Map<number, AbortController>();
   let closed = false;
-  let lineBuf = Buffer.alloc(0);
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
 
   const report = (err: unknown) => {
@@ -249,53 +248,24 @@ export async function serveDaemonRpcConnection(
     })();
   };
 
-  const onData = (chunk: Buffer): void => {
-    if (closed) return;
-    let start = 0;
-    for (;;) {
-      const nl = chunk.indexOf(10, start);
-      if (nl < 0) {
-        const tail = chunk.subarray(start);
-        if (lineBuf.length + tail.length > options.limits.messages) {
-          fail(new Error('Daemon RPC request frame exceeds maximum size'));
-          return;
-        }
-        if (tail.length > 0)
-          lineBuf = lineBuf.length ? Buffer.concat([lineBuf, tail]) : Buffer.from(tail);
-        return;
-      }
-      const part = chunk.subarray(start, nl);
-      if (lineBuf.length + part.length > options.limits.messages) {
-        fail(new Error('Daemon RPC request frame exceeds maximum size'));
-        return;
-      }
-      const full = lineBuf.length ? Buffer.concat([lineBuf, part]) : part;
-      lineBuf = Buffer.alloc(0);
-      start = nl + 1;
-      const text = full.toString('utf8').trim();
-      if (!text) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        fail(new Error('Invalid JSON in daemon RPC frame'));
-        return;
-      }
-      handleMessage(parsed);
-      if (closed) return;
-    }
-  };
+  const reader = createNdjsonLineReader({
+    maxBytes: options.limits.messages,
+    isClosed: () => closed,
+    onFrame: handleMessage,
+    onOverflow: () => fail(new Error('Daemon RPC request frame exceeds maximum size')),
+    onInvalidJson: () => fail(new Error('Invalid JSON in daemon RPC frame')),
+  });
 
   const close = async (): Promise<void> => {
     if (closed) return;
     closed = true;
     clearDrainWait();
-    socket.off('data', onData);
+    socket.off('data', reader.onData);
     for (const controller of inFlight.values()) {
       controller.abort(new Error('Daemon RPC connection closed'));
     }
     inFlight.clear();
-    lineBuf = Buffer.alloc(0);
+    reader.reset();
     await dispatcher.close().catch(() => {});
     if (!socket.destroyed) socket.destroy();
   };
@@ -305,7 +275,7 @@ export async function serveDaemonRpcConnection(
     await close();
     return { close };
   }
-  socket.on('data', onData);
+  socket.on('data', reader.onData);
   socket.once('close', () => {
     void close();
   });

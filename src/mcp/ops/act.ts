@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import { ActionabilityError, StaleElementError, TimeoutError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';
 import type { Tab } from '../../page/tab.ts';
@@ -69,7 +69,7 @@ export function prepareBatch(
     expect?: ActExpectInput;
     snapshot?: SnapshotArg;
   },
-): { ok: true; batch: PreparedBatch } | { ok: false; error: CallToolResult } {
+): { ok: true; batch: PreparedBatch } | { ok: false; error: OpResult } {
   const preparedWaits = new Map<number, NormalizedWaitStep>();
   for (let i = 0; i < steps.length; i++) {
     const stepItem = steps[i]!;
@@ -158,7 +158,7 @@ export async function opActSteps(
   },
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, guardAction, defaultToolTimeout, chunkedToolTimeout, limit } = ops;
   if (ops.effectiveReadOnly) {
     throw new Error('browser_act is disabled in read-only / inspect mode');

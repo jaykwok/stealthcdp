@@ -1,6 +1,5 @@
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import type { RemoteHandoffOptions } from '../mcp/handoff.ts';
 import {
   BROWSER_MCP_TOOLSETS,
   resolveToolsetPolicy,
@@ -11,7 +10,6 @@ import {
 import type { BrowserSessionManagerOptions } from '../mcp/manager.ts';
 import type { LaunchOptions } from '../browser/launcher.ts';
 import {
-  DEFAULT_OPERATION_TIMEOUT_MS,
   defaultMcpLaunchOptions,
   ENV_NAME_RE,
   positiveMs,
@@ -19,13 +17,13 @@ import {
   resolveDerivedSocketWriteTimeout,
   validateMcpProxyOption,
 } from '../mcp/auth.ts';
-import { isProxyProtocol } from '../optional/proxy.ts';
-import { positiveInt } from '../utils.ts';
 import {
   DAEMON_DEFAULT_EXTENSIONS,
   summarizeEffectiveConfig,
   type EffectiveRuntimeConfig,
 } from '../runtime/config.ts';
+import { DEFAULT_OPERATION_TIMEOUT_MS } from '../runtime/validation.ts';
+import { isProxyProtocol, positiveInt } from '../utils.ts';
 
 interface ParsedServerCliOptions {
   browser: BrowserSessionManagerOptions;
@@ -270,8 +268,9 @@ export function parseServerArgs(args: readonly string[]): ParsedServerCliOptions
       if (option === '--http') transport = 'http';
       else if (option === '--virtual-display') launch.virtualDisplay = true;
       else if (option === '--remote-handoff' || option === '--remote-handoff-link-in-result') {
+        type RemoteHandoffConfig = Exclude<BrowserMcpOptions['remoteHandoff'], boolean | undefined>;
         options.remoteHandoff = {
-          ...(options.remoteHandoff as RemoteHandoffOptions | undefined),
+          ...(options.remoteHandoff as RemoteHandoffConfig | undefined),
           audit: (entry) => console.error(`[stealthcdp] handoff ${JSON.stringify(entry)}`),
           ...(option === '--remote-handoff' ? {} : { linkInResult: true }),
         };

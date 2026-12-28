@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import type { ToolExecution } from '../execution.ts';
 import { renderConsoleEntries, renderNetworkEntries } from '../format.ts';
 import { result, type McpOpsContext } from './schemas.ts';
@@ -13,7 +13,7 @@ export async function opNetworkRead(
     limit: number;
   },
   signal: AbortSignal,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const tab = await ops.session.resolveTab(args.tabId, signal);
   const tabAlias = ops.session.tabAlias(tab.id);
   const data = ops.session.captured(
@@ -35,7 +35,7 @@ export async function opNetworkBody(
   args: { tabId?: string; requestId: string; maxBytes?: number },
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const tab = await exec.boundedSignal(
     (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),
     'Resolving active tab',
@@ -63,7 +63,7 @@ export async function opConsoleRead(
     limit: number;
   },
   signal: AbortSignal,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const tab = await ops.session.resolveTab(args.tabId, signal);
   const tabAlias = ops.session.tabAlias(tab.id);
   const data = ops.session.consoleRead(
@@ -89,7 +89,7 @@ export async function opCapture(
   },
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   if (
     args.includeRuntime !== undefined &&
     (args.channel !== 'console' || args.action !== 'start')

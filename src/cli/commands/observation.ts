@@ -1,9 +1,9 @@
-import { loadStateSchema } from '../../mcp/conditions/index.ts';
 import {
   expectedFormatForExtension,
   resolveScreenshotOptions,
   type ScreenshotArgs,
-} from '../../mcp/screenshot.ts';
+} from '../../runtime/screenshot-options.ts';
+import { LOAD_STATE_VALUES } from '../../runtime/validation.ts';
 import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from '../flags/connection.ts';
 import { applyWaitCommandFlags } from '../flags/condition.ts';
 import {
@@ -20,7 +20,7 @@ import { applySnapFlags, SNAP_BOOL, SNAP_VALUE } from '../flags/snapshot.ts';
 import { pickFlags, takeStringFlag } from '../parse.ts';
 import type { CommandDefinition } from '../types.ts';
 
-const LOAD_STATE_CHOICES = loadStateSchema.options.join('|');
+const LOAD_STATE_CHOICES = LOAD_STATE_VALUES.join('|');
 
 export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
   {

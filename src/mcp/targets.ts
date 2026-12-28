@@ -6,9 +6,26 @@ import type { Session } from '../protocol/connection.ts';
 import type { Element } from '../dom/element.ts';
 import { query, type Selector } from '../dom/query.ts';
 import { matchGlob, type WaitOptions } from '../utils.ts';
-import type { FrameLocator, FrameTarget } from './policy.ts';
+import {
+  describeFrameTarget,
+  hasExplicitFrameTarget,
+  normalizeLocator,
+  validateFrameTarget,
+  type FrameTarget,
+  type LocatorInput,
+  type NormalizedLocator,
+} from '../runtime/validation.ts';
 import type { RefMeta } from './registry.ts';
 import type { BrowserMcpSession } from './session.ts';
+
+export {
+  describeFrameTarget,
+  hasExplicitFrameTarget,
+  normalizeLocator,
+  validateFrameTarget,
+  type LocatorInput,
+  type NormalizedLocator,
+};
 
 /** Wrapper preserving an underlying action error alongside structured diagnostic fields. */
 export class EnrichedStepError extends Error {
@@ -42,13 +59,6 @@ export const locatorSchema = z.strictObject({
   text: z.string().min(1).max(1000).optional(),
   xpath: z.string().min(1).max(2000).optional(),
 });
-export type LocatorInput = z.infer<typeof locatorSchema>;
-
-export type NormalizedLocator =
-  | { kind: 'role'; role: string; name?: string; exact?: boolean }
-  | { kind: 'css'; css: string }
-  | { kind: 'text'; text: string; exact?: boolean }
-  | { kind: 'xpath'; xpath: string };
 
 /** Converts a non-role `NormalizedLocator` into a DOM `query()` selector. */
 export function locatorToSelector(
@@ -57,79 +67,6 @@ export function locatorToSelector(
   if (target.kind === 'css') return { css: target.css };
   if (target.kind === 'xpath') return { xpath: target.xpath };
   return { text: target.text, ...(target.exact !== undefined ? { exact: target.exact } : {}) };
-}
-
-export function hasExplicitFrameTarget(target: FrameTarget): boolean {
-  return target.frameId !== undefined || target.frame !== undefined;
-}
-
-export function describeFrameTarget(target: FrameTarget): string {
-  if (target.frame) return `frame ${JSON.stringify(target.frame)}`;
-  if (target.frameId) return `frame ${target.frameId}`;
-  return 'main frame';
-}
-
-/** Validates mutually exclusive `frameId` vs logical `frame` inputs before execution. */
-export function validateFrameTarget(
-  frameId: string | undefined,
-  frame: FrameLocator | undefined,
-  label = 'frame',
-): FrameTarget {
-  if (frameId !== undefined && frame !== undefined) {
-    throw new TypeError(`Give either "frameId" or "frame", not both (${label})`);
-  }
-  if (frame !== undefined && frame.name === undefined && frame.url === undefined) {
-    throw new TypeError(`"${label}" requires at least one of "name" or "url"`);
-  }
-  return {
-    ...(frameId !== undefined ? { frameId } : {}),
-    ...(frame !== undefined ? { frame } : {}),
-  };
-}
-
-/** Normalizes a flat `LocatorInput` into a strict internal discriminated union. */
-export function normalizeLocator(input: LocatorInput, label = 'target'): NormalizedLocator {
-  const kinds = [
-    input.role !== undefined,
-    input.css !== undefined,
-    input.text !== undefined,
-    input.xpath !== undefined,
-  ].filter(Boolean).length;
-  if (kinds !== 1) {
-    throw new TypeError(`${label} requires exactly one of "role", "css", "text", or "xpath"`);
-  }
-  if (input.name !== undefined && input.role === undefined) {
-    throw new TypeError(`"name" in ${label} applies only with "role"`);
-  }
-  if (input.exact !== undefined && input.role === undefined && input.text === undefined) {
-    throw new TypeError(`"exact" in ${label} applies only with "role" or "text"`);
-  }
-  if (input.role !== undefined) {
-    const trimmedRole = input.role.trim();
-    if (!trimmedRole) {
-      throw new TypeError(`${label}.role requires a non-empty role`);
-    }
-    return {
-      kind: 'role',
-      role: trimmedRole,
-      ...(input.name !== undefined ? { name: input.name } : {}),
-      ...(input.exact !== undefined ? { exact: input.exact } : {}),
-    };
-  }
-  if (input.css !== undefined) {
-    if (!input.css.trim()) throw new TypeError(`${label}.css requires a non-empty selector`);
-    return { kind: 'css', css: input.css };
-  }
-  if (input.text !== undefined) {
-    if (!input.text.trim()) throw new TypeError(`${label}.text requires non-empty text`);
-    return {
-      kind: 'text',
-      text: input.text,
-      ...(input.exact !== undefined ? { exact: input.exact } : {}),
-    };
-  }
-  if (!input.xpath!.trim()) throw new TypeError(`${label}.xpath requires a non-empty expression`);
-  return { kind: 'xpath', xpath: input.xpath! };
 }
 
 /**

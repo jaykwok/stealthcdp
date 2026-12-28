@@ -1,4 +1,3 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import type { BrowserSessionManager } from '../mcp/manager.ts';
 import { createRuntimeOperations, type RuntimeOperation } from './operations.ts';
@@ -7,6 +6,7 @@ import {
   RUNTIME_RESOURCE_TEMPLATES,
   RUNTIME_STATIC_RESOURCES,
 } from './resources.ts';
+import type { OpResult } from './result.ts';
 import { createRuntimeExecutionRunner } from './runner.ts';
 
 export interface RuntimeToolSummary {
@@ -21,12 +21,7 @@ export interface RuntimeResourceList {
   readonly resourceTemplates: ReadonlyArray<Record<string, unknown>>;
 }
 
-export interface RuntimeOpOutcome {
-  readonly isError: boolean;
-  readonly data?: Record<string, unknown>;
-  readonly text?: string;
-  readonly image?: { readonly data: string; readonly mimeType: string };
-}
+export type RuntimeOpOutcome = OpResult;
 
 export interface RuntimeDispatcher {
   call(op: string, args: Record<string, unknown>, signal?: AbortSignal): Promise<RuntimeOpOutcome>;
@@ -39,30 +34,6 @@ export interface RuntimeDispatcher {
   close(): Promise<void>;
 }
 
-function summarizeCallToolResult(reply: CallToolResult): RuntimeOpOutcome {
-  const text = reply.content
-    .filter((c): c is { type: 'text'; text: string } => c.type === 'text')
-    .map((c) => c.text)
-    .join('\n');
-  const imageBlock = reply.content.find(
-    (c): c is { type: 'image'; data: string; mimeType: string } => c.type === 'image',
-  );
-  const data =
-    reply.structuredContent && typeof reply.structuredContent === 'object'
-      ? (reply.structuredContent as Record<string, unknown>)
-      : undefined;
-  // Omit redundant `text` when it is an exact JSON copy of `structuredContent` (halves wire
-  // size while preserving distinct human-readable text such as snapshots or summaries).
-  const distinctText =
-    text && (data === undefined || text !== JSON.stringify(data)) ? text : undefined;
-  return {
-    isError: reply.isError === true,
-    ...(data !== undefined ? { data } : {}),
-    ...(distinctText !== undefined ? { text: distinctText } : {}),
-    ...(imageBlock ? { image: { data: imageBlock.data, mimeType: imageBlock.mimeType } } : {}),
-  };
-}
-
 function makeRpcCodeError(code: number, message: string): Error {
   const err = new Error(message);
   Object.assign(err, { code });
@@ -71,7 +42,7 @@ function makeRpcCodeError(code: number, message: string): Error {
 
 /**
  * Direct in-process runtime dispatcher backed by the unified `createRuntimeOperations` registry
- * and `readRuntimeResource` — zero MCP handshake, zero in-memory JSON-RPC transport overhead.
+ * and `readRuntimeResource` — zero MCP handshake, zero `CallToolResult` double serialization.
  */
 export async function createRuntimeDispatcher(binding: {
   manager: BrowserSessionManager;
@@ -85,7 +56,6 @@ export async function createRuntimeDispatcher(binding: {
     leaseId: binding.leaseId,
     connectionId: binding.connectionId,
     handoffAvailable: false,
-    compatibleSchemas: true,
   });
   const operations = createRuntimeOperations(runner);
   const byName = new Map<string, RuntimeOperation>(operations.map((op) => [op.name, op]));
@@ -106,10 +76,9 @@ export async function createRuntimeDispatcher(binding: {
           `Invalid arguments for "${opName}": ${path}${issue?.message ?? parsed.error.message}`,
         );
       }
-      const reply = await op.execute(parsed.data as Record<string, unknown>, {
+      return op.execute(parsed.data as Record<string, unknown>, {
         signal: signal ?? new AbortController().signal,
       });
-      return summarizeCallToolResult(reply);
     },
 
     async listTools() {

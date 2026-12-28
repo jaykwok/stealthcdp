@@ -8,10 +8,10 @@ import type { Element } from '../dom/element.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
 import { budget, type WaitOptions } from '../utils.ts';
 import { DispatchLedger } from './execution.ts';
+import { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH } from '../runtime/validation.ts';
 import { ArtifactSaveError, STREAM_BINARY_CHUNK_BYTES, type SavedArtifact } from './scripts.ts';
 
-export const MAX_SCRIPT_LENGTH = 32_768;
-export const MAX_ARGUMENT_LENGTH = 32_768;
+export { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH };
 export const MAX_SAVE_RESULT_LENGTH = 16 * 1024 * 1024;
 const MAX_RESULT_LENGTH = 262_144;
 

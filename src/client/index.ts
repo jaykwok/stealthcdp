@@ -1,10 +1,19 @@
 import type { Socket } from 'node:net';
 import {
+  createNdjsonLineReader,
   DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
   isTransientBusyPipeEnoent,
   socketAuthExchange,
   WIN_BUSY_PIPE_RETRY_DELAYS_MS,
 } from '../daemon/ipc.ts';
+import {
+  ensureDaemonWithConfig,
+  getDaemonStatus,
+  resolveDaemonConnection,
+  type DaemonConnectionOverride,
+  type DaemonEnsureResult,
+  type DaemonStatusInfo,
+} from '../daemon/lifecycle.ts';
 import type { DaemonRpcCancel, DaemonRpcRequest, DaemonRpcStatusPayload } from '../daemon/rpc.ts';
 import type {
   RuntimeOpOutcome,
@@ -17,14 +26,6 @@ import {
   type EffectiveRuntimeConfig,
   type RuntimeConfigDiff,
 } from '../runtime/config.ts';
-import {
-  daemonStatePath,
-  ensureDaemonWithConfig,
-  handleDaemonCommand,
-  resolveCliConnection,
-  type CliConnectionOverride,
-  type DaemonEnsureResult,
-} from '../cli/daemon.ts';
 import type { FetchOpArgs } from '../runtime/fetch.ts';
 import type { SaveArtifactOptions } from '../mcp/scripts.ts';
 import { delay, MAX_TIMEOUT, positiveInt, positiveTimeout } from '../utils.ts';
@@ -33,6 +34,7 @@ export type {
   DaemonConcurrencyStats,
   DaemonEnsureResult,
   DaemonRpcStatusPayload,
+  DaemonStatusInfo,
   EffectiveRuntimeConfig,
   RuntimeConfigDiff,
   RuntimeOpOutcome,
@@ -278,17 +280,6 @@ export type FetchToFileOptions = Omit<
   timeout?: number;
 };
 
-export interface DaemonStatusInfo {
-  running: boolean;
-  unresponsive?: boolean;
-  pid?: number;
-  path?: string;
-  statePath: string;
-  version?: string;
-  config?: EffectiveRuntimeConfig;
-  concurrency?: DaemonConcurrencyStats;
-}
-
 type DaemonRpcPayload =
   | { method: 'op'; op: string; args?: Record<string, unknown> }
   | { method: 'list' }
@@ -319,8 +310,8 @@ export class DaemonClient {
   private readonly socket: Socket;
   private readonly maxMessageSize: number;
   private readonly pending = new Map<number, PendingRequest>();
+  private readonly reader: ReturnType<typeof createNdjsonLineReader>;
   private nextId = 1;
-  private lineBuf = Buffer.alloc(0);
   private closed = false;
 
   private constructor(
@@ -341,8 +332,17 @@ export class DaemonClient {
     this.version = info.version;
     this.config = info.config;
     this.maxMessageSize = info.maxMessageSize;
+    this.reader = createNdjsonLineReader({
+      maxBytes: MAX_CLIENT_INBOUND_LINE_BYTES,
+      isClosed: () => this.closed,
+      onFrame: (parsed) => this.handleFrame(parsed),
+      onOverflow: () =>
+        this.socket.destroy(new Error('Daemon RPC response exceeded client buffer limit')),
+      onInvalidJson: () =>
+        this.socket.destroy(new Error('Invalid JSON frame from daemon RPC server')),
+    });
 
-    socket.on('data', this.onData);
+    socket.on('data', this.reader.onData);
     socket.once('close', this.onClose);
     socket.once('error', this.onError);
     socket.resume();
@@ -448,74 +448,39 @@ export class DaemonClient {
     }
   }
 
-  private onData = (chunk: Buffer): void => {
-    if (this.closed) return;
-    let start = 0;
-    for (;;) {
-      const nl = chunk.indexOf(10, start);
-      if (nl < 0) {
-        const tail = chunk.subarray(start);
-        if (this.lineBuf.length + tail.length > MAX_CLIENT_INBOUND_LINE_BYTES) {
-          this.socket.destroy(new Error('Daemon RPC response exceeded client buffer limit'));
-          return;
-        }
-        if (tail.length > 0) {
-          this.lineBuf = this.lineBuf.length
-            ? Buffer.concat([this.lineBuf, tail])
-            : Buffer.from(tail);
-        }
-        return;
-      }
-      const part = chunk.subarray(start, nl);
-      if (this.lineBuf.length + part.length > MAX_CLIENT_INBOUND_LINE_BYTES) {
-        this.socket.destroy(new Error('Daemon RPC response exceeded client buffer limit'));
-        return;
-      }
-      const full = this.lineBuf.length ? Buffer.concat([this.lineBuf, part]) : part;
-      this.lineBuf = Buffer.alloc(0);
-      start = nl + 1;
-      const text = full.toString('utf8').trim();
-      if (!text) continue;
-      let parsed: unknown;
-      try {
-        parsed = JSON.parse(text);
-      } catch {
-        this.socket.destroy(new Error('Invalid JSON frame from daemon RPC server'));
-        return;
-      }
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        this.socket.destroy(new Error('Invalid RPC frame shape from daemon RPC server'));
-        return;
-      }
-      const frame = parsed as Record<string, unknown>;
-      if (typeof frame.id !== 'number' || typeof frame.ok !== 'boolean') {
-        this.socket.destroy(new Error('Invalid RPC frame shape from daemon RPC server'));
-        return;
-      }
-      const entry = this.pending.get(frame.id);
-      if (!entry) continue;
-      this.pending.delete(frame.id);
-      entry.cleanup();
-      if (frame.ok) {
-        entry.resolve(frame.result);
-      } else {
-        const rpcErr =
-          frame.error && typeof frame.error === 'object'
-            ? (frame.error as { message?: unknown; name?: unknown; code?: unknown })
-            : undefined;
-        const message =
-          typeof rpcErr?.message === 'string' && rpcErr.message
-            ? rpcErr.message
-            : 'Daemon RPC request failed';
-        const err = new Error(message);
-        err.name = typeof rpcErr?.name === 'string' && rpcErr.name ? rpcErr.name : 'Error';
-        if (typeof rpcErr?.code === 'number') {
-          Object.assign(err, { code: rpcErr.code });
-        }
-        entry.reject(err);
-      }
+  private handleFrame(parsed: unknown): void {
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      this.socket.destroy(new Error('Invalid RPC frame shape from daemon RPC server'));
+      return;
     }
-  };
+    const frame = parsed as Record<string, unknown>;
+    if (typeof frame.id !== 'number' || typeof frame.ok !== 'boolean') {
+      this.socket.destroy(new Error('Invalid RPC frame shape from daemon RPC server'));
+      return;
+    }
+    const entry = this.pending.get(frame.id);
+    if (!entry) return;
+    this.pending.delete(frame.id);
+    entry.cleanup();
+    if (frame.ok) {
+      entry.resolve(frame.result);
+    } else {
+      const rpcErr =
+        frame.error && typeof frame.error === 'object'
+          ? (frame.error as { message?: unknown; name?: unknown; code?: unknown })
+          : undefined;
+      const message =
+        typeof rpcErr?.message === 'string' && rpcErr.message
+          ? rpcErr.message
+          : 'Daemon RPC request failed';
+      const err = new Error(message);
+      err.name = typeof rpcErr?.name === 'string' && rpcErr.name ? rpcErr.name : 'Error';
+      if (typeof rpcErr?.code === 'number') {
+        Object.assign(err, { code: rpcErr.code });
+      }
+      entry.reject(err);
+    }
+  }
 
   private writeRaw(payload: DaemonRpcRequest | DaemonRpcCancel): void {
     if (this.closed || this.socket.destroyed || !this.socket.writable) {
@@ -904,9 +869,10 @@ export class DaemonClient {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
-    this.socket.off('data', this.onData);
+    this.socket.off('data', this.reader.onData);
     this.socket.off('close', this.onClose);
     this.socket.off('error', this.onError);
+    this.reader.reset();
     this.failAll(new Error('Daemon client closed'));
     if (!this.socket.destroyed) {
       await new Promise<void>((resolve) => {
@@ -932,7 +898,7 @@ export async function connectDaemon(options: ConnectDaemonOptions = {}): Promise
     throw new TypeError('Specify either connectDaemon() option "token" or "tokenEnv", not both');
   }
   const leaseId = options.leaseId ?? 'cli';
-  let resolved: CliConnectionOverride;
+  let resolved: DaemonConnectionOverride;
   if (options.socketPath !== undefined && options.token !== undefined) {
     if (!options.socketPath.trim()) {
       throw new TypeError('connectDaemon() option "socketPath" must be non-empty');
@@ -942,7 +908,7 @@ export async function connectDaemon(options: ConnectDaemonOptions = {}): Promise
     }
     resolved = { path: options.socketPath, token: options.token, leaseId };
   } else {
-    resolved = await resolveCliConnection(
+    resolved = await resolveDaemonConnection(
       {
         leaseId,
         socketPath: options.socketPath,
@@ -1001,7 +967,6 @@ export async function ensureDaemon(
 }
 
 /** Inspects the current local daemon status and effective redacted config without opening a lease. */
-export async function daemonStatus(): Promise<DaemonStatusInfo> {
-  const out = await handleDaemonCommand(['status']);
-  return (out.data as DaemonStatusInfo) ?? { running: false, statePath: daemonStatePath() };
+export async function daemonStatus(signal?: AbortSignal): Promise<DaemonStatusInfo> {
+  return getDaemonStatus(signal);
 }

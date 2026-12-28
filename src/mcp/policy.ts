@@ -2,40 +2,16 @@ import type { ConnectOptions } from '../browser/browser.ts';
 import type { LaunchOptions } from '../browser/launcher.ts';
 import type { Element } from '../dom/element.ts';
 import { TimeoutError } from '../errors.ts';
-import { InputActionError, InputBlockedError, type InputPolicy } from '../input/behavior.ts';
+import type { InputPolicy } from '../input/behavior.ts';
 import type { DiagnoseEnvironmentOptions, GeoIPResolver } from '../page/diagnostics.ts';
 import type { Tab } from '../page/tab.ts';
 import type { SpaQuietOutcome } from '../dom/browser-runtime.ts';
+import { validateScriptDirIsolation } from '../runtime/script-paths.ts';
 import type { RemoteHandoffOptions } from './handoff.ts';
 import type { BrowserAllocation } from './pool.ts';
-import { validateScriptDirIsolation } from './scripts.ts';
 
 export type { NewTabAttributionScope } from './tab-lifecycle.ts';
-
-/** @internal Extracts and truncates the root cause carried by a bare or wrapped `InputBlockedError`. */
-export function inputBlockedCause(
-  error: unknown,
-  maxLength = 1000,
-): { name?: string; message: string } | undefined {
-  const blocked =
-    error instanceof InputBlockedError
-      ? error
-      : error instanceof InputActionError && error.cause instanceof InputBlockedError
-        ? error.cause
-        : undefined;
-  if (!blocked || blocked.cause === undefined) return undefined;
-  const { cause } = blocked;
-  const raw =
-    cause instanceof Error
-      ? cause.message
-        ? `${cause.name}: ${cause.message}`
-        : cause.name
-      : String(cause);
-  return {
-    ...(cause instanceof Error ? { name: cause.name } : {}),
-    message: raw.slice(0, maxLength),
-  };
-}
+export type { FrameLocator, FrameTarget } from '../runtime/validation.ts';
 
 export type BrowserActionName =
   | 'open'
@@ -260,16 +236,6 @@ export type TabInfo = {
   dialog: { type: string; message: string; defaultPrompt: string } | null;
   frames: TabFrameInfo[];
 };
-
-export interface FrameLocator {
-  name?: string;
-  url?: string;
-}
-
-export interface FrameTarget {
-  frameId?: string;
-  frame?: FrameLocator;
-}
 
 export interface WindowOpenEntry {
   url: string;

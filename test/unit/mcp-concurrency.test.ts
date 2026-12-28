@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { setImmediate as tick, setTimeout as sleep } from 'node:timers/promises';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
-import { parseServerArgs } from '../../src/cli/server-args.ts';
+import { parseServerArgs } from '../../src/daemon/server-args.ts';
 import { Browser } from '../../src/browser/browser.ts';
 import { DisconnectedError, TimeoutError } from '../../src/errors.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';

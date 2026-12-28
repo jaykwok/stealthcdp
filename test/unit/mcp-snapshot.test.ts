@@ -608,8 +608,7 @@ test('marks screenshots enforce PNG, reject oversized PNG without JPEG fallback,
   ] as const) {
     const prep = prepareBatch([step as never]);
     assert.equal(prep.ok, false);
-    const rawContent = (prep.error.content[0] as { text?: string } | undefined)?.text ?? '{}';
-    const errMessage = (JSON.parse(rawContent) as { message?: string }).message ?? '';
+    const errMessage = String(prep.error.data?.message ?? '');
     const match = errMessage.match(/\(e\.g\. (\{.+?\}) or (\{.+\})\)/);
     assert.ok(match, `expected two JSON examples in error for ${step.action}: ${errMessage}`);
     for (const rawEx of [match[1]!, match[2]!]) {

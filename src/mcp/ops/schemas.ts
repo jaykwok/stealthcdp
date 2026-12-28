@@ -1,4 +1,3 @@
-import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import {
   ActionBlockedError,
@@ -8,9 +7,12 @@ import {
   TimeoutError,
 } from '../../errors.ts';
 import { InputActionError, InputBlockedError } from '../../input/behavior.ts';
+import { inputBlockedCause } from '../../runtime/input-errors.ts';
+import type { OpAnnotations, OpResult } from '../../runtime/result.ts';
+import { WAIT_FOR_VALUES, WAIT_UNTIL_VALUES } from '../../runtime/validation.ts';
 import { STATE_NAME_RE } from '../auth.ts';
 import { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH } from '../evaluate.ts';
-import { inputBlockedCause, type BrowserActionContext, type FrameLocator } from '../policy.ts';
+import type { BrowserActionContext, FrameLocator } from '../policy.ts';
 import { MAX_STREAM_ARTIFACT_BYTES } from '../scripts.ts';
 import type { BrowserMcpSession } from '../session.ts';
 import {
@@ -39,21 +41,21 @@ import {
   validateFrameTarget,
 } from '../targets.ts';
 
-export const readAnnotations: ToolAnnotations = {
+export const readAnnotations: OpAnnotations = {
   readOnlyHint: true,
   destructiveHint: false,
   idempotentHint: true,
   openWorldHint: true,
 };
 
-export const writeAnnotations: ToolAnnotations = {
+export const writeAnnotations: OpAnnotations = {
   readOnlyHint: false,
   destructiveHint: true,
   idempotentHint: false,
   openWorldHint: true,
 };
 
-export const navigateAnnotations: ToolAnnotations = {
+export const navigateAnnotations: OpAnnotations = {
   ...writeAnnotations,
   destructiveHint: false,
 };
@@ -81,11 +83,9 @@ export const tabTagSchema = z
     'tag must not contain control characters',
   );
 
-export const waitUntilSchema = z
-  .enum(['commit', 'domcontentloaded', 'load', 'networkidle'])
-  .default('load');
+export const waitUntilSchema = z.enum(WAIT_UNTIL_VALUES).default('load');
 
-export const waitForEnum = z.enum(['none', 'auto', 'settle', 'load']);
+export const waitForEnum = z.enum(WAIT_FOR_VALUES);
 export const waitForDesc = 'Post-action wait: none, auto, settle (SPA quiet), or load';
 
 export const snapshotModeEnum = z.enum(['interactive', 'viewport', 'full', 'diff']);
@@ -316,10 +316,11 @@ export const scriptFileSchema = z
   .max(500)
   .describe('Relative .js/.mjs path inside the host-configured scriptDir');
 
-export function result(data: Record<string, unknown>, text?: string): CallToolResult {
+export function result(data: Record<string, unknown>, text?: string): OpResult {
   return {
-    content: [{ type: 'text', text: text ?? JSON.stringify(data) }],
-    structuredContent: data,
+    isError: false,
+    data,
+    ...(text !== undefined ? { text } : {}),
   };
 }
 
@@ -371,10 +372,7 @@ function classifyActionabilityHint(
   };
 }
 
-export function toolError(
-  rawError: unknown,
-  extraOverride?: Record<string, unknown>,
-): CallToolResult {
+export function toolError(rawError: unknown, extraOverride?: Record<string, unknown>): OpResult {
   const error = rawError instanceof EnrichedStepError ? rawError.inner : rawError;
   const extra =
     rawError instanceof EnrichedStepError ? { ...rawError.extra, ...extraOverride } : extraOverride;
@@ -454,7 +452,7 @@ export function toolError(
     ...(effectiveHint ? { hint: effectiveHint } : {}),
     ...extra,
   };
-  return { ...result(data), isError: true };
+  return { isError: true, data };
 }
 
 export interface McpOpsContext {

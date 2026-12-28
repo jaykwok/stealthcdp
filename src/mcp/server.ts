@@ -3,6 +3,7 @@ import {
   McpServer,
   ProtocolError as McpProtocolError,
   ResourceTemplate,
+  type CallToolResult,
   type Transport,
 } from '@modelcontextprotocol/server';
 import {
@@ -15,7 +16,6 @@ import {
   MCP_COMPATIBLE_VERSIONS,
   MCP_SUPPORTED_VERSIONS,
   GatedTransport,
-  dualEraTransport,
   modernOnlyTransport,
   legacyOnlyTransport,
   type McpProtocolProfile,
@@ -31,7 +31,13 @@ import { AGENT_MCP_TOOLS, BrowserMcpSession, resolveToolsetPolicy } from './sess
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
 import type { RemoteHandoffOptions } from './handoff.ts';
 import { registerHandoffTool } from './handoff-tool.ts';
-export { toolError } from './ops/index.ts';
+import {
+  BROWSER_RESOURCE_URIS,
+  debounceSessionChanges,
+  serveBrowserMcpDualEra,
+  toMcpCallToolResult,
+} from './internal.ts';
+import { toolError as opToolError } from './ops/index.ts';
 export type { SnapshotMode } from './snapshot/types.ts';
 export {
   AGENT_EXTENSION_TOOLS,
@@ -57,6 +63,11 @@ import {
 } from '../runtime/resources.ts';
 import { createRuntimeExecutionRunner } from '../runtime/runner.ts';
 import { PACKAGE } from '../version.ts';
+
+/** Formats an error into an MCP `CallToolResult` with structured `error`, `message`, `retryable`, and `hint`. */
+export function toolError(error: unknown, extra?: Record<string, unknown>): CallToolResult {
+  return toMcpCallToolResult(opToolError(error, extra));
+}
 
 export type {
   BrowserActionName,
@@ -112,44 +123,16 @@ export interface BrowserMcpBinding {
   skipResourceBroadcast?: boolean;
   /** Internal: advertise all dual-era versions in server/discover when hosted behind a dual-era endpoint. */
   advertiseDualEra?: boolean;
-}
-
-/** @internal Lease-scoped MCP resource URIs broadcast on session changes. */
-export const BROWSER_RESOURCE_URIS = ['browser://state', 'browser://events'] as const;
-
-/** @internal Coalesces bursts of `session.changes` notifications onto a 25 ms timer. */
-export function debounceSessionChanges(session: BrowserMcpSession, fn: () => void): () => void {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const off = session.changes.on(() => {
-    timer ??= setTimeout(() => {
-      timer = undefined;
-      fn();
-    }, 25);
-  });
-  return () => {
-    off();
-    if (timer !== undefined) clearTimeout(timer);
-  };
-}
-
-/** @internal Attaches a dual-era MCP server factory to a byte-stream transport. */
-export function serveBrowserMcpDualEra(
-  createServer: (era: 'modern' | '2025') => McpServer,
-  transport: Transport,
-  onerror?: (error: Error) => void,
-  onClosed?: () => void,
-): StdioServerHandle {
-  return serveStdio((ctx) => createServer(ctx.era === 'legacy' ? '2025' : 'modern'), {
-    legacy: 'serve',
-    transport: dualEraTransport(transport, onClosed),
-    maxSubscriptions: 4,
-    onerror,
-  });
+  /** Internal: force compatible schema mode (omits HTTP-only `x-mcp-header` metadata on stdio/socket). */
+  compatibleSchemas?: boolean;
+  /** Internal: skip inner `GatedTransport` wrapping when outer endpoint already enforces protocol era/version. */
+  transportAlreadyGated?: boolean;
 }
 
 class BrowserMcpServer extends McpServer {
   private readonly subscriptions = new Set<string>();
   private readonly profile: McpProtocolProfile;
+  private readonly transportAlreadyGated: boolean;
   private readonly autoFactory?: (era: 'modern' | '2025') => BrowserMcpServer;
   private activeChild?: BrowserMcpServer;
   private off: () => void;
@@ -169,6 +152,7 @@ class BrowserMcpServer extends McpServer {
     advertiseDualEra = false,
     instructions = buildAgentMcpInstructions(AGENT_MCP_TOOLS),
     onCleanup?: () => Promise<void> | void,
+    transportAlreadyGated = false,
   ) {
     super(
       { name: PACKAGE.name, version: PACKAGE.version },
@@ -186,6 +170,7 @@ class BrowserMcpServer extends McpServer {
     );
     this.ownedManager = ownedManager;
     this.profile = profile;
+    this.transportAlreadyGated = transportAlreadyGated;
     this.releaseOwner = releaseOwner;
     this.autoFactory = autoFactory;
     this.onCleanup = onCleanup;
@@ -240,11 +225,29 @@ class BrowserMcpServer extends McpServer {
       return;
     }
     if (this.profile === '2025') {
-      await super.connect(legacyOnlyTransport(transport, closed));
+      if (this.transportAlreadyGated) {
+        const prevClose = transport.onclose;
+        transport.onclose = () => {
+          closed();
+          prevClose?.();
+        };
+        await super.connect(transport);
+      } else {
+        await super.connect(legacyOnlyTransport(transport, closed));
+      }
       return;
     }
     if (this.server.getNegotiatedProtocolVersion() === MCP_PROTOCOL_VERSION) {
-      await super.connect(modernOnlyTransport(transport, closed));
+      if (this.transportAlreadyGated) {
+        const prevClose = transport.onclose;
+        transport.onclose = () => {
+          closed();
+          prevClose?.();
+        };
+        await super.connect(transport);
+      } else {
+        await super.connect(modernOnlyTransport(transport, closed));
+      }
       return;
     }
     if (this.entry) throw new Error('MCP server already connected');
@@ -312,7 +315,16 @@ export function serveBrowserMcpStdio(
   let handle: StdioServerHandle;
   try {
     handle = serveBrowserMcpDualEra(
-      (era) => createBrowserMcpServer({}, sharedBinding, era),
+      (era) =>
+        createBrowserMcpServer(
+          {},
+          {
+            ...sharedBinding,
+            compatibleSchemas: true,
+            transportAlreadyGated: true,
+          },
+          era,
+        ),
       transport ?? new StdioServerTransport(),
       onerror,
       () => void cleanup().catch(report),
@@ -355,7 +367,10 @@ function createBrowserMcpServerInternal(
   const session = manager.session(principal, leaseId);
   const config = session.options;
   const compatibleSchemas =
-    compatibleSchemasOverride ?? config.compatibleSchemas ?? profile !== 'modern';
+    compatibleSchemasOverride ??
+    binding?.compatibleSchemas ??
+    config.compatibleSchemas ??
+    profile !== 'modern';
 
   const { toolset: effectiveToolset, effectiveReadOnly } = resolveToolsetPolicy(config);
 
@@ -366,10 +381,9 @@ function createBrowserMcpServerInternal(
     Boolean(config.humanInteraction) || config.launch?.headless === false;
   const handoffAvailable = !effectiveReadOnly && (remoteHandoffAvailable || localHandoffAvailable);
 
-  const activeTools: string[] = resolveAgentToolNames(effectiveToolset, config, handoffAvailable);
-  const instructions = buildAgentMcpInstructions(activeTools, effectiveReadOnly);
-
   if (profile === 'auto') {
+    const activeTools = resolveAgentToolNames(effectiveToolset, config, handoffAvailable);
+    const instructions = buildAgentMcpInstructions(activeTools, effectiveReadOnly);
     const sharedBinding: BrowserMcpBinding = {
       manager,
       principal,
@@ -378,6 +392,7 @@ function createBrowserMcpServerInternal(
       handoffOrigin: binding?.handoffOrigin,
       skipResourceBroadcast: true,
       advertiseDualEra: true,
+      transportAlreadyGated: true,
     };
     return new BrowserMcpServer(
       session,
@@ -392,6 +407,14 @@ function createBrowserMcpServerInternal(
     );
   }
 
+  const runner = createRuntimeExecutionRunner({
+    manager,
+    principal,
+    leaseId,
+    connectionId,
+    handoffAvailable,
+  });
+  const instructions = buildAgentMcpInstructions(runner.activeTools, effectiveReadOnly);
   const tabIdBase = z
     .string()
     .min(1)
@@ -414,16 +437,9 @@ function createBrowserMcpServerInternal(
     binding?.advertiseDualEra === true,
     instructions,
     ownsStandaloneScope ? () => session.reapScope(connectionId!) : undefined,
+    binding?.transportAlreadyGated === true,
   );
 
-  const runner = createRuntimeExecutionRunner({
-    manager,
-    principal,
-    leaseId,
-    connectionId,
-    handoffAvailable,
-    compatibleSchemas,
-  });
   const { ops, inLease } = runner;
   const timeout = z
     .number()
@@ -468,6 +484,7 @@ function createBrowserMcpServerInternal(
   registerAgentTools({
     server,
     runner,
+    compatibleSchemas,
     registerHandoff: () =>
       registerHandoffTool({
         server,

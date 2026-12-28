@@ -1,4 +1,3 @@
-import { readRequestBody } from '@modelcontextprotocol/server';
 import { isJsonContentType, jsonError } from './auth.ts';
 
 export interface ReadJsonBodyOptions {
@@ -12,6 +11,45 @@ export interface ReadJsonBodyOptions {
   onReadError?: (cause: unknown) => void;
 }
 
+async function readStreamTextBounded(
+  body: ReadableStream<Uint8Array> | null,
+  maxBytes: number,
+  signal: AbortSignal,
+): Promise<{ tooLarge: true } | { tooLarge: false; text: string }> {
+  if (signal.aborted) throw signal.reason ?? new Error('Request body read aborted');
+  if (!body) return { tooLarge: false, text: '' };
+  const reader = body.getReader();
+  let stopped = false;
+  const onAbort = () => {
+    if (stopped) return;
+    stopped = true;
+    void reader.cancel(signal.reason).catch(() => {});
+  };
+  signal.addEventListener('abort', onAbort, { once: true });
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (signal.aborted) throw signal.reason ?? new Error('Request body read aborted');
+      if (done) break;
+      if (!value || value.byteLength === 0) continue;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        stopped = true;
+        await reader.cancel().catch(() => {});
+        return { tooLarge: true };
+      }
+      chunks.push(value);
+    }
+    return { tooLarge: false, text: Buffer.concat(chunks, total).toString('utf8') };
+  } finally {
+    stopped = true;
+    signal.removeEventListener('abort', onAbort);
+    reader.releaseLock();
+  }
+}
+
 /** Validates JSON content type, reads a request body under size and time limits, and parses JSON. */
 export async function readJsonBody(
   request: Request,
@@ -20,6 +58,17 @@ export async function readJsonBody(
   const fail = (status: number, message: string) => jsonError(status, message, options.headers);
   if (!isJsonContentType(request)) {
     return { ok: false, response: fail(415, 'Use application/json') };
+  }
+  const declaredLen = request.headers.get('content-length');
+  if (declaredLen !== null) {
+    const parsedLen = Number(declaredLen);
+    if (Number.isFinite(parsedLen) && parsedLen > options.maxBytes) {
+      await request.body?.cancel().catch(() => {});
+      return {
+        ok: false,
+        response: fail(413, options.tooLargeMessage ?? 'Request body too large'),
+      };
+    }
   }
   const readController = new AbortController();
   const timer = setTimeout(
@@ -32,14 +81,7 @@ export async function readJsonBody(
     : [request.signal, readController.signal];
   const signal = AbortSignal.any(signals);
   try {
-    const bounded = new Request(request.url, {
-      method: 'POST',
-      headers: request.headers,
-      body: cancellableBody(request.body, signal),
-      signal,
-      duplex: 'half',
-    } as RequestInit);
-    const read = await readRequestBody(bounded, options.maxBytes);
+    const read = await readStreamTextBounded(request.body, options.maxBytes, signal);
     if (read.tooLarge) {
       return {
         ok: false,
@@ -85,53 +127,6 @@ export function observeStream(
     },
     async cancel(reason) {
       finish();
-      await reader.cancel(reason).catch(() => {});
-    },
-  });
-}
-
-/** Tie a web body reader to a deadline without leaving a locked stream behind. */
-function cancellableBody(
-  body: ReadableStream<Uint8Array> | null,
-  signal: AbortSignal,
-): ReadableStream<Uint8Array> | null {
-  if (!body) return null;
-  const reader = body.getReader();
-  let stopped = false;
-  let abort: () => void;
-  const detach = () => signal.removeEventListener('abort', abort);
-  return new ReadableStream<Uint8Array>({
-    start(controller) {
-      abort = () => {
-        if (stopped) return;
-        stopped = true;
-        void reader.cancel(signal.reason).catch(() => {});
-        controller.error(signal.reason);
-        detach();
-      };
-      signal.addEventListener('abort', abort, { once: true });
-      if (signal.aborted) abort();
-    },
-    async pull(controller) {
-      try {
-        const { done, value } = await reader.read();
-        if (stopped) return;
-        if (done) {
-          stopped = true;
-          detach();
-          controller.close();
-        } else controller.enqueue(value);
-      } catch (error) {
-        if (!stopped) {
-          stopped = true;
-          detach();
-          controller.error(error);
-        }
-      }
-    },
-    async cancel(reason) {
-      stopped = true;
-      detach();
       await reader.cancel(reason).catch(() => {});
     },
   });

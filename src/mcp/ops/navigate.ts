@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import {
   ActionBlockedError,
   ActionabilityError,
@@ -384,7 +384,7 @@ export async function opNavigate(
     assertOpenIdentity?: () => void;
     prepareTab?: (tab: Tab, step: () => WaitOptions) => Promise<void>;
   },
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, guardAction } = ops;
   const navAction = args.action;
   const { normalizedExpect, snapReq } = options?.validated ?? validateNavigateArgs(args);
@@ -724,7 +724,7 @@ export async function opCloseTab(
   args: CloseTabArgs,
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   validateCloseTabArgs(args);
   const { session, guardAction, limit } = ops;
   if (args.timeout < limit) exec.limitTotal(args.timeout);
@@ -807,7 +807,7 @@ export async function opCloseBrowser(
   args: { timeout: number },
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, guardAction, limit } = ops;
   if (args.timeout < limit) exec.limitTotal(args.timeout);
   await exec.guard(
@@ -830,7 +830,7 @@ export async function opDialog(
   },
   requestSignal: AbortSignal,
   progress: (value: number, message: string) => Promise<void>,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, guardAction, defaultToolTimeout } = ops;
   session.assertNoRemoteHandoff();
   const snapReq = normalizeSnapshotArg(args.snapshot, 'browser_dialog.snapshot');

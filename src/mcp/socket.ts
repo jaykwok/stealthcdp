@@ -13,7 +13,8 @@ import {
   type Transport,
 } from '@modelcontextprotocol/server';
 import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
-import { createBrowserMcpServer, serveBrowserMcpDualEra } from './server.ts';
+import { createBrowserMcpServer } from './server.ts';
+import { serveBrowserMcpDualEra } from './internal.ts';
 import {
   DEFAULT_OPERATION_TIMEOUT_MS,
   matchCredential,
@@ -391,6 +392,8 @@ export async function startBrowserMcpSocketServer(
                   leaseId: record.leaseId!,
                   connectionId: record.connectionId,
                   advertiseDualEra: true,
+                  compatibleSchemas: true,
+                  transportAlreadyGated: true,
                 },
                 era,
               ),

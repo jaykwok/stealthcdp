@@ -1,9 +1,8 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import type { LaunchOptions } from '../browser/launcher.ts';
-import { isProxyProtocol } from '../optional/proxy.ts';
-import { MAX_TIMEOUT, positiveInt } from '../utils.ts';
-
-export const DEFAULT_OPERATION_TIMEOUT_MS = 30_000;
+import { isProxyProtocol, MAX_TIMEOUT, positiveInt } from '../utils.ts';
+import { DEFAULT_OPERATION_TIMEOUT_MS } from '../runtime/validation.ts';
+export { DEFAULT_OPERATION_TIMEOUT_MS };
 
 export const ENV_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 export const STATE_NAME_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,63}$/;

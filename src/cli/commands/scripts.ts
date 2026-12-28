@@ -1,9 +1,12 @@
-import { normalizeRejectContentTypes } from '../../runtime/fetch.ts';
-import { scriptSourceSchema } from '../../mcp/ops/index.ts';
-import { validateScriptFilePath } from '../../mcp/scripts.ts';
+import { validateScriptFilePath } from '../../runtime/script-paths.ts';
+import {
+  normalizeRejectContentTypes,
+  validateScriptSourceValue,
+} from '../../runtime/validation.ts';
 import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from '../flags/connection.ts';
 import { FRAME_VALUE, takeFrameFlags } from '../flags/locator.ts';
 import {
+  applySaveAsFlags,
   applyScriptExecutionFlags,
   SCRIPT_BOOL,
   SCRIPT_MULTI,
@@ -63,14 +66,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         if (!script.trim()) {
           throw new TypeError('stealthcdp eval requires a non-empty script');
         }
-        const checkedScript = scriptSourceSchema.safeParse(script);
-        if (!checkedScript.success) {
-          throw new RangeError(
-            checkedScript.error.issues[0]?.message ??
-              'Script exceeds maximum length in stealthcdp eval',
-          );
-        }
-        toolArgs.script = checkedScript.data;
+        toolArgs.script = validateScriptSourceValue(script);
       } else {
         const file = scriptFile!;
         validateScriptFilePath(file);
@@ -248,29 +244,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         toolArgs.headers = headers;
       }
 
-      const saveAsName = takeStringFlag(ctx.flags, '--save-as');
-      const overwrite = takeBoolFlag(ctx.flags, '--overwrite');
-      const minBytesRaw = takeStringFlag(ctx.flags, '--min-bytes');
-      const expectedBytesRaw = takeStringFlag(ctx.flags, '--expected-bytes');
-      if (
-        (overwrite !== undefined || minBytesRaw !== undefined || expectedBytesRaw !== undefined) &&
-        saveAsName === undefined
-      ) {
-        throw new TypeError(
-          '--overwrite, --min-bytes, and --expected-bytes require --save-as <name>',
-        );
-      }
-      if (saveAsName !== undefined) {
-        const saveAs: Record<string, unknown> = { name: saveAsName };
-        if (overwrite !== undefined) saveAs.overwrite = overwrite;
-        if (minBytesRaw !== undefined) {
-          saveAs.minBytes = parseNumberFlag('--min-bytes', minBytesRaw);
-        }
-        if (expectedBytesRaw !== undefined) {
-          saveAs.expectedBytes = parseNumberFlag('--expected-bytes', expectedBytesRaw);
-        }
-        toolArgs.saveAs = saveAs;
-      }
+      applySaveAsFlags(ctx.flags, toolArgs, { allowEncoding: false });
       ctx.assertNoRemainingFlags('fetch');
       return { kind: 'tool', toolName: 'browser_fetch', toolArgs, sourceCommand: 'fetch' };
     },

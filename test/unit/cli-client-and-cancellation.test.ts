@@ -18,7 +18,7 @@ import {
   formatCommandHelp,
   runCliSubcommand,
 } from '../../src/cli/index.ts';
-import { validateDaemonStartFlags } from '../../src/cli/server-args.ts';
+import { validateDaemonStartFlags } from '../../src/daemon/server-args.ts';
 import { main } from '../../src/cli/main.ts';
 import { BrowserSessionManager } from '../../src/mcp/manager.ts';
 import { encodePng } from '../../src/mcp/png.ts';

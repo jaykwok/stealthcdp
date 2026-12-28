@@ -10,7 +10,7 @@ import * as rootApi from '../src/index.ts';
 import * as rawApi from '../src/raw/index.ts';
 import * as testingApi from '../src/testing/index.ts';
 
-const INTERNAL_MCP_EXPORTS = new Set(['debounceSessionChanges', 'serveBrowserMcpDualEra']);
+const INTERNAL_MCP_EXPORTS = new Set<string>();
 
 const ROOT = resolve(import.meta.dirname, '..');
 const EXPECTED_GUIDES = [

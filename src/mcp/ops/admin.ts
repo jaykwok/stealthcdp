@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import { checkedInputPolicy, cloneInputPolicy, type InputPolicy } from '../../input/behavior.ts';
 import type { Environment } from '../../page/tab.ts';
 import { DispatchLedger, type ToolExecution } from '../execution.ts';
@@ -140,7 +140,7 @@ export async function opAdmin(
   timeout: number,
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   validateAdminCommand(ops, cmd);
   const { session, guardAction, principal } = ops;
   const config = session.options;

@@ -1,11 +1,11 @@
-import { waitUntilSchema } from '../../mcp/ops/index.ts';
+import { WAIT_UNTIL_VALUES } from '../../runtime/validation.ts';
 import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from '../flags/connection.ts';
 import { applyNavExpectFlags, NAV_WAIT_HELP_OPTIONS, NAV_WAIT_VALUE } from '../flags/condition.ts';
 import { POST_SNAP_VALUE, takePostSnapshotFlags } from '../flags/snapshot.ts';
 import { pickFlags, takeBoolFlag, takeStringFlag } from '../parse.ts';
 import type { CommandDefinition } from '../types.ts';
 
-const WAIT_UNTIL_CHOICES = waitUntilSchema.unwrap().options.join('|');
+const WAIT_UNTIL_CHOICES = WAIT_UNTIL_VALUES.join('|');
 const NAV_BOOL = [...CONN_BOOL] as const;
 const OPEN_VALUE = [
   ...CONN_VALUE,

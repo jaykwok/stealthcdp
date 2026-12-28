@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import { StaleElementError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';
 import type { Tab } from '../../page/tab.ts';
@@ -30,7 +30,7 @@ export async function attachSnapshot(
     expectModal?: { modal: ActiveModalSummary; frameId: string };
     waitStep: () => WaitOptions;
   },
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, defaultIncludeBoxes } = ops;
   const req = opts.snapshot;
   if (!req.enabled || tab.closed || session.dialog(tab.id)) return result(data);
@@ -272,7 +272,7 @@ export async function opSnapshot(
   signal: AbortSignal,
   exec: ToolExecution,
   validated?: ValidatedSnapshotArgs,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { frameTarget, effectiveRequestedMode, root, filters } =
     validated ?? validateSnapshotArgs(args);
   const { session, defaultIncludeBoxes } = ops;

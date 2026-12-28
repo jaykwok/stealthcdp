@@ -1,9 +1,9 @@
 import { DisconnectedError } from '../errors.ts';
+import { DEFAULT_MAX_CONCURRENT_TABS } from '../runtime/validation.ts';
 import { abortReason, positiveInt } from '../utils.ts';
 import { OperationQueue } from './queue.ts';
 
-/** Default bounded tab concurrency per browser in MCP / CLI server mode. */
-export const DEFAULT_MAX_CONCURRENT_TABS = 4;
+export { DEFAULT_MAX_CONCURRENT_TABS };
 
 /** Per-operation handle decoupling caller return from background cleanup release. */
 export interface OperationHandle {

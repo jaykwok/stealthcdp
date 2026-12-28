@@ -1,4 +1,4 @@
-import { scriptArgSchema } from '../../mcp/ops/index.ts';
+import { validateScriptArgValue } from '../../runtime/validation.ts';
 import {
   isPlainObject,
   parseNumberFlag,
@@ -37,13 +37,15 @@ export const SCRIPT_VALUE = [
 
 export const SCRIPT_MULTI = ['--arg-kv', '--arg-text'] as const;
 
-function applySaveAsFlags(
+export function applySaveAsFlags(
   flags: Map<string, string | boolean>,
   toolArgs: Record<string, unknown>,
+  options: { allowEncoding?: boolean } = {},
 ): void {
+  const allowEncoding = options.allowEncoding ?? true;
   const saveAsName = takeStringFlag(flags, '--save-as');
   const overwrite = takeBoolFlag(flags, '--overwrite');
-  const encoding = takeStringFlag(flags, '--encoding');
+  const encoding = allowEncoding ? takeStringFlag(flags, '--encoding') : undefined;
   const minBytesRaw = takeStringFlag(flags, '--min-bytes');
   const expectedBytesRaw = takeStringFlag(flags, '--expected-bytes');
   if (
@@ -54,7 +56,9 @@ function applySaveAsFlags(
     saveAsName === undefined
   ) {
     throw new TypeError(
-      '--overwrite, --encoding, --min-bytes, and --expected-bytes require --save-as <name>',
+      allowEncoding
+        ? '--overwrite, --encoding, --min-bytes, and --expected-bytes require --save-as <name>'
+        : '--overwrite, --min-bytes, and --expected-bytes require --save-as <name>',
     );
   }
   if (saveAsName !== undefined) {
@@ -174,12 +178,6 @@ export async function applyScriptExecutionFlags(
   }
 
   if (finalArg !== undefined) {
-    const checked = scriptArgSchema.safeParse(finalArg);
-    if (!checked.success) {
-      throw new RangeError(
-        checked.error.issues[0]?.message ?? `Invalid arg value for stealthcdp ${cmd}`,
-      );
-    }
-    toolArgs.arg = checked.data;
+    toolArgs.arg = validateScriptArgValue(finalArg);
   }
 }

@@ -1,4 +1,4 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
+import type { OpResult } from '../../runtime/result.ts';
 import type { Element } from '../../dom/element.ts';
 import { query } from '../../dom/query.ts';
 import { StaleElementError } from '../../errors.ts';
@@ -32,7 +32,7 @@ export async function opTabs(
     verbose?: boolean;
   } = {},
   signal: AbortSignal,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { filter, tag, onlyOwned, onlyCurrentConnection, verbose } = {
     filter: options.filter,
     tag: options.tag,
@@ -109,7 +109,7 @@ export async function opFind(
   signal: AbortSignal,
   exec: ToolExecution,
   validated?: ValidatedFindArgs,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { normalizedTarget, frameTarget } = validated ?? validateFindArgs(args);
   const { session } = ops;
   const tab = await exec.boundedSignal(
@@ -182,7 +182,7 @@ export async function opRead(
   args: { tabId?: string; refs: readonly string[] },
   signal: AbortSignal,
   exec: ToolExecution,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session } = ops;
   const tab = await exec.boundedSignal(
     (resolveSignal) => session.resolveTab(args.tabId, resolveSignal),
@@ -218,7 +218,7 @@ export async function opWaitStructured(
   signal: AbortSignal,
   exec: ToolExecution,
   validated?: ValidatedWaitArgs,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { normalizedCondition } = validated ?? validateWaitArgs(args);
   const tab = await exec.boundedSignal(
     (resolveSignal) => ops.session.resolveTab(args.tabId, resolveSignal),

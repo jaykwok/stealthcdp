@@ -1,4 +1,4 @@
-import { waitForEnum } from '../../mcp/ops/index.ts';
+import { WAIT_FOR_VALUES } from '../../runtime/validation.ts';
 import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from '../flags/connection.ts';
 import {
   FRAME_HELP_OPTIONS,
@@ -23,7 +23,7 @@ import {
 } from '../parse.ts';
 import type { CliPlan, CommandContext, CommandDefinition } from '../types.ts';
 
-const WAIT_FOR_CHOICES = waitForEnum.options.join('|');
+const WAIT_FOR_CHOICES = WAIT_FOR_VALUES.join('|');
 const VALID_MOUSE_BUTTONS = new Set<string>(['left', 'middle', 'right']);
 const ACT_TOP_BOOL = [...CONN_BOOL] as const;
 const ACT_TOP_VALUE = [

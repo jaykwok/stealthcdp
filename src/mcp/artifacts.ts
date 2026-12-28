@@ -13,14 +13,10 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HARDLINK_UNSUPPORTED } from '../browser/download.ts';
 import { readBoundedRegularFile, removeTempFile, writeExclusiveFile } from '../fs-utils.ts';
+import { normalizePathForCompare } from '../runtime/script-paths.ts';
 
 const MAX_TEXT_FILE_CHARS = 100_000;
 const MAX_TEXT_FILE_BYTES = 400_000;
-
-function normalizePathForCompare(p: string): string {
-  const resolved = resolve(p);
-  return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-}
 
 /** Ensures `dir` exists and returns its canonical realpath, checking `checkAbort` between syscalls. */
 export async function resolveContainedDownloadDir(

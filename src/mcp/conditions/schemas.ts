@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { EditableChildTarget } from '../../dom/browser-runtime.ts';
+import { LOAD_STATE_VALUES } from '../../runtime/validation.ts';
 import type { Element } from '../../dom/element.ts';
 import type { Frame } from '../../page/frames.ts';
 import type { DispatchLedger } from '../execution.ts';
@@ -24,13 +25,7 @@ export type PageLoadState =
   'interactive' | 'complete' | 'domcontentloaded' | 'load' | 'networkidle';
 
 const waitStateSchema = z.enum(['attached', 'visible', 'enabled', 'hidden', 'detached']);
-export const loadStateSchema = z.enum([
-  'interactive',
-  'complete',
-  'domcontentloaded',
-  'load',
-  'networkidle',
-]);
+export const loadStateSchema = z.enum(LOAD_STATE_VALUES);
 
 const modalObjectSchema = z.strictObject({
   name: z.string().min(1).max(500).optional(),

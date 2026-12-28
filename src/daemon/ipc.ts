@@ -61,6 +61,65 @@ export async function isTransientBusyPipeEnoent(
   return (await windowsNamedPipeExists(pipePath)) !== false;
 }
 
+export interface NdjsonLineReaderOptions {
+  readonly maxBytes: number;
+  readonly isClosed: () => boolean;
+  readonly onFrame: (parsed: unknown) => void;
+  readonly onOverflow: () => void;
+  readonly onInvalidJson: () => void;
+}
+
+/**
+ * Creates a bounded newline-delimited JSON chunk reader shared by daemon RPC server and client.
+ */
+export function createNdjsonLineReader(options: NdjsonLineReaderOptions): {
+  onData: (chunk: Buffer) => void;
+  reset: () => void;
+} {
+  let lineBuf: Buffer = Buffer.alloc(0);
+  const reset = () => {
+    lineBuf = Buffer.alloc(0);
+  };
+  const onData = (chunk: Buffer): void => {
+    if (options.isClosed()) return;
+    let start = 0;
+    for (;;) {
+      const nl = chunk.indexOf(10, start);
+      if (nl < 0) {
+        const tail = chunk.subarray(start);
+        if (lineBuf.length + tail.length > options.maxBytes) {
+          options.onOverflow();
+          return;
+        }
+        if (tail.length > 0) {
+          lineBuf = lineBuf.length ? Buffer.concat([lineBuf, tail]) : Buffer.from(tail);
+        }
+        return;
+      }
+      const part = chunk.subarray(start, nl);
+      if (lineBuf.length + part.length > options.maxBytes) {
+        options.onOverflow();
+        return;
+      }
+      const full = lineBuf.length ? Buffer.concat([lineBuf, part]) : part;
+      lineBuf = Buffer.alloc(0);
+      start = nl + 1;
+      const text = full.toString('utf8').trim();
+      if (!text) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        options.onInvalidJson();
+        return;
+      }
+      options.onFrame(parsed);
+      if (options.isClosed()) return;
+    }
+  };
+  return { onData, reset };
+}
+
 /** Validates that `path` is a local Unix domain socket or local Windows named pipe path. */
 export function localPath(path: string): void {
   if (process.platform === 'win32') {

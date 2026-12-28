@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
-import type { CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
+import type { OpResult } from './result.ts';
 import { abortPageFetch, pageFetchBlob } from '../dom/browser-runtime.ts';
 import { EvaluationError, FetchCancelledError, TimeoutError } from '../errors.ts';
 import { decodeStrictBase64 } from '../fs-utils.ts';
@@ -10,6 +10,12 @@ import type { Frame } from '../page/frames.ts';
 import { releaseRemoteObjects, throwEvaluationException } from '../page/runtime.ts';
 import type { Tab } from '../page/tab.ts';
 import { abortReason, bounded, MAX_TIMEOUT } from '../utils.ts';
+import {
+  MAX_REJECT_CONTENT_TYPES,
+  normalizeRejectContentTypes,
+  type FrameLocator,
+  type FrameTarget,
+} from './validation.ts';
 import { DispatchLedger, type ToolExecution } from '../mcp/execution.ts';
 import {
   ArtifactSaveError,
@@ -20,9 +26,10 @@ import {
   validateSaveArtifactOptions,
   type SaveArtifactOptions,
 } from '../mcp/scripts.ts';
-import type { FrameLocator, FrameTarget } from '../mcp/policy.ts';
 import { assertDocumentPin, captureDocumentPin, validateFrameTarget } from '../mcp/targets.ts';
 import { result, toolError, type McpOpsContext } from '../mcp/ops/schemas.ts';
+
+export { normalizeRejectContentTypes };
 
 const DEFAULT_INLINE_FETCH_MAX_BYTES = 262_144;
 const MAX_FETCH_BODY_LENGTH = 1_048_576;
@@ -92,9 +99,6 @@ export const fetchSaveAsSchema = z
 
 export const fetchBodySchema = z.string().max(MAX_FETCH_BODY_LENGTH);
 
-const MIME_PATTERN_RE = /^[a-z0-9!#$&^_.+-]+\/(?:\*|[a-z0-9!#$&^_.+-]+)$/;
-export const MAX_REJECT_CONTENT_TYPES = 20;
-
 export const fetchRejectContentTypesSchema = z
   .array(z.string().trim().min(1).max(200))
   .min(1)
@@ -102,35 +106,6 @@ export const fetchRejectContentTypesSchema = z
   .describe(
     'Reject responses matching any MIME type or type/* pattern before reading body or writing to disk (case-insensitive)',
   );
-
-/**
- * Validates and normalizes `rejectContentTypes` entries to deduplicated lowercase MIME types
- * (`type/subtype` or `type/*`).
- */
-export function normalizeRejectContentTypes(
-  input: readonly string[] | undefined,
-): readonly string[] | undefined {
-  if (input === undefined) return undefined;
-  if (!Array.isArray(input) || input.length === 0) {
-    throw new TypeError('rejectContentTypes must contain at least one MIME type');
-  }
-  if (input.length > MAX_REJECT_CONTENT_TYPES) {
-    throw new RangeError(
-      `rejectContentTypes supports at most ${MAX_REJECT_CONTENT_TYPES} MIME types`,
-    );
-  }
-  const unique = new Set<string>();
-  for (const raw of input) {
-    const base = raw.split(';')[0]?.trim().toLowerCase() ?? '';
-    if (!base || !MIME_PATTERN_RE.test(base) || raw.includes(';')) {
-      throw new TypeError(
-        `Invalid MIME pattern in rejectContentTypes: ${JSON.stringify(raw)} (use "type/subtype" or "type/*")`,
-      );
-    }
-    unique.add(base);
-  }
-  return [...unique];
-}
 
 /**
  * Parses a safe single-segment filename from a `Content-Disposition` header (RFC 5987 `filename*`
@@ -348,7 +323,7 @@ export async function opFetch(
   signal: AbortSignal,
   exec: ToolExecution,
   validated?: ValidatedFetchArgs,
-): Promise<CallToolResult> {
+): Promise<OpResult> {
   const { session, guardAction } = ops;
   const config = session.options;
   const ledger = new DispatchLedger();

@@ -19,7 +19,7 @@ import {
   SERVER_BOOL_FLAGS,
   SERVER_VALUE_FLAGS,
   validateDaemonStartFlags,
-} from '../../src/cli/server-args.ts';
+} from '../../src/daemon/server-args.ts';
 import { main, SERVER_HELP } from '../../src/cli/main.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';

@@ -1,4 +1,13 @@
-import type { ClearSiteDataResult } from './browser/context.ts';
+import type { Protocol } from 'devtools-protocol';
+
+export interface ClearSiteDataResult {
+  /** Deleted cookies, without their values. */
+  cookies: Array<Pick<Protocol.Network.Cookie, 'name' | 'domain' | 'path' | 'partitionKey'>>;
+  /** Origins whose storage was cleared. */
+  origins: string[];
+  /** Target IDs of the tabs and pages that were closed or blanked. */
+  tabs: string[];
+}
 export class StealthCdpError extends Error {
   override name = 'StealthCdpError';
 }

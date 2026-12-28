@@ -11,6 +11,21 @@ export function abortReason(signal: AbortSignal): Error {
     ? signal.reason
     : new DOMException(String(signal.reason ?? 'Aborted'), 'AbortError');
 }
+const PROXY_PROTOCOLS = [
+  'http:',
+  'https:',
+  'socks:',
+  'socks4:',
+  'socks4a:',
+  'socks5:',
+  'socks5h:',
+] as const;
+
+/** Whether a URL protocol is supported for browser or forwarder proxy configuration. */
+export function isProxyProtocol(protocol: string): boolean {
+  return (PROXY_PROTOCOLS as readonly string[]).includes(protocol);
+}
+
 /** Largest delay a Node.js timer supports; larger values fire after 1 ms instead. */
 export const MAX_TIMEOUT = 2 ** 31 - 1;
 export function timeoutValue(value: number, name = 'timeout'): number {

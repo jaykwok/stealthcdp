@@ -1,19 +1,21 @@
-import type { CallToolResult } from '@modelcontextprotocol/server';
 import { bounded } from '../utils.ts';
 import { ToolExecution } from '../mcp/execution.ts';
 import type { BrowserSessionManager } from '../mcp/manager.ts';
 import {
   resolveToolsetPolicy,
   type BrowserActionContext,
+  type BrowserMcpExtension,
   type RunBrowserOptions,
   type RunScheduleOptions,
 } from '../mcp/policy.ts';
 import { toolError, type McpOpsContext } from '../mcp/ops/schemas.ts';
+import { resolveActiveExtensions } from './config.ts';
 import {
   resolveAgentToolNames,
   type OperationReqContext,
   type RuntimeOperationRunner,
 } from './operations.ts';
+import type { OpResult } from './result.ts';
 
 export interface CreateRunnerOptions {
   readonly manager: BrowserSessionManager;
@@ -21,11 +23,11 @@ export interface CreateRunnerOptions {
   readonly leaseId: string;
   readonly connectionId?: string;
   readonly handoffAvailable: boolean;
-  readonly compatibleSchemas: boolean;
 }
 
 export interface BuiltRuntimeRunner extends RuntimeOperationRunner {
   readonly activeTools: readonly string[];
+  readonly activeExtensions: ReadonlySet<BrowserMcpExtension>;
   readonly inLease: <T>(task: () => Promise<T>) => Promise<T>;
 }
 
@@ -34,12 +36,17 @@ export interface BuiltRuntimeRunner extends RuntimeOperationRunner {
  * `runWithProgress`, and `guardAction`) used identically by both direct daemon RPC and MCP.
  */
 export function createRuntimeExecutionRunner(options: CreateRunnerOptions): BuiltRuntimeRunner {
-  const { manager, principal, leaseId, connectionId, handoffAvailable, compatibleSchemas } =
-    options;
+  const { manager, principal, leaseId, connectionId, handoffAvailable } = options;
   const session = manager.session(principal, leaseId);
   const config = session.options;
   const { toolset: effectiveToolset, effectiveReadOnly } = resolveToolsetPolicy(config);
-  const activeTools = resolveAgentToolNames(effectiveToolset, config, handoffAvailable);
+  const activeExtensions = resolveActiveExtensions(effectiveToolset, config, handoffAvailable);
+  const activeTools = resolveAgentToolNames(
+    effectiveToolset,
+    config,
+    handoffAvailable,
+    activeExtensions,
+  );
 
   const limit = manager.limits.operationTimeout;
   const defaultToolTimeout = Math.min(config.defaultTimeout ?? 10_000, limit);
@@ -99,7 +106,7 @@ export function createRuntimeExecutionRunner(options: CreateRunnerOptions): Buil
 
   const runTool = async (
     context: OperationReqContext,
-    task: (signal: AbortSignal, exec: ToolExecution) => Promise<CallToolResult>,
+    task: (signal: AbortSignal, exec: ToolExecution) => Promise<OpResult>,
     opts?: {
       mode?: RunScheduleOptions['mode'];
       tabId?: string;
@@ -108,9 +115,9 @@ export function createRuntimeExecutionRunner(options: CreateRunnerOptions): Buil
       interrupt?: boolean;
       timeout?: number;
       label?: string;
-      onError?: (error: unknown) => CallToolResult;
+      onError?: (error: unknown) => OpResult;
     },
-  ): Promise<CallToolResult> => {
+  ): Promise<OpResult> => {
     const exec = new ToolExecution({
       timeout: opts?.timeout,
       signal: context.signal,
@@ -169,8 +176,8 @@ export function createRuntimeExecutionRunner(options: CreateRunnerOptions): Buil
     ops,
     toolset: effectiveToolset,
     handoffAvailable,
-    compatibleSchemas,
     activeTools,
+    activeExtensions,
     inLease,
     runTool,
     runInterrupt,

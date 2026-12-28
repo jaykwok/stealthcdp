@@ -25,7 +25,7 @@ import {
   parseServerArgs,
   resolveDaemonExtensionFlags,
   validateDaemonStartFlags,
-} from '../../src/cli/server-args.ts';
+} from '../../src/daemon/server-args.ts';
 import { resolveAgentToolNames } from '../../src/mcp/agent-tools.ts';
 import { runCliSubcommand } from '../../src/cli/index.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';

@@ -5,9 +5,9 @@ import type { Frame } from '../page/frames.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
 import { abortReason, delay } from '../utils.ts';
+import { inputBlockedCause } from '../runtime/input-errors.ts';
 import {
   actWaitOutcomes,
-  inputBlockedCause,
   type ActFinalizeContext,
   type ActSummary,
   type DownloadEntry,

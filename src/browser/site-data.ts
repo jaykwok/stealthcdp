@@ -1,5 +1,6 @@
 import type { Protocol } from 'devtools-protocol';
-import { ClearSiteDataError, StealthCdpError } from '../errors.ts';
+import { ClearSiteDataError, type ClearSiteDataResult, StealthCdpError } from '../errors.ts';
+export type { ClearSiteDataResult } from '../errors.ts';
 import type { Frame } from '../page/frames.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
@@ -47,15 +48,6 @@ export interface ClearSiteDataOptions extends WaitOptions {
    * temporary tab still open at the deadline closes after the call returns.
    */
   timeout?: number;
-}
-
-export interface ClearSiteDataResult {
-  /** Deleted cookies, without their values. */
-  cookies: Array<Pick<Protocol.Network.Cookie, 'name' | 'domain' | 'path' | 'partitionKey'>>;
-  /** Origins whose storage was cleared. */
-  origins: string[];
-  /** Target IDs of the tabs and pages that were closed or blanked. */
-  tabs: string[];
 }
 
 export interface SiteDataHost {

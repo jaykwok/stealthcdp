@@ -7,8 +7,8 @@ import {
   type BrowserMcpOptions,
   type BrowserMcpToolset,
 } from '../mcp/policy.ts';
-import { DEFAULT_OPERATION_TIMEOUT_MS, defaultMcpLaunchOptions } from '../mcp/auth.ts';
-import { DEFAULT_MAX_CONCURRENT_TABS } from '../mcp/scheduler.ts';
+import { defaultMcpLaunchOptions } from '../mcp/auth.ts';
+import { DEFAULT_MAX_CONCURRENT_TABS, DEFAULT_OPERATION_TIMEOUT_MS } from './validation.ts';
 import { PACKAGE } from '../version.ts';
 
 /** Default extensions enabled in `agent` mode when `extensions` is omitted (low schema overhead). */

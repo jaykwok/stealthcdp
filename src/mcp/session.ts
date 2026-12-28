@@ -141,7 +141,8 @@ export {
   type WindowOpenEntry,
 } from './policy.ts';
 /** @internal */
-export { actWaitOutcomes, inputBlockedCause } from './policy.ts';
+export { actWaitOutcomes } from './policy.ts';
+export { inputBlockedCause } from '../runtime/input-errors.ts';
 export type {
   ActiveModalSummary,
   Box,
@@ -667,7 +668,7 @@ export class BrowserMcpSession {
         await this.getBrowser(signal);
         return false;
       }
-      if (this.effectiveReadOnly || this.effectiveToolset === 'inspect') {
+      if (this.effectiveReadOnly) {
         throw new DisconnectedError(
           'Browser disconnected; restart the read-only MCP session to reconnect',
         );
@@ -680,7 +681,7 @@ export class BrowserMcpSession {
       this.pendingRecovery = false;
       return false;
     }
-    if (this.effectiveReadOnly || this.effectiveToolset === 'inspect') {
+    if (this.effectiveReadOnly) {
       await this.getBrowser(signal);
       return false;
     }

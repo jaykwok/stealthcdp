@@ -3,7 +3,7 @@ import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { MCP_PROTOCOL_VERSION, MCP_SUPPORTED_VERSIONS, PACKAGE } from '../version.ts';
-import { parseServerArgs, SERVER_VALUE_FLAGS } from './server-args.ts';
+import { parseServerArgs, SERVER_VALUE_FLAGS } from '../daemon/server-args.ts';
 import {
   CLI_SUBCOMMANDS,
   COMMAND_SPECS,

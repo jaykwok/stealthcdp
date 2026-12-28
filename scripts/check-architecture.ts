@@ -239,7 +239,6 @@ try {
     leaseId: lease.id,
     connectionId: 'arch-conn',
     handoffAvailable: false,
-    compatibleSchemas: true,
   });
   const ops = createRuntimeOperations(runner);
   const opNames = new Set(ops.map((o) => o.name));

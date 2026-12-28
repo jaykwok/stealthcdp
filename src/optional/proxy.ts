@@ -1,17 +1,6 @@
 import { Server } from 'proxy-chain';
-const PROXY_PROTOCOLS = [
-  'http:',
-  'https:',
-  'socks:',
-  'socks4:',
-  'socks4a:',
-  'socks5:',
-  'socks5h:',
-] as const;
-/** Whether a URL protocol is supported for browser or forwarder proxy configuration. */
-export function isProxyProtocol(protocol: string): boolean {
-  return (PROXY_PROTOCOLS as readonly string[]).includes(protocol);
-}
+import { isProxyProtocol } from '../utils.ts';
+export { isProxyProtocol } from '../utils.ts';
 /** Authenticated HTTP(S)/SOCKS upstreams are delegated to a maintained proxy implementation. */
 export class ProxyForwarder {
   private closing?: Promise<void>;

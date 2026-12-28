@@ -7,12 +7,8 @@ import {
   type McpHttpHandler,
   type McpServer,
 } from '@modelcontextprotocol/server';
-import {
-  BROWSER_RESOURCE_URIS,
-  createBrowserMcpServer,
-  debounceSessionChanges,
-  type BrowserMcpBinding,
-} from './server.ts';
+import { createBrowserMcpServer, type BrowserMcpBinding } from './server.ts';
+import { BROWSER_RESOURCE_URIS, debounceSessionChanges } from './internal.ts';
 import { BrowserSessionManager, LeaseError, type BrowserSessionManagerOptions } from './manager.ts';
 import { observeStream, readJsonBody } from './body.ts';
 import {
@@ -331,6 +327,7 @@ function httpService(options: BrowserMcpHttpOptions): {
       ...binding,
       skipResourceBroadcast: true,
       advertiseDualEra: true,
+      transportAlreadyGated: true,
     };
     const modern = createMcpHandler(() => createBrowserMcpServer({}, modernBinding, 'modern'), {
       legacy: 'reject',
