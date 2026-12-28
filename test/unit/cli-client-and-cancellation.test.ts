@@ -20,8 +20,8 @@ import {
 } from '../../src/cli/index.ts';
 import { validateDaemonStartFlags } from '../../src/daemon/server-args.ts';
 import { main } from '../../src/cli/main.ts';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
-import { encodePng } from '../../src/mcp/png.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
+import { encodePng } from '../../src/runtime/png.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { removeTree } from '../../src/utils.ts';

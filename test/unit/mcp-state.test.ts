@@ -14,7 +14,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { readState, writeState } from '../../src/mcp/state.ts';
+import { readState, writeState } from '../../src/runtime/state.ts';
 
 test('storage state rejects traversal and hard links, and replaces regular files atomically', async () => {
   const root = await mkdtemp(join(tmpdir(), 'stealthcdp-state-'));

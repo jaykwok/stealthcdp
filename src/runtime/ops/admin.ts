@@ -1,4 +1,4 @@
-import type { OpResult } from '../../runtime/result.ts';
+import type { OpResult } from '../result.ts';
 import { checkedInputPolicy, cloneInputPolicy, type InputPolicy } from '../../input/behavior.ts';
 import type { Environment } from '../../page/tab.ts';
 import { DispatchLedger, type ToolExecution } from '../execution.ts';

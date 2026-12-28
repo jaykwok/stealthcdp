@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { EditableChildTarget } from '../../dom/browser-runtime.ts';
-import { LOAD_STATE_VALUES } from '../../runtime/validation.ts';
+import { LOAD_STATE_VALUES } from '../validation.ts';
 import type { Element } from '../../dom/element.ts';
 import type { Frame } from '../../page/frames.ts';
 import type { DispatchLedger } from '../execution.ts';

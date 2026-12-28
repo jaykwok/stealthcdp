@@ -13,13 +13,13 @@ import {
   normalizeCondition,
   verifyExpectation,
   waitForDocumentCondition,
-} from '../../src/mcp/conditions/index.ts';
+} from '../../src/runtime/conditions/index.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,
   type BrowserSessionManagerOptions,
 } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { EventHub } from '../../src/utils.ts';
 import { expect } from '../fixtures/expect.ts';

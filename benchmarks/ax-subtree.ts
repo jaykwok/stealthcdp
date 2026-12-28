@@ -1,6 +1,6 @@
 // Bounded semantic experiment, never a production fallback or a completeness claim.
 import assert from 'node:assert/strict';
-import { BrowserMcpSession } from '../src/mcp/session.ts';
+import { BrowserMcpSession } from '../src/runtime/session.ts';
 import { fixtureServer } from '../test/fixtures/server.ts';
 
 const results: unknown[] = [];

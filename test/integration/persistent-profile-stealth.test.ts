@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { Browser } from '../../src/index.ts';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { poll, removeTree } from '../../src/utils.ts';
 import { serve } from '../fixtures/serve.ts';

@@ -2,16 +2,16 @@ import { z } from 'zod';
 import { DisconnectedError, TimeoutError } from '../errors.ts';
 import type { Tab } from '../page/tab.ts';
 import type { WaitOptions } from '../utils.ts';
-import type { ToolExecution } from '../mcp/execution.ts';
+import type { ToolExecution } from './execution.ts';
 import {
   AGENT_MCP_TOOLS,
   INSPECT_MCP_TOOLS,
   type BrowserMcpExtension,
   type RunBrowserOptions,
   type RunScheduleOptions,
-} from '../mcp/policy.ts';
-import { buildActExpectSchema, conditionSchema } from '../mcp/conditions/index.ts';
-import { frameIdSchema, frameLocatorSchema, locatorSchema, refSchema } from '../mcp/targets.ts';
+} from './policy.ts';
+import { buildActExpectSchema, conditionSchema } from './conditions/index.ts';
+import { frameIdSchema, frameLocatorSchema, locatorSchema, refSchema } from './targets.ts';
 import {
   actSnapshotSchema,
   assertClonedSessionSourceCurrent,
@@ -71,9 +71,9 @@ import {
   type ClonedSessionStorage,
   type DeferredOpenerSnapshot,
   type McpOpsContext,
-} from '../mcp/ops/index.ts';
-import { buildSingleStepSchema } from '../mcp/steps/index.ts';
-import { opScreenshot, resolveScreenshotOptions } from '../mcp/screenshot.ts';
+} from './ops/index.ts';
+import { buildSingleStepSchema } from './steps/index.ts';
+import { opScreenshot, resolveScreenshotOptions } from './screenshot.ts';
 import { resolveActiveExtensions } from './config.ts';
 import {
   fetchBodySchema,

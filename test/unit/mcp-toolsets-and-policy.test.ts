@@ -15,7 +15,7 @@ import {
   INSPECT_MCP_TOOLS,
   type BrowserSessionManagerOptions,
 } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import {

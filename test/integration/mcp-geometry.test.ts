@@ -3,7 +3,7 @@ import { expect } from '../fixtures/expect.ts';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import { decodePng } from '../../src/mcp/png.ts';
+import { decodePng } from '../../src/runtime/png.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 import { poll } from '../../src/utils.ts';
 

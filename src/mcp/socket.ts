@@ -12,7 +12,7 @@ import {
   type JSONRPCMessage,
   type Transport,
 } from '@modelcontextprotocol/server';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
+import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../runtime/manager.ts';
 import { createBrowserMcpServer } from './server.ts';
 import { serveBrowserMcpDualEra } from './internal.ts';
 import {
@@ -21,7 +21,7 @@ import {
   positiveMs,
   resolveDerivedSocketWriteTimeout,
   validateCredentials,
-} from './auth.ts';
+} from '../runtime/auth.ts';
 import { positiveInt } from '../utils.ts';
 import { PACKAGE } from '../version.ts';
 import {

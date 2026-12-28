@@ -13,25 +13,25 @@ import { Browser } from '../../src/browser/browser.ts';
 import { Element } from '../../src/dom/element.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { buildAgentMcpInstructions } from '../../src/mcp/agent-tools.ts';
-import { prepareBatch } from '../../src/mcp/ops/index.ts';
-import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
+import { prepareBatch } from '../../src/runtime/ops/index.ts';
+import { BrowserScheduler } from '../../src/runtime/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
-import { buildSingleStepSchema } from '../../src/mcp/steps/index.ts';
-import { decodePng, encodePng, MAX_PIXELS } from '../../src/mcp/png.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
+import { buildSingleStepSchema } from '../../src/runtime/steps/index.ts';
+import { decodePng, encodePng, MAX_PIXELS } from '../../src/runtime/png.ts';
 import {
   MAX_INLINE_SCREENSHOT_BYTES,
   parseImageDimensions,
   resolveScreenshotOptions,
-} from '../../src/mcp/screenshot.ts';
-import { drawMarks, markedScreenshot } from '../../src/mcp/marks.ts';
+} from '../../src/runtime/screenshot.ts';
+import { drawMarks, markedScreenshot } from '../../src/runtime/marks.ts';
 import { parseDOMSnapshot } from '../../src/dom/snapshot.ts';
 import {
   diffSnapshots,
   extractDocumentLayout,
   frameGeometry,
   renderSnapshot,
-} from '../../src/mcp/snapshot/index.ts';
+} from '../../src/runtime/snapshot/index.ts';
 
 function pixels(width: number, height: number) {
   const data = new Uint8Array(width * height * 4);

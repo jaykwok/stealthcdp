@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
 import { buildCliPlan } from '../../src/cli/index.ts';
 import { readElementStateInPage } from '../../src/dom/browser-runtime.ts';
-import { renderReadItems } from '../../src/mcp/format.ts';
+import { renderReadItems } from '../../src/runtime/format.ts';
 import {
   applySnapshotNodeValue,
   diffSnapshots,
@@ -14,7 +14,7 @@ import {
   snapshotCacheKeyFromOptions,
   type Snapshot,
   type SnapshotNode,
-} from '../../src/mcp/snapshot/index.ts';
+} from '../../src/runtime/snapshot/index.ts';
 import {
   createAgentFixture,
   layoutMetrics,

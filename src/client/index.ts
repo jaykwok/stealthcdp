@@ -27,7 +27,7 @@ import {
   type RuntimeConfigDiff,
 } from '../runtime/config.ts';
 import type { FetchOpArgs } from '../runtime/fetch.ts';
-import type { SaveArtifactOptions } from '../mcp/scripts.ts';
+import type { SaveArtifactOptions } from '../runtime/scripts.ts';
 import { delay, MAX_TIMEOUT, positiveInt, positiveTimeout } from '../utils.ts';
 
 export type {

@@ -18,8 +18,8 @@ import {
   createBrowserMcpServer,
   type BrowserSessionManagerOptions,
 } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
-import { selectNodes } from '../../src/mcp/snapshot/index.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
+import { selectNodes } from '../../src/runtime/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import {
   createAgentFixture,

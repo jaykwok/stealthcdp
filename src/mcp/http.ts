@@ -9,8 +9,12 @@ import {
 } from '@modelcontextprotocol/server';
 import { createBrowserMcpServer, type BrowserMcpBinding } from './server.ts';
 import { BROWSER_RESOURCE_URIS, debounceSessionChanges } from './internal.ts';
-import { BrowserSessionManager, LeaseError, type BrowserSessionManagerOptions } from './manager.ts';
-import { observeStream, readJsonBody } from './body.ts';
+import {
+  BrowserSessionManager,
+  LeaseError,
+  type BrowserSessionManagerOptions,
+} from '../runtime/manager.ts';
+import { observeStream, readJsonBody } from '../runtime/body.ts';
 import {
   MCP_COMPATIBLE_VERSIONS,
   MCP_PROTOCOL_VERSION,
@@ -18,7 +22,7 @@ import {
   unsupportedVersionRejection,
 } from './protocol.ts';
 import { serveFetch } from './serve.ts';
-import { handoffResponse } from './handoff.ts';
+import { handoffResponse } from '../runtime/handoff.ts';
 import {
   DEFAULT_OPERATION_TIMEOUT_MS,
   jsonError,
@@ -26,7 +30,7 @@ import {
   positiveMs,
   resolveDerivedHttpTimeouts,
   validateCredentials,
-} from './auth.ts';
+} from '../runtime/auth.ts';
 import { positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserMcpHttpOptions {

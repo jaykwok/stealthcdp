@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { BrowserSessionManager } from '../mcp/manager.ts';
+import type { BrowserSessionManager } from './manager.ts';
 import { createRuntimeOperations, type RuntimeOperation } from './operations.ts';
 import {
   readRuntimeResource,

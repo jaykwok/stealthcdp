@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import type { Tab } from '../../src/page/tab.ts';
 import { EventHub } from '../../src/utils.ts';
 

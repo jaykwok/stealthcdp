@@ -21,12 +21,15 @@ import { acquireProfileLock, BrowserProcess } from '../../src/browser/launcher.t
 import { Element } from '../../src/dom/element.ts';
 import { ActionBlockedError, ProfileInUseError, TimeoutError } from '../../src/errors.ts';
 import { InputActionError, InputBehavior, InputBlockedError } from '../../src/input/behavior.ts';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
-import { BrowserPool } from '../../src/mcp/pool.ts';
-import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
-import { McpRegistry } from '../../src/mcp/registry.ts';
+import {
+  BrowserSessionManager,
+  type BrowserSessionManagerOptions,
+} from '../../src/runtime/manager.ts';
+import { BrowserPool } from '../../src/runtime/pool.ts';
+import { BrowserScheduler } from '../../src/runtime/scheduler.ts';
+import { McpRegistry } from '../../src/runtime/registry.ts';
 import { createBrowserMcpServer, toolError } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { WebSocketTransport } from '../../src/transport/websocket.ts';
 import assert from 'node:assert/strict';

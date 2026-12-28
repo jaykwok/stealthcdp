@@ -5,8 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
 import { buildCliPlan } from '../../src/cli/index.ts';
-import { McpRegistry } from '../../src/mcp/registry.ts';
-import type { Snapshot } from '../../src/mcp/snapshot/index.ts';
+import { McpRegistry } from '../../src/runtime/registry.ts';
+import type { Snapshot } from '../../src/runtime/snapshot/index.ts';
 import { removeTree } from '../../src/utils.ts';
 import {
   createAgentFixture,

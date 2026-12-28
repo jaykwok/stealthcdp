@@ -1,4 +1,4 @@
-import type { OpResult } from '../../runtime/result.ts';
+import type { OpResult } from '../result.ts';
 import { ActionabilityError, StaleElementError, TimeoutError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';
 import type { Tab } from '../../page/tab.ts';

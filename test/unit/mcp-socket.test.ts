@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/client';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
 import { socketAuthExchange } from '../../src/daemon/ipc.ts';
 import { poll } from '../../src/utils.ts';
 import {

@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { expect } from '../fixtures/expect.ts';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
 import { poll } from '../../src/utils.ts';
 import { serve } from '../fixtures/serve.ts';

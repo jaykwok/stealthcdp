@@ -1,4 +1,4 @@
-import type { OpResult } from '../../runtime/result.ts';
+import type { OpResult } from '../result.ts';
 import {
   ActionBlockedError,
   ActionabilityError,

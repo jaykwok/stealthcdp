@@ -1,7 +1,7 @@
 import { sanitizeDownloadFilename } from '../browser/download.ts';
 import { writeFileAtomic } from '../fs-utils.ts';
 import type { Tab } from '../page/tab.ts';
-import type { OpResult } from '../runtime/result.ts';
+import type { OpResult } from './result.ts';
 import {
   expectedFormatForExtension,
   MAX_ARCHIVE_SCREENSHOT_BYTES,
@@ -12,7 +12,7 @@ import {
   type ScreenshotArgs,
   type ScreenshotFormat,
   type ScreenshotPreset,
-} from '../runtime/screenshot-options.ts';
+} from './screenshot-options.ts';
 import { bounded, type WaitOptions } from '../utils.ts';
 import { assertDirectDownloadDest, resolveContainedDownloadDir } from './artifacts.ts';
 import type { ToolExecution } from './execution.ts';

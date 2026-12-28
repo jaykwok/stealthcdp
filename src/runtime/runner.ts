@@ -1,14 +1,14 @@
 import { bounded } from '../utils.ts';
-import { ToolExecution } from '../mcp/execution.ts';
-import type { BrowserSessionManager } from '../mcp/manager.ts';
+import { ToolExecution } from './execution.ts';
+import type { BrowserSessionManager } from './manager.ts';
 import {
   resolveToolsetPolicy,
   type BrowserActionContext,
   type BrowserMcpExtension,
   type RunBrowserOptions,
   type RunScheduleOptions,
-} from '../mcp/policy.ts';
-import { toolError, type McpOpsContext } from '../mcp/ops/schemas.ts';
+} from './policy.ts';
+import { toolError, type McpOpsContext } from './ops/schemas.ts';
 import { resolveActiveExtensions } from './config.ts';
 import {
   resolveAgentToolNames,

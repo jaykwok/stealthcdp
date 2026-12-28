@@ -99,7 +99,7 @@ import {
 } from './snapshot/index.ts';
 import { TabLifecycleTracker, type NewTabAttributionScope } from './tab-lifecycle.ts';
 import { EnrichedStepError } from './targets.ts';
-import { ClientScopeTracker } from '../runtime/scope.ts';
+import { ClientScopeTracker } from './scope.ts';
 
 export {
   AGENT_EXTENSION_TOOLS,
@@ -142,7 +142,7 @@ export {
 } from './policy.ts';
 /** @internal */
 export { actWaitOutcomes } from './policy.ts';
-export { inputBlockedCause } from '../runtime/input-errors.ts';
+export { inputBlockedCause } from './input-errors.ts';
 export type {
   ActiveModalSummary,
   Box,

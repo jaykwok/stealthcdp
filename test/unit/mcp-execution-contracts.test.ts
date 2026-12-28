@@ -8,10 +8,10 @@ import { test } from 'node:test';
 import { Element } from '../../src/dom/element.ts';
 import { TimeoutError } from '../../src/errors.ts';
 import { writeFileAtomic } from '../../src/fs-utils.ts';
-import { DispatchLedger, ToolExecution } from '../../src/mcp/execution.ts';
-import { McpRegistry } from '../../src/mcp/registry.ts';
-import { saveEvaluateArtifact } from '../../src/mcp/scripts.ts';
-import { readState, writeState } from '../../src/mcp/state.ts';
+import { DispatchLedger, ToolExecution } from '../../src/runtime/execution.ts';
+import { McpRegistry } from '../../src/runtime/registry.ts';
+import { saveEvaluateArtifact } from '../../src/runtime/scripts.ts';
+import { readState, writeState } from '../../src/runtime/state.ts';
 import {
   createAgentFixture,
   makeAxButton,

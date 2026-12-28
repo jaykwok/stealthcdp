@@ -16,14 +16,17 @@ import {
 import { ActionBlockedError, ActionabilityError } from '../../src/errors.ts';
 import { InputAction } from '../../src/input/action.ts';
 import { InputActionError, InputBehavior } from '../../src/input/behavior.ts';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
-import { encodePng } from '../../src/mcp/png.ts';
+import {
+  BrowserSessionManager,
+  type BrowserSessionManagerOptions,
+} from '../../src/runtime/manager.ts';
+import { encodePng } from '../../src/runtime/png.ts';
 import {
   createBrowserMcpServer,
   type BrowserActionContext,
   type SessionActivityStatus,
 } from '../../src/mcp/server.ts';
-import { renderSnapshot, selectNodes } from '../../src/mcp/snapshot/index.ts';
+import { renderSnapshot, selectNodes } from '../../src/runtime/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
 const reported = (reply: CallToolResult) => reply.structuredContent as Record<string, any>;

@@ -11,8 +11,8 @@ import { InputBehavior } from '../../src/input/behavior.ts';
 import { Keyboard, keyDefinition, parseChord } from '../../src/input/input.ts';
 import { acquireProfileLock } from '../../src/browser/launcher.ts';
 import { EventHub, MAX_TIMEOUT, timeoutValue } from '../../src/utils.ts';
-import { BrowserSessionManager, LeaseError } from '../../src/mcp/manager.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserSessionManager, LeaseError } from '../../src/runtime/manager.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import { removeTree } from '../../src/utils.ts';
 
 function fakeSession() {

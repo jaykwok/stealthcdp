@@ -26,12 +26,15 @@ import { BUILD_CLOSED_SHADOW_LOOKUP_BODY } from '../../src/dom/closed-shadow.ts'
 import { isInComposedTree } from '../../src/dom/browser-runtime.ts';
 import { Frame } from '../../src/page/frames.ts';
 import { InputBehavior } from '../../src/input/behavior.ts';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
-import { RemoteHandoff } from '../../src/mcp/handoff.ts';
-import { encodePng } from '../../src/mcp/png.ts';
+import {
+  BrowserSessionManager,
+  type BrowserSessionManagerOptions,
+} from '../../src/runtime/manager.ts';
+import { RemoteHandoff } from '../../src/runtime/handoff.ts';
+import { encodePng } from '../../src/runtime/png.ts';
 import { serveFetch } from '../../src/mcp/serve.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import { readState } from '../../src/mcp/state.ts';
+import { readState } from '../../src/runtime/state.ts';
 import { ScriptedChrome, type RecordedCommand } from '../../src/testing/index.ts';
 import { poll } from '../../src/utils.ts';
 

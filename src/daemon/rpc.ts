@@ -1,5 +1,5 @@
 import type { Socket } from 'node:net';
-import type { BrowserSessionManager } from '../mcp/manager.ts';
+import type { BrowserSessionManager } from '../runtime/manager.ts';
 import type { DaemonConcurrencyStats, EffectiveRuntimeConfig } from '../runtime/config.ts';
 import {
   createRuntimeDispatcher,

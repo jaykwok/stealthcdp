@@ -6,10 +6,10 @@ import { Network } from '../../src/page/network.ts';
 import type { Environment, Tab } from '../../src/page/tab.ts';
 import type { EventParams, Session } from '../../src/protocol/connection.ts';
 import { EventHub, delay, poll } from '../../src/utils.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import { NO_REPLY, ScriptedChrome } from '../../src/testing/index.ts';
 import { StealthCdpError, ProtocolError, TimeoutError } from '../../src/errors.ts';
-import type { BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
+import type { BrowserSessionManagerOptions } from '../../src/runtime/manager.ts';
 import { createLaunchedMcpFixture, reported } from '../fixtures/mcp-scripted.ts';
 
 const networkMcpFixture = (t: TestContext, options: BrowserSessionManagerOptions = {}) =>

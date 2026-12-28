@@ -7,11 +7,15 @@ import {
   type McpServer,
 } from '@modelcontextprotocol/server';
 import { z } from 'zod';
-import { waitForHandoff, type RemoteHandoffOptions } from './handoff.ts';
+import { waitForHandoff, type RemoteHandoffOptions } from '../runtime/handoff.ts';
 import { toMcpCallToolResult } from './internal.ts';
-import type { BrowserSessionManager } from './manager.ts';
-import { result as opResult, toolError as opToolError, writeAnnotations } from './ops/index.ts';
-import type { BrowserMcpSession } from './session.ts';
+import type { BrowserSessionManager } from '../runtime/manager.ts';
+import {
+  result as opResult,
+  toolError as opToolError,
+  writeAnnotations,
+} from '../runtime/ops/index.ts';
+import type { BrowserMcpSession } from '../runtime/session.ts';
 
 const result = (data: Record<string, unknown>, text?: string): CallToolResult =>
   toMcpCallToolResult(opResult(data, text));

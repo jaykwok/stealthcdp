@@ -19,8 +19,8 @@ import {
   createBrowserMcpServer,
   type BrowserSessionManagerOptions,
 } from '../../src/mcp/server.ts';
-import { BrowserMcpSession, type ActFinalizeContext } from '../../src/mcp/session.ts';
-import { classifyClickObservedChange, scrollReceipt } from '../../src/mcp/steps/index.ts';
+import { BrowserMcpSession, type ActFinalizeContext } from '../../src/runtime/session.ts';
+import { classifyClickObservedChange, scrollReceipt } from '../../src/runtime/steps/index.ts';
 import { createInputReport, ScriptedChrome } from '../../src/testing/index.ts';
 import { CONTROL, scriptDom } from '../fixtures/scripted-dom.ts';
 import {

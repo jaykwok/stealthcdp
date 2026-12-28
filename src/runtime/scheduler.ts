@@ -1,5 +1,5 @@
 import { DisconnectedError } from '../errors.ts';
-import { DEFAULT_MAX_CONCURRENT_TABS } from '../runtime/validation.ts';
+import { DEFAULT_MAX_CONCURRENT_TABS } from './validation.ts';
 import { abortReason, positiveInt } from '../utils.ts';
 import { OperationQueue } from './queue.ts';
 

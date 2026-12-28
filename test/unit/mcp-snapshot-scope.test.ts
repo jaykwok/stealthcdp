@@ -4,8 +4,8 @@ import type { Protocol } from 'devtools-protocol';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { Element } from '../../src/dom/element.ts';
-import { encodePng } from '../../src/mcp/png.ts';
-import { classifyClickObservedChange } from '../../src/mcp/steps/index.ts';
+import { encodePng } from '../../src/runtime/png.ts';
+import { classifyClickObservedChange } from '../../src/runtime/steps/index.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,
@@ -19,7 +19,7 @@ import {
   type Snapshot,
   type SnapshotLandmark,
   type SnapshotNode,
-} from '../../src/mcp/snapshot/index.ts';
+} from '../../src/runtime/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import {
   createAgentFixture,

@@ -4,8 +4,8 @@ import type { Protocol } from 'devtools-protocol';
 import { Element, TimeoutError } from '../../src/index.ts';
 import { ScriptedChrome, NO_REPLY, type RecordedCommand } from '../../src/testing/index.ts';
 import { delay } from '../../src/utils.ts';
-import { evaluateScript } from '../../src/mcp/evaluate.ts';
-import { DispatchLedger } from '../../src/mcp/execution.ts';
+import { evaluateScript } from '../../src/runtime/evaluate.ts';
+import { DispatchLedger } from '../../src/runtime/execution.ts';
 
 test('element evaluation selects a world without changing subsequent built-in probes', async () => {
   await using chrome = await ScriptedChrome.start();

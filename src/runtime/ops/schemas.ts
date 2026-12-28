@@ -7,9 +7,9 @@ import {
   TimeoutError,
 } from '../../errors.ts';
 import { InputActionError, InputBlockedError } from '../../input/behavior.ts';
-import { inputBlockedCause } from '../../runtime/input-errors.ts';
-import type { OpAnnotations, OpResult } from '../../runtime/result.ts';
-import { WAIT_FOR_VALUES, WAIT_UNTIL_VALUES } from '../../runtime/validation.ts';
+import { inputBlockedCause } from '../input-errors.ts';
+import type { OpAnnotations, OpResult } from '../result.ts';
+import { WAIT_FOR_VALUES, WAIT_UNTIL_VALUES } from '../validation.ts';
 import { STATE_NAME_RE } from '../auth.ts';
 import { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH } from '../evaluate.ts';
 import type { BrowserActionContext, FrameLocator } from '../policy.ts';

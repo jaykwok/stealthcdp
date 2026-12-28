@@ -2,9 +2,9 @@ import { test } from 'node:test';
 import { setImmediate as tick } from 'node:timers/promises';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
-import { OperationQueue } from '../../src/mcp/queue.ts';
-import { BrowserPool } from '../../src/mcp/pool.ts';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { OperationQueue } from '../../src/runtime/queue.ts';
+import { BrowserPool } from '../../src/runtime/pool.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
 import { createBrowserMcpHttpService } from '../../src/mcp/http.ts';
 
 const free = new AbortController().signal;

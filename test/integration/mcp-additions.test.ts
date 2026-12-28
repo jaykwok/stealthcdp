@@ -8,8 +8,8 @@ import { access, mkdtemp } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
-import type { Snapshot } from '../../src/mcp/snapshot/index.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
+import type { Snapshot } from '../../src/runtime/snapshot/index.ts';
 import { poll, removeTree } from '../../src/utils.ts';
 import { fixtureServer } from '../fixtures/server.ts';
 

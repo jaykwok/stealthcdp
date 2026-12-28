@@ -11,7 +11,7 @@ import {
   type CallToolResult,
 } from '@modelcontextprotocol/client';
 import { Browser, StaleElementError, type Tab } from '../src/index.ts';
-import { BrowserSessionManager } from '../src/mcp/manager.ts';
+import { BrowserSessionManager } from '../src/runtime/manager.ts';
 import { startBrowserMcpHttpServer, type BrowserMcpHttpServer } from '../src/mcp/http.ts';
 import {
   startBrowserMcpSocketServer,

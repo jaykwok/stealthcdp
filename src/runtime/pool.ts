@@ -5,7 +5,7 @@ import type { BrowserMcpOptions } from './policy.ts';
 import { OperationQueue } from './queue.ts';
 import { BrowserScheduler, DEFAULT_MAX_CONCURRENT_TABS } from './scheduler.ts';
 import { defaultMcpLaunchOptions, validateMcpProxyOption } from './auth.ts';
-import type { DaemonConcurrencyStats } from '../runtime/config.ts';
+import type { DaemonConcurrencyStats } from './config.ts';
 import { abortReason, bounded, positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserAllocation {

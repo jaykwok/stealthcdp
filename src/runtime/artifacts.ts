@@ -13,7 +13,7 @@ import {
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { HARDLINK_UNSUPPORTED } from '../browser/download.ts';
 import { readBoundedRegularFile, removeTempFile, writeExclusiveFile } from '../fs-utils.ts';
-import { normalizePathForCompare } from '../runtime/script-paths.ts';
+import { normalizePathForCompare } from './script-paths.ts';
 
 const MAX_TEXT_FILE_CHARS = 100_000;
 const MAX_TEXT_FILE_BYTES = 400_000;

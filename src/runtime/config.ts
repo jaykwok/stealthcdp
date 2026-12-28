@@ -1,13 +1,13 @@
 import { createHash } from 'node:crypto';
 import { resolve } from 'node:path';
-import type { BrowserSessionManagerOptions } from '../mcp/manager.ts';
+import type { BrowserSessionManagerOptions } from './manager.ts';
 import {
   resolveToolsetPolicy,
   type BrowserMcpExtension,
   type BrowserMcpOptions,
   type BrowserMcpToolset,
-} from '../mcp/policy.ts';
-import { defaultMcpLaunchOptions } from '../mcp/auth.ts';
+} from './policy.ts';
+import { defaultMcpLaunchOptions } from './auth.ts';
 import { DEFAULT_MAX_CONCURRENT_TABS, DEFAULT_OPERATION_TIMEOUT_MS } from './validation.ts';
 import { PACKAGE } from '../version.ts';
 

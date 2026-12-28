@@ -6,8 +6,8 @@ import {
   type BrowserMcpExtension,
   type BrowserMcpOptions,
   type BrowserMcpToolset,
-} from '../mcp/policy.ts';
-import type { BrowserSessionManagerOptions } from '../mcp/manager.ts';
+} from '../runtime/policy.ts';
+import type { BrowserSessionManagerOptions } from '../runtime/manager.ts';
 import type { LaunchOptions } from '../browser/launcher.ts';
 import {
   defaultMcpLaunchOptions,
@@ -16,7 +16,7 @@ import {
   resolveDerivedHttpTimeouts,
   resolveDerivedSocketWriteTimeout,
   validateMcpProxyOption,
-} from '../mcp/auth.ts';
+} from '../runtime/auth.ts';
 import {
   DAEMON_DEFAULT_EXTENSIONS,
   summarizeEffectiveConfig,

@@ -25,13 +25,13 @@ import {
   saveArtifactStream,
   saveEvaluateArtifact,
   STREAM_BINARY_CHUNK_BYTES,
-} from '../../src/mcp/scripts.ts';
+} from '../../src/runtime/scripts.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,
   type BrowserSessionManagerOptions,
 } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
 import {
   type AgentFixtureOptions,
   createAgentFixture,

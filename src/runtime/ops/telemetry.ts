@@ -1,4 +1,4 @@
-import type { OpResult } from '../../runtime/result.ts';
+import type { OpResult } from '../result.ts';
 import type { ToolExecution } from '../execution.ts';
 import { renderConsoleEntries, renderNetworkEntries } from '../format.ts';
 import { result, type McpOpsContext } from './schemas.ts';

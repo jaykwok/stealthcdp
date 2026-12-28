@@ -8,8 +8,8 @@ import { setImmediate as tick, setTimeout as sleep } from 'node:timers/promises'
 import { Client } from '@modelcontextprotocol/client';
 import { runCliSubcommand } from '../../src/cli/index.ts';
 import { DisconnectedError } from '../../src/errors.ts';
-import { OperationQueue } from '../../src/mcp/queue.ts';
-import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
+import { OperationQueue } from '../../src/runtime/queue.ts';
+import { BrowserScheduler } from '../../src/runtime/scheduler.ts';
 import {
   BrowserMcpSocketClientTransport,
   startBrowserMcpSocketServer,

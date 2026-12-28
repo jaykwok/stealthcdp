@@ -7,7 +7,7 @@ import type { Protocol } from 'devtools-protocol';
 import { decryptState, encryptState, StealthCdpError, type Tab } from '../../src/index.ts';
 import type { Browser } from '../../src/index.ts';
 import { decodeValue, encodeValue } from '../../src/browser/indexeddb.ts';
-import { readState, writeState } from '../../src/mcp/state.ts';
+import { readState, writeState } from '../../src/runtime/state.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
 const one = 'http://127.0.0.1:1000';

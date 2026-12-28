@@ -1,4 +1,4 @@
-import type { OpResult } from '../../runtime/result.ts';
+import type { OpResult } from '../result.ts';
 import type { Element } from '../../dom/element.ts';
 import { query } from '../../dom/query.ts';
 import { StaleElementError } from '../../errors.ts';

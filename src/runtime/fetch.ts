@@ -16,7 +16,7 @@ import {
   type FrameLocator,
   type FrameTarget,
 } from './validation.ts';
-import { DispatchLedger, type ToolExecution } from '../mcp/execution.ts';
+import { DispatchLedger, type ToolExecution } from './execution.ts';
 import {
   ArtifactSaveError,
   MAX_ARTIFACT_BYTES,
@@ -25,9 +25,9 @@ import {
   STREAM_BINARY_CHUNK_BYTES,
   validateSaveArtifactOptions,
   type SaveArtifactOptions,
-} from '../mcp/scripts.ts';
-import { assertDocumentPin, captureDocumentPin, validateFrameTarget } from '../mcp/targets.ts';
-import { result, toolError, type McpOpsContext } from '../mcp/ops/schemas.ts';
+} from './scripts.ts';
+import { assertDocumentPin, captureDocumentPin, validateFrameTarget } from './targets.ts';
+import { result, toolError, type McpOpsContext } from './ops/schemas.ts';
 
 export { normalizeRejectContentTypes };
 

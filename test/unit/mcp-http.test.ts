@@ -11,7 +11,7 @@ import { setImmediate as tick } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { createBrowserMcpHttpService, startBrowserMcpHttpServer } from '../../src/mcp/http.ts';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { runCliSubcommand } from '../../src/cli/index.ts';
 import { NavigationWatcher } from '../../src/page/navigation.ts';

@@ -8,7 +8,7 @@ import type { Element } from '../dom/element.ts';
 import { EvaluationError, StaleElementError } from '../errors.ts';
 import { budget, type WaitOptions } from '../utils.ts';
 import { DispatchLedger } from './execution.ts';
-import { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH } from '../runtime/validation.ts';
+import { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH } from './validation.ts';
 import { ArtifactSaveError, STREAM_BINARY_CHUNK_BYTES, type SavedArtifact } from './scripts.ts';
 
 export { MAX_ARGUMENT_LENGTH, MAX_SCRIPT_LENGTH };

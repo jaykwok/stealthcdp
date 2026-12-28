@@ -6,12 +6,12 @@ import type { InputPolicy } from '../input/behavior.ts';
 import type { DiagnoseEnvironmentOptions, GeoIPResolver } from '../page/diagnostics.ts';
 import type { Tab } from '../page/tab.ts';
 import type { SpaQuietOutcome } from '../dom/browser-runtime.ts';
-import { validateScriptDirIsolation } from '../runtime/script-paths.ts';
+import { validateScriptDirIsolation } from './script-paths.ts';
 import type { RemoteHandoffOptions } from './handoff.ts';
 import type { BrowserAllocation } from './pool.ts';
 
 export type { NewTabAttributionScope } from './tab-lifecycle.ts';
-export type { FrameLocator, FrameTarget } from '../runtime/validation.ts';
+export type { FrameLocator, FrameTarget } from './validation.ts';
 
 export type BrowserActionName =
   | 'open'

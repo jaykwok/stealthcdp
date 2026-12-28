@@ -7,8 +7,8 @@ import { promisify } from 'node:util';
 import { Client, InMemoryTransport, type CallToolResult } from '@modelcontextprotocol/client';
 import { Browser } from '../src/index.ts';
 import { BrowserSessionManager, createBrowserMcpServer } from '../src/mcp/server.ts';
-import { BrowserMcpSession } from '../src/mcp/session.ts';
-import type { BrowserScheduler } from '../src/mcp/scheduler.ts';
+import { BrowserMcpSession } from '../src/runtime/session.ts';
+import type { BrowserScheduler } from '../src/runtime/scheduler.ts';
 import { serve } from '../test/fixtures/serve.ts';
 
 // Run explicitly; benchmarks are not correctness tests or performance promises.

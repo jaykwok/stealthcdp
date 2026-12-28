@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import type { OpResult } from '../../runtime/result.ts';
+import type { OpResult } from '../result.ts';
 import type { Element } from '../../dom/element.ts';
 import { StaleElementError, TimeoutError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';

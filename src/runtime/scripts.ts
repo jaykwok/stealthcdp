@@ -14,7 +14,7 @@ import {
   resolvePathWithAncestorRealpath,
   validateScriptDirIsolation,
   validateScriptFilePath,
-} from '../runtime/script-paths.ts';
+} from './script-paths.ts';
 import {
   assertDirectDownloadDest,
   commitStagedFile,

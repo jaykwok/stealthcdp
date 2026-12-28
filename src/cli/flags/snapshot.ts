@@ -1,6 +1,6 @@
-import { parseSnapshotRoot } from '../../mcp/snapshot/query.ts';
-import type { SnapshotMode, SnapshotRootInput } from '../../mcp/snapshot/types.ts';
-import { MAX_SNAPSHOT_VALUE_CHARS } from '../../mcp/snapshot/values.ts';
+import { parseSnapshotRoot } from '../../runtime/snapshot/query.ts';
+import type { SnapshotMode, SnapshotRootInput } from '../../runtime/snapshot/types.ts';
+import { MAX_SNAPSHOT_VALUE_CHARS } from '../../runtime/snapshot/values.ts';
 import { parseJsonFlag, pickFlags, takeBoolFlag, takeStringFlag } from '../parse.ts';
 import { takeFrameFlags } from './locator.ts';
 

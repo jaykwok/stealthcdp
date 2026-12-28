@@ -29,12 +29,12 @@ import {
 import { resolveAgentToolNames } from '../../src/mcp/agent-tools.ts';
 import { runCliSubcommand } from '../../src/cli/index.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
-import { readState } from '../../src/mcp/state.ts';
+import { readState } from '../../src/runtime/state.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { removeTree } from '../../src/utils.ts';
 import { PACKAGE } from '../../src/version.ts';
 import type { Protocol } from 'devtools-protocol';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
 import { renderNpmReadme } from '../../scripts/npm-readme.ts';
 import { layoutMetrics, makeAxButton, makeLayoutSnapshot } from '../fixtures/mcp-scripted.ts';
 

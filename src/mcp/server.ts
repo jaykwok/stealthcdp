@@ -27,9 +27,9 @@ export {
   type McpProtocolProfile,
 } from './protocol.ts';
 import { z } from 'zod';
-import { AGENT_MCP_TOOLS, BrowserMcpSession, resolveToolsetPolicy } from './session.ts';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from './manager.ts';
-import type { RemoteHandoffOptions } from './handoff.ts';
+import { AGENT_MCP_TOOLS, BrowserMcpSession, resolveToolsetPolicy } from '../runtime/session.ts';
+import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../runtime/manager.ts';
+import type { RemoteHandoffOptions } from '../runtime/handoff.ts';
 import { registerHandoffTool } from './handoff-tool.ts';
 import {
   BROWSER_RESOURCE_URIS,
@@ -37,8 +37,8 @@ import {
   serveBrowserMcpDualEra,
   toMcpCallToolResult,
 } from './internal.ts';
-import { toolError as opToolError } from './ops/index.ts';
-export type { SnapshotMode } from './snapshot/types.ts';
+import { toolError as opToolError } from '../runtime/ops/index.ts';
+export type { SnapshotMode } from '../runtime/snapshot/types.ts';
 export {
   AGENT_EXTENSION_TOOLS,
   AGENT_MCP_TOOLS,
@@ -50,7 +50,7 @@ export {
   type AgentMcpToolName,
   type BrowserMcpToolName,
   type InspectMcpToolName,
-} from './session.ts';
+} from '../runtime/session.ts';
 import {
   buildAgentMcpInstructions,
   registerAgentTools,
@@ -103,13 +103,17 @@ export type {
   ReadRefItem,
   RoleQuery,
   RefMeta,
-} from './session.ts';
-export type { SavedArtifact, SaveArtifactOptions } from './scripts.ts';
-export type { LegendEntry, MarkedScreenshotOptions } from './marks.ts';
+} from '../runtime/session.ts';
+export type { SavedArtifact, SaveArtifactOptions } from '../runtime/scripts.ts';
+export type { LegendEntry, MarkedScreenshotOptions } from '../runtime/marks.ts';
 export { ActionBlockedError } from '../errors.ts';
-export { BrowserSessionManager, LeaseError } from './manager.ts';
-export type { BrowserSessionManagerOptions, BrowserLease } from './manager.ts';
-export type { RemoteHandoffAudit, RemoteHandoffOptions, HandoffEndReason } from './handoff.ts';
+export { BrowserSessionManager, LeaseError } from '../runtime/manager.ts';
+export type { BrowserSessionManagerOptions, BrowserLease } from '../runtime/manager.ts';
+export type {
+  RemoteHandoffAudit,
+  RemoteHandoffOptions,
+  HandoffEndReason,
+} from '../runtime/handoff.ts';
 
 export interface BrowserMcpBinding {
   manager: BrowserSessionManager;

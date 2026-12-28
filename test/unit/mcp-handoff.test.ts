@@ -4,10 +4,10 @@ import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { Browser } from '../../src/browser/browser.ts';
-import { framePoint, RemoteHandoff, type RemoteHandoffAudit } from '../../src/mcp/handoff.ts';
+import { framePoint, RemoteHandoff, type RemoteHandoffAudit } from '../../src/runtime/handoff.ts';
 import { createBrowserMcpHttpService } from '../../src/mcp/http.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import type { BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
+import type { BrowserSessionManagerOptions } from '../../src/runtime/manager.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { poll } from '../../src/utils.ts';
 

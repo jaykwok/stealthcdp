@@ -14,7 +14,7 @@ import {
   type FrameTarget,
   type LocatorInput,
   type NormalizedLocator,
-} from '../runtime/validation.ts';
+} from './validation.ts';
 import type { RefMeta } from './registry.ts';
 import type { BrowserMcpSession } from './session.ts';
 

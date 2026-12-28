@@ -9,17 +9,17 @@ import { InMemoryTransport } from '@modelcontextprotocol/server';
 import { parseServerArgs } from '../../src/daemon/server-args.ts';
 import { Browser } from '../../src/browser/browser.ts';
 import { DisconnectedError, TimeoutError } from '../../src/errors.ts';
-import { BrowserSessionManager } from '../../src/mcp/manager.ts';
-import { BrowserPool } from '../../src/mcp/pool.ts';
+import { BrowserSessionManager } from '../../src/runtime/manager.ts';
+import { BrowserPool } from '../../src/runtime/pool.ts';
 import {
   BrowserScheduler,
   DEFAULT_MAX_CONCURRENT_TABS,
   LifecycleBarrier,
   WaitBudget,
-} from '../../src/mcp/scheduler.ts';
+} from '../../src/runtime/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
-import { TabLifecycleTracker } from '../../src/mcp/tab-lifecycle.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
+import { TabLifecycleTracker } from '../../src/runtime/tab-lifecycle.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import {
   createAgentFixture,

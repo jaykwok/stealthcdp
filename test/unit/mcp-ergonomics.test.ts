@@ -12,12 +12,15 @@ import { Browser } from '../../src/browser/browser.ts';
 import { Element } from '../../src/dom/element.ts';
 import { ActionabilityError, StaleElementError, TimeoutError } from '../../src/errors.ts';
 import { InputActionError } from '../../src/input/behavior.ts';
-import { BrowserSessionManager, type BrowserSessionManagerOptions } from '../../src/mcp/manager.ts';
-import { BrowserScheduler } from '../../src/mcp/scheduler.ts';
+import {
+  BrowserSessionManager,
+  type BrowserSessionManagerOptions,
+} from '../../src/runtime/manager.ts';
+import { BrowserScheduler } from '../../src/runtime/scheduler.ts';
 import { createBrowserMcpServer } from '../../src/mcp/server.ts';
-import { BrowserMcpSession } from '../../src/mcp/session.ts';
-import { encodePng } from '../../src/mcp/png.ts';
-import { renderSnapshot, selectNodes } from '../../src/mcp/snapshot/index.ts';
+import { BrowserMcpSession } from '../../src/runtime/session.ts';
+import { encodePng } from '../../src/runtime/png.ts';
+import { renderSnapshot, selectNodes } from '../../src/runtime/snapshot/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
 function deferred<T = void>() {

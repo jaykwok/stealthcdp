@@ -4,7 +4,7 @@ import { serveStdio, type StdioServerHandle } from '@modelcontextprotocol/server
 import { RUNTIME_STATIC_RESOURCES } from '../runtime/resources.ts';
 import type { OpResult } from '../runtime/result.ts';
 import { dualEraTransport } from './protocol.ts';
-import type { BrowserMcpSession } from './session.ts';
+import type { BrowserMcpSession } from '../runtime/session.ts';
 
 /** Lease-scoped MCP resource URIs broadcast on session changes. */
 export const BROWSER_RESOURCE_URIS = RUNTIME_STATIC_RESOURCES.map((r) => r.uri);

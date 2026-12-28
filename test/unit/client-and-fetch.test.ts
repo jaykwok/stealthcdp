@@ -681,7 +681,7 @@ test('RPC handles 4 MiB inline responses, isolates single-frame oversize errors 
 
 test('serveDaemonRpcConnection enforces single per-connection drain write deadline when socket backpressures', async (t) => {
   const { EventEmitter } = await import('node:events');
-  const { BrowserSessionManager } = await import('../../src/mcp/manager.ts');
+  const { BrowserSessionManager } = await import('../../src/runtime/manager.ts');
   const { serveDaemonRpcConnection } = await import('../../src/daemon/rpc.ts');
 
   const manager = new BrowserSessionManager();

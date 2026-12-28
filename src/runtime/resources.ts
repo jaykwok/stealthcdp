@@ -1,4 +1,4 @@
-import { BrowserMcpSession } from '../mcp/session.ts';
+import { BrowserMcpSession } from './session.ts';
 
 export interface RuntimeResourceDescriptor {
   readonly name: string;
