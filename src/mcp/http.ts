@@ -416,9 +416,9 @@ function httpService(options: BrowserMcpHttpOptions): {
           })();
         },
         async cancel(reason) {
+          finish();
           abort.abort(reason);
           await reader.cancel(reason).catch(() => {});
-          finish();
         },
       },
       { highWaterMark: bufferLimit, size: (chunk) => chunk?.byteLength ?? 0 },

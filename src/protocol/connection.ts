@@ -574,14 +574,19 @@ export class Connection {
     }
   }
   /** @internal Track the continuation that may start independent detach cleanup. */
-  async detachAttachment(id: string, options: WaitOptions): Promise<void> {
+  async detachAttachment(
+    id: string,
+    options: WaitOptions,
+    onFallbackCleanup?: (cleanup: Promise<void>) => void,
+  ): Promise<void> {
     this.cleanupCount++;
     try {
       await this.root.sendWith('Target.detachFromTarget', options, { sessionId: id });
     } catch (error) {
       // A missing attachment is already detached.
       if (isAttachmentGone(error)) return;
-      void this.cleanupAttachment(id);
+      const cleanup = this.cleanupAttachment(id);
+      onFallbackCleanup?.(cleanup);
       throw error;
     } finally {
       this.cleanupCount--;

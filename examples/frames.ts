@@ -10,7 +10,7 @@ const server = createServer((req, res) => {
     );
     return;
   }
-  res.end('<!doctype html><h1>Parent</h1><iframe src="/child"></iframe>');
+  res.end(`<!doctype html><h1>Parent</h1><iframe src="http://localhost:${port}/child"></iframe>`);
 });
 await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
 const { port } = server.address() as AddressInfo;

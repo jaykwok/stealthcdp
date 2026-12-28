@@ -1,12 +1,18 @@
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { chmod, lstat, mkdir, readdir, readFile, realpath, rm } from 'node:fs/promises';
+import { chmod, lstat, mkdir, readFile, realpath, rm } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isPidAlive, removeIfUnchanged, writeExclusiveFile, writeFileAtomic } from '../fs-utils.ts';
 import { abortReason, delay } from '../utils.ts';
-import { isOwnerOnlyRealDir, socketAuthExchange } from '../daemon/ipc.ts';
+import {
+  hasErrnoCode,
+  isOwnerOnlyRealDir,
+  isTransientBusyPipeEnoent,
+  socketAuthExchange,
+  WIN_BUSY_PIPE_RETRY_DELAYS_MS,
+} from '../daemon/ipc.ts';
 import {
   diffEffectiveConfigs,
   isDaemonConcurrencyStats,
@@ -50,8 +56,6 @@ export interface CliConnectionFlags {
 const EMPTY_LOCK_GRACE_MS = 2_000;
 const LOCK_STALE_MS = 30_000;
 const RECLAIM_STALE_MS = 10_000;
-const WIN_PIPE_PREFIX = '\\\\.\\pipe\\';
-const WIN_BUSY_PIPE_RETRY_DELAYS_MS = [80, 160, 320, 320] as const;
 
 function daemonDir(): string {
   if (process.platform === 'win32') {
@@ -102,11 +106,16 @@ async function readDaemonRecord(): Promise<DaemonRecord | undefined> {
   return raw && isPidAlive(raw.pid) ? raw : undefined;
 }
 
-async function waitForPidExit(pid: number, timeoutMs: number): Promise<boolean> {
+async function waitForPidExit(
+  pid: number,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<boolean> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    signal?.throwIfAborted();
     if (!isPidAlive(pid)) return true;
-    await delay(40);
+    await delay(40, signal);
   }
   return !isPidAlive(pid);
 }
@@ -267,59 +276,12 @@ async function writeDaemonStateAtomically(record: DaemonRecord): Promise<void> {
   if (process.platform !== 'win32') await chmod(statePath, 0o600).catch(() => {});
 }
 
-function hasErrnoCode(error: unknown, targetCode: string): boolean {
-  let cur: unknown = error;
-  for (let depth = 0; cur && typeof cur === 'object' && depth < 5; depth++) {
-    if ((cur as NodeJS.ErrnoException).code === targetCode) return true;
-    cur = (cur as { cause?: unknown }).cause;
-  }
-  return false;
-}
-
 function isEndpointDefinitelyGone(error: unknown): boolean {
   return (
     hasErrnoCode(error, 'ENOENT') ||
     hasErrnoCode(error, 'ECONNREFUSED') ||
     hasErrnoCode(error, 'ENOTSOCK')
   );
-}
-
-function isWindowsNamedPipePath(pipePath: string): boolean {
-  return process.platform === 'win32' && pipePath.toLowerCase().startsWith(WIN_PIPE_PREFIX);
-}
-
-/**
- * Checks whether a Windows named pipe still exists in `\\.\pipe\`.
- * On Windows, libuv translates `ERROR_PIPE_BUSY` on a saturated pipe server into `ENOENT`,
- * so checking pipe existence distinguishes a busy live daemon from a genuinely dead endpoint.
- * Matches both top-level names and AppContainer-namespaced entries (`...\<pipeName>`).
- */
-async function windowsNamedPipeExists(pipePath: string): Promise<boolean | undefined> {
-  if (!isWindowsNamedPipePath(pipePath)) return undefined;
-  const target = pipePath.slice(WIN_PIPE_PREFIX.length).toLowerCase();
-  if (!target) return undefined;
-  try {
-    const names = await readdir(WIN_PIPE_PREFIX);
-    const suffix = `\\${target}`;
-    return names.some((name) => {
-      const lower = name.toLowerCase();
-      return lower === target || lower.endsWith(suffix);
-    });
-  } catch {
-    return undefined;
-  }
-}
-
-async function isTransientBusyPipeEnoent(
-  pipePath: string,
-  error: unknown,
-  pid?: number,
-): Promise<boolean> {
-  if (!isWindowsNamedPipePath(pipePath) || !hasErrnoCode(error, 'ENOENT')) return false;
-  if (pid !== undefined && !isPidAlive(pid)) return false;
-  // Only a confirmed `false` proves the pipe is absent; both `true` (pipe exists & busy) and
-  // `undefined` (pipe enumeration failed, e.g. EACCES) avoid misclassifying a live daemon as dead.
-  return (await windowsNamedPipeExists(pipePath)) !== false;
 }
 
 function isSocketTimeoutError(error: unknown): boolean {
@@ -338,13 +300,19 @@ async function requestDaemonShutdown(
   conn: Pick<CliConnectionOverride, 'path' | 'token'>,
   timeoutMs = 2000,
   pidHint?: number,
+  signal?: AbortSignal,
 ): Promise<{ acked: boolean; pid?: number; reason?: 'dead' | 'timeout' | 'rejected' }> {
+  if (signal?.aborted) throw abortReason(signal);
   for (let attempt = 0; attempt <= WIN_BUSY_PIPE_RETRY_DELAYS_MS.length; attempt++) {
+    if (signal?.aborted) throw abortReason(signal);
     try {
       const { socket, reply } = await socketAuthExchange(
         conn.path,
         { type: 'stealthcdp-auth', token: conn.token, action: 'shutdown' },
         timeoutMs,
+        undefined,
+        undefined,
+        signal,
       );
       socket.destroy();
       const acked = reply !== null && reply.type === 'stealthcdp-auth' && reply.shutdown === true;
@@ -358,10 +326,11 @@ async function requestDaemonShutdown(
         ...(!acked ? { reason: 'rejected' as const } : {}),
       };
     } catch (error) {
+      if (signal?.aborted) throw abortReason(signal);
       if (await isTransientBusyPipeEnoent(conn.path, error, pidHint)) {
         const waitMs = WIN_BUSY_PIPE_RETRY_DELAYS_MS[attempt];
         if (waitMs !== undefined) {
-          await delay(waitMs);
+          await delay(waitMs, signal);
           continue;
         }
         return { acked: false, reason: 'timeout' };
@@ -439,13 +408,6 @@ async function probeSocketIdentity(
     }
   }
   return { status: 'unresponsive' };
-}
-
-async function probeSocketConnection(
-  conn: CliConnectionOverride,
-  options?: { pid?: number },
-): Promise<boolean> {
-  return (await probeSocketIdentity(conn, options)).status === 'alive';
 }
 
 async function chooseUnixSocketPath(statePath: string, libraryDir: string): Promise<string> {
@@ -529,6 +491,7 @@ async function spawnAndWaitDaemonLocked(
       env: { ...process.env, STEALTHCDP_MCP_TOKEN: token },
     },
   );
+  child.on('error', () => {});
   child.unref();
   if (!child.pid) throw new Error('Failed to start stealthcdp daemon');
   const record: DaemonRecord = {
@@ -552,9 +515,10 @@ async function spawnAndWaitDaemonLocked(
     let readyProbe: DaemonProbeResult | undefined;
     let exitedEarly = false;
     while (Date.now() < deadline) {
+      signal?.throwIfAborted();
       const probe = await probeSocketIdentity(
         { path: sockPath, token },
-        { pid: child.pid, retryBusyPipe: false },
+        { pid: child.pid, retryBusyPipe: false, signal },
       );
       if (probe.status === 'alive') {
         readyProbe = probe;
@@ -564,7 +528,7 @@ async function spawnAndWaitDaemonLocked(
         exitedEarly = true;
         break;
       }
-      await delay(80);
+      await delay(80, signal);
     }
     if (!readyProbe) {
       throw new Error(
@@ -573,6 +537,7 @@ async function spawnAndWaitDaemonLocked(
           : 'Timed out waiting for stealthcdp background daemon to listen',
       );
     }
+    signal?.throwIfAborted();
     await writeDaemonStateAtomically(record);
     return { record, probe: readyProbe };
   } catch (error) {
@@ -583,7 +548,9 @@ async function spawnAndWaitDaemonLocked(
 
 async function stopDaemonLocked(
   statePath: string,
+  signal?: AbortSignal,
 ): Promise<{ ok: true; stopped: boolean; previousPid?: number } | { ok: false; error: string }> {
+  signal?.throwIfAborted();
   const clearAndReturn = async (stopped: boolean, previousPid?: number) => {
     await rm(statePath, { force: true }).catch(() => {});
     return { ok: true as const, stopped, ...(previousPid !== undefined ? { previousPid } : {}) };
@@ -592,12 +559,22 @@ async function stopDaemonLocked(
   if (!raw || !isPidAlive(raw.pid)) return clearAndReturn(false);
   // Always shut down via the authenticated socket channel; never send an OS signal to an
   // unverified PID from a state file, because PIDs can be recycled between checks.
-  const shutdown = await requestDaemonShutdown({ path: raw.path, token: raw.token }, 2000, raw.pid);
+  const shutdown = await requestDaemonShutdown(
+    { path: raw.path, token: raw.token },
+    2000,
+    raw.pid,
+    signal,
+  );
   if (shutdown.acked) {
     const exited =
       shutdown.pid !== undefined
-        ? await waitForPidExit(shutdown.pid, 7000)
-        : !(await probeSocketConnection({ path: raw.path, token: raw.token }, { pid: raw.pid }));
+        ? await waitForPidExit(shutdown.pid, 7000, signal)
+        : (
+            await probeSocketIdentity(
+              { path: raw.path, token: raw.token },
+              { pid: raw.pid, signal },
+            )
+          ).status !== 'alive';
     if (exited) return clearAndReturn(true, shutdown.pid ?? raw.pid);
     return {
       ok: false,
@@ -605,7 +582,10 @@ async function stopDaemonLocked(
     };
   }
   if (shutdown.reason === 'dead') return clearAndReturn(false);
-  const probe = await probeSocketIdentity({ path: raw.path, token: raw.token }, { pid: raw.pid });
+  const probe = await probeSocketIdentity(
+    { path: raw.path, token: raw.token },
+    { pid: raw.pid, signal },
+  );
   if (probe.status === 'dead') return clearAndReturn(false);
   if (probe.status === 'unresponsive') {
     return {
@@ -786,7 +766,7 @@ export async function ensureDaemonWithConfig(
           };
         }
         signal?.throwIfAborted();
-        const stopped = await stopDaemonLocked(statePath);
+        const stopped = await stopDaemonLocked(statePath, signal);
         if (!stopped.ok) throw new Error(stopped.error);
         signal?.throwIfAborted();
         const { record, probe: newProbe } = await spawnAndWaitDaemonLocked(launchFlags, signal);
@@ -841,7 +821,11 @@ function stripOptionalJsonFlag(args: readonly string[], subcommand: string): str
   return rest;
 }
 
-export async function handleDaemonCommand(rest: readonly string[]): Promise<CliOutput> {
+export async function handleDaemonCommand(
+  rest: readonly string[],
+  signal?: AbortSignal,
+): Promise<CliOutput> {
+  signal?.throwIfAborted();
   const sub = rest[0] ?? 'status';
   const statePath = daemonStatePath();
   if (sub === 'status') {
@@ -853,7 +837,7 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
     }
     const rec = await readDaemonRecord();
     const probe = rec
-      ? await probeSocketIdentity({ path: rec.path, token: rec.token }, { pid: rec.pid })
+      ? await probeSocketIdentity({ path: rec.path, token: rec.token }, { pid: rec.pid, signal })
       : undefined;
     const info =
       rec && probe?.status === 'alive'
@@ -888,18 +872,21 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       throw error;
     }
     return withDaemonLock(async () => {
-      const outcome = await stopDaemonLocked(statePath);
+      const outcome = await stopDaemonLocked(statePath, signal);
       if (!outcome.ok) {
         return { exitCode: 1, stdout: '', stderr: outcome.error };
       }
       const data = { stopped: outcome.stopped };
       return { exitCode: 0, stdout: JSON.stringify(data), data };
-    });
+    }, signal);
   }
   if (sub === 'start') {
     const launchFlags = stripOptionalJsonFlag(rest.slice(1), 'start');
-    const rec = await ensureDaemon(launchFlags);
-    const probe = await probeSocketIdentity({ path: rec.path, token: rec.token }, { pid: rec.pid });
+    const rec = await ensureDaemon(launchFlags, { signal });
+    const probe = await probeSocketIdentity(
+      { path: rec.path, token: rec.token },
+      { pid: rec.pid, signal },
+    );
     const info = {
       running: true,
       pid: rec.pid,
@@ -907,6 +894,7 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       statePath,
       ...(probe.version !== undefined ? { version: probe.version } : {}),
       ...(probe.config !== undefined ? { config: probe.config } : {}),
+      ...(probe.concurrency !== undefined ? { concurrency: probe.concurrency } : {}),
     };
     return { exitCode: 0, stdout: JSON.stringify(info), data: info };
   }
@@ -924,7 +912,10 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
       }
       launchFlags.push(arg);
     }
-    const { result: ensured } = await ensureDaemonWithConfig(launchFlags, { restartOnMismatch });
+    const { result: ensured } = await ensureDaemonWithConfig(launchFlags, {
+      restartOnMismatch,
+      signal,
+    });
     const rendered = JSON.stringify(ensured);
     const ok = ensured.action !== 'mismatch';
     return {

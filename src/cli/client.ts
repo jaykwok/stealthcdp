@@ -105,8 +105,9 @@ async function callSingleTool(
         { cause: callError },
       );
     }
+    const code = (callError as { code?: unknown } | null)?.code;
     const msg = callError instanceof Error ? callError.message : String(callError);
-    if (/Tool .+ not found/i.test(msg)) {
+    if (code === -32601 || /Tool .+ not found/i.test(msg)) {
       throw formatMissingToolError(toolName, sourceCommand, toolArgs, callError);
     }
     throw callError;
@@ -120,7 +121,7 @@ export async function executeCliCommand(
 ): Promise<CliOutput> {
   const { plan, jsonOut } = built;
   if (plan.kind === 'daemon') {
-    return handleDaemonCommand(plan.rest);
+    return handleDaemonCommand(plan.rest, signal);
   }
 
   // Reject interactive elicitation handoff BEFORE touching daemon/connection.

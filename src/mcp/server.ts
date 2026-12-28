@@ -433,7 +433,7 @@ function createBrowserMcpServerInternal(
     .default(ops.defaultToolTimeout)
     .describe(`Milliseconds, at most ${ops.limit}`);
 
-  // Resources (shared across all toolsets via unified runtime resource reader)
+  // Lease-scoped resources served via the unified runtime resource reader.
   for (const desc of RUNTIME_STATIC_RESOURCES) {
     server.registerResource(
       desc.name,

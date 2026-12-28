@@ -400,7 +400,7 @@ export class Browser {
       });
     }
     this.workerAutoAttachPromise ??= this.cdp
-      .sendWith('Target.setAutoAttach', options, {
+      .send('Target.setAutoAttach', {
         autoAttach: true,
         waitForDebuggerOnStart: true,
         flatten: true,
@@ -413,7 +413,7 @@ export class Browser {
           throw error;
         },
       );
-    await this.workerAutoAttachPromise;
+    await bounded(this.workerAutoAttachPromise, options, 'Worker auto-attach');
   }
   private resolveWorkerEnvironment(info: Protocol.Target.TargetInfo): Environment {
     const workerOrigin = (() => {
@@ -746,11 +746,10 @@ export class Browser {
           throw new TimeoutError('Attaching a target cancelled: no remaining waiters');
         }
         entry.done = true;
-        if (!tab.closed) {
-          this.tabMap.set(info.targetId, tab);
-          tab.markReady();
-          this.tabCreated.emit(tab);
-        }
+        if (tab.closed) throw tab.session.closedError();
+        this.tabMap.set(info.targetId, tab);
+        tab.markReady();
+        this.tabCreated.emit(tab);
         return tab;
       } catch (e) {
         tab?.dispose();

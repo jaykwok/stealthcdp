@@ -4,6 +4,7 @@
 // redaction, and ensures Operation Registry completeness.
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { BrowserSessionManager } from '../src/mcp/manager.ts';
 import { AGENT_EXTENSION_TOOLS, AGENT_MCP_TOOLS } from '../src/mcp/policy.ts';
@@ -220,11 +221,12 @@ if (
 
 // 5. Operation Registry completeness: every non-handoff tool in AGENT_MCP_TOOLS + AGENT_EXTENSION_TOOLS
 //    must be registered by `createRuntimeOperations` under full permissions.
+const scratchRoot = join(tmpdir(), 'stealthcdp-arch-check');
 const manager = new BrowserSessionManager({
-  uploadDir: join(ROOT, 'src'),
-  downloadDir: join(ROOT, 'test-results'),
-  scriptDir: join(ROOT, 'scripts'),
-  stateDir: join(ROOT, 'dist'),
+  uploadDir: join(scratchRoot, 'uploads'),
+  downloadDir: join(scratchRoot, 'downloads'),
+  scriptDir: join(scratchRoot, 'scripts'),
+  stateDir: join(scratchRoot, 'state'),
   allowNetworkBody: true,
   allowConsoleRuntime: true,
   extensions: ['downloads', 'evaluate', 'fetch', 'run_script', 'network', 'console', 'admin'],

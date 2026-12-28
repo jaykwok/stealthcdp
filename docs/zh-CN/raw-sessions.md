@@ -88,7 +88,7 @@ try {
 
 - **`parseDOMSnapshot(snapshot, options)`**：将 `DOMSnapshot.captureSnapshot` 列式数组零拷贝封装为 `DOMSnapshotView`、`DOMSnapshotDocumentView` 与 `DOMSnapshotNodeView`，支持 CSS/设备像素换算。
 - **`hitTestPoint(session, x, y, options)`** 与 **`inspectScrollContext(session, target, options)`**：跨 open 与 closed Shadow DOM 执行坐标命中与滚动容器查询（`HitTestResult`、`ScrollContextInfo`）。
-- **`getNodeEventListeners(session, target, options)`**：基于隔离世界解析封装 `DOMDebugger.getEventListeners`（`NodeEventListener`）。
+- **`getNodeEventListeners(session, target, options)`**：封装 `DOMDebugger.getEventListeners`（`NodeEventListener`），默认解析只读主世界句柄以读取页面监听器（如需检查隔离世界监听器可显式传 `{ world }` 或 `{ executionContextId }`）。
 
 ```ts
 import {

@@ -126,8 +126,13 @@ export async function main(args: string[]): Promise<void> {
   const onError = (error: Error) => console.error('[stealthcdp]', error.message);
   let handle: { close(): Promise<void> } | undefined;
   let closing = false;
+  let shutdownRequested = false;
   const close = () => {
-    if (closing || !handle) return;
+    if (closing) return;
+    if (!handle) {
+      shutdownRequested = true;
+      return;
+    }
     closing = true;
     void handle.close().catch((error: unknown) => {
       console.error('[stealthcdp]', error);
@@ -176,6 +181,10 @@ export async function main(args: string[]): Promise<void> {
   } else {
     const { serveBrowserMcpStdio } = await import('../mcp/server.ts');
     handle = serveBrowserMcpStdio(options.browser, undefined, onError);
+  }
+  if (shutdownRequested) {
+    close();
+    return;
   }
   process.once('SIGINT', close);
   process.once('SIGTERM', close);

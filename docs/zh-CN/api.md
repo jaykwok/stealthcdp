@@ -11,6 +11,7 @@
 | `stealthcdp`            | 日常高层自动化：`Browser`、`BrowserContext`、`Tab`、`TabScope`、`Frame`、`Element`、`Locator`、`Network`、`Route`、`Download` 与状态加密         |
 | `stealthcdp/raw`        | 底层协议精细控制（`attach: 'none'`）：`Connection`、`Session`、`TargetSession`、`IsolatedWorldPool`、`InputScope`、`parseDOMSnapshot` 与命令守卫 |
 | `stealthcdp/testing`    | 零真实浏览器的确定性离线单元测试桩：`ScriptedChrome`、`NO_REPLY`、`createInputReport`                                                            |
+| `stealthcdp/client`     | 本地守护进程多路复用长连接 RPC 客户端：`connectDaemon`、`ensureDaemon`、`daemonStatus`、`DaemonClient`、`ToolCallError`                          |
 | `stealthcdp/mcp`        | 嵌入式 MCP 服务：`createBrowserMcpServer`、`BrowserSessionManager`、`BrowserMcpSession`、`serveBrowserMcpStdio`                                  |
 | `stealthcdp/mcp/http`   | 多租约鉴权 Streamable HTTP MCP 服务（`startBrowserMcpHttpServer`）                                                                               |
 | `stealthcdp/mcp/socket` | 本地 UNIX Socket / Windows 命名管道 MCP 传输（`startBrowserMcpSocketServer`、`BrowserMcpSocketClientTransport`）                                 |
@@ -148,13 +149,13 @@ if (checkout) {
 
 全部选择器均穿透 **open 与 closed Shadow DOM**，且不发送 `DOM.getDocument`：
 
-| 选择器写法                                           | 行为说明                                                |
-| ---------------------------------------------------- | ------------------------------------------------------- |
-| `'#email'` 或 `'//button[@type="submit"]'`           | 纯字符串自动区分 CSS 与 XPath（`/...`、`(//...`）       |
-| `{ css: 'my-app >>> custom-card >>> button' }`       | `>>>` 组合符逐层穿透 open / closed Shadow Root          |
-| `{ xpath: '//button[@type="submit"]' }`              | XPath 表达式查询                                        |
-| `{ text: 'Sign in', exact: true }`                   | 可见文本匹配（默认子串匹配，可开启 `exact: true`）      |
-| `{ role: 'button', name: 'Continue', exact: false }` | 原生 Chrome 无障碍树查询（`Accessibility.queryAXTree`） |
+| 选择器写法                                           | 行为说明                                                  |
+| ---------------------------------------------------- | --------------------------------------------------------- |
+| `'#email'`                                           | 纯字符串始终作为 CSS 选择器解析（支持 `>>>` 穿透 Shadow） |
+| `{ css: 'my-app >>> custom-card >>> button' }`       | `>>>` 组合符逐层穿透 open / closed Shadow Root            |
+| `{ xpath: '//button[@type="submit"]' }`              | XPath 表达式查询（须显式传 `{ xpath }`，不支持裸字符串）  |
+| `{ text: 'Sign in', exact: true }`                   | 可见文本匹配（默认子串匹配，可开启 `exact: true`）        |
+| `{ role: 'button', name: 'Continue', exact: false }` | 原生 Chrome 无障碍树查询（`Accessibility.getFullAXTree`） |
 
 动态页面优先使用 `tab.locator(...)`（`Locator`）：每次操作自动重新解析最新元素，支持链式调用（`locator()`、`filter({ visible, enabled, hasText, has })`、`first()`、`nth(i)`、`all()`、`count()`、`waitFor({ state })`）。
 

@@ -44,7 +44,7 @@ await using browser = await Browser.launch({
 
 - `move(x, y, options)` / `click(x, y, options)` / `down()` / `up()`：支持 `button`（`'left' | 'right' | 'middle'`）与 `clickCount`（双击传 `2`）。
 - `wheel(deltaX, deltaY, options)`：支持 `'trackpad'` 动量滚动与 `'wheel'` 离散刻度（含 `onNotch` 回调）。
-- `drag(from, to, steps?, options)` 与 `element.dragTo(target, { mode })`：`dragTo` 自动识别 `draggable="true"`，在 CDP HTML5 拖拽拦截（`Input.setInterceptDrags` + `Input.dispatchDragEvent`）与指针拖拽间切换。
+- `drag(from, to, steps?, options)` 与 `element.dragTo(target, { mode })`：`'auto'` 模式下 `dragTo` 启用 CDP HTML5 拖拽拦截（`Input.setInterceptDrags`），在 Chromium 触发 `Input.dragIntercepted` 时切换至 `Input.dispatchDragEvent`，否则回退为指针拖拽。
 
 ```ts
 const tab = await browser.newTab('https://example.com');
@@ -63,7 +63,7 @@ await tab.mouse.drag({ x: 100, y: 100 }, { x: 320, y: 260 });
 - `compose(task, options)`（`Composition`）：驱动完整 IME 预编辑周期（`compositionstart` → `compositionupdate` → `compositionend` / cancel），在隔离世界中核验 `document.activeElement` 而不触发 `Runtime.enable`。
 
 ```ts
-await tab.keyboard.press('Control+A');
+await tab.keyboard.press('Control+a');
 await tab.keyboard.type('Hello world\nNext line\tTabbed', { keyDelay: [20, 65] });
 await tab.keyboard.compose(async (composition) => {
   await composition.update('ni', { selectionStart: 0, selectionEnd: 2 });

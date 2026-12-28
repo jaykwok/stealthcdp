@@ -54,7 +54,7 @@ export interface TabNavigationEvent {
   readonly isMainFrame: boolean;
 }
 import { setWindowState, type WindowBoundsOptions } from '../protocol/window.ts';
-export { setWindowState, type WindowBoundsOptions } from '../protocol/window.ts';
+export type { WindowBoundsOptions } from '../protocol/window.ts';
 export interface Environment {
   viewport?: {
     width: number;

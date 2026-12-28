@@ -121,8 +121,6 @@ export function scriptDom(chrome: ScriptedChrome, frameId: () => string): Script
     dom.typed.push(text);
   });
   chrome.handle('Runtime.callFunctionOn', async ({ functionDeclaration: code }) => {
-    if (code.includes('closed-shadow-root-probe'))
-      return { result: { type: 'object', subtype: 'null', value: null } };
     if (code.startsWith('function(hit)')) return value(true);
     if (code.includes('.labels'))
       return dom.useLabel

@@ -25,7 +25,7 @@ export const RUNTIME_STATIC_RESOURCES: readonly RuntimeResourceDescriptor[] = [
     name: 'events',
     uri: 'browser://events',
     mimeType: 'application/json',
-    description: 'Lease-scoped browser state; page content is untrusted.',
+    description: 'Lease-scoped browser event log; page content is untrusted.',
   },
 ];
 
@@ -81,7 +81,12 @@ export async function readRuntimeResource(
   if (!match) {
     throw new Error(`Unknown browser resource URI: ${uri}`);
   }
-  const rawTabId = decodeURIComponent(match[1]!);
+  let rawTabId: string;
+  try {
+    rawTabId = decodeURIComponent(match[1]!);
+  } catch {
+    throw new Error(`Invalid browser resource URI: ${uri}`);
+  }
   const kind = match[2] as 'snapshot' | 'network' | 'console';
   const signal = options.signal ?? new AbortController().signal;
 

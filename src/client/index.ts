@@ -1,11 +1,11 @@
 import type { Socket } from 'node:net';
-import { DEFAULT_SOCKET_MAX_MESSAGE_BYTES, socketAuthExchange } from '../daemon/ipc.ts';
-import type {
-  DaemonRpcCancel,
-  DaemonRpcRequest,
-  DaemonRpcResponse,
-  DaemonRpcStatusPayload,
-} from '../daemon/rpc.ts';
+import {
+  DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
+  isTransientBusyPipeEnoent,
+  socketAuthExchange,
+  WIN_BUSY_PIPE_RETRY_DELAYS_MS,
+} from '../daemon/ipc.ts';
+import type { DaemonRpcCancel, DaemonRpcRequest, DaemonRpcStatusPayload } from '../daemon/rpc.ts';
 import type {
   RuntimeOpOutcome,
   RuntimeResourceList,
@@ -27,7 +27,7 @@ import {
 } from '../cli/daemon.ts';
 import type { FetchOpArgs } from '../runtime/fetch.ts';
 import type { SaveArtifactOptions } from '../mcp/scripts.ts';
-import { MAX_TIMEOUT, positiveInt, positiveTimeout } from '../utils.ts';
+import { delay, MAX_TIMEOUT, positiveInt, positiveTimeout } from '../utils.ts';
 
 export type {
   DaemonConcurrencyStats,
@@ -363,19 +363,35 @@ export class DaemonClient {
       options.maxMessageSize ?? DEFAULT_SOCKET_MAX_MESSAGE_BYTES,
       'maxMessageSize',
     );
-    const { socket, reply } = await socketAuthExchange(
-      options.path,
-      {
-        type: 'stealthcdp-auth',
-        token: options.token,
-        action: 'rpc',
-        ...(options.leaseId !== undefined ? { leaseId: options.leaseId } : {}),
-      },
-      handshakeTimeout,
-      undefined,
-      undefined,
-      options.signal,
-    );
+    let exchanged: { socket: Socket; reply: Record<string, unknown> | null } | undefined;
+    for (let attempt = 0; attempt <= WIN_BUSY_PIPE_RETRY_DELAYS_MS.length; attempt++) {
+      options.signal?.throwIfAborted();
+      try {
+        exchanged = await socketAuthExchange(
+          options.path,
+          {
+            type: 'stealthcdp-auth',
+            token: options.token,
+            action: 'rpc',
+            ...(options.leaseId !== undefined ? { leaseId: options.leaseId } : {}),
+          },
+          handshakeTimeout,
+          undefined,
+          undefined,
+          options.signal,
+        );
+        break;
+      } catch (error) {
+        if (options.signal?.aborted) throw error;
+        const waitMs = WIN_BUSY_PIPE_RETRY_DELAYS_MS[attempt];
+        if (waitMs !== undefined && (await isTransientBusyPipeEnoent(options.path, error))) {
+          await delay(waitMs, options.signal);
+          continue;
+        }
+        throw error;
+      }
+    }
+    const { socket, reply } = exchanged!;
     if (
       !reply ||
       reply.type !== 'stealthcdp-auth' ||
@@ -460,24 +476,41 @@ export class DaemonClient {
       start = nl + 1;
       const text = full.toString('utf8').trim();
       if (!text) continue;
-      let parsed: DaemonRpcResponse;
+      let parsed: unknown;
       try {
-        parsed = JSON.parse(text) as DaemonRpcResponse;
+        parsed = JSON.parse(text);
       } catch {
         this.socket.destroy(new Error('Invalid JSON frame from daemon RPC server'));
         return;
       }
-      const entry = this.pending.get(parsed.id);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        this.socket.destroy(new Error('Invalid RPC frame shape from daemon RPC server'));
+        return;
+      }
+      const frame = parsed as Record<string, unknown>;
+      if (typeof frame.id !== 'number' || typeof frame.ok !== 'boolean') {
+        this.socket.destroy(new Error('Invalid RPC frame shape from daemon RPC server'));
+        return;
+      }
+      const entry = this.pending.get(frame.id);
       if (!entry) continue;
-      this.pending.delete(parsed.id);
+      this.pending.delete(frame.id);
       entry.cleanup();
-      if (parsed.ok) {
-        entry.resolve(parsed.result);
+      if (frame.ok) {
+        entry.resolve(frame.result);
       } else {
-        const err = new Error(parsed.error.message || 'Daemon RPC request failed');
-        err.name = parsed.error.name || 'Error';
-        if (parsed.error.code !== undefined) {
-          Object.assign(err, { code: parsed.error.code });
+        const rpcErr =
+          frame.error && typeof frame.error === 'object'
+            ? (frame.error as { message?: unknown; name?: unknown; code?: unknown })
+            : undefined;
+        const message =
+          typeof rpcErr?.message === 'string' && rpcErr.message
+            ? rpcErr.message
+            : 'Daemon RPC request failed';
+        const err = new Error(message);
+        err.name = typeof rpcErr?.name === 'string' && rpcErr.name ? rpcErr.name : 'Error';
+        if (typeof rpcErr?.code === 'number') {
+          Object.assign(err, { code: rpcErr.code });
         }
         entry.reject(err);
       }
@@ -892,9 +925,21 @@ export class DaemonClient {
 /** Connects a persistent `DaemonClient` to the local daemon (or explicit `socketPath` + `token`). */
 export async function connectDaemon(options: ConnectDaemonOptions = {}): Promise<DaemonClient> {
   options.signal?.throwIfAborted();
+  if (options.token !== undefined && options.socketPath === undefined) {
+    throw new TypeError('connectDaemon() option "token" requires "socketPath"');
+  }
+  if (options.token !== undefined && options.tokenEnv !== undefined) {
+    throw new TypeError('Specify either connectDaemon() option "token" or "tokenEnv", not both');
+  }
   const leaseId = options.leaseId ?? 'cli';
   let resolved: CliConnectionOverride;
   if (options.socketPath !== undefined && options.token !== undefined) {
+    if (!options.socketPath.trim()) {
+      throw new TypeError('connectDaemon() option "socketPath" must be non-empty');
+    }
+    if (!options.token.trim()) {
+      throw new TypeError('connectDaemon() option "token" must be non-empty');
+    }
     resolved = { path: options.socketPath, token: options.token, leaseId };
   } else {
     resolved = await resolveCliConnection(

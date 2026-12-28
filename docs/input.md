@@ -44,7 +44,7 @@ await using browser = await Browser.launch({
 
 - `move(x, y, options)` / `click(x, y, options)` / `down()` / `up()`: supports `button` (`'left' | 'right' | 'middle'`) and `clickCount` (`2` for double-click).
 - `wheel(deltaX, deltaY, options)`: supports `'trackpad'` momentum and `'wheel'` notches with an optional `onNotch` callback.
-- `drag(from, to, steps?, options)` & `element.dragTo(target, { mode })`: `dragTo` auto-detects `draggable="true"` and switches between CDP HTML5 drag interception (`Input.setInterceptDrags` + `Input.dispatchDragEvent`) and pointer drags.
+- `drag(from, to, steps?, options)` & `element.dragTo(target, { mode })`: in `'auto'` mode, `dragTo` enables CDP HTML5 drag interception (`Input.setInterceptDrags`) and switches to `Input.dispatchDragEvent` whenever Chromium fires `Input.dragIntercepted`, otherwise falling back to pointer dragging.
 
 ```ts
 const tab = await browser.newTab('https://example.com');
@@ -63,7 +63,7 @@ await tab.mouse.drag({ x: 100, y: 100 }, { x: 320, y: 260 });
 - `compose(task, options)` (`Composition`): drives full IME preedit (`compositionstart` → `compositionupdate` → `compositionend` / cancel) while verifying `document.activeElement` in an isolated world without `Runtime.enable`.
 
 ```ts
-await tab.keyboard.press('Control+A');
+await tab.keyboard.press('Control+a');
 await tab.keyboard.type('Hello world\nNext line\tTabbed', { keyDelay: [20, 65] });
 await tab.keyboard.compose(async (composition) => {
   await composition.update('ni', { selectionStart: 0, selectionEnd: 2 });

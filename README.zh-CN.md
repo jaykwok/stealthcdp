@@ -68,8 +68,11 @@ stealthcdp daemon stop
 ```mermaid
 flowchart TD
   app["业务代码"] --> api["stealthcdp<br/>Browser · Context · Tab · Element · Locator"]
-  agent["AI 智能体"] -->|"MCP 或 CLI"| mcp["stealthcdp / stealthcdp-mcp"]
-  mcp --> api
+  agent["AI 智能体"] -->|"MCP"| mcp["stealthcdp-mcp<br/>stdio · HTTP /mcp · socket"]
+  agent -->|"CLI 或长连接 IPC"| cli["stealthcdp CLI · stealthcdp/client<br/>DaemonClient · 本地直连 RPC"]
+  mcp --> runtime["统一运行时内核<br/>会话 · 多页调度 · 快照 · 操作执行"]
+  cli --> runtime
+  runtime --> api
   rawApp["底层协议代码"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
   api --> input["输入层<br/>队列 · 校验 · 状态回收"]
   api --> conn["CDP 连接层<br/>会话路由 · 超时 · 排空"]
@@ -125,7 +128,7 @@ stealthcdp shot marks.png --marks interactive --include-frames
 
 - **观察工具（`INSPECT_MCP_TOOLS`，也是 `--read-only` / `toolset: 'inspect'` 的独立只读工具集）**：`browser_tabs`、`browser_snapshot`、`browser_find`、`browser_read`、`browser_wait`、`browser_screenshot`。
 - **导航与交互**：`browser_navigate`、`browser_act`、`browser_dialog`、`browser_close_tab`。
-- **按需扩展（`--extensions`，或 `--extensions none` 仅核心）**：满足宿主前提时默认启用 `downloads`（`browser_downloads`）、`evaluate`（`browser_evaluate`）与 `handoff`（`browser_handoff`）；`run_script`（`browser_run_script`）、`network`（`browser_network`、`browser_capture`、`browser_response_body`）、`console`（`browser_console`）与 `admin`（`browser_admin`）按需开启。
+- **按需扩展（`--extensions`，或 `--extensions none` 仅核心）**：满足宿主前提时默认启用 `downloads`（`browser_downloads`）、`evaluate`（`browser_evaluate`）与 `handoff`（`browser_handoff`）；`fetch`（`browser_fetch`）、`run_script`（`browser_run_script`）、`network`（`browser_network`、`browser_capture`、`browser_response_body`）、`console`（`browser_console`）与 `admin`（`browser_admin`）按需开启。
 
 ## 运行要求
 
@@ -137,7 +140,7 @@ stealthcdp shot marks.png --marks interactive --include-frames
 
 ```sh
 npm ci
-npm run check            # 源码与测试类型检查、browser-runtime 隔离校验与双语文档对齐校验
+npm run check            # 源码与测试类型检查、browser-runtime 隔离校验、架构边界校验与双语文档对齐校验
 npm test                 # 基于 ScriptedChrome 的离线单元测试
 npm run test:integration # 真实 Chrome 集成测试
 npm run test:dist        # 构建产物打包验证与 HTTP / 原始会话冒烟测试

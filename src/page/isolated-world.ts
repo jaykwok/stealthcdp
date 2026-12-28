@@ -1399,12 +1399,10 @@ function cachedSessionWorld(session: Session, options: IsolatedWorldOptions): Is
   if (!worlds) {
     worlds = new Map();
     sessionWorlds.set(session, worlds);
-    if (!session.closed) {
-      session.disconnected.on(() => {
-        for (const world of worlds!.values()) world.dispose();
-        sessionWorlds.delete(session);
-      });
-    }
+    session.disconnected.on(() => {
+      for (const world of worlds!.values()) world.dispose();
+      sessionWorlds.delete(session);
+    });
   }
   let world = worlds.get(key);
   if (!world) {

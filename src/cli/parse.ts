@@ -121,6 +121,9 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
     }
 
     if (isAllowedBool) {
+      if (hasInlineValue && NON_NEGATABLE_BOOL_FLAGS.has(name)) {
+        throw new TypeError(`Option ${name} does not accept a value`);
+      }
       flags.set(name, hasInlineValue ? parseBoolLiteral(name, inlineValue!) : true);
       continue;
     }

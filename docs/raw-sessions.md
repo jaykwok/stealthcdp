@@ -88,7 +88,7 @@ Inspect layout geometry, scroll containers, and attached listeners without mutat
 
 - **`parseDOMSnapshot(snapshot, options)`**: wraps `DOMSnapshot.captureSnapshot` columnar arrays in zero-copy `DOMSnapshotView`, `DOMSnapshotDocumentView`, and `DOMSnapshotNodeView` helpers with CSS/device-pixel scaling.
 - **`hitTestPoint(session, x, y, options)`** & **`inspectScrollContext(session, target, options)`**: pierce open and closed Shadow DOM (`HitTestResult`, `ScrollContextInfo`).
-- **`getNodeEventListeners(session, target, options)`**: wraps `DOMDebugger.getEventListeners` with isolated-world resolution (`NodeEventListener`).
+- **`getNodeEventListeners(session, target, options)`**: wraps `DOMDebugger.getEventListeners` (`NodeEventListener`), resolving a read-only main-world handle by default so page listeners are returned (pass `{ world }` or `{ executionContextId }` to inspect an isolated world instead).
 
 ```ts
 import {

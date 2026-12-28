@@ -1,6 +1,5 @@
 import type { Readable, Writable } from 'node:stream';
 import { DEFAULT_MAX_MESSAGE_BYTES, type Transport } from './transport.ts';
-export { DEFAULT_MAX_MESSAGE_BYTES } from './transport.ts';
 import { DisconnectedError } from '../errors.ts';
 import { asDisconnected } from '../protocol/errors.ts';
 import { positiveInt } from '../utils.ts';

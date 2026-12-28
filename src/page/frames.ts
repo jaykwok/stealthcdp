@@ -26,7 +26,7 @@ import { frameFetch, type FetchOptions, type FetchResponse } from './fetch.ts';
 import { resolveMainContext } from './execution-context.ts';
 import { decodeRemoteValue, releaseRemoteObjects, throwEvaluationException } from './runtime.ts';
 import { argument, JSHandle } from './js-handle.ts';
-export { argument, JSHandle } from './js-handle.ts';
+export { JSHandle } from './js-handle.ts';
 import {
   inspectEnvironment,
   type InspectEnvironmentOptions,

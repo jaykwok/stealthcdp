@@ -276,9 +276,11 @@ export async function opEvaluate(
         payload = { saved: true, tabId: tabAlias, ...saved };
       } catch (saveError) {
         return toolError(saveError, {
+          ...ledger.errorFields(),
           failedPhase: 'save',
           scriptCompleted: true,
           retryable: false,
+          hint: 'Script completed, but saving the artifact failed; inspect downloadDir or retry with a different saveAs name.',
         });
       }
     }

@@ -512,16 +512,6 @@ export function selectNodes(
         entersFeedback ||
         isDialogText ||
         isFeedbackText;
-      if (
-        include &&
-        isDialogText &&
-        dialogId &&
-        !controlInteractive &&
-        !focusableInteractive &&
-        !promotedClickable
-      ) {
-        // Count dialog text only if not filtered out below.
-      }
     }
     if (include) {
       if (

@@ -78,24 +78,21 @@ test('ToolExecution enforces single timeline, limitTotal vs cap, external abort 
   }
 });
 
-test('DispatchLedger isolates step no-op rollback, unrecovered resources, and zero-side-effect completions', () => {
-  // Step 0 no-op rollback restores false; Step 1 dispatch + Step 2 no-op preserves Step 1's true.
+test('DispatchLedger tracks step dispatch, unrecovered resources, and zero-side-effect completions', () => {
   const ledger = new DispatchLedger();
   ledger.beginStep();
+  assert.equal(ledger.dispatched, false);
+  assert.equal(ledger.stepDispatched, false);
+  assert.deepEqual(ledger.errorFields(), {});
+
   ledger.markDispatched();
   assert.equal(ledger.dispatched, true);
   assert.equal(ledger.stepDispatched, true);
-  ledger.confirmStepNoOp();
-  assert.equal(ledger.dispatched, false);
-  assert.equal(ledger.stepDispatched, false);
-  assert.equal(ledger.retryForbidden, false);
-  assert.deepEqual(ledger.errorFields(), {});
+  assert.equal(ledger.retryForbidden, true);
+  assert.deepEqual(ledger.errorFields(), { dispatch: 'sent', retryable: false });
 
+  // Starting a subsequent step clears stepDispatched while preserving cumulative dispatched risk.
   ledger.beginStep();
-  ledger.markDispatched();
-  ledger.beginStep();
-  ledger.markDispatched();
-  ledger.confirmStepNoOp();
   assert.equal(ledger.dispatched, true);
   assert.equal(ledger.stepDispatched, false);
   assert.equal(ledger.retryForbidden, true);

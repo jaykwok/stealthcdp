@@ -303,7 +303,7 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       name: 'act',
       group: 'interaction',
       summary:
-        'Send a complete browser_act JSON request (supports all 12 step actions: click, fill, type, select, check, hover, drag, scroll, upload, press_key, wait)',
+        'Send a complete browser_act JSON request (supports all 12 step actions: click, click_at, hover, fill, type, press_key, select, check, drag, scroll, upload, wait)',
       usage:
         'stealthcdp act (<jsonObject> | --stdin | --file <path>) [--tab-id t1] [--timeout MS] [--snapshot <true|false|json>]',
       options: [

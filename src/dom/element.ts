@@ -130,6 +130,7 @@ const LOCAL_POINT_DECLARATION = `function(el, { u, v, requireEnabled, requireHit
   const visible =
     style.display !== 'none' &&
     style.visibility !== 'hidden' &&
+    style.visibility !== 'collapse' &&
     (typeof target.checkVisibility !== 'function' || target.checkVisibility({ visibilityProperty: true }));
   let rect = target.getBoundingClientRect();
   let fragmentIndex = 0;
@@ -457,7 +458,7 @@ export class Element {
               });
             }
           }
-          throwEvaluationException(result);
+          throwEvaluationException(result, this.session);
           this.assertValid();
           return decodeRemoteValue(result.result) as T;
         },
@@ -608,7 +609,7 @@ export class Element {
 
   /**
    * One input action: the timeout, signal and guard cover reading the state, waiting while the
-   * control is disabled, the click and waiting up to 1 s for the requested state. Supports native
+   * control is disabled, the click and waiting up to 2 s for the requested state. Supports native
    * checkbox/radio inputs and ARIA checkable elements (`role="checkbox"|"radio"|"switch"|
    * "menuitemcheckbox"|"menuitemradio"` or explicit `aria-checked`). Clicks the control, or its
    * first rendered `<label>` when a native control cannot be hit directly. The click is never
@@ -1115,7 +1116,7 @@ export class Element {
         arguments: [{ objectId: hitObjectId }],
         returnByValue: true,
       });
-      throwEvaluationException(result);
+      throwEvaluationException(result, session);
       if (result.result.value === true) return true;
       if (result.result.value !== 'closed-shadow') return false;
     }
@@ -1754,7 +1755,7 @@ export class Element {
           let dropped = false;
           let dragDispatched = false;
           const assertDragTargets = async () => {
-            await input.guard?.({ type: 'step', phase: 'before' });
+            await action.check({ type: 'step', phase: 'before' });
             this.assertValid();
             if (target instanceof Element) target.assertValid();
           };
@@ -1790,12 +1791,13 @@ export class Element {
             dropped = true;
           } finally {
             if (!dropped && (dragDispatched || interceptedData)) {
-              await tab.session
-                .sendWith(
-                  'Input.dispatchDragEvent',
-                  { timeout: 1000 },
-                  { type: 'dragCancel', x: to.x, y: to.y, data: dragData },
-                )
+              await action
+                .sendCleanup(tab.session, 'Input.dispatchDragEvent', {
+                  type: 'dragCancel',
+                  x: to.x,
+                  y: to.y,
+                  data: dragData,
+                })
                 .catch(() => {});
             }
           }
@@ -1805,8 +1807,8 @@ export class Element {
       } finally {
         offIntercept();
         if (interceptEnabled) {
-          await tab.session
-            .sendWith('Input.setInterceptDrags', { timeout: 1000 }, { enabled: false })
+          await action
+            .sendCleanup(tab.session, 'Input.setInterceptDrags', { enabled: false })
             .catch(() => {});
         }
       }

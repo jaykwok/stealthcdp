@@ -195,7 +195,7 @@ export interface BrowserMcpOptions {
   toolset?: BrowserMcpToolset;
   /** Explicit extension list for `'agent'`/`'inspect'` toolsets (intersected with host permissions). */
   extensions?: readonly BrowserMcpExtension[];
-  /** Enables storage_state. Named JSON files live in a subdirectory per principal. */
+  /** Enables browser_admin storage_* actions. Named JSON files live in a subdirectory per principal. */
   stateDir?: string;
   /** Encrypts the files of stateDir with this 32-byte key or passphrase. */
   stateKey?: Uint8Array | string;
@@ -436,12 +436,12 @@ export interface RunScheduleOptions extends RunBrowserOptions {
    * - `'tab'`: Level 1 read -> bind `tabId`/`active` -> Level 2 read -> Level 3 Tab exclusive FIFO -> Level 4 permit
    * - `'tab_shared'`: Level 1 read -> bind `tabId`/`active` -> Level 2 read -> Level 3 Tab shared (writer-preferring) -> Level 4 permit
    * - `'open'`: approval -> recovery (Level 1 write if needed) -> Level 1 read -> Level 2 read -> Level 4 permit -> claimNewTab
-   * - `'read'`: Level 1 read -> Level 2 read (metadata queries such as `browser_tabs`)
+   * - `'read'`: Level 1 read -> Level 2 read (lease-scoped resource reads such as network/console snapshots)
    * - `'interrupt'`: Level 1 interrupt -> Level 2 interrupt (bypasses Levels 3/4, and bypasses waiting destructive writers while active readers exist)
    * - `'exclusive'`: Level 1 write (session lifecycle: `close_browser`, `handoff request`, `storage_*`, `release`)
    */
   mode?: 'tab' | 'tab_shared' | 'open' | 'read' | 'interrupt' | 'exclusive';
-  /** Target tab alias, CDP targetId, or `'active'` for `mode: 'tab'`. */
+  /** Target tab alias, CDP targetId, or `'active'` for `mode: 'tab'` / `'tab_shared'`. */
   tabId?: string;
   /** Skip queue-limit checks (reserved for teardown/close). */
   bypassLimit?: boolean;

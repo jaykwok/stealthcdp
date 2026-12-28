@@ -482,7 +482,7 @@ export interface ScheduleCallOptions {
 /**
  * Browser-scoped concurrency scheduler implementing Levels 2-4 of the 5-level hierarchy:
  * - Level 2: Browser `LifecycleBarrier` (writer-preferring + interrupt bypass)
- * - Level 3: Per-targetId FIFO `OperationQueue` (retired immediately on tab close)
+ * - Level 3: Per-targetId `OperationQueue` (exclusive FIFO + writer-preferring shared read lane, retired immediately on tab close)
  * - Level 4: Browser `ConcurrencyGate` (`maxConcurrentTabs`, acquired only at Level 3 head)
  */
 export class BrowserScheduler {

@@ -529,7 +529,7 @@ export async function opNavigate(
             try {
               const closing = tab.close();
               session.holdTab(tab.id, closing);
-              await bounded(closing, exec.remaining(signal), 'Closing uncommitted tab');
+              await bounded(closing, exec.cleanup(2000), 'Closing uncommitted tab');
               closeConfirmed = true;
             } catch {
               if (tab.closed) closeConfirmed = true;
@@ -918,6 +918,7 @@ export async function opDialog(
         exec.signal,
         async (runSignal) => {
           exec.linkSignal(runSignal);
+          session.assertNoRemoteHandoff();
           return attachSnapshot(ops, outcome.tab, outcome.data, {
             snapshot: snapReq,
             waitStep: exec.step(runSignal),

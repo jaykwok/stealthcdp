@@ -75,7 +75,7 @@ export async function encodeValue(value: unknown, budget: ByteBudget): Promise<u
       const blob = v as File;
       // Pre-check estimated base64 payload before materializing a potentially huge Blob in memory.
       const estBytes = Math.ceil(blob.size / 3) * 4 + 32;
-      if (budget.left < estBytes) throw new RangeError('IndexedDB storage state exceeded maxBytes');
+      if (budget.left < estBytes) throw new RangeError('Storage state exceeds maxBytes');
       return {
         $t: type,
         v: base64(new Uint8Array(await blob.arrayBuffer())),

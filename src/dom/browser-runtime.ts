@@ -606,7 +606,12 @@ export function hasVisibleTextInTree(
     ) as HTMLElement | null;
     if (!el || (el.nodeType !== undefined && el.nodeType !== 1)) return false;
     const style = getComputedStyle(el);
-    if (style.display === 'none' || style.visibility === 'hidden') return false;
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    )
+      return false;
     if (
       typeof el.checkVisibility === 'function' &&
       !el.checkVisibility({ visibilityProperty: true })

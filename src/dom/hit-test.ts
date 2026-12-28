@@ -403,7 +403,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
     }
     const ox = style.overflowX || style.overflow || 'visible';
     const oy = style.overflowY || style.overflow || 'visible';
-    if (n !== scrollingEl) {
+    if (n !== scrollingEl && !__scdp_isViewportPropagated(n, doc, window)) {
       const canX = __scdp_scrollOverflow(ox) && n.scrollWidth > n.clientWidth + 1;
       const canY = __scdp_scrollOverflow(oy) && n.scrollHeight > n.clientHeight + 1;
       if (canX || canY) {
@@ -415,7 +415,7 @@ export const INSPECT_SCROLL_CONTEXT_FN = `function(...__scdp_a) {
   }
 
   const container = scrollEl || scrollingEl || el;
-  const isDocument = container === scrollingEl || container === doc.documentElement || container === doc.body;
+  const isDocument = !scrollEl && (container === scrollingEl || container === doc.documentElement || container === doc.body);
   const cStyle = getComputedStyle(container);
   const cOx = cStyle.overflowX || cStyle.overflow || 'visible';
   const cOy = cStyle.overflowY || cStyle.overflow || 'visible';

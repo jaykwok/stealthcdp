@@ -178,6 +178,11 @@ export class TargetSession extends Session {
     if (this.closed) return Promise.resolve();
     if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
     this.end('detach-requested');
-    return (this.detaching = this.connection.detachAttachment(this.id!, options));
+    const detach = this.connection.detachAttachment(this.id!, options, (cleanup) => {
+      this.detaching = cleanup;
+    });
+    this.detaching = detach;
+    void detach.catch(() => {});
+    return detach;
   }
 }

@@ -102,7 +102,7 @@ async function waitForFrameBeforeNextNotch(host: WheelScrollHost, until: number)
         awaitPromise: true,
         returnByValue: true,
       });
-      throwEvaluationException(res);
+      throwEvaluationException(res, host.session);
       return res.result.value !== false;
     }, false);
   } catch (error) {

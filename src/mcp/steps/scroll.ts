@@ -163,8 +163,8 @@ export async function executeScrollStep(
         'Scroll container is outside the viewport; scroll it into view first with browser_act({ steps: [{ action: "scroll", ref }] })',
       );
     }
-    frame = element.frame;
-    targetSession = element.session;
+    frame = tab.frames.find((f) => f.id === scrollCtx.frameId) ?? element.frame;
+    targetSession = frame.session;
     waitFrameId = scrollCtx.frameId;
     scrollerNodeId = scrollCtx.scrollContainer.backendNodeId;
     before = scrollCtx.scrollContainer;
@@ -253,9 +253,11 @@ export async function executeScrollStep(
       hitBefore?.scrollContext && !hitBefore.scrollContext.scrollContainer.isDocument
         ? hitBefore.scrollContext
         : undefined;
-    frame = tab.mainFrame;
-    targetSession = tab.session;
-    waitFrameId = tab.mainFrame.id;
+    frame =
+      (innerBefore ? tab.frames.find((f) => f.id === innerBefore.frameId) : undefined) ??
+      tab.mainFrame;
+    targetSession = frame.session;
+    waitFrameId = frame.id;
     opaqueHit = Boolean(hitBefore?.opaqueHost);
     scrollerNodeId = innerBefore?.scrollContainer.backendNodeId;
     before = innerBefore?.scrollContainer ?? docBefore;

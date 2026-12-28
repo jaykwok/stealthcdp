@@ -109,7 +109,8 @@ export function validateAdminCommand(
       }
       return;
     case 'storage_clear_site_data': {
-      if (ops.effectiveReadOnly) throw new Error('storage_state is disabled in read-only mode');
+      if (ops.effectiveReadOnly)
+        throw new Error('browser_admin storage actions are disabled in read-only mode');
       const hasScope = Boolean(cmd.domains?.length || cmd.origins?.length);
       if (!hasScope && cmd.allKnown !== true) {
         throw new TypeError(
@@ -120,9 +121,12 @@ export function validateAdminCommand(
     }
     case 'storage_save':
     case 'storage_restore':
-      if (ops.effectiveReadOnly) throw new Error('storage_state is disabled in read-only mode');
+      if (ops.effectiveReadOnly)
+        throw new Error('browser_admin storage actions are disabled in read-only mode');
       if (!ops.session.options.stateDir) {
-        throw new Error('storage_state is disabled; the host must configure stateDir');
+        throw new Error(
+          'browser_admin storage actions are disabled; the host must configure stateDir',
+        );
       }
       return;
     default:

@@ -27,8 +27,9 @@ function stop(): void {
   if (released || stopping) return;
   stopping = true;
   clearInterval(report);
-  if (!child) {
-    // A display still starting ends through this abort, in launch().
+  if (!child || !child.pid) {
+    // A display still starting ends through this abort, in launch(); a failed spawn leaves no pid
+    // and never emits 'close', so clean up any unbound display and end stdio directly here.
     displayAbort.abort(new Error('Guardian stopped'));
     process.stdin.destroy();
     void (display?.stop() ?? Promise.resolve()).finally(() => process.stdout.end());

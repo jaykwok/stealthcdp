@@ -95,7 +95,7 @@ const GROUP_LABELS: ReadonlyArray<readonly [CommandHelpSpec['group'], string]> =
   ['interaction', 'Interact:   '],
   ['scripts', 'Scripts:    '],
   ['telemetry', 'Telemetry:  '],
-  ['protocol', 'MCP Direct: '],
+  ['protocol', 'Direct RPC: '],
   ['daemon', 'Daemon:     '],
 ];
 

@@ -241,6 +241,7 @@ async function resolveEditableChildElement(
         arguments: [{ value: childTarget }],
         returnByValue: false,
       });
+      throwEvaluationException(res, host.session);
       const childObjId = res.result.objectId;
       if (!childObjId) return undefined;
       const described = await host.send(host.session, 'DOM.describeNode', {
@@ -426,7 +427,7 @@ export async function fillElement(
             }
             throw error;
           }
-          throwEvaluationException(reply);
+          throwEvaluationException(reply, focusTarget.session);
           if (reply.result.value !== true) {
             throw new ActionabilityError(
               completedChunks === 0

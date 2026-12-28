@@ -1,7 +1,8 @@
 import { once } from 'node:events';
-import { lstat, realpath } from 'node:fs/promises';
+import { lstat, readdir, realpath } from 'node:fs/promises';
 import { createConnection, type Socket } from 'node:net';
 import { isAbsolute, resolve } from 'node:path';
+import { isPidAlive } from '../fs-utils.ts';
 import { abortReason } from '../utils.ts';
 
 export const DEFAULT_SOCKET_MAX_MESSAGE_BYTES = 256 * 1024;
@@ -9,6 +10,56 @@ export const DEFAULT_SOCKET_MAX_MESSAGE_BYTES = 256 * 1024;
 export const MAX_AUTH_REQUEST_LINE_BYTES = 4096;
 /** Maximum server authentication reply line size (accommodates full `EffectiveRuntimeConfig`). */
 export const MAX_AUTH_REPLY_LINE_BYTES = 65_536;
+
+const WIN_PIPE_PREFIX = '\\\\.\\pipe\\';
+export const WIN_BUSY_PIPE_RETRY_DELAYS_MS = [80, 160, 320, 320] as const;
+
+export function hasErrnoCode(error: unknown, targetCode: string): boolean {
+  let cur: unknown = error;
+  for (let depth = 0; cur && typeof cur === 'object' && depth < 5; depth++) {
+    if ((cur as NodeJS.ErrnoException).code === targetCode) return true;
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+export function isWindowsNamedPipePath(pipePath: string): boolean {
+  return process.platform === 'win32' && pipePath.toLowerCase().startsWith(WIN_PIPE_PREFIX);
+}
+
+/**
+ * Checks whether a Windows named pipe still exists in `\\.\pipe\`.
+ * On Windows, libuv translates `ERROR_PIPE_BUSY` on a saturated pipe server into `ENOENT`,
+ * so checking pipe existence distinguishes a busy live daemon from a genuinely dead endpoint.
+ * Matches both top-level names and AppContainer-namespaced entries (`...\<pipeName>`).
+ */
+async function windowsNamedPipeExists(pipePath: string): Promise<boolean | undefined> {
+  if (!isWindowsNamedPipePath(pipePath)) return undefined;
+  const target = pipePath.slice(WIN_PIPE_PREFIX.length).toLowerCase();
+  if (!target) return undefined;
+  try {
+    const names = await readdir(WIN_PIPE_PREFIX);
+    const suffix = `\\${target}`;
+    return names.some((name) => {
+      const lower = name.toLowerCase();
+      return lower === target || lower.endsWith(suffix);
+    });
+  } catch {
+    return undefined;
+  }
+}
+
+export async function isTransientBusyPipeEnoent(
+  pipePath: string,
+  error: unknown,
+  pid?: number,
+): Promise<boolean> {
+  if (!isWindowsNamedPipePath(pipePath) || !hasErrnoCode(error, 'ENOENT')) return false;
+  if (pid !== undefined && !isPidAlive(pid)) return false;
+  // Only a confirmed `false` proves the pipe is absent; both `true` (pipe exists & busy) and
+  // `undefined` (pipe enumeration failed, e.g. EACCES) avoid misclassifying a live daemon as dead.
+  return (await windowsNamedPipeExists(pipePath)) !== false;
+}
 
 /** Validates that `path` is a local Unix domain socket or local Windows named pipe path. */
 export function localPath(path: string): void {

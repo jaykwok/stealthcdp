@@ -337,6 +337,7 @@ export async function opActSteps(
     for (let i = 0; i < stepsToRun.length; i++) {
       const stepItem = stepsToRun[i]!;
       const isLast = i === stepsToRun.length - 1;
+      const prevNavigationBaseline = batchState.navigationBaseline;
       try {
         const stepWait = waitStep();
         let watchFrame: Frame | undefined;
@@ -440,6 +441,7 @@ export async function opActSteps(
           (unwrappedError.reason === 'target-not-found' ||
             unwrappedError.reason === 'target-hidden')
         ) {
+          batchState.navigationBaseline = prevNavigationBaseline;
           stepResults.push({
             index: i,
             action: stepItem.action,
@@ -485,7 +487,9 @@ export async function opActSteps(
             : {}),
           failedStepIndex: i,
           failedStepAction: stepItem.action,
-          completedSteps: stepResults.filter((r) => !r.pending && !r.skipped).length,
+          completedSteps: stepResults.filter(
+            (r) => !r.pending && !r.skipped && !r.interruptedByDialog,
+          ).length,
           ...(errSkippedSteps > 0 ? { skippedSteps: errSkippedSteps } : {}),
           stepResults,
           ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
@@ -495,7 +499,9 @@ export async function opActSteps(
       }
     }
 
-    const completedSteps = stepResults.filter((r) => !r.pending && !r.skipped).length;
+    const completedSteps = stepResults.filter(
+      (r) => !r.pending && !r.skipped && !r.interruptedByDialog,
+    ).length;
     const skippedSteps = stepResults.filter((r) => r.skipped === true).length;
     const pendingSteps = stepResults.filter((r) => r.pending === true).length;
     const remainingSteps = stopReason
@@ -651,11 +657,20 @@ export async function opActSteps(
       const opener = candidate && !candidate.closed ? candidate : undefined;
       if (!opener || session.dialog(opener.id)) return result(payload);
       if (args.onDeferredOpenerSnapshot) {
+        let remainingMs: number | undefined;
+        try {
+          remainingMs = exec.remainingMs(signal);
+        } catch (error) {
+          return result({
+            ...payload,
+            snapshotError: error instanceof Error ? error.message : String(error),
+          });
+        }
         args.onDeferredOpenerSnapshot({
           opener,
           payload,
           snapshot: snapReq,
-          remainingMs: exec.remainingMs(signal),
+          remainingMs,
         });
         return result(payload);
       }

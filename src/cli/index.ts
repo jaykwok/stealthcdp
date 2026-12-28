@@ -20,7 +20,7 @@ export {
 };
 
 /**
- * Executes a thin-client CLI subcommand over the authenticated local socket MCP transport.
+ * Executes a thin-client CLI subcommand over the authenticated local daemon RPC socket.
  * Pass `connection`, optional `stdin`, and optional `signal` in unit tests to run against
  * an in-process `startBrowserMcpSocketServer`.
  */

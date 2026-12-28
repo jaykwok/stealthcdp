@@ -1,13 +1,13 @@
 /**
- * Single-owner MCP tool execution kernel (internal package module; not re-exported from public entry points):
+ * Single-owner runtime operation execution kernel (internal package module; not re-exported from public entry points):
  * - `ToolExecution` owns one absolute deadline, cancellation propagation, dynamic total-budget
  *   tightening (`limitTotal`) vs local slice caps (`cap`), single-timer approval/preparation guards,
  *   and independent bounded cleanup (`cleanup`).
  * - `DispatchLedger` owns step-level and request-level side-effect facts (transport dispatch,
- *   confirmed no-op rollback without erasing prior steps, unrecovered resource creation, and
- *   action completion) and derives uniform `dispatch` / `retryable` / `failedPhase` error fields.
+ *   unrecovered resource creation, and action completion) and derives uniform `dispatch` /
+ *   `retryable` / `failedPhase` error fields.
  *
- * Strictly one-way dependency: MCP -> Page/DOM/Input -> Protocol (lower layers never import this).
+ * Strictly one-way dependency: Runtime -> Page/DOM/Input -> Protocol (lower layers never import this).
  */
 import { TimeoutError } from '../errors.ts';
 import { requestLedger, withSentHook } from '../protocol/connection.ts';
@@ -242,14 +242,13 @@ export class ToolExecution {
 }
 
 /**
- * Single source of truth for transport dispatch facts, confirmed no-op rollback, unrecovered
- * resource creation (e.g. failed tab rollback during `open`), and completion state across a tool
- * call or multi-step batch. Navigation baselines stay independent of this ledger.
+ * Single source of truth for transport dispatch facts, unrecovered resource creation (e.g. failed
+ * tab rollback during `open`), and completion state across a tool call or multi-step batch.
+ * Navigation baselines stay independent of this ledger.
  */
 export class DispatchLedger {
   private _dispatched = false;
   private _stepDispatched = false;
-  private _prevDispatched = false;
   private _unrecoveredResource = false;
   private _actionCompleted = false;
   phase: ExecutionPhase = 'preflight';
@@ -259,7 +258,7 @@ export class DispatchLedger {
     return this._dispatched;
   }
 
-  /** True iff the current step/action sent a potentially mutating command (not yet confirmed no-op). */
+  /** True iff the current step/action sent a potentially mutating command. */
   get stepDispatched(): boolean {
     return this._stepDispatched;
   }
@@ -276,9 +275,8 @@ export class DispatchLedger {
     return this._dispatched || this._unrecoveredResource;
   }
 
-  /** Starts a new step in a batch, snapshotting prior cumulative dispatch risk for no-op rollback. */
+  /** Starts a new step in a batch. */
   beginStep(): void {
-    this._prevDispatched = this._dispatched;
     this._stepDispatched = false;
   }
 
@@ -286,15 +284,6 @@ export class DispatchLedger {
   markDispatched(): void {
     this._stepDispatched = true;
     this._dispatched = true;
-  }
-
-  /**
-   * Reverts ONLY the current step's dispatch fact when the target explicitly confirmed zero
-   * mutation. Never erases earlier steps' facts.
-   */
-  confirmStepNoOp(): void {
-    this._stepDispatched = false;
-    this._dispatched = this._prevDispatched;
   }
 
   /**

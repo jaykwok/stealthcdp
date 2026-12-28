@@ -187,7 +187,7 @@ export function validateDaemonStartFlags(launchFlags: readonly string[]): Parsed
     const key = optionNameOf(arg);
     if (DAEMON_MANAGED_FLAGS.has(key)) {
       throw new TypeError(
-        `Option ${key} is managed by stealthcdp daemon and cannot be passed to "daemon start"`,
+        `Option ${key} is managed by stealthcdp daemon and cannot be passed to daemon start/ensure`,
       );
     }
   }

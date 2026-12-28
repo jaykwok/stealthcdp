@@ -754,7 +754,12 @@ export class BrowserProcess {
               .split(/\s+/);
             return Number(fields[2]) === this.pid && fields[0] !== 'Z' && fields[0] !== 'X';
           } catch (e) {
-            if (['ENOENT', 'ESRCH'].includes((e as NodeJS.ErrnoException).code ?? '')) return false;
+            if (
+              ['ENOENT', 'ESRCH', 'EACCES', 'EPERM'].includes(
+                (e as NodeJS.ErrnoException).code ?? '',
+              )
+            )
+              return false;
             throw e;
           }
         }),

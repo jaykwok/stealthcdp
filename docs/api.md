@@ -11,6 +11,7 @@ Use `stealthcdp` to automate Chrome, Chromium, and Edge from Node.js over CDP wi
 | `stealthcdp`            | Day-to-day automation: `Browser`, `BrowserContext`, `Tab`, `TabScope`, `Frame`, `Element`, `Locator`, `Network`, `Route`, `Download`, state crypto |
 | `stealthcdp/raw`        | Protocol-level control (`attach: 'none'`): `Connection`, `Session`, `TargetSession`, `IsolatedWorldPool`, `InputScope`, `parseDOMSnapshot`, guards |
 | `stealthcdp/testing`    | Deterministic offline unit tests with `ScriptedChrome`, `NO_REPLY`, and `createInputReport` (zero browser launch)                                  |
+| `stealthcdp/client`     | Persistent multiplexed local daemon RPC client: `connectDaemon`, `ensureDaemon`, `daemonStatus`, `DaemonClient`, `ToolCallError`                   |
 | `stealthcdp/mcp`        | Embedded MCP server: `createBrowserMcpServer`, `BrowserSessionManager`, `BrowserMcpSession`, `serveBrowserMcpStdio`                                |
 | `stealthcdp/mcp/http`   | Multi-lease Streamable HTTP MCP server (`startBrowserMcpHttpServer`)                                                                               |
 | `stealthcdp/mcp/socket` | Local UNIX socket / Windows named pipe MCP transport (`startBrowserMcpSocketServer`, `BrowserMcpSocketClientTransport`)                            |
@@ -150,11 +151,11 @@ All selectors pierce **both open and closed Shadow DOM** without calling `DOM.ge
 
 | Selector Form                                        | Behavior                                                               |
 | ---------------------------------------------------- | ---------------------------------------------------------------------- |
-| `'#email'` or `'//button[@type="submit"]'`           | Plain string auto-detects CSS vs XPath (`/...`, `(//...`)              |
+| `'#email'`                                           | Plain string CSS selector (also supports `>>>` shadow piercing)        |
 | `{ css: 'my-app >>> custom-card >>> button' }`       | `>>>` explicitly pierces open/closed shadow roots across each boundary |
-| `{ xpath: '//button[@type="submit"]' }`              | XPath expression                                                       |
+| `{ xpath: '//button[@type="submit"]' }`              | XPath expression (pass via `{ xpath }`, not as a plain string)         |
 | `{ text: 'Sign in', exact: true }`                   | Visible text match (substring by default, or exact)                    |
-| `{ role: 'button', name: 'Continue', exact: false }` | Native Chrome Accessibility query (`Accessibility.queryAXTree`)        |
+| `{ role: 'button', name: 'Continue', exact: false }` | Native Chrome Accessibility query (`Accessibility.getFullAXTree`)      |
 
 Prefer `tab.locator(...)` (`Locator`) for dynamic pages: it re-resolves fresh elements on every action and supports chaining (`locator()`, `filter({ visible, enabled, hasText, has })`, `first()`, `nth(i)`, `all()`, `count()`, `waitFor({ state })`).
 

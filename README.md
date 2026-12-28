@@ -68,8 +68,11 @@ stealthcdp daemon stop
 ```mermaid
 flowchart TD
   app["Your code"] --> api["stealthcdp<br/>Browser · Context · Tab · Element · Locator"]
-  agent["AI agent"] -->|"MCP or CLI"| mcp["stealthcdp / stealthcdp-mcp"]
-  mcp --> api
+  agent["AI agent"] -->|"MCP"| mcp["stealthcdp-mcp<br/>stdio · HTTP /mcp · socket"]
+  agent -->|"CLI or IPC"| cli["stealthcdp CLI · stealthcdp/client<br/>DaemonClient · direct local RPC"]
+  mcp --> runtime["Unified runtime kernel<br/>sessions · scheduler · snapshots · ops"]
+  cli --> runtime
+  runtime --> api
   rawApp["Protocol code"] --> raw["stealthcdp/raw<br/>TargetSession · IsolatedWorld · InputScope"]
   api --> input["Input layer<br/>queue · checks · cleanup"]
   api --> conn["CDP connection<br/>sessions · deadlines · drain"]
@@ -125,7 +128,7 @@ Default **`agent` toolset** (`AGENT_MCP_TOOLS` + host-gated extensions in `BROWS
 
 - **Observation (`INSPECT_MCP_TOOLS`, also used standalone for `--read-only` / `toolset: 'inspect'`)**: `browser_tabs`, `browser_snapshot`, `browser_find`, `browser_read`, `browser_wait`, `browser_screenshot`.
 - **Navigation & interaction**: `browser_navigate`, `browser_act`, `browser_dialog`, `browser_close_tab`.
-- **Extensions (`--extensions`, or `--extensions none` for core-only)**: `downloads` (`browser_downloads`), `evaluate` (`browser_evaluate`), and `handoff` (`browser_handoff`) enable automatically when host prerequisites exist; `run_script` (`browser_run_script`), `network` (`browser_network`, `browser_capture`, `browser_response_body`), `console` (`browser_console`), and `admin` (`browser_admin`) are opt-in.
+- **Extensions (`--extensions`, or `--extensions none` for core-only)**: `downloads` (`browser_downloads`), `evaluate` (`browser_evaluate`), and `handoff` (`browser_handoff`) enable automatically when host prerequisites exist; `fetch` (`browser_fetch`), `run_script` (`browser_run_script`), `network` (`browser_network`, `browser_capture`, `browser_response_body`), `console` (`browser_console`), and `admin` (`browser_admin`) are opt-in.
 
 ## Requirements
 
@@ -137,7 +140,7 @@ Default **`agent` toolset** (`AGENT_MCP_TOOLS` + host-gated extensions in `BROWS
 
 ```sh
 npm ci
-npm run check            # tsc (src + test), browser-runtime VM isolation check, bilingual docs check
+npm run check            # tsc (src + test), browser-runtime VM check, architecture guard, bilingual docs check
 npm test                 # offline unit tests powered by ScriptedChrome
 npm run test:integration # real Chrome integration suite
 npm run test:dist        # package build + smoke & HTTP/raw-session verification

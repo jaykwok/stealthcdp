@@ -471,6 +471,9 @@ export class HandoffRegistry {
   byId(id: string): RemoteHandoff | undefined {
     return this.handoffs.get(id);
   }
+  clear(): void {
+    this.handoffs.clear();
+  }
 }
 
 const SECURITY_HEADERS = {

@@ -236,6 +236,7 @@ export class BrowserSessionManager {
         );
         const [poolResult] = await Promise.allSettled([this.pool.close()]);
         this.retired.clear();
+        this.handoffs.clear();
         const failedLease = leaseResults.find((result) => result.status === 'rejected');
         if (poolResult?.status === 'rejected') {
           retryable = true;

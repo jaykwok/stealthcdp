@@ -29,7 +29,6 @@ export type {
 } from './browser/launcher.ts';
 export { updateProfileSettings } from './browser/profile.ts';
 export type { ProfileSettings, ProfileSettingsUpdate } from './browser/profile.ts';
-export { ReleaseUncertainError } from './browser/guardian.ts';
 export { getStartupDiagnostics } from './browser/startup.ts';
 export type {
   StartupStage,
