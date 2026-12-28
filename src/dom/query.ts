@@ -92,14 +92,15 @@ function assertFrameCurrent(frame: Frame, generation: number, session: Session):
     throw new StaleElementError('Document changed during query', { reason: 'context-gone' });
 }
 
-const ROLE_ALIASES: Record<string, readonly string[]> = {
-  option: ['option', 'menulistoption', 'listboxoption'],
-  combobox: ['combobox', 'popupbutton'],
-};
+const ROLE_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['option', ['option', 'menulistoption', 'listboxoption']],
+  ['combobox', ['combobox', 'popupbutton']],
+]);
 
-function roleMatches(nodeRole: string, targetRole: string): boolean {
+/** Matches a lowercased AX role against a target role (including Blink ARIA aliases), immune to prototype lookups. */
+export function matchesAriaRole(nodeRole: string, targetRole: string): boolean {
   if (nodeRole === targetRole) return true;
-  const aliases = ROLE_ALIASES[targetRole];
+  const aliases = ROLE_ALIASES.get(targetRole);
   return aliases ? aliases.includes(nodeRole) : false;
 }
 
@@ -346,7 +347,7 @@ export async function queryByRole(
     if (ax.ignored) continue;
     const origRole = typeof ax.role?.value === 'string' ? ax.role.value : '';
     const rawRole = origRole.trim().toLowerCase();
-    if (!rawRole || !roleMatches(rawRole, targetRole)) continue;
+    if (!rawRole || !matchesAriaRole(rawRole, targetRole)) continue;
     const backendId = ax.backendDOMNodeId;
     if (typeof backendId !== 'number' || backendId <= 0 || seenBackendIds.has(backendId)) continue;
     const origName = typeof ax.name?.value === 'string' ? ax.name.value : '';

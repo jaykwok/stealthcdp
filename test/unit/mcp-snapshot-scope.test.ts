@@ -1675,11 +1675,18 @@ test('browser_snapshot role root forwards structured ActionabilityError.reason a
     ['form', 'target-ambiguous'],
     ['constructor', 'target-not-found'],
     ['toString', 'target-not-found'],
+    ['__proto__', 'target-not-found'],
   ] as const) {
     const res = await f.tool('browser_snapshot', { tabId, root: { role } });
     const data = reported(res);
     assert.equal(res.isError, true, role);
     assert.equal(data.error, 'ActionabilityError', role);
     assert.equal(data.reason, expectedReason, role);
+  }
+
+  for (const absentRole of ['constructor', '__proto__', 'dialog'] as const) {
+    const findRes = await f.tool('browser_find', { tabId, target: { role: absentRole } });
+    assert.equal(findRes.isError, undefined, absentRole);
+    assert.deepEqual(reported(findRes).elements, [], absentRole);
   }
 });

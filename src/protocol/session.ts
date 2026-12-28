@@ -182,6 +182,7 @@ export class TargetSession extends Session {
     let fallback: Promise<void> | undefined;
     const detach = this.connection.detachAttachment(this.id!, options, (cleanup) => {
       fallback = cleanup;
+      this.detaching = cleanup;
     });
     const shared = hasCallerBound
       ? detach.catch((error) => {

@@ -394,6 +394,26 @@ test('overlapping concurrent detach callers have independent cancellation', asyn
   assert.equal(browser.closed, false);
 });
 
+test('detach after successful fallback cleanup resolves regardless of whether first call passed options', async () => {
+  for (const firstOptions of [undefined, { timeout: 1000 }] as const) {
+    await using chrome = await ScriptedChrome.start();
+    await using browser = await chrome.connect({ attach: 'none' });
+    const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
+    let attempts = 0;
+    chrome.handle('Target.detachFromTarget', () => {
+      if (++attempts === 1) {
+        throw new ProtocolError('Target.detachFromTarget', -32000, 'temporary error');
+      }
+      return undefined;
+    });
+    await assert.rejects(session.detach(firstOptions), /temporary error/);
+    await browser.connection.drain({ timeout: 2000 });
+    assert.equal(attempts, 2);
+    assert.equal(browser.closed, false);
+    await assert.doesNotReject(session.detach());
+  }
+});
+
 test('evaluateIsolated scope:"session" enforces 256-slot per-session LRU eviction without aborting in-flight evaluations', async () => {
   await using chrome = await ScriptedChrome.start();
   await using browser = await chrome.connect({ attach: 'none' });

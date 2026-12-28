@@ -1,20 +1,10 @@
+import { matchesAriaRole } from '../../dom/query.ts';
 import { normalizeText } from '../../utils.ts';
 import { axProperty, DIALOG_ROLES, isHiddenIgnored, type AXNode } from './ax-utils.ts';
 import { foldMathText, MATH_ROOT_ROLES, tightenDelimiters } from './math.ts';
 import type { SelectedAXNode, SelectNodesOptions, SnapshotRoleRoot } from './types.ts';
 
 export { axProperty } from './ax-utils.ts';
-
-const ROLE_ROOT_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
-  ['option', ['option', 'menulistoption', 'listboxoption']],
-  ['combobox', ['combobox', 'popupbutton']],
-]);
-
-function matchesRoleRootName(nodeRole: string, targetRole: string): boolean {
-  if (nodeRole === targetRole) return true;
-  const aliases = ROLE_ROOT_ALIASES.get(targetRole);
-  return aliases ? aliases.includes(nodeRole) : false;
-}
 
 /**
  * Resolves a unique non-ignored AX node matching `{ role, name?, exact? }` directly from an
@@ -35,7 +25,7 @@ export function findUniqueRoleRootNode(
   for (const node of nodes) {
     if (node.ignored) continue;
     const role = String(node.role?.value ?? '').toLowerCase();
-    if (!role || !matchesRoleRootName(role, targetRole)) continue;
+    if (!role || !matchesAriaRole(role, targetRole)) continue;
     if (targetName !== undefined) {
       const nodeName = normalizeText(String(node.name?.value ?? ''));
       if (spec.exact === true) {

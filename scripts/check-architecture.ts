@@ -32,19 +32,11 @@ function stripComments(source: string): string {
   );
 }
 
-function isPureTypeNamedClause(clause: string): boolean {
-  const trimmed = clause.trim();
-  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false;
-  const inner = trimmed.slice(1, -1).trim();
-  if (!inner) return false;
-  const items = inner
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  return items.length > 0 && items.every((item) => /^type\s+/.test(item));
-}
-
-/** Extracts direct import/export specifiers from TS source; `runtimeOnly` skips type-only edges. */
+/**
+ * Extracts direct import/export specifiers from TS source; `runtimeOnly` skips only top-level
+ * `import type` / `export type` statements (matching `verbatimModuleSyntax: true`, where
+ * `import { type X } from './x.ts'` still emits a live side-effect import `import {} from './x.js'`).
+ */
 function extractImportSpecifiers(
   filePath: string,
   runtimeOnly: boolean,
@@ -59,12 +51,8 @@ function extractImportSpecifiers(
   let m: RegExpExecArray | null;
   while ((m = staticRe.exec(source)) !== null) {
     const typeKeyword = m[2];
-    const bindingPart = m[3]?.replace(/\s+from\s+$/, '').trim();
     const spec = m[4]!;
-    if (runtimeOnly) {
-      if (typeKeyword) continue;
-      if (bindingPart && isPureTypeNamedClause(bindingPart)) continue;
-    }
+    if (runtimeOnly && typeKeyword) continue;
     specs.push(spec);
   }
 
