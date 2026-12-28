@@ -194,11 +194,50 @@ checkTransitiveRuntimeGraph(
 );
 
 checkTransitiveRuntimeGraph(
-  join(SRC, 'cli', 'index.ts'),
+  join(SRC, 'cli', 'main.ts'),
   'cli-thin-transitive-cold-start-budget',
   isHeavyOrMcpColdStartEdge,
   false,
 );
+
+// 2b. Full-source static runtime dependency graph must be a cycle-free DAG.
+{
+  const allSrcFiles = walkTs(SRC);
+  const graph = new Map<string, string[]>();
+  for (const file of allSrcFiles) {
+    const targets: string[] = [];
+    for (const spec of extractImportSpecifiers(file, true, false)) {
+      const target = resolveRelativeTs(file, spec);
+      if (target) targets.push(target);
+    }
+    graph.set(file, targets);
+  }
+  const color = new Map<string, 0 | 1 | 2>();
+  const stack: string[] = [];
+  const visit = (node: string) => {
+    color.set(node, 1);
+    stack.push(node);
+    for (const next of graph.get(node) ?? []) {
+      const c = color.get(next) ?? 0;
+      if (c === 1) {
+        const cycleStart = stack.indexOf(next);
+        const cycle = [...stack.slice(cycleStart), next].map((f) =>
+          relative(ROOT, f).replaceAll('\\', '/'),
+        );
+        failures.push(
+          `[src-runtime-dag-acyclic] static runtime import cycle: ${cycle.join(' -> ')}`,
+        );
+      } else if (c === 0) {
+        visit(next);
+      }
+    }
+    stack.pop();
+    color.set(node, 2);
+  };
+  for (const file of allSrcFiles) {
+    if ((color.get(file) ?? 0) === 0) visit(file);
+  }
+}
 
 // 3. RuntimeConfig secret redaction invariant (including connect endpoint query/creds & invalid URLs).
 const secretStateKey = 'SCDP-SECRET-STATE-KEY-987654321';

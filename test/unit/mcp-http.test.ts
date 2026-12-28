@@ -7,7 +7,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import { Browser } from '../../src/browser/browser.ts';
 import { TimeoutError } from '../../src/errors.ts';
-import { setImmediate as tick } from 'node:timers/promises';
+import { setImmediate as tick, setTimeout as delay } from 'node:timers/promises';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
 import { McpServer } from '@modelcontextprotocol/server';
 import { expect } from '../fixtures/expect.ts';
 import { createBrowserMcpHttpService, startBrowserMcpHttpServer } from '../../src/mcp/http.ts';
@@ -706,4 +707,71 @@ test('createBrowserMcpHttpService rejects derived timeout overflow before creati
     streamTimeout: 60_000,
   });
   await svc.close();
+});
+
+test('Modern HTTP (2026-07-28) preserves strict schema validation and rejects unknown fields like misspelled tabID', async (t) => {
+  const server = await startBrowserMcpHttpServer({ tokens, port: 0, browser: {} });
+  t.after(() => server.close());
+  const client = new Client(
+    { name: 'strict-schema-test', version: '1' },
+    { versionNegotiation: { mode: { pin: '2026-07-28' } } },
+  );
+  const transport = new StreamableHTTPClientTransport(new URL(`${server.url}/mcp`), {
+    requestInit: { headers: { authorization: `Bearer ${token}` } },
+  });
+  await client.connect(transport);
+  t.after(() => client.close());
+  const reply = await client.callTool({ name: 'browser_snapshot', arguments: { tabID: 't2' } });
+  const text = (reply.content as Array<{ type: string; text?: string }>)[0]?.text ?? '';
+  assert.equal(reply.isError, true);
+  assert.match(text, /Unrecognized key.*tabID/i);
+});
+
+test('HTTP JSON body reader accepts a single UTF-8 BOM and returns 413 promptly even when stream cancellation stalls', async (t) => {
+  const service = createBrowserMcpHttpService({
+    tokens,
+    maxRequestBodySize: 8,
+    requestTimeout: 40,
+  });
+  t.after(() => service.close());
+
+  // 1. Leading UTF-8 BOM is stripped before JSON.parse.
+  const bomRes = await service.fetch(
+    new Request('http://127.0.0.1/leases', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' },
+      body: '\uFEFF{}',
+    }),
+  );
+  assert.equal(bomRes.status, 201);
+
+  // 2. Oversize payloads (both declared Content-Length and streaming) return 413 without awaiting stalled cancel().
+  for (const declared of [true, false]) {
+    let releaseCancel!: () => void;
+    const stalledCancel = new Promise<void>((resolve) => {
+      releaseCancel = resolve;
+    });
+    const req = new Request('http://127.0.0.1/leases', {
+      method: 'POST',
+      duplex: 'half',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        ...(declared ? { 'content-length': '10' } : {}),
+      },
+      body: new ReadableStream({
+        start(c) {
+          c.enqueue(new Uint8Array(10));
+        },
+        cancel() {
+          return stalledCancel;
+        },
+      }),
+    } as RequestInit);
+    const pending = service.fetch(req);
+    const status = await Promise.race([pending.then((r) => r.status), delay(200, 'pending')]);
+    releaseCancel();
+    await pending;
+    assert.equal(status, 413, `declared=${declared}`);
+  }
 });

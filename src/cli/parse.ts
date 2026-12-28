@@ -89,6 +89,12 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
               `Option ${name} does not accept a value (use ${positiveName}=true|false or ${name})`,
             );
           }
+          const nextAfterNeg = args[i + 1];
+          if (nextAfterNeg === 'true' || nextAfterNeg === 'false') {
+            throw new TypeError(
+              `Option ${name} does not accept a value "${nextAfterNeg}" (use ${positiveName}=true|false, ${name}, or "-- ${nextAfterNeg}" for a positional argument)`,
+            );
+          }
           if (flags.has(positiveName)) {
             if (negatedFlags.has(positiveName)) {
               throw new TypeError(`Duplicate option: ${name}`);
@@ -123,6 +129,19 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
     if (isAllowedBool) {
       if (hasInlineValue && NON_NEGATABLE_BOOL_FLAGS.has(name)) {
         throw new TypeError(`Option ${name} does not accept a value`);
+      }
+      if (!hasInlineValue) {
+        const nextAfterBool = args[i + 1];
+        if (nextAfterBool === 'true' || nextAfterBool === 'false') {
+          if (NON_NEGATABLE_BOOL_FLAGS.has(name)) {
+            throw new TypeError(
+              `Option ${name} does not accept a value "${nextAfterBool}" (use "-- ${nextAfterBool}" for a positional argument)`,
+            );
+          }
+          throw new TypeError(
+            `Option ${name} does not accept a space-separated value "${nextAfterBool}" (use ${name}=${nextAfterBool}, --no-${name.slice(2)}, or "-- ${nextAfterBool}" for a positional argument)`,
+          );
+        }
       }
       flags.set(name, hasInlineValue ? parseBoolLiteral(name, inlineValue!) : true);
       continue;

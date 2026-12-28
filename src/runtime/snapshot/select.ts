@@ -5,14 +5,14 @@ import type { SelectedAXNode, SelectNodesOptions, SnapshotRoleRoot } from './typ
 
 export { axProperty } from './ax-utils.ts';
 
-const ROLE_ROOT_ALIASES: Record<string, readonly string[]> = {
-  option: ['option', 'menulistoption', 'listboxoption'],
-  combobox: ['combobox', 'popupbutton'],
-};
+const ROLE_ROOT_ALIASES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['option', ['option', 'menulistoption', 'listboxoption']],
+  ['combobox', ['combobox', 'popupbutton']],
+]);
 
 function matchesRoleRootName(nodeRole: string, targetRole: string): boolean {
   if (nodeRole === targetRole) return true;
-  const aliases = ROLE_ROOT_ALIASES[targetRole];
+  const aliases = ROLE_ROOT_ALIASES.get(targetRole);
   return aliases ? aliases.includes(nodeRole) : false;
 }
 

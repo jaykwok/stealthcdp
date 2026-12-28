@@ -341,7 +341,7 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   );
   await assert.rejects(
     () => buildCliPlan(['snap', '--include-frame-list', 'false'], ''),
-    /Unexpected extra argument/,
+    /does not accept a space-separated value/,
   );
   await assert.rejects(
     () => buildCliPlan(['tabs', '--no-include-frame-list'], ''),
@@ -476,6 +476,32 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
       /does not accept a value/,
       `Inline value should be rejected: ${badBoolArgv.join(' ')}`,
     );
+  }
+
+  // Space-separated `true`/`false` right after boolean flags is rejected to prevent positional ambiguity;
+  // `--` explicitly separates literal positional `true`/`false` arguments.
+  for (const ambiguousArgv of [
+    ['fill', 'e1', 'hello', '--submit', 'false'],
+    ['fill', 'e1', 'hello', '--no-submit', 'false'],
+    ['shot', '--full-page', 'false'],
+    ['shot', '--full-page', 'true'],
+    ['tabs', '--json', 'false'],
+  ]) {
+    await assert.rejects(
+      () => buildCliPlan(ambiguousArgv, ''),
+      /does not accept a (?:space-separated )?value/,
+      `Space-separated boolean value should be rejected: ${ambiguousArgv.join(' ')}`,
+    );
+  }
+  const explicitPositional = await buildCliPlan(
+    ['fill', 'e1', 'hello', '--submit', '--', 'false'],
+    '',
+  );
+  assert.equal(explicitPositional.plan.kind, 'tool');
+  if (explicitPositional.plan.kind === 'tool') {
+    assert.deepEqual(explicitPositional.plan.toolArgs, {
+      steps: [{ action: 'fill', ref: 'e1', text: 'hello false', submit: true }],
+    });
   }
 
   // Removed v0.8.x legacy flags are strictly rejected (no hidden alias drift).

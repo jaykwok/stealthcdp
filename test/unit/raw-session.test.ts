@@ -369,7 +369,32 @@ test('aborted explicit detach still cleans its attachment with an independent re
   assert.equal(browser.closed, false);
 });
 
-test('evaluateIsolated scope:"session" enforces 256-slot per-session LRU eviction', async () => {
+test('overlapping concurrent detach callers have independent cancellation', async () => {
+  await using chrome = await ScriptedChrome.start();
+  await using browser = await chrome.connect({ attach: 'none' });
+  const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
+  const first = new AbortController();
+  let attempts = 0;
+  chrome.handle('Target.detachFromTarget', async () => {
+    if (++attempts === 1) {
+      first.abort(new Error('first caller cancelled'));
+      return NO_REPLY;
+    }
+    await delay(30);
+    return undefined;
+  });
+  const [one, two] = await Promise.allSettled([
+    session.detach({ signal: first.signal }),
+    session.detach(),
+  ]);
+  await session.detach();
+  assert.equal(one.status, 'rejected');
+  assert.equal(two.status, 'fulfilled');
+  assert.equal(attempts, 2);
+  assert.equal(browser.closed, false);
+});
+
+test('evaluateIsolated scope:"session" enforces 256-slot per-session LRU eviction without aborting in-flight evaluations', async () => {
   await using chrome = await ScriptedChrome.start();
   await using browser = await chrome.connect({ attach: 'none' });
   const targetId = browser.pageTargets[0]!.targetId;
@@ -380,16 +405,40 @@ test('evaluateIsolated scope:"session" enforces 256-slot per-session LRU evictio
     createdWorlds.push(String((params as { worldName?: string }).worldName ?? ''));
     return { executionContextId: ++nextCtxId };
   });
-  chrome.handle('Runtime.evaluate', () => ({ result: { type: 'number', value: 1 } }));
+  let resolveFirstStarted!: () => void;
+  const firstStarted = new Promise<void>((resolve) => {
+    resolveFirstStarted = resolve;
+  });
+  let resolveFinishFirst!: () => void;
+  const finishFirst = new Promise<void>((resolve) => {
+    resolveFinishFirst = resolve;
+  });
+  chrome.handle('Runtime.evaluate', async (params) => {
+    if (params?.contextId === 11) {
+      resolveFirstStarted();
+      await finishFirst;
+    }
+    return { result: { type: 'number', value: 1 } };
+  });
 
-  for (let i = 0; i < 257; i++) {
-    const val = await evaluateIsolated(session, '1', undefined, {
+  // Start lru-world-0 and hold it in-flight while launching 256 more distinct worlds to trigger eviction.
+  const liveFirst = evaluateIsolated(session, '1', undefined, {
+    frameId: targetId,
+    worldName: 'lru-world-0',
+    verification: 'none',
+  });
+  await firstStarted;
+  const rest = Array.from({ length: 256 }, (_, idx) =>
+    evaluateIsolated(session, '1', undefined, {
       frameId: targetId,
-      worldName: `lru-world-${i}`,
+      worldName: `lru-world-${idx + 1}`,
       verification: 'none',
-    });
-    assert.equal(val, 1);
-  }
+    }),
+  );
+  resolveFinishFirst();
+  const outcomes = await Promise.all([liveFirst, ...rest]);
+  assert.equal(outcomes.length, 257);
+  assert.ok(outcomes.every((v) => v === 1));
   assert.equal(createdWorlds.length, 257);
 
   // Most recent world stays cached (zero extra Page.createIsolatedWorld calls).
@@ -400,7 +449,7 @@ test('evaluateIsolated scope:"session" enforces 256-slot per-session LRU evictio
   });
   assert.equal(createdWorlds.length, 257);
 
-  // Oldest world (lru-world-0) was evicted at slot 257 and must be recreated.
+  // Oldest world (lru-world-0) was evicted at slot 257 and disposed once its in-flight call settled.
   await evaluateIsolated(session, '1', undefined, {
     frameId: targetId,
     worldName: 'lru-world-0',

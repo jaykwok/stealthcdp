@@ -93,7 +93,7 @@ function withHttpTabIdHeader(
   if (compatibleSchemas || !op.httpTabIdHeader) return op.inputSchema;
   const tabIdField = op.inputSchema.shape.tabId;
   if (!tabIdField) return op.inputSchema;
-  return z.object({
+  return z.strictObject({
     ...op.inputSchema.shape,
     tabId: (tabIdField as z.ZodTypeAny).meta({ 'x-mcp-header': 'Tab-Id' }),
   });

@@ -37,12 +37,15 @@ async function readStreamTextBounded(
       total += value.byteLength;
       if (total > maxBytes) {
         stopped = true;
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         return { tooLarge: true };
       }
       chunks.push(value);
     }
-    return { tooLarge: false, text: Buffer.concat(chunks, total).toString('utf8') };
+    return {
+      tooLarge: false,
+      text: new TextDecoder('utf-8').decode(Buffer.concat(chunks, total)),
+    };
   } finally {
     stopped = true;
     signal.removeEventListener('abort', onAbort);
@@ -63,7 +66,7 @@ export async function readJsonBody(
   if (declaredLen !== null) {
     const parsedLen = Number(declaredLen);
     if (Number.isFinite(parsedLen) && parsedLen > options.maxBytes) {
-      await request.body?.cancel().catch(() => {});
+      void request.body?.cancel().catch(() => {});
       return {
         ok: false,
         response: fail(413, options.tooLargeMessage ?? 'Request body too large'),

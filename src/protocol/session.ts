@@ -178,11 +178,20 @@ export class TargetSession extends Session {
     if (this.closed) return Promise.resolve();
     if (options.signal?.aborted) return Promise.reject(abortReason(options.signal));
     this.end('detach-requested');
+    const hasCallerBound = options.timeout !== undefined || options.signal !== undefined;
+    let fallback: Promise<void> | undefined;
     const detach = this.connection.detachAttachment(this.id!, options, (cleanup) => {
-      this.detaching = cleanup;
+      fallback = cleanup;
     });
-    this.detaching = detach;
+    const shared = hasCallerBound
+      ? detach.catch((error) => {
+          if (fallback) return fallback;
+          throw error;
+        })
+      : detach;
+    this.detaching = shared;
     void detach.catch(() => {});
+    void shared.catch(() => {});
     return detach;
   }
 }

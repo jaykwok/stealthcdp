@@ -338,11 +338,20 @@ export class IsolatedWorldPool {
   }
 }
 
+interface CachedSessionWorldEntry {
+  readonly world: IsolatedWorld;
+  inFlight: number;
+  evicted: boolean;
+}
+
 const MAX_SESSION_WORLDS = 256;
-const sessionWorlds = new WeakMap<Session, Map<string, IsolatedWorld>>();
+const sessionWorlds = new WeakMap<Session, Map<string, CachedSessionWorldEntry>>();
 const sessionDefaultWorldNames = new WeakMap<Session, string>();
 
-function cachedSessionWorld(session: Session, options: IsolatedWorldOptions): IsolatedWorld {
+function cachedSessionWorld(
+  session: Session,
+  options: IsolatedWorldOptions,
+): CachedSessionWorldEntry {
   const { frameId, grantUniversalAccess, verification } = normalizeWorldOptions(
     session,
     { ...options, scope: 'session' },
@@ -351,13 +360,17 @@ function cachedSessionWorld(session: Session, options: IsolatedWorldOptions): Is
   );
   const worldName = options.worldName ?? defaultWorldName(sessionDefaultWorldNames, session);
   if (session.closed) {
-    return new IsolatedWorld(session, {
-      frameId,
-      worldName,
-      grantUniversalAccess,
-      scope: 'session',
-      verification,
-    });
+    return {
+      world: new IsolatedWorld(session, {
+        frameId,
+        worldName,
+        grantUniversalAccess,
+        scope: 'session',
+        verification,
+      }),
+      inFlight: 0,
+      evicted: true,
+    };
   }
   const key = `${frameId!}\0${worldName}\0${grantUniversalAccess ? 1 : 0}\0${verification}`;
   let worlds = sessionWorlds.get(session);
@@ -365,31 +378,40 @@ function cachedSessionWorld(session: Session, options: IsolatedWorldOptions): Is
     worlds = new Map();
     sessionWorlds.set(session, worlds);
     session.disconnected.on(() => {
-      for (const world of worlds!.values()) world.dispose();
+      for (const entry of worlds!.values()) {
+        entry.evicted = true;
+        entry.world.dispose();
+      }
       sessionWorlds.delete(session);
     });
   }
-  let world = worlds.get(key);
-  if (world) {
+  let entry = worlds.get(key);
+  if (entry) {
     worlds.delete(key);
-    worlds.set(key, world);
-    return world;
+    worlds.set(key, entry);
+    return entry;
   }
   while (worlds.size >= MAX_SESSION_WORLDS) {
     const oldestKey = worlds.keys().next().value;
     if (oldestKey === undefined) break;
-    worlds.get(oldestKey)?.dispose();
+    const oldest = worlds.get(oldestKey)!;
     worlds.delete(oldestKey);
+    oldest.evicted = true;
+    if (oldest.inFlight === 0) oldest.world.dispose();
   }
-  world = new IsolatedWorld(session, {
-    frameId,
-    worldName,
-    grantUniversalAccess,
-    scope: 'session',
-    verification,
-  });
-  worlds.set(key, world);
-  return world;
+  entry = {
+    world: new IsolatedWorld(session, {
+      frameId,
+      worldName,
+      grantUniversalAccess,
+      scope: 'session',
+      verification,
+    }),
+    inFlight: 0,
+    evicted: false,
+  };
+  worlds.set(key, entry);
+  return entry;
 }
 
 /**
@@ -399,7 +421,7 @@ function cachedSessionWorld(session: Session, options: IsolatedWorldOptions): Is
  * `Connection` (defaults to `verification: 'guard'`; pass `verification: 'none'` for unwrapped
  * expressions with zero global properties).
  */
-export function evaluateIsolated<T = unknown, A = unknown>(
+export async function evaluateIsolated<T = unknown, A = unknown>(
   session: Session,
   fn: string | ((arg: A) => T | Promise<T>),
   arg?: A,
@@ -420,5 +442,12 @@ export function evaluateIsolated<T = unknown, A = unknown>(
     });
     return world.evaluate<T, A>(fn, arg, options);
   }
-  return cachedSessionWorld(session, options).evaluate<T, A>(fn, arg, options);
+  const entry = cachedSessionWorld(session, options);
+  entry.inFlight++;
+  try {
+    return await entry.world.evaluate<T, A>(fn, arg, options);
+  } finally {
+    entry.inFlight--;
+    if (entry.evicted && entry.inFlight === 0) entry.world.dispose();
+  }
 }

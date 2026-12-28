@@ -384,6 +384,12 @@ export function toolError(rawError: unknown, extraOverride?: Record<string, unkn
       : error instanceof InputActionError && error.cause instanceof StaleElementError
         ? error.cause
         : undefined;
+  const actionability =
+    error instanceof ActionabilityError
+      ? error
+      : error instanceof InputActionError && error.cause instanceof ActionabilityError
+        ? error.cause
+        : undefined;
   const blockedCause = inputBlockedCause(error);
   const causeError =
     error instanceof InputActionError && error.cause instanceof Error
@@ -433,6 +439,7 @@ export function toolError(rawError: unknown, extraOverride?: Record<string, unkn
     message,
     retryable,
     ...(stale?.reason ? { reason: stale.reason } : {}),
+    ...(actionability?.reason ? { reason: actionability.reason } : {}),
     ...(error instanceof ActionBlockedError && error.reason ? { reason: error.reason } : {}),
     ...(error instanceof ActionBlockedError && error.action ? { action: error.action } : {}),
     ...(error instanceof HandoffActiveError && error.handoffId

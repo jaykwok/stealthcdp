@@ -1641,3 +1641,45 @@ test('browser_find on a live logical frame whose route drifts reports context-go
     }
   }
 });
+
+test('browser_snapshot role root forwards structured ActionabilityError.reason and ignores prototype property names', async (t) => {
+  const f = await agentFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  mockSnapshotSurface(f.chrome, () => [
+    {
+      nodeId: 'root',
+      ignored: false,
+      role: { type: 'role', value: 'RootWebArea' },
+      childIds: ['f1', 'f2'],
+    },
+    {
+      nodeId: 'f1',
+      parentId: 'root',
+      ignored: false,
+      role: { type: 'role', value: 'form' },
+      backendDOMNodeId: 10,
+      childIds: [],
+    },
+    {
+      nodeId: 'f2',
+      parentId: 'root',
+      ignored: false,
+      role: { type: 'role', value: 'form' },
+      backendDOMNodeId: 11,
+      childIds: [],
+    },
+  ]);
+
+  for (const [role, expectedReason] of [
+    ['dialog', 'target-not-found'],
+    ['form', 'target-ambiguous'],
+    ['constructor', 'target-not-found'],
+    ['toString', 'target-not-found'],
+  ] as const) {
+    const res = await f.tool('browser_snapshot', { tabId, root: { role } });
+    const data = reported(res);
+    assert.equal(res.isError, true, role);
+    assert.equal(data.error, 'ActionabilityError', role);
+    assert.equal(data.reason, expectedReason, role);
+  }
+});
