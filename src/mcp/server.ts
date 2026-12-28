@@ -324,7 +324,6 @@ export function serveBrowserMcpStdio(
           {},
           {
             ...sharedBinding,
-            compatibleSchemas: true,
             transportAlreadyGated: true,
           },
           era,

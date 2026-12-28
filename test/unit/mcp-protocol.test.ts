@@ -1,16 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import type {
-  JSONRPCMessage,
-  ScopeChallengeHandler,
-  Transport,
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import {
+  InMemoryTransport,
+  type JSONRPCMessage,
+  type ScopeChallengeHandler,
+  type Transport,
 } from '@modelcontextprotocol/server';
+import { startBrowserMcpHttpServer } from '../../src/mcp/http.ts';
 import {
   GatedTransport,
   MCP_PROTOCOL_VERSION,
   legacyOnlyTransport,
   modernOnlyTransport,
 } from '../../src/mcp/protocol.ts';
+import { serveBrowserMcpStdio } from '../../src/mcp/server.ts';
+import {
+  BrowserMcpSocketClientTransport,
+  startBrowserMcpSocketServer,
+} from '../../src/mcp/socket.ts';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -304,4 +312,61 @@ test('the legacy boundary reopens initialization after a failed answer and repor
   assert.equal(refusal.error.code, -32600);
   raw.onclose!();
   assert.deepEqual(closed, ['closed']);
+});
+
+test('HTTP, stdio, and socket expose identical tools/list schemas on 2026-07-28 and omit x-mcp-header on 2025-11-25', async (t) => {
+  const tok = 'schema-parity-secret-'.repeat(2);
+  const browser = { extensions: ['evaluate', 'admin'] as const };
+  const httpServer = await startBrowserMcpHttpServer({
+    tokens: { [tok]: 'parity' },
+    port: 0,
+    browser,
+  });
+  t.after(() => httpServer.close());
+  const socketServer = await startBrowserMcpSocketServer({
+    tokens: { [tok]: 'parity' },
+    browser,
+  });
+  t.after(() => socketServer.close());
+  const [stdioClientTx, stdioServerTx] = InMemoryTransport.createLinkedPair();
+  const stdioHandle = serveBrowserMcpStdio(browser, stdioServerTx);
+  t.after(() => stdioHandle.close());
+
+  const listTools = async (transport: Transport, mode: 'modern' | 'legacy'): Promise<string> => {
+    const client = new Client(
+      { name: 'parity', version: '1' },
+      {
+        versionNegotiation: {
+          mode: mode === 'modern' ? { pin: MCP_PROTOCOL_VERSION } : 'legacy',
+        },
+      },
+    );
+    await client.connect(transport);
+    try {
+      return JSON.stringify((await client.listTools()).tools);
+    } finally {
+      await client.close();
+    }
+  };
+
+  const httpModern = await listTools(
+    new StreamableHTTPClientTransport(new URL(`${httpServer.url}/mcp`), {
+      requestInit: { headers: { authorization: `Bearer ${tok}` } },
+    }),
+    'modern',
+  );
+  const stdioModern = await listTools(stdioClientTx, 'modern');
+  const socketModern = await listTools(
+    new BrowserMcpSocketClientTransport({ path: socketServer.path, token: tok }),
+    'modern',
+  );
+  assert.equal(stdioModern, httpModern);
+  assert.equal(socketModern, httpModern);
+  assert.ok(httpModern.includes('"x-mcp-header":"Tab-Id"'));
+
+  const [stdio2025ClientTx, stdio2025ServerTx] = InMemoryTransport.createLinkedPair();
+  const stdio2025Handle = serveBrowserMcpStdio(browser, stdio2025ServerTx);
+  t.after(() => stdio2025Handle.close());
+  const stdioLegacy = await listTools(stdio2025ClientTx, 'legacy');
+  assert.ok(!stdioLegacy.includes('x-mcp-header'));
 });

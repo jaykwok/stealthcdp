@@ -392,7 +392,6 @@ export async function startBrowserMcpSocketServer(
                   leaseId: record.leaseId!,
                   connectionId: record.connectionId,
                   advertiseDualEra: true,
-                  compatibleSchemas: true,
                   transportAlreadyGated: true,
                 },
                 era,
