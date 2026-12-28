@@ -35,15 +35,14 @@ export {
   snapshotCacheKeyFromOptions,
   snapshotQueryFromOptions,
 } from './query.ts';
+export { findUniqueRoleRootNode, selectNodes } from './select.ts';
 export {
   axSubtreeContainsText,
   extractActiveModalDetails,
-  findUniqueRoleRootNode,
   selectActiveDialogNode,
-  selectNodes,
-} from './select.ts';
+} from './modal.ts';
 export { sliceWithFocus } from './paginate.ts';
-export { extractDocumentLayout, frameGeometry } from './capture.ts';
+export { createViewportBoxTester, extractDocumentLayout, frameGeometry } from './capture.ts';
 export { executeSnapshot, executeSnapshotDiff, type SnapshotHost } from './execute.ts';
 export { diffSnapshots } from './diff.ts';
 export { renderSnapshot, renderSnapshotDiff } from './render.ts';

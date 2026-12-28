@@ -1,20 +1,17 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
-import { Browser, type NewTabOptions } from '../browser/browser.ts';
+import type { Browser, NewTabOptions } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
 import type { EditTargetReceipt, Element } from '../dom/element.ts';
 import {
-  ActionBlockedError,
-  ActionabilityError,
   DisconnectedError,
   HandoffActiveError,
   StaleElementError,
   TimeoutError,
 } from '../errors.ts';
-import { cloneInputPolicy } from '../input/behavior.ts';
-import { ProxyForwarder } from '../optional/proxy.ts';
+import type { ProxyForwarder } from '../optional/proxy.ts';
 import type { Frame } from '../page/frames.ts';
-import { IsolatedWorldPool } from '../page/isolated-world.ts';
+import { IsolatedWorldPool } from '../page/isolated-world-pool.ts';
 import type { Tab } from '../page/tab.ts';
 import type { Session } from '../protocol/connection.ts';
 import {
@@ -28,7 +25,7 @@ import {
 } from '../utils.ts';
 import { runSessionAct, type ActRunnerHost } from './act-runner.ts';
 import { readTextFileInDir, resolveUploadPaths } from './artifacts.ts';
-import { defaultMcpLaunchOptions, validateMcpProxyOption } from './auth.ts';
+import { validateMcpProxyOption } from './auth.ts';
 import {
   DevtoolsCaptureManager,
   type ConsoleReadOptions,
@@ -98,8 +95,16 @@ import {
   type SnapshotQuery,
 } from './snapshot/index.ts';
 import { TabLifecycleTracker, type NewTabAttributionScope } from './tab-lifecycle.ts';
-import { EnrichedStepError } from './targets.ts';
+import { formatAmbiguousFramesError } from './targets.ts';
 import { ClientScopeTracker } from './scope.ts';
+import { acquireOrLaunchBrowser, attachBrowserWatchers } from './session-browser.ts';
+import {
+  checkSessionUniqueTag,
+  commitSessionUniqueTag,
+  formatNoOpenTabsMessage,
+  formatTabInfo,
+  probeTabsActivity,
+} from './session-tabs.ts';
 
 export {
   AGENT_EXTENSION_TOOLS,
@@ -785,159 +790,47 @@ export class BrowserMcpSession {
       let browser: Browser | undefined;
       let forwarder: ProxyForwarder | undefined;
       try {
-        if (this.options.acquire) {
-          allocation = await this.options.acquire(combined);
-          browser = allocation.browser;
-        } else {
-          const launch = defaultMcpLaunchOptions(this.options.launch);
-          if (this.options.proxy && !launch.proxyServer) {
-            const parsed = new URL(this.options.proxy);
-            if (parsed.username || parsed.password) {
-              const creatingForwarder = ProxyForwarder.create(this.options.proxy);
-              let adopted = false;
-              try {
-                forwarder = await bounded(
-                  creatingForwarder,
-                  { signal: combined },
-                  'Starting proxy forwarder',
-                );
-                adopted = true;
-              } finally {
-                if (!adopted) {
-                  void creatingForwarder.then(
-                    (late) => {
-                      if (late !== forwarder) return late.close().catch(() => {});
-                    },
-                    () => {},
-                  );
-                }
-              }
-              launch.proxyServer = forwarder.url;
-            } else {
-              launch.proxyServer = this.options.proxy;
-            }
-          }
-          browser = await Browser.launch({
-            ...launch,
-            signal: combined,
-          });
-          this.proxyForwarder = forwarder;
-        }
-        if (combined.aborted) throw abortReason(combined);
-        if (this.options.downloadDir && !this.effectiveReadOnly) {
-          const contexts = new Set<BrowserContext>();
-          if (allocation?.context) {
-            contexts.add(allocation.context);
-          } else {
-            for (const tab of browser.tabs) if (tab.context) contexts.add(tab.context);
-          }
-          for (const context of contexts) {
-            await bounded(
-              this.downloadTracker.prepareContext(context),
-              { signal: combined },
-              'Preparing download context',
-            );
-          }
-          if (combined.aborted) throw abortReason(combined);
-        }
+        ({
+          browser,
+          allocation,
+          proxyForwarder: forwarder,
+        } = await acquireOrLaunchBrowser({
+          options: this.options,
+          effectiveReadOnly: this.effectiveReadOnly,
+          downloadTracker: this.downloadTracker,
+          signal: combined,
+        }));
         const opened = browser;
         const openedScheduler = allocation?.scheduler ?? this.standaloneScheduler;
         const allocGen = ++this.browserGeneration;
         this.allocation = allocation;
         this.browser = opened;
-        const watch = (tab: Tab) => {
-          if (this.browserGeneration !== allocGen) return;
-          if (this.allocation?.context && tab.context !== this.allocation.context) return;
-          this.tabAlias(tab.id);
-          const info = opened.targetInfo?.get(tab.id);
-          const knownTitle = info?.title?.trim();
-          if (knownTitle) this.registry.titles.set(tab.id, knownTitle.slice(0, 500));
-          if (info?.openerId && this.registry.hasTabAlias(info.openerId)) {
-            this.registry.openers.set(tab.id, info.openerId);
-          }
-          tab.framesManager.retired?.on((frame) => {
-            if (this.browserGeneration !== allocGen) return;
-            this.registry.clearFrameSnapshots(tab.id, frame.id);
-          });
-          tab.framesManager.changes.on((event) => {
-            if (this.browserGeneration !== allocGen) return;
-            if (event && !event.sameDocument && event.frame === tab.mainFrame)
-              this.registry.titles.delete(tab.id);
-            if (event && !event.sameDocument)
-              this.registry.clearFrameSnapshots(tab.id, event.frame.id);
-            this.changed('navigation', tab.id);
-          });
-          tab.session.on('Page.javascriptDialogOpening', (event) => {
-            if (this.browserGeneration !== allocGen) return;
-            this.dialogs.set(tab.id, {
-              type: event.type,
-              message: event.message.slice(0, 2000),
-              defaultPrompt: event.defaultPrompt ?? '',
-            });
-            if (event.frameId) this.dialogFrames.set(tab.id, event.frameId);
-            else this.dialogFrames.delete(tab.id);
-            this.changed('dialog', tab.id);
-          });
-          tab.session.on('Page.javascriptDialogClosed', () => {
-            if (this.browserGeneration !== allocGen) return;
-            this.dialogs.delete(tab.id);
-            this.dialogFrames.delete(tab.id);
-            this.changed('dialog-closed', tab.id);
-          });
-          tab.session.disconnected.on(() => {
-            openedScheduler.retireTab(tab.id, new DisconnectedError('Tab closed'));
-            if (this.browserGeneration !== allocGen) return;
-            const closedAlias = this.registry.peekTabAlias(tab.id);
-            this.scopes.unbindTab(tab.id);
-            this.tabLifecycle.onTabClosed(tab.id);
-            this.dialogs.delete(tab.id);
-            this.dialogFrames.delete(tab.id);
-            if (this.lastActiveTabId === tab.id) this.lastActiveTabId = undefined;
-            this.downloadTracker.onTabClosed(tab.id);
-            this.registry.onTabClosed(
-              tab.id,
-              this.tabs().filter((t) => t.id !== tab.id),
-              this.downloadTracker.activeTabIds(allocGen),
-            );
-            this.devtools.onTabClosed(tab.id);
-            this.recordEvent('tab-closed', closedAlias);
-          });
-          tab.downloads.on((download) => {
-            if (this.browserGeneration !== allocGen) return;
-            this.downloadTracker.record(tab, download, allocGen, {
-              getGeneration: () => this.browserGeneration,
-              tabAlias: (id) => this.tabAlias(id),
-              track: (task) => this.track(task),
-              onChange: (id) => this.changed('download', id),
-            });
-          });
-          if (this.options.inputPolicy) tab.setInputPolicy(this.options.inputPolicy);
-          if (this.tabLifecycle.onTabAttached(tab, this.rawOpenerId(tab))) {
-            this.changed('tab-opened', tab.id);
-          }
-        };
-        for (const tab of browser.tabs) watch(tab);
-        const offCreated = browser.tabCreated.on(watch);
-        const offTargetInfo = browser.cdp?.on?.('Target.targetInfoChanged', ({ targetInfo }) => {
-          if (this.browserGeneration !== allocGen) return;
-          if (targetInfo.type !== 'page') return;
-          if (!this.registry.hasTabAlias(targetInfo.targetId)) return;
-          const title = targetInfo.title.trim();
-          if (title) this.registry.titles.set(targetInfo.targetId, title.slice(0, 500));
-          else this.registry.titles.delete(targetInfo.targetId);
-          if (targetInfo.openerId && this.registry.hasTabAlias(targetInfo.openerId))
-            this.registry.openers.set(targetInfo.targetId, targetInfo.openerId);
+        this.proxyForwarder = forwarder;
+        this.unwatch = attachBrowserWatchers({
+          browser: opened,
+          allocation,
+          scheduler: openedScheduler,
+          allocGen,
+          options: this.options,
+          registry: this.registry,
+          scopes: this.scopes,
+          tabLifecycle: this.tabLifecycle,
+          downloadTracker: this.downloadTracker,
+          devtools: this.devtools,
+          dialogs: this.dialogs,
+          dialogFrames: this.dialogFrames,
+          getBrowserGeneration: () => this.browserGeneration,
+          tabs: () => this.tabs(),
+          tabAlias: (rawId) => this.tabAlias(rawId),
+          rawOpenerId: (tab) => this.rawOpenerId(tab),
+          changed: (type, tabId, error) => this.changed(type, tabId, error),
+          recordEvent: (type, displayTabId, error) => this.recordEvent(type, displayTabId, error),
+          track: (task) => this.track(task),
+          clearLastActiveTabIf: (rawTabId) => {
+            if (this.lastActiveTabId === rawTabId) this.lastActiveTabId = undefined;
+          },
         });
-        const offTargetDestroyed = browser.cdp?.on?.('Target.targetDestroyed', ({ targetId }) => {
-          if (this.browserGeneration !== allocGen) return;
-          this.tabLifecycle.onTabClosed(targetId);
-        });
-        this.unwatch = () => {
-          offCreated();
-          offTargetInfo?.();
-          offTargetDestroyed?.();
-        };
-        return browser;
+        return opened;
       } catch (error) {
         this.unwatch?.();
         this.unwatch = undefined;
@@ -991,6 +884,16 @@ export class BrowserMcpSession {
     return this.registry.setTabMeta(this.resolveTabId(tabId), patch);
   }
 
+  private uniqueTagHost() {
+    return {
+      sessionId: this.sessionId,
+      registry: this.registry,
+      tabs: () => this.tabs(),
+      tabAlias: (rawId: string) => this.tabAlias(rawId),
+      resolveTabId: (id: string) => this.resolveTabId(id),
+    };
+  }
+
   /**
    * Synchronously verifies strict CAS preconditions for `uniqueTag: true` without mutating state.
    * Rejects session mismatch, unexpected/multiple conflicts, protected conflict tabs, or stale
@@ -1003,89 +906,7 @@ export class BrowserMcpSession {
     expectedPreviousTabId?: string;
     expectedSessionId?: string;
   }): { migrateFromRawId?: string; migrateFromAlias?: string } {
-    const { action, tag, targetRawTabId, expectedPreviousTabId, expectedSessionId } = options;
-    if (expectedSessionId !== undefined && this.sessionId !== expectedSessionId) {
-      throw new ActionBlockedError(
-        `Session mismatch (expected "${expectedSessionId}", current "${this.sessionId}"); refusing unique tag "${tag}"`,
-        {
-          action,
-          reason: 'session-mismatch',
-          hint: 'Re-list tabs via browser_tabs; the browser session was recreated.',
-        },
-      );
-    }
-    const liveRawIds = new Set(this.tabs().map((t) => t.id));
-    const conflicts = this.registry.findTabsByTag(tag, liveRawIds, targetRawTabId);
-    const conflictAliases = conflicts.map((c) => this.tabAlias(c.rawId));
-    if (conflicts.length === 0) {
-      if (expectedPreviousTabId !== undefined) {
-        throw new ActionBlockedError(
-          `Expected previous holder "${expectedPreviousTabId}" no longer holds tag ${JSON.stringify(tag)}; refusing unique tag migration`,
-          {
-            action,
-            reason: 'tag-conflict',
-            hint: 'Re-list tabs via browser_tabs; the previous tab closed or its tag changed.',
-          },
-        );
-      }
-      return {};
-    }
-    if (conflicts.length > 1) {
-      throw new EnrichedStepError(
-        new ActionBlockedError(
-          `Multiple tabs (${conflictAliases.join(', ')}) currently hold tag ${JSON.stringify(tag)}; refusing unique tag migration`,
-          {
-            action,
-            reason: 'tag-conflict',
-            hint: 'Clear duplicate tags via tab_meta first before assigning a unique tag.',
-          },
-        ),
-        { conflictTabIds: conflictAliases },
-      );
-    }
-    const holder = conflicts[0]!;
-    const holderAlias = conflictAliases[0]!;
-    if (expectedPreviousTabId === undefined) {
-      throw new EnrichedStepError(
-        new ActionBlockedError(
-          `Tag ${JSON.stringify(tag)} is already held by tab "${holderAlias}"; pass expectedPreviousTabId="${holderAlias}" to migrate it`,
-          {
-            action,
-            reason: 'tag-conflict',
-            hint: `Inspect tab "${holderAlias}" and pass expectedPreviousTabId="${holderAlias}" if you intend to migrate the tag.`,
-          },
-        ),
-        { conflictTabIds: [holderAlias] },
-      );
-    }
-    const expectedRawId = this.resolveTabId(expectedPreviousTabId);
-    if (expectedRawId !== holder.rawId) {
-      throw new EnrichedStepError(
-        new ActionBlockedError(
-          `Tag ${JSON.stringify(tag)} is held by tab "${holderAlias}", not expectedPreviousTabId "${expectedPreviousTabId}"; refusing migration`,
-          {
-            action,
-            reason: 'tag-conflict',
-            hint: 'Re-list tabs via browser_tabs; tag ownership changed concurrently.',
-          },
-        ),
-        { conflictTabIds: [holderAlias] },
-      );
-    }
-    if (holder.meta.protected) {
-      throw new EnrichedStepError(
-        new ActionBlockedError(
-          `Tab "${holderAlias}" holds tag ${JSON.stringify(tag)} and is protected; unprotect it before migrating`,
-          {
-            action,
-            reason: 'tab-protected',
-            hint: `Unprotect tab "${holderAlias}" via browser_navigate(action="tab_meta", protected=false) before migrating its tag.`,
-          },
-        ),
-        { conflictTabIds: [holderAlias] },
-      );
-    }
-    return { migrateFromRawId: holder.rawId, migrateFromAlias: holderAlias };
+    return checkSessionUniqueTag(this.uniqueTagHost(), options);
   }
 
   /**
@@ -1107,27 +928,7 @@ export class BrowserMcpSession {
       expectedSessionId?: string;
     },
   ): { meta: TabMeta; clearedTagFrom?: string[] } {
-    const targetTab = this.tabs().find((t) => t.id === targetRawTabId);
-    if (!targetTab || targetTab.closed) {
-      throw new DisconnectedError(
-        `Target tab "${this.tabAlias(targetRawTabId)}" closed before committing unique tag`,
-      );
-    }
-    const checked = this.checkUniqueTag({
-      action: options.action,
-      tag: patch.tag,
-      targetRawTabId,
-      expectedPreviousTabId: options.expectedPreviousTabId,
-      expectedSessionId: options.expectedSessionId,
-    });
-    if (checked.migrateFromRawId !== undefined) {
-      this.registry.setTabMeta(checked.migrateFromRawId, { tag: null });
-    }
-    const meta = this.registry.setTabMeta(targetRawTabId, patch);
-    return {
-      meta,
-      ...(checked.migrateFromAlias ? { clearedTagFrom: [checked.migrateFromAlias] } : {}),
-    };
+    return commitSessionUniqueTag(this.uniqueTagHost(), targetRawTabId, patch, options);
   }
 
   status(detail: TabInfoDetail = 'full'): SessionStatus {
@@ -1146,59 +947,12 @@ export class BrowserMcpSession {
   }
 
   private async probeTabActivity(liveTabs: readonly Tab[], signal?: AbortSignal) {
-    const probes = await Promise.all(
-      liveTabs.map(async (tab) => {
-        if (tab.closed || tab.crashed || this.dialogs.has(tab.id)) {
-          return {
-            tab,
-            visible: undefined as boolean | undefined,
-            focused: undefined as boolean | undefined,
-            readyState: undefined as 'loading' | 'interactive' | 'complete' | undefined,
-          };
-        }
-        try {
-          const res = await tab.mainFrame.evaluate<{
-            visible: boolean;
-            focused: boolean;
-            readyState?: string;
-          }>(
-            '({ visible: document.visibilityState === "visible", focused: typeof document.hasFocus === "function" ? document.hasFocus() : false, readyState: document.readyState })',
-            undefined,
-            { world: 'isolated', timeout: 150, signal },
-          );
-          if (
-            res &&
-            typeof res === 'object' &&
-            typeof res.visible === 'boolean' &&
-            typeof res.focused === 'boolean'
-          ) {
-            const readyState: 'loading' | 'interactive' | 'complete' | undefined =
-              res.readyState === 'loading' ||
-              res.readyState === 'interactive' ||
-              res.readyState === 'complete'
-                ? res.readyState
-                : undefined;
-            return { tab, visible: res.visible, focused: res.focused, readyState };
-          }
-        } catch {}
-        return {
-          tab,
-          visible: undefined as boolean | undefined,
-          focused: undefined as boolean | undefined,
-          readyState: undefined as 'loading' | 'interactive' | 'complete' | undefined,
-        };
-      }),
-    );
-    const focusedTab = probes.find((p) => p.focused)?.tab;
-    const visibleTabs = probes.filter((p) => p.visible).map((p) => p.tab);
-    let activeTab: Tab | undefined = focusedTab;
-    if (!activeTab && visibleTabs.length === 1) {
-      activeTab = visibleTabs[0];
-    } else if (!activeTab && visibleTabs.length > 1) {
-      activeTab = this.fallbackActiveTab(visibleTabs);
-    }
-    activeTab ??= this.fallbackActiveTab(liveTabs);
-    if (focusedTab || visibleTabs.length > 0) {
+    const { probes, activeTab, shouldRememberActive } = await probeTabsActivity(liveTabs, {
+      hasDialog: (rawTabId) => this.dialogs.has(rawTabId),
+      fallbackActiveTab: (candidates) => this.fallbackActiveTab(candidates),
+      signal,
+    });
+    if (shouldRememberActive) {
       this.lastActiveTabId = activeTab?.id;
     } else if (activeTab && !this.lastActiveTabId) {
       this.lastActiveTabId = activeTab.id;
@@ -1211,19 +965,7 @@ export class BrowserMcpSession {
   }
 
   private noOpenTabsMessage(): string {
-    const hasTabs = !this.toolDisabled('browser_tabs');
-    if (this.effectiveToolset === 'inspect') {
-      return hasTabs
-        ? 'No accessible open tabs in read-only inspect mode; connect to a browser with an open tab (with exposeExistingTabs enabled) or check browser_tabs'
-        : 'No accessible open tabs in read-only inspect mode; connect to a browser with an open tab (with exposeExistingTabs enabled)';
-    }
-    const hasNavigate = !this.toolDisabled('browser_navigate');
-    if (hasNavigate && hasTabs) {
-      return 'No open tabs; call browser_navigate({ action: "open" }) or browser_tabs';
-    }
-    if (hasNavigate) return 'No open tabs; call browser_navigate({ action: "open" })';
-    if (hasTabs) return 'No open tabs; check browser_tabs';
-    return 'No open tabs are available in this session';
+    return formatNoOpenTabsMessage(this.effectiveToolset, (name) => this.toolDisabled(name));
   }
 
   async resolveActiveTab(signal?: AbortSignal): Promise<Tab> {
@@ -1535,41 +1277,17 @@ export class BrowserMcpSession {
   }
 
   tabInfo(tab: Tab, detail: TabInfoDetail = 'full'): TabInfo {
-    const input = tab.inputBehavior.lastReport;
-    const title = this.registry.tabTitle(tab);
-    const openerTabId = this.openerAlias(tab);
-    const meta = this.registry.getTabMeta(tab.id);
-    const isEphemeral = this.scopes.scopeOf(tab.id) !== undefined;
-    return {
-      tabId: this.tabAlias(tab.id),
-      url: tab.url,
-      ...(title ? { title } : {}),
-      ...(openerTabId ? { openerTabId } : {}),
-      ...(meta.tag !== undefined ? { tag: meta.tag } : {}),
-      protected: meta.protected,
-      owned: meta.owned,
-      ...(isEphemeral ? { ephemeral: 'connection' as const } : {}),
-      ...(detail === 'full'
-        ? {
-            inputPolicy: cloneInputPolicy(tab.inputBehavior.policy),
-            lastInput: input && {
-              action: input.action,
-              status: input.status,
-              events: input.events,
-              completedSegments: input.completedSegments,
-              cleanup: input.cleanup,
-            },
-          }
-        : {}),
+    return formatTabInfo({
+      tab,
+      detail,
+      tabAlias: this.tabAlias(tab.id),
+      title: this.registry.tabTitle(tab),
+      openerTabId: this.openerAlias(tab),
+      meta: this.registry.getTabMeta(tab.id),
+      isEphemeral: this.scopes.scopeOf(tab.id) !== undefined,
       dialog: this.dialogs.get(tab.id) ?? null,
-      frames: tab.frames.map((f) => ({
-        frameId: this.frameAlias(f.id),
-        parentId: f.parentId ? this.frameAlias(f.parentId) : null,
-        ...(f.name ? { name: f.name } : {}),
-        url: f.url,
-        generation: f.generation,
-      })),
-    };
+      frameAlias: (rawId) => this.frameAlias(rawId),
+    });
   }
 
   tab(id: string): Tab {
@@ -1635,15 +1353,7 @@ export class BrowserMcpSession {
     const matches = this.matchFrames(tab, target);
     if (matches.length === 1) return matches[0]!;
     if (matches.length > 1) {
-      const list = matches
-        .map(
-          (f) =>
-            `${this.frameAlias(f.id)}${f.name ? ` name=${JSON.stringify(f.name)}` : ''} (${f.url || 'about:blank'})`,
-        )
-        .join('; ');
-      throw new ActionabilityError(
-        `Ambiguous frame selector matched ${matches.length} frames: ${list}. Narrow "frame" or pass an explicit "frameId".`,
-      );
+      throw formatAmbiguousFramesError(matches, (id) => this.frameAlias(id));
     }
     if (target.frame) {
       throw new StaleElementError(`No child frame matched ${JSON.stringify(target.frame)}`, {
@@ -1656,15 +1366,7 @@ export class BrowserMcpSession {
   assertLogicalFrameMatches(frame: Frame, selector: FrameLocator, context: string): void {
     const matches = this.matchFrames(frame.tab, { frame: selector });
     if (matches.length > 1) {
-      const list = matches
-        .map(
-          (f) =>
-            `${this.frameAlias(f.id)}${f.name ? ` name=${JSON.stringify(f.name)}` : ''} (${f.url || 'about:blank'})`,
-        )
-        .join('; ');
-      throw new ActionabilityError(
-        `Ambiguous frame selector matched ${matches.length} frames ${context}: ${list}. Narrow "frame" or pass an explicit "frameId".`,
-      );
+      throw formatAmbiguousFramesError(matches, (id) => this.frameAlias(id), context);
     }
     if (matches.length !== 1 || matches[0] !== frame) {
       throw new StaleElementError(

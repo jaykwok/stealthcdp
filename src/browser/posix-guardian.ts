@@ -1,7 +1,8 @@
 // Internal executable. It outlives the original host after release, draining Chrome stderr.
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createInterface } from 'node:readline';
-import { isGroupGone, XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
+import { XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
+import { isGroupGone } from '../utils.ts';
 
 const CAPACITY = 16384;
 let tail = Buffer.alloc(0);

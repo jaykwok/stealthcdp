@@ -69,6 +69,24 @@ export function locatorToSelector(
   return { text: target.text, ...(target.exact !== undefined ? { exact: target.exact } : {}) };
 }
 
+/** Formats a consistent `ActionabilityError` when a logical `frame` selector matches >1 child frame. */
+export function formatAmbiguousFramesError(
+  matches: readonly Frame[],
+  frameAlias: (rawId: string) => string,
+  context?: string,
+): ActionabilityError {
+  const list = matches
+    .map(
+      (f) =>
+        `${frameAlias(f.id)}${f.name ? ` name=${JSON.stringify(f.name)}` : ''} (${f.url || 'about:blank'})`,
+    )
+    .join('; ');
+  const suffix = context ? ` ${context}` : '';
+  return new ActionabilityError(
+    `Ambiguous frame selector matched ${matches.length} frames${suffix}: ${list}. Narrow "frame" or pass an explicit "frameId".`,
+  );
+}
+
 /**
  * Single-source frame matcher for polling and validation:
  * returns `undefined` on 0 matches, the unique `Frame` on 1 match, and throws `ActionabilityError`
@@ -81,15 +99,7 @@ export function matchSingleFrame(
 ): Frame | undefined {
   const matches = session.matchFrames(tab, frameTarget);
   if (matches.length > 1) {
-    const list = matches
-      .map(
-        (f) =>
-          `${session.frameAlias(f.id)}${f.name ? ` name=${JSON.stringify(f.name)}` : ''} (${f.url || 'about:blank'})`,
-      )
-      .join('; ');
-    throw new ActionabilityError(
-      `Ambiguous frame selector matched ${matches.length} frames: ${list}. Narrow "frame" or pass an explicit "frameId".`,
-    );
+    throw formatAmbiguousFramesError(matches, (id) => session.frameAlias(id));
   }
   return matches[0];
 }

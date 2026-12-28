@@ -1,7 +1,8 @@
+import { TimeoutError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';
 import { parseDOMSnapshot, type DOMSnapshotNodeView } from '../../dom/snapshot.ts';
 import { budget, deviceScaleFactorFromMetrics, type WaitOptions } from '../../utils.ts';
-import { frameOrigin, type Box } from '../geometry.ts';
+import { frameOrigin, frameViewportClip, intersectBox, inViewport, type Box } from '../geometry.ts';
 import type { FrameGeometry, SnapshotScroll } from './types.ts';
 
 interface FrameGeometryOptions {
@@ -379,4 +380,29 @@ export async function frameGeometry(
     title,
     ...layout,
   };
+}
+
+/**
+ * Resolves the effective subframe viewport clip (when `frame` is a child iframe) and returns a
+ * box-in-viewport predicate shared by `executeSnapshot` and `probeActiveModal`.
+ */
+export async function createViewportBoxTester(
+  frame: Frame,
+  viewport: { width: number; height: number } | null,
+  step: () => WaitOptions,
+  signal: AbortSignal | undefined,
+  assertCurrent: () => void,
+): Promise<(b: Box, vp: { width: number; height: number }) => boolean> {
+  let subframeClip: Box | null | undefined;
+  if (viewport && frame !== frame.tab.mainFrame) {
+    subframeClip = await frameViewportClip(frame, viewport, step).catch((error: unknown) => {
+      if (signal?.aborted || error instanceof TimeoutError) throw error;
+      return { x: 0, y: 0, width: viewport.width, height: viewport.height };
+    });
+    assertCurrent();
+  }
+  return (b: Box, vp: { width: number; height: number }): boolean =>
+    subframeClip !== undefined
+      ? subframeClip !== null && intersectBox(b, subframeClip) !== null
+      : inViewport(b, vp);
 }

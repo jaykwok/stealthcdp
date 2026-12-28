@@ -6,32 +6,16 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { Readable } from 'node:stream';
 import { TimeoutError, StealthCdpError, UnsupportedError } from '../errors.ts';
-import { abortReason, bounded, timeoutValue, type WaitOptions } from '../utils.ts';
+import {
+  abortReason,
+  bounded,
+  isGroupGone,
+  onProcessExit,
+  timeoutValue,
+  type WaitOptions,
+} from '../utils.ts';
 
-/**
- * @internal True when signalling an owned process group indicates no live member remains.
- * macOS reports `EPERM` rather than `ESRCH` when only zombies remain in our own group.
- */
-export function isGroupGone(error: unknown): boolean {
-  const code = (error as NodeJS.ErrnoException).code;
-  return code === 'ESRCH' || (code === 'EPERM' && process.platform === 'darwin');
-}
-const exitHooks = new Set<() => void>();
-const runExitHooks = (): void => {
-  for (const hook of exitHooks) {
-    try {
-      hook();
-    } catch {}
-  }
-};
-/** @internal Registers a synchronous process `exit` hook via one shared listener; returns an unsubscribe callback. */
-export function onProcessExit(fn: () => void): () => void {
-  if (!exitHooks.size) process.on('exit', runExitHooks);
-  exitHooks.add(fn);
-  return () => {
-    if (exitHooks.delete(fn) && !exitHooks.size) process.off('exit', runExitHooks);
-  };
-}
+export { isGroupGone, onProcessExit } from '../utils.ts';
 
 export interface XvfbOptions {
   /** `WIDTHxHEIGHTxDEPTH`; 1920x1080x24 by default. */

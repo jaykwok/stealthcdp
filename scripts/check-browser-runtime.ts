@@ -519,6 +519,40 @@ for (const [name, fn] of exportedEntries) {
     });
     assert.equal(rej.rejectedContentType, 'text/plain');
     assert.equal(rej.kind, 'none');
+  } else if (name === 'readFetchMetaInPage') {
+    const meta = compiled.call({
+      url: 'https://example.test/a',
+      status: 200,
+      statusText: 'OK',
+      ok: true,
+      redirected: false,
+      type: 'basic',
+      headers: { 'content-type': 'text/plain' },
+      mediaType: 'text/plain',
+      size: 4,
+      kind: 'buffer',
+    });
+    assert.equal(meta.status, 200);
+    assert.equal(meta.mediaType, 'text/plain');
+    assert.equal(meta.rejectedContentType, '');
+  } else if (name === 'readFetchBlobChunkInPage') {
+    const bytes = new Uint8Array([72, 105, 33]);
+    assert.equal(await compiled.call({ kind: 'buffer', data: bytes }, 0, 3), 'SGkh');
+    assert.equal(
+      await compiled.call(
+        {
+          kind: 'blob',
+          data: {
+            slice: (s: number, e: number) => ({
+              arrayBuffer: async () => bytes.slice(s, e).buffer,
+            }),
+          },
+        },
+        0,
+        2,
+      ),
+      'SGk=',
+    );
   } else if (name === 'abortPageFetch') {
     assert.equal(compiled('missing'), false);
   } else if (name === 'waitForFrameInPage') {

@@ -33,16 +33,18 @@ export {
 } from './schemas.ts';
 export { attachSnapshot, opSnapshot, validateSnapshotArgs } from './snapshot.ts';
 export {
-  assertClonedSessionSourceCurrent,
   opCloseBrowser,
   opCloseTab,
-  opDialog,
   opNavigate,
-  readSessionStorageForClone,
   validateCloseTabArgs,
   validateNavigateArgs,
-  type ClonedSessionStorage,
 } from './navigate.ts';
+export {
+  assertClonedSessionSourceCurrent,
+  readSessionStorageForClone,
+  type ClonedSessionStorage,
+} from './session-clone.ts';
+export { opDialog } from './dialog.ts';
 export {
   opFind,
   opRead,
@@ -51,12 +53,8 @@ export {
   validateFindArgs,
   validateWaitArgs,
 } from './observe.ts';
-export {
-  opActSteps,
-  prepareBatch,
-  type DeferredOpenerSnapshot,
-  type PreparedBatch,
-} from './act.ts';
+export { opActSteps, type DeferredOpenerSnapshot } from './act.ts';
+export { prepareBatch, type PreparedBatch } from './act-preflight.ts';
 export {
   opDownloads,
   opEvaluate,

@@ -11,8 +11,12 @@ import {
   type FileHandle,
 } from 'node:fs/promises';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { HARDLINK_UNSUPPORTED } from '../browser/download.ts';
-import { readBoundedRegularFile, removeTempFile, writeExclusiveFile } from '../fs-utils.ts';
+import {
+  HARDLINK_UNSUPPORTED,
+  readBoundedRegularFile,
+  removeTempFile,
+  writeExclusiveFile,
+} from '../fs-utils.ts';
 import { normalizePathForCompare } from './script-paths.ts';
 
 const MAX_TEXT_FILE_CHARS = 100_000;

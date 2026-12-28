@@ -8,11 +8,8 @@ import {
 import { StaleElementError } from '../errors.ts';
 import { isNodeGone } from '../protocol/errors.ts';
 import { budget, positiveInt, type WaitOptions } from '../utils.ts';
-import {
-  createProbeWorld,
-  type IsolatedWorld,
-  type IsolatedWorldPool,
-} from '../page/isolated-world.ts';
+import { createProbeWorld, type IsolatedWorld } from '../page/isolated-world.ts';
+import type { IsolatedWorldPool } from '../page/isolated-world-pool.ts';
 import {
   lateGroupRelease,
   releaseRemoteObjects,

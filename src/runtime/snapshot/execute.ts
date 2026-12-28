@@ -7,19 +7,14 @@ import type { Frame } from '../../page/frames.ts';
 import type { Tab } from '../../page/tab.ts';
 import type { Session } from '../../protocol/connection.ts';
 import { budget, normalizeText, type WaitOptions } from '../../utils.ts';
-import { frameViewportClip, inViewport, intersectBox, type Box } from '../geometry.ts';
+import type { Box } from '../geometry.ts';
 import type { McpRegistry, RefMeta } from '../registry.ts';
-import { frameGeometry } from './capture.ts';
+import { createViewportBoxTester, frameGeometry } from './capture.ts';
 import { diffSnapshots } from './diff.ts';
 import { sliceWithFocus } from './paginate.ts';
 import { snapshotCacheKeyFromQuery } from './query.ts';
-import {
-  axProperty,
-  findUniqueRoleRootNode,
-  LANDMARK_ROLES,
-  selectActiveDialogNode,
-  selectNodes,
-} from './select.ts';
+import { axProperty, findUniqueRoleRootNode, LANDMARK_ROLES, selectNodes } from './select.ts';
+import { selectActiveDialogNode } from './modal.ts';
 import type {
   FrameGeometry,
   Snapshot,
@@ -232,27 +227,13 @@ export async function executeSnapshot(
 
   const box = (node: Protocol.Accessibility.AXNode) =>
     (node.backendDOMNodeId !== undefined && geometry.boxes.get(node.backendDOMNodeId)) || null;
-  let subframeClip: Box | null | undefined;
-  if (geometry.viewport && frame !== frame.tab.mainFrame) {
-    subframeClip = await frameViewportClip(frame, geometry.viewport, step).catch(
-      (error: unknown) => {
-        if (wait.signal?.aborted || error instanceof TimeoutError) throw error;
-        return {
-          x: 0,
-          y: 0,
-          width: geometry.viewport!.width,
-          height: geometry.viewport!.height,
-        };
-      },
-    );
-    scope.assertCurrent();
-  }
-  const isBoxInViewport = (b: Box, viewport: { width: number; height: number }): boolean => {
-    if (subframeClip !== undefined) {
-      return subframeClip !== null && intersectBox(b, subframeClip) !== null;
-    }
-    return inViewport(b, viewport);
-  };
+  const isBoxInViewport = await createViewportBoxTester(
+    frame,
+    geometry.viewport,
+    step,
+    wait.signal,
+    () => scope.assertCurrent(),
+  );
 
   const hasBoxes = geometry.boxes.size > 0;
   const pickedDialog = selectActiveDialogNode(

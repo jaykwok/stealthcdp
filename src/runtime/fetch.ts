@@ -2,7 +2,12 @@ import { randomUUID } from 'node:crypto';
 import { z } from 'zod';
 import { sanitizeDownloadFilename } from '../browser/download.ts';
 import type { OpResult } from './result.ts';
-import { abortPageFetch, pageFetchBlob } from '../dom/browser-runtime.ts';
+import {
+  abortPageFetch,
+  pageFetchBlob,
+  readFetchBlobChunkInPage,
+  readFetchMetaInPage,
+} from '../dom/browser-runtime.ts';
 import { EvaluationError, FetchCancelledError, TimeoutError } from '../errors.ts';
 import { decodeStrictBase64 } from '../fs-utils.ts';
 import { frameFetch } from '../page/fetch.ts';
@@ -213,36 +218,6 @@ export interface ValidatedFetchArgs {
   readonly requireOk: boolean;
   readonly rejectContentTypes?: readonly string[];
 }
-
-const READ_FETCH_META_FN = `function() {
-  return {
-    url: this.url,
-    status: this.status,
-    statusText: this.statusText,
-    ok: this.ok,
-    redirected: this.redirected,
-    type: this.type,
-    headers: this.headers,
-    mediaType: typeof this.mediaType === 'string' ? this.mediaType : '',
-    rejectedContentType: typeof this.rejectedContentType === 'string' ? this.rejectedContentType : '',
-    size: this.size,
-    kind: this.kind,
-  };
-}`;
-
-const READ_FETCH_BLOB_CHUNK_FN = `async function(start, end) {
-  let buf;
-  if (this.kind === 'blob') {
-    buf = new Uint8Array(await this.data.slice(start, end).arrayBuffer());
-  } else {
-    buf = this.data.subarray(start, end);
-  }
-  let bin = '';
-  for (let i = 0; i < buf.length; i += 0x8000) {
-    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
-  }
-  return btoa(bin);
-}`;
 
 export function validateFetchArgs(
   ops: Pick<McpOpsContext, 'effectiveReadOnly' | 'session'>,
@@ -554,7 +529,7 @@ export async function opFetch(
     const metaWait = exec.remaining(signal);
     const metaCall = await handle.session.sendWith('Runtime.callFunctionOn', metaWait, {
       objectId,
-      functionDeclaration: READ_FETCH_META_FN,
+      functionDeclaration: readFetchMetaInPage.toString(),
       returnByValue: true,
       awaitPromise: true,
     });
@@ -643,7 +618,7 @@ export async function opFetch(
                   chunkWait,
                   {
                     objectId,
-                    functionDeclaration: READ_FETCH_BLOB_CHUNK_FN,
+                    functionDeclaration: readFetchBlobChunkInPage.toString(),
                     arguments: [{ value: offset }, { value: end }],
                     returnByValue: true,
                     awaitPromise: true,

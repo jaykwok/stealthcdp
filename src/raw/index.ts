@@ -64,11 +64,10 @@ export type {
 } from '../page/presentation.ts';
 export {
   IsolatedWorld,
-  IsolatedWorldPool,
   ObjectGroupScope,
-  evaluateIsolated,
   invalidateIsolatedWorlds,
 } from '../page/isolated-world.ts';
+export { IsolatedWorldPool, evaluateIsolated } from '../page/isolated-world-pool.ts';
 export type {
   IsolatedWorldScope,
   IsolatedWorldVerification,
@@ -78,17 +77,19 @@ export type {
   IsolatedWorldOptions,
   IsolatedRunOptions,
   IsolatedEvaluateOptions,
-  IsolatedWorldPoolOptions,
-  FrameEvaluationOutcome,
-  EvaluateIsolatedOptions,
   InvalidateIsolatedWorldsFilter,
   DiscoverClosedShadowRootsOptions,
   WithClosedShadowRootsOptions,
-  WithClosedShadowRootsAllOptions,
   ClosedShadowRootEntry,
   ClosedShadowDiscovery,
   BrowserClosedShadowLookup,
 } from '../page/isolated-world.ts';
+export type {
+  IsolatedWorldPoolOptions,
+  FrameEvaluationOutcome,
+  EvaluateIsolatedOptions,
+  WithClosedShadowRootsAllOptions,
+} from '../page/isolated-world-pool.ts';
 export { waitForFrame } from '../page/wait-for-frame.ts';
 export type { WaitForFrameOptions, WaitForFrameResult } from '../page/wait-for-frame.ts';
 export {

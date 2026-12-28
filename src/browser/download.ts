@@ -2,22 +2,15 @@ import { constants, copyFile, link, lstat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { EventHub, type WaitOptions } from '../utils.ts';
 import { StealthCdpError } from '../errors.ts';
-import { removeTempFile } from '../fs-utils.ts';
+import { HARDLINK_UNSUPPORTED, removeTempFile } from '../fs-utils.ts';
 import type { BrowserContext } from './context.ts';
+
+export { HARDLINK_UNSUPPORTED } from '../fs-utils.ts';
 
 const WINDOWS_RESERVED_RE = /^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])$/i;
 const MAX_FILENAME_BYTES = 220;
 const MAX_EXT_BYTES = 32;
 const MAX_DEDUP_ATTEMPTS = 1000;
-/** @internal Errno codes indicating hard-linking is unsupported on the target filesystem. */
-export const HARDLINK_UNSUPPORTED = new Set([
-  'EPERM',
-  'ENOTSUP',
-  'EOPNOTSUPP',
-  'ENOSYS',
-  'EXDEV',
-  'EACCES',
-]);
 
 function splitFilename(name: string): { stem: string; ext: string } {
   const dot = name.lastIndexOf('.');

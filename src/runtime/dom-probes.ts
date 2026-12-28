@@ -13,13 +13,7 @@ import type { Frame } from '../page/frames.ts';
 import { createProbeWorld } from '../page/isolated-world.ts';
 import type { Tab } from '../page/tab.ts';
 import { budget, type WaitOptions } from '../utils.ts';
-import {
-  frameViewportClip,
-  intersectBox,
-  inViewport,
-  scrollClipOrigins,
-  type Box,
-} from './geometry.ts';
+import { scrollClipOrigins, type Box } from './geometry.ts';
 import type {
   ElementDescription,
   FrameLocator,
@@ -31,6 +25,7 @@ import type {
 import type { RefMeta } from './registry.ts';
 import {
   axSubtreeContainsText,
+  createViewportBoxTester,
   extractActiveModalDetails,
   frameGeometry,
   selectActiveDialogNode,
@@ -288,25 +283,13 @@ export async function probeActiveModal(
   assertCurrent();
   const box = (node: Protocol.Accessibility.AXNode) =>
     (node.backendDOMNodeId !== undefined && geometry.boxes.get(node.backendDOMNodeId)) || null;
-  let subframeClip: Box | null | undefined;
-  if (geometry.viewport && frame !== frame.tab.mainFrame) {
-    subframeClip = await frameViewportClip(frame, geometry.viewport, step).catch(
-      (error: unknown) => {
-        if (wait.signal?.aborted || error instanceof TimeoutError) throw error;
-        return {
-          x: 0,
-          y: 0,
-          width: geometry.viewport!.width,
-          height: geometry.viewport!.height,
-        };
-      },
-    );
-    assertCurrent();
-  }
-  const isBoxInViewport = (b: Box, vp: { width: number; height: number }): boolean =>
-    subframeClip !== undefined
-      ? subframeClip !== null && intersectBox(b, subframeClip) !== null
-      : inViewport(b, vp);
+  const isBoxInViewport = await createViewportBoxTester(
+    frame,
+    geometry.viewport,
+    step,
+    wait.signal,
+    assertCurrent,
+  );
   const picked = selectActiveDialogNode(
     nodes,
     geometry.boxes.size > 0,

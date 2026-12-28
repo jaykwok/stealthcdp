@@ -4,6 +4,16 @@ import { dirname, join } from 'node:path';
 
 const TRANSIENT_UNLINK_ERRORS = new Set(['EBUSY', 'EPERM', 'EACCES', 'EMFILE', 'ENFILE']);
 
+/** @internal Errno codes indicating hard-linking is unsupported on the target filesystem. */
+export const HARDLINK_UNSUPPORTED = new Set([
+  'EPERM',
+  'ENOTSUP',
+  'EOPNOTSUPP',
+  'ENOSYS',
+  'EXDEV',
+  'EACCES',
+]);
+
 /**
  * @internal Best-effort removal of a staging `.tmp` file with brief backoff retries for transient
  * Windows `EBUSY`/`EPERM`/`EACCES` contention (for example antivirus scanning right after writes).

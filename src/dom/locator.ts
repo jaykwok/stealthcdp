@@ -15,6 +15,7 @@ import { isContextGone, isNodeGone } from '../protocol/errors.ts';
 import {
   abortReason,
   budget,
+  delay,
   nonNegativeInt,
   normalizeText,
   poll,
@@ -418,19 +419,7 @@ export class Locator {
         const { timeout = 0, signal } = step();
         if (signal?.aborted) throw abortReason(signal);
         const waitMs = Math.min(20, Math.max(0, timeout));
-        if (waitMs > 0) {
-          await new Promise<void>((resolve, reject) => {
-            const onAbort = () => {
-              clearTimeout(timer);
-              reject(abortReason(signal!));
-            };
-            const timer = setTimeout(() => {
-              signal?.removeEventListener('abort', onAbort);
-              resolve();
-            }, waitMs);
-            signal?.addEventListener('abort', onAbort, { once: true });
-          });
-        }
+        if (waitMs > 0) await delay(waitMs, signal);
       }
     }
   }

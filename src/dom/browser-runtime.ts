@@ -1275,6 +1275,55 @@ export async function pageFetchBlob({
   }
 }
 
+/** Reads metadata from a `pageFetchBlob` remote handle via `Runtime.callFunctionOn`. */
+export function readFetchMetaInPage(this: {
+  url: string;
+  status: number;
+  statusText: string;
+  ok: boolean;
+  redirected: boolean;
+  type: string;
+  headers: Record<string, string>;
+  mediaType?: unknown;
+  rejectedContentType?: unknown;
+  size: number;
+  kind: 'none' | 'blob' | 'buffer';
+}) {
+  return {
+    url: this.url,
+    status: this.status,
+    statusText: this.statusText,
+    ok: this.ok,
+    redirected: this.redirected,
+    type: this.type,
+    headers: this.headers,
+    mediaType: typeof this.mediaType === 'string' ? this.mediaType : '',
+    rejectedContentType:
+      typeof this.rejectedContentType === 'string' ? this.rejectedContentType : '',
+    size: this.size,
+    kind: this.kind,
+  };
+}
+
+/** Streams a base64 chunk out of a `pageFetchBlob` remote handle via `Runtime.callFunctionOn`. */
+export async function readFetchBlobChunkInPage(
+  this: { kind: 'blob' | 'buffer'; data: Blob | Uint8Array },
+  start: number,
+  end: number,
+): Promise<string> {
+  let buf: Uint8Array;
+  if (this.kind === 'blob') {
+    buf = new Uint8Array(await (this.data as Blob).slice(start, end).arrayBuffer());
+  } else {
+    buf = (this.data as Uint8Array).subarray(start, end);
+  }
+  let bin = '';
+  for (let i = 0; i < buf.length; i += 0x8000) {
+    bin += String.fromCharCode(...buf.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
 /** Bounded frame-commit helper (background-tab and occluded-window safe). */
 export function waitForFrameInPage(arg: {
   frames: number;

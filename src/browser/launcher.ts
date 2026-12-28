@@ -15,13 +15,7 @@ import {
   type StartupProcessDiagnostics,
 } from './startup.ts';
 import { Guardian } from './guardian.ts';
-import {
-  checkXvfbOptions,
-  isGroupGone,
-  onProcessExit,
-  XvfbSession,
-  type XvfbOptions,
-} from '../optional/xvfb.ts';
+import { checkXvfbOptions, XvfbSession, type XvfbOptions } from '../optional/xvfb.ts';
 import {
   nativeEnvironment,
   nativeVariables,
@@ -40,6 +34,8 @@ import {
   boundedSignal,
   budget,
   CONNECT_TIMEOUT,
+  isGroupGone,
+  onProcessExit,
   poll,
   removeTree,
   type WaitOptions,

@@ -372,6 +372,33 @@ export function validateMaxWidth(maxWidth: number): void {
   }
 }
 
+/**
+ * @internal True when signalling an owned process group indicates no live member remains.
+ * macOS reports `EPERM` rather than `ESRCH` when only zombies remain in our own group.
+ */
+export function isGroupGone(error: unknown): boolean {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code === 'ESRCH' || (code === 'EPERM' && process.platform === 'darwin');
+}
+
+const exitHooks = new Set<() => void>();
+const runExitHooks = (): void => {
+  for (const hook of exitHooks) {
+    try {
+      hook();
+    } catch {}
+  }
+};
+
+/** @internal Registers a synchronous process `exit` hook via one shared listener; returns an unsubscribe callback. */
+export function onProcessExit(fn: () => void): () => void {
+  if (!exitHooks.size) process.on('exit', runExitHooks);
+  exitHooks.add(fn);
+  return () => {
+    if (exitHooks.delete(fn) && !exitHooks.size) process.off('exit', runExitHooks);
+  };
+}
+
 /** @internal Returns a screenshot scale factor capping width to `maxWidth` physical pixels, or undefined when already within budget. */
 export function scaleForMaxWidth(
   cssWidth: number,

@@ -1,12 +1,8 @@
 import { waitForFrameInPage } from '../dom/browser-runtime.ts';
 import { TargetSession, type Session } from '../protocol/connection.ts';
 import { budget, positiveInt, timeoutValue, type WaitOptions } from '../utils.ts';
-import {
-  createProbeWorld,
-  type IsolatedRunOptions,
-  type IsolatedWorld,
-  type IsolatedWorldPool,
-} from './isolated-world.ts';
+import { createProbeWorld, type IsolatedRunOptions, type IsolatedWorld } from './isolated-world.ts';
+import type { IsolatedWorldPool } from './isolated-world-pool.ts';
 
 export interface WaitForFrameOptions extends IsolatedRunOptions {
   /** Owning frame ID. Defaults to `world.frameId` or `session.targetId` on a `TargetSession`. */

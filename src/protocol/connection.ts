@@ -16,6 +16,7 @@ import {
   type Listener,
   type WaitOptions,
 } from '../utils.ts';
+import { CrashStateTracker } from './crash-tracker.ts';
 import { asDisconnected, isAttachmentGone } from './errors.ts';
 import { Session, TargetSession } from './session.ts';
 export { Session, TargetSession } from './session.ts';
@@ -197,38 +198,7 @@ export class Connection {
   private sessionTargets = new Map<string, string>();
   /** Target type of each attachment, for errors. */
   private targetTypes = new Map<string, string>();
-  /**
-   * Per-session crash generation tracking pairing Chrome's two independent crash channels
-   * (`Inspector.targetCrashed` on the page session and `Target.targetCrashed` on browser root).
-   * Each distinct crash advances `generation` once and records its pre-crash request watermark so a
-   * lagging second notification (even after recovery commits) never retires new requests or cancels
-   * a recovery navigation.
-   */
-  private crashStates = new Map<
-    string,
-    {
-      inspectorCount: number;
-      targetCount: number;
-      generation: number;
-      watermarks: Map<number, number>;
-    }
-  >();
-  /** Last confirmed root `Target.setDiscoverTargets` state (`undefined` if never confirmed). */
-  private targetDiscovery?: boolean;
-  /** Request ID of the highest-seq confirmed root `Target.setDiscoverTargets` reply. */
-  private targetDiscoveryConfirmedSeq = 0;
-  /**
-   * In-flight root `Target.setDiscoverTargets({ discover: true })` request IDs mapped to an
-   * optional deferred disable boundary (`firstConfirmedEnableAfterThis`, or `undefined` when no
-   * confirmed disable is waiting on this candidate). Strictly 1 entry per unanswered enable.
-   */
-  private inFlightDiscoverEnables = new Map<number, number | undefined>();
-  /**
-   * In-flight root `Target.setDiscoverTargets({ discover: false })` commands mapped to the
-   * earliest confirmed `discover: true` request ID after each (`Infinity` if none yet).
-   * Strictly 1 entry per unanswered disable.
-   */
-  private inFlightDiscoverDisables = new Map<number, number>();
+  private readonly crashTracker = new CrashStateTracker();
   private abandoned = new Map<
     number,
     { timer: ReturnType<typeof setTimeout>; recorder?: RequestRecorder }
@@ -702,18 +672,8 @@ export class Connection {
             sessionId === undefined && method === 'Target.setDiscoverTargets'
               ? Boolean((params[0] as { discover?: boolean } | undefined)?.discover)
               : undefined;
-          if (discoverTargets === true) {
-            const hasEarlierCandidate = [...this.inFlightDiscoverEnables.keys()].some(
-              (seq) => seq > this.targetDiscoveryConfirmedSeq,
-            );
-            if (this.targetDiscovery !== true && !hasEarlierCandidate) {
-              this.reconcileUnpairedRootCrashes(id);
-              this.inFlightDiscoverEnables.set(id, Infinity);
-            } else {
-              this.inFlightDiscoverEnables.set(id, undefined);
-            }
-          } else if (discoverTargets === false) {
-            this.inFlightDiscoverDisables.set(id, Infinity);
+          if (discoverTargets !== undefined) {
+            this.crashTracker.onDiscoverTargetsSent(id, discoverTargets);
           }
           const wire: Unanswered = {
             method,
@@ -830,49 +790,11 @@ export class Connection {
         else this.detachedWires.delete(m.id);
         this.detachedLedger.delete(m.id);
         if (activeWire?.discoverTargets !== undefined) {
-          if (activeWire.discoverTargets) {
-            const deferBoundary = this.inFlightDiscoverEnables.get(m.id);
-            this.inFlightDiscoverEnables.delete(m.id);
-            if (!m.error) {
-              if (m.id > this.targetDiscoveryConfirmedSeq) {
-                this.targetDiscoveryConfirmedSeq = m.id;
-                this.targetDiscovery = true;
-              }
-              for (const [disableSeq, firstConfirmed] of this.inFlightDiscoverDisables) {
-                if (m.id > disableSeq && m.id < firstConfirmed) {
-                  this.inFlightDiscoverDisables.set(disableSeq, m.id);
-                }
-              }
-              for (const [enableSeq, bound] of this.inFlightDiscoverEnables) {
-                if (bound !== undefined && m.id > enableSeq && m.id < bound) {
-                  this.inFlightDiscoverEnables.set(enableSeq, m.id);
-                }
-              }
-              if (deferBoundary !== undefined) {
-                this.reconcileUnpairedRootCrashes(m.id);
-              }
-            } else if (deferBoundary !== undefined) {
-              const nextPending = this.minPendingEnableAfter(m.id);
-              this.reconcileUnpairedRootCrashes(Math.min(deferBoundary, nextPending));
-              if (nextPending < deferBoundary) {
-                this.attachDeferredDisable(nextPending, deferBoundary);
-              }
-            }
-          } else {
-            const firstConfirmed = this.inFlightDiscoverDisables.get(m.id) ?? Infinity;
-            this.inFlightDiscoverDisables.delete(m.id);
-            if (!m.error) {
-              if (m.id > this.targetDiscoveryConfirmedSeq) {
-                this.targetDiscoveryConfirmedSeq = m.id;
-                this.targetDiscovery = false;
-              }
-              const minPending = this.minPendingEnableAfter(m.id);
-              this.reconcileUnpairedRootCrashes(Math.min(firstConfirmed, minPending));
-              if (minPending < firstConfirmed) {
-                this.attachDeferredDisable(minPending, firstConfirmed);
-              }
-            }
-          }
+          this.crashTracker.onDiscoverTargetsReply(
+            m.id,
+            activeWire.discoverTargets,
+            Boolean(m.error),
+          );
         }
         if (activeWire && !p && !m.error && activeWire.onLateReply) {
           // Run synchronously before wire.replied so any cleanup commands started here are
@@ -1004,18 +926,7 @@ export class Connection {
         if (m.method === 'Page.frameNavigated' && m.sessionId) {
           const frame = (m.params as { frame?: { parentId?: string } } | undefined)?.frame;
           if (frame && !frame.parentId) {
-            // `Inspector.targetCrashed` and `Page.frameNavigated` are FIFO-ordered on the same
-            // session: once a new main document commits, any earlier lone `Target.targetCrashed`
-            // cannot have a lagging `Inspector.targetCrashed` arrive later, whereas an unpaired
-            // `Inspector.targetCrashed` may still receive a late root `Target.targetCrashed` and
-            // must keep its watermark.
-            const state = this.crashStates.get(m.sessionId);
-            if (state && state.inspectorCount < state.targetCount) {
-              for (let gen = state.inspectorCount + 1; gen <= state.targetCount; gen++) {
-                state.watermarks.delete(gen);
-              }
-              state.inspectorCount = state.targetCount;
-            }
+            this.crashTracker.onMainFrameNavigated(m.sessionId);
           }
         }
         this.dispatch({ method: m.method, params: m.params ?? {}, sessionId: m.sessionId });
@@ -1033,67 +944,12 @@ export class Connection {
       this.options.observe?.onResponse?.(event);
     } catch {}
   }
-  private minPendingEnableAfter(seq: number): number {
-    let min = Infinity;
-    for (const enableSeq of this.inFlightDiscoverEnables.keys()) {
-      if (enableSeq > seq && enableSeq < min) min = enableSeq;
-    }
-    return min;
-  }
-  private attachDeferredDisable(enableSeq: number, firstConfirmed: number): void {
-    const prev = this.inFlightDiscoverEnables.get(enableSeq);
-    if (prev === undefined || firstConfirmed < prev) {
-      this.inFlightDiscoverEnables.set(enableSeq, firstConfirmed);
-    }
-  }
-  private reconcileUnpairedRootCrashes(beforeSeq = Infinity): void {
-    for (const state of this.crashStates.values()) {
-      while (state.targetCount < state.inspectorCount) {
-        const nextGen = state.targetCount + 1;
-        const wm = state.watermarks.get(nextGen);
-        if (wm !== undefined && wm >= beforeSeq) break;
-        state.watermarks.delete(nextGen);
-        state.targetCount = nextGen;
-      }
-    }
-  }
-  /**
-   * Pairs the session-level (`Inspector.targetCrashed`) and browser-level (`Target.targetCrashed`)
-   * channels per crash generation so a lagging second notification never cancels recovered requests.
-   */
   private onPlainSessionCrashed(
     id: string,
     targetId: string,
     source: 'inspector' | 'target',
   ): void {
-    let state = this.crashStates.get(id);
-    if (!state) {
-      state = { inspectorCount: 0, targetCount: 0, generation: 0, watermarks: new Map() };
-      this.crashStates.set(id, state);
-    }
-    const seq = source === 'inspector' ? ++state.inspectorCount : ++state.targetCount;
-    const isNewCrash = seq > state.generation;
-    let watermark: number;
-    if (isNewCrash) {
-      state.generation = seq;
-      watermark = this.nextId;
-      const hasNewerEnableInFlight = [...this.inFlightDiscoverEnables.keys()].some(
-        (enableSeq) => enableSeq > this.targetDiscoveryConfirmedSeq,
-      );
-      if (source === 'inspector' && this.targetDiscovery === false && !hasNewerEnableInFlight) {
-        state.targetCount = seq;
-      } else {
-        state.watermarks.set(seq, watermark);
-        while (state.watermarks.size > 16) {
-          const oldest = state.watermarks.keys().next().value;
-          if (oldest === undefined) break;
-          state.watermarks.delete(oldest);
-        }
-      }
-    } else {
-      watermark = state.watermarks.get(seq) ?? 0;
-      state.watermarks.delete(seq);
-    }
+    const { isNewCrash, watermark } = this.crashTracker.recordCrash(id, source, this.nextId);
     const ended = new SessionEndedError('target-crashed', targetId, { sessionId: id });
     this.retireCrashedSession(id, targetId, watermark, ended);
     if (isNewCrash) this.sessions.get(id)?.noteCrash(ended);
@@ -1158,7 +1014,7 @@ export class Connection {
     this.sessionParents.delete(id);
     this.targetTypes.delete(id);
     this.sessionTargets.delete(id);
-    this.crashStates.delete(id);
+    this.crashTracker.deleteSession(id);
     for (const [child, parent] of this.sessionParents) if (parent === id) this.detach(child, ended);
     this.retireSessionRequests(id, ended);
     session?.invalidate(ended);
@@ -1198,11 +1054,7 @@ export class Connection {
     this.sessionParents.clear();
     this.sessionTargets.clear();
     this.targetTypes.clear();
-    this.crashStates.clear();
-    this.targetDiscovery = undefined;
-    this.targetDiscoveryConfirmedSeq = 0;
-    this.inFlightDiscoverEnables.clear();
-    this.inFlightDiscoverDisables.clear();
+    this.crashTracker.clear();
     this.disconnected.emit(failure);
     this.disconnected.clear();
     this.events.clear();
