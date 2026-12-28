@@ -675,3 +675,21 @@ test('socket auth handshake allows >4 KiB config replies while preserving 4 KiB 
     /Socket authentication failed/,
   );
 });
+
+test('readRuntimeResource rejects malformed percent-encoded tab URIs cleanly without leaking URIError', async (t) => {
+  const { BrowserMcpSession } = await import('../../src/runtime/session.ts');
+  const { readRuntimeResource } = await import('../../src/runtime/resources.ts');
+  const session = new BrowserMcpSession();
+  t.after(() => session.dispose());
+  await assert.rejects(
+    () =>
+      readRuntimeResource(session, 'browser://tabs/%E0%A4%A/snapshot', {
+        defaultToolTimeout: 1000,
+        canCapture: false,
+      }),
+    (err: unknown) =>
+      err instanceof Error &&
+      !(err instanceof URIError) &&
+      /Invalid browser resource URI/.test(err.message),
+  );
+});

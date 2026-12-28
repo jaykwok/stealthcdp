@@ -15,8 +15,6 @@ import {
   type WaitOptions,
 } from '../utils.ts';
 
-export { isGroupGone, onProcessExit } from '../utils.ts';
-
 export interface XvfbOptions {
   /** `WIDTHxHEIGHTxDEPTH`; 1920x1080x24 by default. */
   screen?: string;

@@ -1,7 +1,7 @@
-// Architecture boundary guard (`npm run check`): enforces clean layering between
-// `src/runtime/`, `src/daemon/`, `src/client/`, `src/mcp/`, and `src/cli/` (including transitive
-// runtime dependency graph verification for `stealthcdp/client`), verifies RuntimeConfig secret
-// redaction, and ensures Operation Registry completeness.
+// Architecture boundary guard (`npm run check`): enforces a strict one-way DAG across
+// `src/runtime/`, `src/daemon/`, `src/client/`, `src/mcp/`, and `src/cli/`, verifies zero-bloat
+// transitive runtime cold-start graphs for both `stealthcdp/client` and the thin CLI entrypoint,
+// verifies RuntimeConfig secret redaction, and ensures Operation Registry completeness.
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -45,7 +45,11 @@ function isPureTypeNamedClause(clause: string): boolean {
 }
 
 /** Extracts direct import/export specifiers from TS source; `runtimeOnly` skips type-only edges. */
-function extractImportSpecifiers(filePath: string, runtimeOnly: boolean): string[] {
+function extractImportSpecifiers(
+  filePath: string,
+  runtimeOnly: boolean,
+  includeDynamic = true,
+): string[] {
   const source = stripComments(readFileSync(filePath, 'utf8'));
   const specs: string[] = [];
 
@@ -64,10 +68,12 @@ function extractImportSpecifiers(filePath: string, runtimeOnly: boolean): string
     specs.push(spec);
   }
 
-  // Dynamic `import('...')` calls.
-  const dynamicRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
-  while ((m = dynamicRe.exec(source)) !== null) {
-    specs.push(m[1]!);
+  if (includeDynamic) {
+    // Dynamic `import('...')` calls.
+    const dynamicRe = /\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/g;
+    while ((m = dynamicRe.exec(source)) !== null) {
+      specs.push(m[1]!);
+    }
   }
 
   return specs;
@@ -105,6 +111,7 @@ function checkTransitiveRuntimeGraph(
   entryFile: string,
   ruleName: string,
   isForbiddenEdge: (specifier: string, resolvedRel: string | undefined) => boolean,
+  includeDynamic = true,
 ): void {
   const visited = new Set<string>();
   const queue: Array<{ file: string; chain: string[] }> = [
@@ -114,7 +121,7 @@ function checkTransitiveRuntimeGraph(
 
   while (queue.length > 0) {
     const { file, chain } = queue.shift()!;
-    for (const spec of extractImportSpecifiers(file, true)) {
+    for (const spec of extractImportSpecifiers(file, true, includeDynamic)) {
       const target = resolveRelativeTs(file, spec);
       const targetRel = target ? relative(ROOT, target).replaceAll('\\', '/') : undefined;
       if (isForbiddenEdge(spec, targetRel)) {
@@ -131,46 +138,69 @@ function checkTransitiveRuntimeGraph(
   }
 }
 
-// 1. Direct daemon RPC & typed client MUST NOT couple to MCP client/server transports or HTTP handoff.
-checkFiles(
-  [...walkTs(join(SRC, 'daemon')), ...walkTs(join(SRC, 'client'))],
-  'daemon-client-no-mcp-coupling',
-  (spec) =>
-    spec.startsWith('@modelcontextprotocol/') ||
-    /(?:^|\/)mcp\/(?:socket|server|http|handoff|handoff-tool|agent-tools)\.ts$/.test(spec),
-);
+const isHeavyOrMcpColdStartEdge = (spec: string, resolvedRel: string | undefined): boolean =>
+  spec.startsWith('@modelcontextprotocol/') ||
+  spec === 'ws' ||
+  spec === 'proxy-chain' ||
+  spec === 'zod' ||
+  (resolvedRel !== undefined &&
+    (/^(?:src\/(?:mcp|browser|page|dom|input|protocol)\/)/.test(resolvedRel) ||
+      resolvedRel === 'src/runtime/session.ts'));
 
-// 1b. Transitive runtime import graph of `stealthcdp/client` MUST NOT load MCP packages or MCP server/socket shells.
-checkTransitiveRuntimeGraph(
-  join(SRC, 'client', 'index.ts'),
-  'client-transitive-no-mcp-runtime',
-  (spec, resolvedRel) =>
-    spec.startsWith('@modelcontextprotocol/') ||
-    (resolvedRel !== undefined &&
-      /^src\/mcp\/(?:socket|server|http|handoff|handoff-tool|agent-tools)\.ts$/.test(resolvedRel)),
-);
-
-// 2. CLI thin-client (excluding server-mode entrypoint `src/cli/main.ts`) MUST NOT import MCP client/server shells.
-checkFiles(
-  walkTs(join(SRC, 'cli')).filter((f) => !f.endsWith('main.ts')),
-  'cli-thin-shell-no-mcp-client',
-  (spec, rel) =>
-    spec.startsWith('@modelcontextprotocol/') ||
-    /(?:^|\/)mcp\/(?:socket|server|http|handoff-tool|agent-tools)\.ts$/.test(spec) ||
-    (!rel.endsWith('/server-args.ts') && /(?:^|\/)mcp\/handoff\.ts$/.test(spec)),
-);
-
-// 3. Runtime core modules MUST NOT reverse-import CLI or MCP server/HTTP shells.
+// 1. Strict one-way DAG across top-level layers:
+//    runtime -> (browser/page/dom/input/protocol/utils/errors)
+//    daemon  -> runtime (never mcp/client/cli)
+//    client  -> daemon + pure runtime leaves (never mcp/cli)
+//    cli     -> client + daemon + pure runtime leaves (only main.ts lazily imports mcp/serve.ts)
+//    mcp     -> runtime + daemon (protocol adapter shell)
 checkFiles(
   walkTs(join(SRC, 'runtime')),
-  'runtime-no-cli-or-mcp-shell-import',
+  'runtime-strict-one-way-dag',
   (spec) =>
-    spec.startsWith('@modelcontextprotocol/client') ||
-    /(?:^|\/)cli\//.test(spec) ||
-    /(?:^|\/)mcp\/(?:server|http|handoff|handoff-tool|agent-tools)\.ts$/.test(spec),
+    spec.startsWith('@modelcontextprotocol/') || /(?:^|\/)(?:mcp|daemon|client|cli)\//.test(spec),
 );
 
-// 4. RuntimeConfig secret redaction invariant (including connect endpoint query/creds & invalid URLs).
+checkFiles(
+  walkTs(join(SRC, 'daemon')),
+  'daemon-strict-one-way-dag',
+  (spec) => spec.startsWith('@modelcontextprotocol/') || /(?:^|\/)(?:mcp|client|cli)\//.test(spec),
+);
+
+checkFiles(
+  walkTs(join(SRC, 'client')),
+  'client-strict-one-way-dag',
+  (spec) => spec.startsWith('@modelcontextprotocol/') || /(?:^|\/)(?:mcp|cli)\//.test(spec),
+);
+
+checkFiles(
+  walkTs(join(SRC, 'cli')).filter((f) => !f.endsWith('main.ts')),
+  'cli-thin-shell-no-mcp-coupling',
+  (spec) => spec.startsWith('@modelcontextprotocol/') || /(?:^|\/)mcp\//.test(spec),
+);
+
+// 1b. `src/errors.ts` must remain a pure zero-local-import leaf to prevent error-layer cycles.
+checkFiles([join(SRC, 'errors.ts')], 'errors-leaf-no-local-imports', (spec) =>
+  spec.startsWith('.'),
+);
+
+// 2. Cold-start runtime budgets: neither `stealthcdp/client` (static+dynamic) nor the thin CLI
+//    entrypoint `src/cli/index.ts` (static runtime graph before entering server mode) may load
+//    MCP packages, browser/CDP/DOM/input engines, ws, proxy-chain, or zod.
+checkTransitiveRuntimeGraph(
+  join(SRC, 'client', 'index.ts'),
+  'client-transitive-cold-start-budget',
+  isHeavyOrMcpColdStartEdge,
+  true,
+);
+
+checkTransitiveRuntimeGraph(
+  join(SRC, 'cli', 'index.ts'),
+  'cli-thin-transitive-cold-start-budget',
+  isHeavyOrMcpColdStartEdge,
+  false,
+);
+
+// 3. RuntimeConfig secret redaction invariant (including connect endpoint query/creds & invalid URLs).
 const secretStateKey = 'SCDP-SECRET-STATE-KEY-987654321';
 const secretProxyPass = 'SCDP-SECRET-PROXY-PASS-123456';
 const secretProxyUser = 'scdp-proxy-user';
@@ -219,7 +249,7 @@ if (
   failures.push('[config-redaction] Invalid proxy/endpoint echoed raw string');
 }
 
-// 5. Operation Registry completeness: every non-handoff tool in AGENT_MCP_TOOLS + AGENT_EXTENSION_TOOLS
+// 4. Operation Registry completeness: every non-handoff tool in AGENT_MCP_TOOLS + AGENT_EXTENSION_TOOLS
 //    must be registered by `createRuntimeOperations` under full permissions.
 const scratchRoot = join(tmpdir(), 'stealthcdp-arch-check');
 const manager = new BrowserSessionManager({
@@ -262,5 +292,5 @@ if (failures.length > 0) {
 }
 
 console.log(
-  'architecture check ok (layer boundaries, transitive client graph, config redaction, and operation registry verified)',
+  'architecture check ok (strict one-way DAG, client/CLI cold-start budgets, config redaction, and operation registry verified)',
 );

@@ -147,7 +147,6 @@ export {
 } from './policy.ts';
 /** @internal */
 export { actWaitOutcomes } from './policy.ts';
-export { inputBlockedCause } from './input-errors.ts';
 export type {
   ActiveModalSummary,
   Box,

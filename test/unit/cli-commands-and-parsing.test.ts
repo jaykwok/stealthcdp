@@ -464,6 +464,20 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
     /Cannot combine.*with browser/,
   );
 
+  // Non-negatable boolean flags reject inline `=true`/`=false` assignments cleanly.
+  for (const badBoolArgv of [
+    ['tabs', '--json=false'],
+    ['tabs', '--json=true'],
+    ['tab-meta', 't1', '--clear-tag=false'],
+    ['eval', 'return 1', '--arg-stdin=true'],
+  ]) {
+    await assert.rejects(
+      () => buildCliPlan(badBoolArgv, ''),
+      /does not accept a value/,
+      `Inline value should be rejected: ${badBoolArgv.join(' ')}`,
+    );
+  }
+
   // Removed v0.8.x legacy flags are strictly rejected (no hidden alias drift).
   for (const legacyArgv of [
     ['snap', '--tab', 't1'],

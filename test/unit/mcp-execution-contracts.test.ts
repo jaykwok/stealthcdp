@@ -1332,3 +1332,132 @@ test('Snapshot clip timeout, repeated BFCache ref identity, lastSnapshots cap, u
   assert.equal(postLoad.retryable, true);
   assert.equal(expectMiss.retryable, true);
 });
+
+test('browser_act preserves prior navigationBaseline across skipped optional step and degrades deferred opener snapshot timeout to snapshotError', async (t) => {
+  const f = await createAgentFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const tab = f.session.tab(tabId);
+
+  // 1. Step 0 commits a navigation on press_key; Step 1 is an optional dynamic click whose target
+  //    is absent (skipped); Step 2 waits for newDocument:true and must still see Step 0's baseline.
+  f.chrome.handle('Page.bringToFront', () => undefined);
+  f.chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  f.chrome.handle('Runtime.releaseObjectGroup', () => undefined);
+  f.chrome.handle('Runtime.callFunctionOn', (p) => {
+    const fn = String(p.functionDeclaration ?? '');
+    if (fn.includes('document.documentElement||document')) {
+      return { result: { type: 'object', objectId: 'doc-1' } };
+    }
+    if (fn.includes('queryDeepCss')) {
+      return { result: { type: 'object', objectId: 'empty-matches' } };
+    }
+    return { result: { type: 'object', value: [] } };
+  });
+  f.chrome.handle('Runtime.getProperties', () => ({ result: [] }));
+  let navCommitted = false;
+  f.chrome.handle('Input.dispatchKeyEvent', (p) => {
+    if (!navCommitted && p?.type === 'keyUp') {
+      navCommitted = true;
+      setTimeout(() => {
+        f.chrome.commitNavigation(tab.session.id!, 'https://fixture.test/after-enter');
+      }, 25).unref();
+    }
+  });
+
+  const optNavRes = await f.tool('browser_act', {
+    tabId,
+    steps: [
+      { action: 'press_key', key: 'Enter' },
+      { action: 'click', target: { css: '#never-exists' }, optional: true },
+      { action: 'wait', newDocument: true },
+    ],
+    waitFor: 'none',
+    timeout: 1500,
+  });
+  const optNavData = reported(optNavRes);
+  assert.equal(optNavRes.isError, undefined, JSON.stringify(optNavData));
+  assert.equal(optNavData.completedSteps, 2);
+  assert.equal(optNavData.skippedSteps, 1);
+  assert.equal(
+    (optNavData.stepResults as Array<{ skipped?: boolean; reason?: string }>)[1]?.skipped,
+    true,
+  );
+
+  // 2. When a popup tab closes during browser_act and deadline expires before scheduling the
+  //    deferred opener snapshot, opActSteps returns completed payload + non-fatal snapshotError.
+  const openerTab = tab;
+  const { tabId: popupAlias } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const popupTab = f.session.tab(popupAlias);
+  f.chrome.emit('Target.targetInfoChanged', {
+    targetInfo: {
+      targetId: popupTab.id,
+      type: 'page',
+      title: 'Popup',
+      url: 'about:blank',
+      attached: true,
+      canAccessOpener: false,
+      openerId: openerTab.id,
+    },
+  });
+  await tick(10);
+  assert.equal(f.session.openerTab(popupTab), openerTab);
+
+  const { opActSteps, prepareBatch } = await import('../../src/runtime/ops/index.ts');
+  const prepared = prepareBatch([{ action: 'press_key', key: 'Escape' }], { snapshot: true });
+  assert.equal(prepared.ok, true);
+  if (!prepared.ok) return;
+
+  const ac = new AbortController();
+  const exec = new ToolExecution({ timeout: 2000, signal: ac.signal, label: 'Popup act' });
+  t.after(() => exec.dispose());
+  let popupClosed = false;
+  f.chrome.handle('Input.dispatchKeyEvent', (p) => {
+    if (p?.type === 'keyUp') {
+      setTimeout(() => {
+        popupClosed = true;
+        f.chrome.emit('Target.detachedFromTarget', {
+          sessionId: popupTab.session.id!,
+          targetId: popupTab.id,
+        });
+      }, 15).unref();
+    }
+  });
+  // Force remainingMs() to report deadline expiry right after popup closes (when budgeting opener snapshot).
+  const origRemainingMs = exec.remainingMs.bind(exec);
+  exec.remainingMs = (sig?: AbortSignal) => {
+    if (popupClosed) throw new TimeoutError('Popup act timed out');
+    return origRemainingMs(sig);
+  };
+  let deferredCalled = false;
+  const opsCtx = {
+    session: f.session,
+    principal: 'test',
+    guardAction: async () => undefined,
+    canCapture: false,
+    defaultIncludeBoxes: false,
+    limit: 30_000,
+    defaultToolTimeout: 5_000,
+    chunkedToolTimeout: 10_000,
+    effectiveReadOnly: false,
+  };
+  const closeActRes = await opActSteps(
+    opsCtx,
+    {
+      tabId: popupAlias,
+      steps: [{ action: 'press_key', key: 'Escape' }],
+      waitFor: 'auto',
+      prepared: prepared.batch,
+      timeout: 2000,
+      onDeferredOpenerSnapshot: () => {
+        deferredCalled = true;
+      },
+    },
+    ac.signal,
+    exec,
+  );
+  assert.equal(closeActRes.isError, false, JSON.stringify(closeActRes));
+  assert.equal(deferredCalled, false);
+  assert.equal(closeActRes.data?.completedSteps, 1);
+  assert.equal(closeActRes.data?.tabClosed, true);
+  assert.match(String(closeActRes.data?.snapshotError ?? ''), /timed out/i);
+});

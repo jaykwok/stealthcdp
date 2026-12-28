@@ -9,7 +9,7 @@ import {
   TimeoutError,
   type ConnectionObserver,
 } from '../../src/index.ts';
-import { createInputScope, Session } from '../../src/raw/index.ts';
+import { createInputScope, evaluateIsolated, Session } from '../../src/raw/index.ts';
 import { ScriptedChrome, NO_REPLY } from '../../src/testing/index.ts';
 import { poll } from '../../src/utils.ts';
 import { BrowserProcess } from '../../src/browser/launcher.ts';
@@ -349,20 +349,65 @@ test('aborted explicit detach still cleans its attachment with an independent re
   await using browser = await chrome.connect({ attach: 'none' });
   const session = await browser.attachSession(browser.pageTargets[0]!.targetId);
   const controller = new AbortController();
-  chrome.replyOnce('Target.detachFromTarget', () => {
-    controller.abort(new Error('stop detach'));
-    return NO_REPLY;
+  let detachCalls = 0;
+  chrome.handle('Target.detachFromTarget', async () => {
+    detachCalls++;
+    if (detachCalls === 1) {
+      controller.abort(new Error('stop detach'));
+      return NO_REPLY;
+    }
+    await delay(30);
+    return undefined;
   });
   await assert.rejects(session.detach({ signal: controller.signal }), /stop detach/);
   assert.equal(await session.ended, 'detach-requested');
-  await poll(
-    async () =>
-      chrome.commands.filter((c) => c.method === 'Target.detachFromTarget').length === 2 ||
-      undefined,
-    { timeout: 1000 },
-  );
+  // A second caller calling session.detach() awaits the independent fallback cleanup instead of
+  // inheriting Caller 1's stale abort error.
+  await session.detach();
+  assert.equal(detachCalls, 2);
   await poll(async () => browser.connection.pendingCount === 0 || undefined, { timeout: 1000 });
   assert.equal(browser.closed, false);
+});
+
+test('evaluateIsolated scope:"session" enforces 256-slot per-session LRU eviction', async () => {
+  await using chrome = await ScriptedChrome.start();
+  await using browser = await chrome.connect({ attach: 'none' });
+  const targetId = browser.pageTargets[0]!.targetId;
+  const session = await browser.attachSession(targetId);
+  let nextCtxId = 10;
+  const createdWorlds: string[] = [];
+  chrome.handle('Page.createIsolatedWorld', (params) => {
+    createdWorlds.push(String((params as { worldName?: string }).worldName ?? ''));
+    return { executionContextId: ++nextCtxId };
+  });
+  chrome.handle('Runtime.evaluate', () => ({ result: { type: 'number', value: 1 } }));
+
+  for (let i = 0; i < 257; i++) {
+    const val = await evaluateIsolated(session, '1', undefined, {
+      frameId: targetId,
+      worldName: `lru-world-${i}`,
+      verification: 'none',
+    });
+    assert.equal(val, 1);
+  }
+  assert.equal(createdWorlds.length, 257);
+
+  // Most recent world stays cached (zero extra Page.createIsolatedWorld calls).
+  await evaluateIsolated(session, '1', undefined, {
+    frameId: targetId,
+    worldName: 'lru-world-256',
+    verification: 'none',
+  });
+  assert.equal(createdWorlds.length, 257);
+
+  // Oldest world (lru-world-0) was evicted at slot 257 and must be recreated.
+  await evaluateIsolated(session, '1', undefined, {
+    frameId: targetId,
+    worldName: 'lru-world-0',
+    verification: 'none',
+  });
+  assert.equal(createdWorlds.length, 258);
+  assert.equal(createdWorlds.at(-1), 'lru-world-0');
 });
 
 for (const method of [

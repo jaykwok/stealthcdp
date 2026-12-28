@@ -1787,3 +1787,71 @@ test('DaemonClient typed convenience methods (back, forward, reload, find, read,
   const dlgRes = (await client.dialog(true, { tabId })) as { handled?: boolean };
   assert.equal(dlgRes.handled, true);
 });
+
+test('connectDaemon validates token/socketPath combinations and DaemonClient tolerates malformed JSON frames', async (t) => {
+  const { createServer } = await import('node:net');
+
+  // 1. Providing token without socketPath or combining token + tokenEnv rejects with TypeError.
+  await assert.rejects(
+    () => connectDaemon({ token: randomBytes(24).toString('hex') }),
+    (err: unknown) => err instanceof TypeError && /socketPath/i.test(err.message),
+  );
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-client-frames-'));
+  t.after(() => removeTree(dir));
+  const sockPath =
+    process.platform === 'win32'
+      ? `\\\\.\\pipe\\stealthcdp-frame-guard-${randomBytes(6).toString('hex')}`
+      : join(dir, 'frame-guard.sock');
+  await assert.rejects(
+    () =>
+      connectDaemon({
+        socketPath: sockPath,
+        token: randomBytes(24).toString('hex'),
+        tokenEnv: 'STEALTHCDP_UNUSED_TOKEN',
+      }),
+    (err: unknown) => err instanceof TypeError && /token.*tokenEnv/i.test(err.message),
+  );
+
+  // 2. Malformed NDJSON response shapes (`null`, `[]`, non-numeric `id`) reject pending requests
+  //    with a clean protocol error rather than throwing raw TypeError or hanging.
+  const token = randomBytes(24).toString('hex');
+  const server = createServer((sock) => {
+    sock.on('error', () => {});
+    let authed = false;
+    let buf = '';
+    sock.setEncoding('utf8');
+    sock.on('data', (chunk: string) => {
+      buf += chunk;
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, nl).trim();
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        JSON.parse(line);
+        if (!authed) {
+          authed = true;
+          sock.write(
+            `${JSON.stringify({
+              type: 'stealthcdp-auth',
+              ok: true,
+              mode: 'rpc',
+              pid: process.pid,
+              leaseId: 'frame-test',
+            })}\n`,
+          );
+          continue;
+        }
+        sock.write('null\n');
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(sockPath, () => resolve());
+  });
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+
+  await using client = await connectDaemon({ socketPath: sockPath, token });
+  await assert.rejects(() => client.status(), /Invalid RPC frame shape/);
+  assert.equal(client.isClosed, true);
+});

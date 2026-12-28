@@ -70,7 +70,14 @@ test('the IndexedDB value encoding refuses cycles, unknown tags and exhausted bu
   const shared = { a: 1 };
   await encodeValue([shared, shared], { left: 1e6 });
   assert.throws(() => decodeValue({ $t: 'Function', v: 'x' }), /Unknown value tag/);
-  await assert.rejects(encodeValue('x'.repeat(100), { left: 50 }), /exceeds maxBytes/);
+  await assert.rejects(
+    encodeValue('x'.repeat(100), { left: 50 }),
+    /Storage state exceeds maxBytes/,
+  );
+  await assert.rejects(
+    encodeValue(new Blob(['x'.repeat(100)]), { left: 50 }),
+    /Storage state exceeds maxBytes/,
+  );
 });
 
 test('encrypted states round-trip with a raw key and a passphrase', async () => {

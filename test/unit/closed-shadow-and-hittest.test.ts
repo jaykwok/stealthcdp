@@ -1047,6 +1047,52 @@ test('INSPECT_SCROLL_CONTEXT_FN handles includeSelf, parent-frame overflow ances
   assert.equal(outerRes.payload.containerIsTarget, false);
   assert.equal(outerRes.container, outerPanel);
 
+  // 1b) Scrollable <body> when <html> has overflow: hidden (non-viewport-propagated):
+  //     <body> must be treated as an element scroll container (isDocument: false), not the viewport.
+  const hiddenHtml = makeEl('html', {
+    rect: { left: 0, top: 0, width: 800, height: 600 },
+    style: { overflowX: 'hidden', overflowY: 'hidden', position: 'static' },
+    clientWidth: 800,
+    clientHeight: 600,
+    scrollHeight: 600,
+  });
+  const scrollBody = makeEl('body', {
+    parent: hiddenHtml,
+    rect: { left: 0, top: 0, width: 800, height: 600 },
+    style: { overflowX: 'hidden', overflowY: 'auto', position: 'static' },
+    clientWidth: 800,
+    clientHeight: 600,
+    scrollHeight: 2000,
+  });
+  const bodyDoc: FakeDoc = {
+    documentElement: hiddenHtml,
+    body: scrollBody,
+    scrollingElement: hiddenHtml,
+  };
+  hiddenHtml.ownerDocument = bodyDoc;
+  scrollBody.ownerDocument = bodyDoc;
+  const innerItem = makeEl('div', {
+    id: 'inner-item',
+    parent: scrollBody,
+    doc: bodyDoc,
+    rect: { left: 40, top: 40, width: 200, height: 40 },
+  });
+  const bodyWin: FakeWin = {
+    innerWidth: 800,
+    innerHeight: 600,
+    document: bodyDoc,
+    top: null as unknown as FakeWin,
+    parent: null as unknown as FakeWin,
+    frameElement: null,
+    getComputedStyle: (el) => el._style,
+  };
+  bodyWin.top = bodyWin;
+  bodyWin.parent = bodyWin;
+  const bodyScrollRes = runInspect(bodyWin, innerItem, false, false);
+  assert.equal(bodyScrollRes.payload.scrollContainer.isDocument, false);
+  assert.equal(bodyScrollRes.payload.scrollContainer.tag, 'body');
+  assert.equal(bodyScrollRes.container, scrollBody);
+
   // 2) Same-origin <iframe> clipped by parent overflow:hidden container AND parent closed <slot>.
   const topHtml = makeEl('html', {
     rect: { left: 0, top: 0, width: 800, height: 600 },
