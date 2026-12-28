@@ -50,6 +50,7 @@ import {
   snapshotModeEnum,
   snapshotRoleListSchema,
   snapshotRootCssSchema,
+  snapshotRootSchema,
   storageNameSchema,
   storageTypesSchema,
   tabTagSchema,
@@ -228,19 +229,9 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
   const observeRunOpts = autoConnectOnObserve ? { open: true } : undefined;
   const has = (name: string) => activeNames.has(name);
 
-  const tabIdBase = z
-    .string()
-    .min(1)
-    .max(200)
-    .describe('tabId (short alias such as "t1", "active", or raw CDP target ID)');
-  const requiredTabId = z
-    .string()
-    .min(1)
-    .max(200)
-    .describe('Explicit tabId such as "t1" (not "active")');
-  const nestedOptionalTabId = tabIdBase
-    .optional()
-    .describe('Target tabId ("t1", "active", or raw ID); omit to target the active tab');
+  const tabIdBase = z.string().min(1).max(200).describe('tabId ("t1", "active", or raw ID)');
+  const requiredTabId = z.string().min(1).max(200).describe('Explicit tabId (not "active")');
+  const nestedOptionalTabId = tabIdBase.optional().describe('Target tabId (default active)');
   const optionalTabId = compatibleSchemas
     ? nestedOptionalTabId
     : nestedOptionalTabId.meta({ 'x-mcp-header': 'Tab-Id' });
@@ -251,14 +242,14 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
     .min(1)
     .max(limit)
     .default(defaultToolTimeout)
-    .describe(`Milliseconds, at most ${limit}`);
+    .describe(`Timeout ms (max ${limit})`);
   const optionalTimeout = z
     .number()
     .int()
     .min(1)
     .max(limit)
     .optional()
-    .describe(`Milliseconds, at most ${limit}; defaults to ${defaultToolTimeout}`);
+    .describe(`Timeout ms (max ${limit}; default ${defaultToolTimeout})`);
 
   const operations: RuntimeOperation[] = [];
   const define = <T extends z.ZodRawShape>(
@@ -339,7 +330,7 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
           mode: snapshotModeEnum.optional(),
           frameId: frameIdSchema,
           frame: frameLocatorSchema.optional(),
-          root: refSchema.optional(),
+          root: snapshotRootSchema.optional(),
           rootCss: snapshotRootCssSchema.optional(),
           since: z
             .string()
@@ -425,7 +416,7 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
           'Batch-read live control state (value, checked, selected, disabled, readonly, visible, href, text) for 1-20 refs. Passwords are masked.',
         inputSchema: z.strictObject({
           tabId: optionalTabId,
-          refs: z.array(refSchema).min(1).max(20).describe('Element refs to read (1-20)'),
+          refs: z.array(refSchema).min(1).max(20).describe('1-20 element refs'),
           timeout,
         }),
         annotations: readAnnotations,
@@ -447,17 +438,11 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
       'browser_wait',
       {
         description:
-          'Wait for a condition (target/ref state, url glob, textGone, or loadState; supports condition.frameId/frame), ms delay, or both. Pierces closed Shadow DOM; interrupts on JS dialog.',
+          'Wait for a condition (target/ref state, url glob, textGone, loadState; supports condition.frameId/frame), ms delay, or both. Pierces closed Shadow DOM; interrupts on JS dialog.',
         inputSchema: z.strictObject({
           tabId: optionalTabId,
-          condition: conditionSchema.optional().describe('Condition to wait for'),
-          ms: z
-            .number()
-            .int()
-            .min(1)
-            .max(30_000)
-            .optional()
-            .describe('Fixed wait duration in milliseconds'),
+          condition: conditionSchema.optional(),
+          ms: z.number().int().min(1).max(30_000).optional(),
           timeout,
         }),
         annotations: readAnnotations,
@@ -491,28 +476,22 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
       preset: z
         .enum(['preview', 'original'])
         .default('preview')
-        .describe('preview: jpeg q80 maxWidth 1280; original: lossless png full-res'),
-      ref: refSchema.optional().describe('Capture element ref'),
-      target: locatorSchema.optional().describe('Capture unique visible element by locator'),
+        .describe('preview (jpeg q80, maxWidth 1280) or original (full-res png)'),
+      ref: refSchema.optional().describe('Element ref'),
+      target: locatorSchema.optional().describe('Element locator'),
       frameId: frameIdSchema,
       frame: frameLocatorSchema.optional(),
       fullPage: z.boolean().default(false),
-      marks: z
-        .enum(['interactive', 'all'])
-        .optional()
-        .describe('Set-of-Marks ref overlay (png only)'),
-      includeFrames: z.boolean().default(false).describe('Include iframe refs in marks'),
-      format: z.enum(['png', 'jpeg', 'webp']).optional().describe('Overrides preset format'),
-      quality: z.number().int().min(0).max(100).optional().describe('0-100 (jpeg/webp)'),
+      marks: z.enum(['interactive', 'all']).optional().describe('Set-of-Marks overlay (png)'),
+      includeFrames: z.boolean().default(false).describe('Include iframe refs'),
+      format: z.enum(['png', 'jpeg', 'webp']).optional(),
+      quality: z.number().int().min(0).max(100).optional(),
       scale: z.number().min(0.1).max(4).optional(),
-      maxWidth: z.number().int().min(32).max(16384).optional().describe('Max width in px'),
+      maxWidth: z.number().int().min(32).max(16384).optional(),
       ...(canSaveArtifacts
         ? {
-            saveAs: z.string().min(1).max(500).optional().describe('Save inside downloadDir'),
-            returnImage: z
-              .boolean()
-              .default(true)
-              .describe('Return base64 image (false with saveAs saves disk-only)'),
+            saveAs: z.string().min(1).max(500).optional().describe('Save in downloadDir'),
+            returnImage: z.boolean().default(true).describe('Return base64 image'),
           }
         : {}),
       timeout,
@@ -521,7 +500,7 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
       'browser_screenshot',
       {
         description:
-          'Capture viewport, fullPage, element (ref or target+frame), or Set-of-Marks (marks, png only). Defaults to preset="preview" (jpeg q80, maxWidth 1280); use preset="original" for full-res PNG.',
+          'Capture viewport, fullPage, element (ref/target+frame), or Set-of-Marks (png). Default preset="preview"; use "original" for full-res PNG.',
         inputSchema: z.strictObject(shotShape),
         annotations: canSaveArtifacts
           ? {

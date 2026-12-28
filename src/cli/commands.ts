@@ -63,14 +63,14 @@ export function formatCommandHelp(cmd: string): string {
   }
   if (spec.name !== 'daemon') {
     lines.push('', 'Global CLI options:');
-    if (spec.valueFlags.includes('--tab')) {
-      lines.push('  --tab <tabId>               target tab alias (e.g. t1)');
+    if (spec.valueFlags.includes('--tab-id')) {
+      lines.push('  --tab-id <tabId>            target tab alias (e.g. t1)');
     }
     if (spec.valueFlags.includes('--timeout')) {
       lines.push('  --timeout <ms>              per-call timeout in milliseconds');
     }
     lines.push(
-      '  --lease <id>                browser lease name/id (default cli)',
+      '  --lease-id <id>             browser lease name/id (default cli)',
       '  --socket-path <path>        connect to an explicit local socket instead of auto-daemon',
       '  --token-env <NAME>          env var holding socket bearer token (default STEALTHCDP_MCP_TOKEN)',
       '  --json                      output structured JSON result',

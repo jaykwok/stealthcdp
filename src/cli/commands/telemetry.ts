@@ -35,7 +35,7 @@ export const TELEMETRY_COMMANDS: readonly CommandDefinition[] = [
         });
       } else {
         if (ctx.tabId !== undefined) {
-          throw new TypeError('Option --tab is not supported by stealthcdp downloads get');
+          throw new TypeError('Option --tab-id is not supported by stealthcdp downloads get');
         }
         pickFlags(ctx.flags, toolArgs, { '--id': 'id' });
         if (!toolArgs.id) {
@@ -52,17 +52,17 @@ export const TELEMETRY_COMMANDS: readonly CommandDefinition[] = [
       group: 'telemetry',
       summary: 'Control network capture, read entries, or fetch a captured response body',
       usage:
-        'stealthcdp net [start|stop|read|clear|body] [--filter <pat>] [--errors] [--resource-types <t1,t2>] [--limit N] [--request-id <id>] [--max-bytes N]',
+        'stealthcdp net [start|stop|read|clear|body] [--filter <pat>] [--only-errors] [--resource-types <t1,t2>] [--limit N] [--request-id <id>] [--max-bytes N]',
       options: [
-        'read: --filter, --errors, --resource-types <csv>, --limit <N>',
+        'read: --filter, --only-errors, --resource-types <csv>, --limit <N>',
         'body: --request-id <id> [--max-bytes <N>] (requires server --allow-network-body)',
         'start | stop | clear: control per-tab network recording',
       ],
       examples: [
-        ['net', 'read', '--errors', '--resource-types', 'Fetch,XHR', '--limit', '20'],
+        ['net', 'read', '--only-errors', '--resource-types', 'Fetch,XHR', '--limit', '20'],
         ['net', 'body', '--request-id', 'req-1', '--max-bytes', '4096'],
       ],
-      boolFlags: [...CONN_BOOL, '--errors'],
+      boolFlags: [...CONN_BOOL, '--only-errors'],
       valueFlags: [
         ...CONN_VALUE,
         ...TAB_TIMEOUT_VALUE,
@@ -100,7 +100,7 @@ export const TELEMETRY_COMMANDS: readonly CommandDefinition[] = [
         toolName = 'browser_network';
         pickFlags(ctx.flags, toolArgs, {
           '--filter': 'filter',
-          '--errors': ['onlyErrors', 'bool'],
+          '--only-errors': ['onlyErrors', 'bool'],
           '--resource-types': ['resourceTypes', 'csv'],
           '--limit': ['limit', 'number'],
         });
@@ -117,16 +117,16 @@ export const TELEMETRY_COMMANDS: readonly CommandDefinition[] = [
       group: 'telemetry',
       summary: 'Control console capture or read recorded browser log entries',
       usage:
-        'stealthcdp console [start|stop|read|clear] [--filter <pat>] [--errors] [--levels <l1,l2>] [--limit N] [--runtime]',
+        'stealthcdp console [start|stop|read|clear] [--filter <pat>] [--only-errors] [--levels <l1,l2>] [--limit N] [--include-runtime]',
       options: [
-        'read: --filter, --errors, --levels <verbose|info|warning|error>, --limit <N>',
-        'start: --runtime (requires server --allow-console-runtime)',
+        'read: --filter, --only-errors, --levels <verbose|info|warning|error>, --limit <N>',
+        'start: --include-runtime (requires server --allow-console-runtime)',
       ],
       examples: [
         ['console', 'read', '--levels', 'warning,error', '--limit', '20'],
         ['console', 'start'],
       ],
-      boolFlags: [...CONN_BOOL, '--errors', '--runtime'],
+      boolFlags: [...CONN_BOOL, '--only-errors', '--include-runtime'],
       valueFlags: [...CONN_VALUE, ...TAB_TIMEOUT_VALUE, '--filter', '--limit', '--levels'],
     },
     build(ctx) {
@@ -141,7 +141,7 @@ export const TELEMETRY_COMMANDS: readonly CommandDefinition[] = [
         toolArgs.channel = 'console';
         toolArgs.action = sub;
         if (sub === 'start') {
-          pickFlags(ctx.flags, toolArgs, { '--runtime': ['includeRuntime', 'bool'] });
+          pickFlags(ctx.flags, toolArgs, { '--include-runtime': ['includeRuntime', 'bool'] });
         }
       } else if (sub === 'read') {
         if (ctx.timeout !== undefined) {
@@ -150,7 +150,7 @@ export const TELEMETRY_COMMANDS: readonly CommandDefinition[] = [
         toolName = 'browser_console';
         pickFlags(ctx.flags, toolArgs, {
           '--filter': 'filter',
-          '--errors': ['onlyErrors', 'bool'],
+          '--only-errors': ['onlyErrors', 'bool'],
           '--levels': ['levels', 'csv'],
           '--limit': ['limit', 'number'],
         });

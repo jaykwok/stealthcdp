@@ -858,9 +858,17 @@ test('excludeOffscreen, maxValueLength (incl. 0), and includeFrameList work inde
   assert.notEqual(kA, kB);
   assert.notEqual(kA, kC);
 
-  // 5. CLI snap flags: --mode, --exclude-offscreen, --max-value-length, --no-frame-list, and conflicts.
+  // 5. CLI snap flags: --mode, --exclude-offscreen, --max-value-length, --no-include-frame-list, and conflicts.
   const cliBuilt = await buildCliPlan(
-    ['snap', '--mode', 'full', '--exclude-offscreen', '--max-value-length', '0', '--no-frame-list'],
+    [
+      'snap',
+      '--mode',
+      'full',
+      '--exclude-offscreen',
+      '--max-value-length',
+      '0',
+      '--no-include-frame-list',
+    ],
     '',
   );
   assert.equal(cliBuilt.plan.kind, 'tool');
@@ -870,17 +878,166 @@ test('excludeOffscreen, maxValueLength (incl. 0), and includeFrameList work inde
     assert.equal(cliBuilt.plan.toolArgs.maxValueLength, 0);
     assert.equal(cliBuilt.plan.toolArgs.includeFrameList, false);
   }
-  await assert.rejects(
-    () => buildCliPlan(['snap', '--mode', 'full', '--viewport'], ''),
-    /Specify at most one of --mode/,
-  );
   await assert.rejects(() => buildCliPlan(['snap', '--mode', 'compact'], ''), /Invalid --mode/);
   await assert.rejects(
     () => buildCliPlan(['snap', '--max-value-length', '10001'], ''),
     /between 0 and 10000/,
   );
   await assert.rejects(
-    () => buildCliPlan(['snap', '--frame-list', '--no-frame-list'], ''),
+    () => buildCliPlan(['snap', '--include-frame-list', '--no-include-frame-list'], ''),
     /not both/,
+  );
+});
+
+test('root: { role, name?, exact? } scopes subtree in-memory from AX tree, enforces uniqueness, preserves diff baseline, and works in act & CLI', async (t) => {
+  const f = await createAgentFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const rawTab = f.session.tab(tabId);
+  const mainFrameId = rawTab.mainFrame.id;
+
+  const layout = makeLayoutSnapshot([mainFrameId], [[10, 11, 20, 21, 30]]);
+  const doc = layout.documents[0]!;
+  doc.layout.bounds = [
+    [10, 10, 200, 30], // 10: Order Title (in viewport)
+    [10, 50, 100, 30], // 11: Save Order button (in viewport)
+    [10, 100, 200, 30], // 20: Shipping Address (in viewport)
+    [10, 2500, 100, 30], // 21: Offscreen Confirm button
+    [10, 200, 100, 30], // 30: Global Help button (outside forms)
+  ];
+  f.chrome.handle('Page.getLayoutMetrics', () => layoutMetrics(1280, 720, 3000));
+  f.chrome.handle('DOMSnapshot.captureSnapshot', () => layout);
+  f.chrome.handle('Input.dispatchKeyEvent', () => {});
+  f.chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      axNode('root', 'RootWebArea', {
+        backendDOMNodeId: 1,
+        childIds: ['formOrder', 'formOrderExtra', 'globalHelp'],
+      }),
+      axNode('formOrder', 'form', {
+        parentId: 'root',
+        name: 'Order Form',
+        backendDOMNodeId: 100,
+        childIds: ['tbOrder', 'btnOrder'],
+      }),
+      axNode('tbOrder', 'textbox', {
+        parentId: 'formOrder',
+        name: 'Order Title',
+        value: 'Widget A',
+        backendDOMNodeId: 10,
+      }),
+      axNode('btnOrder', 'button', {
+        parentId: 'formOrder',
+        name: 'Save Order',
+        backendDOMNodeId: 11,
+      }),
+      axNode('formOrderExtra', 'form', {
+        parentId: 'root',
+        name: 'Order Form Shipping',
+        backendDOMNodeId: 200,
+        childIds: ['tbShip', 'btnShipOff'],
+      }),
+      axNode('tbShip', 'textbox', {
+        parentId: 'formOrderExtra',
+        name: 'Shipping Address',
+        backendDOMNodeId: 20,
+      }),
+      axNode('btnShipOff', 'button', {
+        parentId: 'formOrderExtra',
+        name: 'Confirm Shipping',
+        backendDOMNodeId: 21,
+      }),
+      axNode('globalHelp', 'button', {
+        parentId: 'root',
+        name: 'Global Help',
+        backendDOMNodeId: 30,
+      }),
+    ],
+  }));
+
+  // 1. Capture full-page baseline first so we can verify root:{role} never clobbers it.
+  const fullBase = reported(await f.tool('browser_snapshot', { tabId })) as unknown as Snapshot;
+  assert.ok(fullBase.snapshotId);
+  assert.equal(fullBase.nodes.length, 5);
+
+  // 2. Exact match root: { role: 'form', name: 'Order Form', exact: true } scopes strictly in-memory
+  //    with ZERO DOM.resolveNode / Runtime.callFunctionOn calls!
+  const beforeCmds = f.chrome.commands.length;
+  const scopedRes = await f.tool('browser_snapshot', {
+    tabId,
+    root: { role: 'form', name: 'Order Form', exact: true },
+    includeFrameList: false,
+  });
+  assert.notEqual(scopedRes.isError, true, JSON.stringify(reported(scopedRes)));
+  const scoped = reported(scopedRes) as unknown as Snapshot;
+  assert.equal(scoped.frames, undefined);
+  assert.deepEqual(
+    scoped.nodes.map((n) => n.name),
+    ['Order Title', 'Save Order'],
+  );
+  const usedMethods = f.chrome.commands.slice(beforeCmds).map((c) => c.method);
+  assert.equal(usedMethods.includes('DOM.resolveNode'), false);
+  assert.equal(usedMethods.includes('Runtime.callFunctionOn'), false);
+
+  // 3. Substring match on unique name + excludeOffscreen filters inside the scoped subtree.
+  const shipRes = reported(
+    await f.tool('browser_snapshot', {
+      tabId,
+      root: { role: 'form', name: 'shipping' },
+      excludeOffscreen: true,
+    }),
+  ) as unknown as Snapshot;
+  assert.deepEqual(
+    shipRes.nodes.map((n) => n.name),
+    ['Shipping Address'],
+  );
+
+  // 4. Ambiguous match (substring "Order Form" matches both forms) -> ActionabilityError (never full page!).
+  const ambig = await f.tool('browser_snapshot', {
+    tabId,
+    root: { role: 'form', name: 'Order Form' },
+  });
+  assert.equal(ambig.isError, true);
+  assert.equal(reported(ambig).error, 'ActionabilityError');
+  assert.match(String(reported(ambig).message), /matched 2 elements/);
+
+  // 5. Missing match -> ActionabilityError (never falls back to full page!).
+  const missing = await f.tool('browser_snapshot', {
+    tabId,
+    root: { role: 'dialog', name: 'Nonexistent' },
+  });
+  assert.equal(missing.isError, true);
+  assert.equal(reported(missing).error, 'ActionabilityError');
+  assert.match(String(reported(missing).message), /matched no elements/);
+
+  // 6. Full-page diff baseline is preserved untouched after scoped role-root snapshots.
+  const diffAfter = reported(await f.tool('browser_snapshot', { tabId, mode: 'diff' })) as {
+    diff?: { baselineSnapshotId: string; added: unknown[]; removed: unknown[]; changed: unknown[] };
+  };
+  assert.equal(diffAfter.diff?.baselineSnapshotId, fullBase.snapshotId);
+  assert.equal(diffAfter.diff?.added.length, 0);
+  assert.equal(diffAfter.diff?.removed.length, 0);
+
+  // 7. Mutual exclusions: root + rootCss, root + mode:'diff', root + since, whitespace role.
+  for (const badArgs of [
+    { tabId, root: { role: 'form' }, rootCss: '#x' },
+    { tabId, root: { role: 'form' }, mode: 'diff' },
+    { tabId, root: { role: 'form' }, since: fullBase.snapshotId },
+    { tabId, root: { role: 'form dialog' } },
+  ]) {
+    const res = await f.tool('browser_snapshot', badArgs);
+    assert.equal(res.isError, true, JSON.stringify(badArgs));
+  }
+
+  // 8. Works inside browser_act post-action snapshot!
+  const actWithRoleRoot = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'press_key', key: 'Tab' }],
+    snapshot: { root: { role: 'form', name: 'Order Form', exact: true } },
+  });
+  assert.notEqual(actWithRoleRoot.isError, true, JSON.stringify(reported(actWithRoleRoot)));
+  const actSnap = (reported(actWithRoleRoot) as { snapshot?: Snapshot }).snapshot;
+  assert.deepEqual(
+    actSnap?.nodes.map((n) => n.name),
+    ['Order Title', 'Save Order'],
   );
 });

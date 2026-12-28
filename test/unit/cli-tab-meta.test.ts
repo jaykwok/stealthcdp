@@ -40,7 +40,7 @@ test('CLI tab-meta and close --tag/--force enforce protection and ownership end-
   const tabA = (JSON.parse(openA.stdout) as { tabId: string }).tabId;
 
   const openB = await runCliSubcommand(
-    ['open', 'https://b.example.test', '--background', '--tag', 'batch1', '--protect', '--json'],
+    ['open', 'https://b.example.test', '--background', '--tag', 'batch1', '--protected', '--json'],
     conn,
   );
   assert.equal(openB.exitCode, 0, openB.stderr);
@@ -56,7 +56,7 @@ test('CLI tab-meta and close --tag/--force enforce protection and ownership end-
   assert.equal(homeTab.owned, false);
 
   const metaRes = await runCliSubcommand(
-    ['tab-meta', homeTab.tabId, '--tag', 'home', '--protect', '--json'],
+    ['tab-meta', homeTab.tabId, '--tag', 'home', '--protected', '--json'],
     conn,
   );
   assert.equal(metaRes.exitCode, 0, metaRes.stderr);

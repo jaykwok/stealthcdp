@@ -1,8 +1,55 @@
 import type { Protocol } from 'devtools-protocol';
 import { normalizeText } from '../../utils.ts';
-import type { Box, SelectedAXNode, SelectNodesOptions } from './types.ts';
+import type { Box, SelectedAXNode, SelectNodesOptions, SnapshotRoleRoot } from './types.ts';
 
 type AXNode = Protocol.Accessibility.AXNode;
+
+const ROLE_ROOT_ALIASES: Record<string, readonly string[]> = {
+  option: ['option', 'menulistoption', 'listboxoption'],
+  combobox: ['combobox', 'popupbutton'],
+};
+
+function matchesRoleRootName(nodeRole: string, targetRole: string): boolean {
+  if (nodeRole === targetRole) return true;
+  const aliases = ROLE_ROOT_ALIASES[targetRole];
+  return aliases ? aliases.includes(nodeRole) : false;
+}
+
+/**
+ * Resolves a unique non-ignored AX node matching `{ role, name?, exact? }` directly from an
+ * already-captured `Accessibility.getFullAXTree` (zero extra CDP round-trips).
+ */
+export function findUniqueRoleRootNode(
+  nodes: readonly AXNode[],
+  spec: SnapshotRoleRoot,
+):
+  | { status: 'found'; node: AXNode }
+  | { status: 'missing' }
+  | { status: 'ambiguous'; count: number } {
+  const targetRole = spec.role.trim().toLowerCase();
+  const targetName = spec.name !== undefined ? normalizeText(spec.name) : undefined;
+  const targetNameLower = targetName?.toLowerCase();
+  let matched: AXNode | undefined;
+  let count = 0;
+  for (const node of nodes) {
+    if (node.ignored) continue;
+    const role = String(node.role?.value ?? '').toLowerCase();
+    if (!role || !matchesRoleRootName(role, targetRole)) continue;
+    if (targetName !== undefined) {
+      const nodeName = normalizeText(String(node.name?.value ?? ''));
+      if (spec.exact === true) {
+        if (nodeName !== targetName) continue;
+      } else if (!nodeName.toLowerCase().includes(targetNameLower!)) {
+        continue;
+      }
+    }
+    count++;
+    if (count === 1) matched = node;
+  }
+  if (count === 0) return { status: 'missing' };
+  if (count > 1) return { status: 'ambiguous', count };
+  return { status: 'found', node: matched! };
+}
 
 const SELECTABLE_NATIVE_ROLES = new Set([
   'button',
@@ -156,9 +203,11 @@ export function selectNodes(
 ): { selected: SelectedAXNode[]; capped: boolean; rootFound: boolean } {
   const byId = new Map(nodes.map((n) => [n.nodeId, n]));
   const starts =
-    options.root !== undefined
-      ? nodes.filter((n) => n.backendDOMNodeId === options.root).slice(0, 1)
-      : nodes.filter((n) => !n.parentId || !byId.has(n.parentId));
+    options.rootNodeId !== undefined
+      ? nodes.filter((n) => n.nodeId === options.rootNodeId).slice(0, 1)
+      : options.root !== undefined
+        ? nodes.filter((n) => n.backendDOMNodeId === options.root).slice(0, 1)
+        : nodes.filter((n) => !n.parentId || !byId.has(n.parentId));
   const toRoleSet = (
     input: readonly string[] | ReadonlySet<string> | undefined,
   ): ReadonlySet<string> | undefined => {

@@ -28,12 +28,18 @@ import { removeTree } from '../../src/utils.ts';
 test('business CLI commands preserve canonical tool routing and arguments', async () => {
   const cases: Array<[readonly string[], string, Record<string, unknown>, string?]> = [
     [
-      ['open', 'https://example.test', '--background', '--snap'],
+      ['open', 'https://example.test', '--background', '--snapshot', 'true'],
       'browser_navigate',
       { action: 'open', url: 'https://example.test', background: true, snapshot: true },
     ],
     [
-      ['goto', 'https://example.test', '--reload', '--diff'],
+      [
+        'goto',
+        'https://example.test',
+        '--reload-if-same-document',
+        '--snapshot',
+        '{"mode":"diff"}',
+      ],
       'browser_navigate',
       {
         action: 'goto',
@@ -42,7 +48,7 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         snapshot: { mode: 'diff' },
       },
     ],
-    [['back', '--tab', 't1'], 'browser_navigate', { tabId: 't1', action: 'back' }],
+    [['back', '--tab-id', 't1'], 'browser_navigate', { tabId: 't1', action: 'back' }],
     [['forward'], 'browser_navigate', { action: 'forward' }],
     [['reload'], 'browser_navigate', { action: 'reload' }],
     [
@@ -50,21 +56,28 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
       'browser_tabs',
       { filter: '*example*', verbose: true },
     ],
-    [['close', 't1'], 'browser_close_tab', { tabId: 't1' }],
+    [
+      ['close', 't1', '--expected-tag', 'batch1', '--expected-session-id', 'sid-1', '--only-owned'],
+      'browser_close_tab',
+      { tabId: 't1', expectedTag: 'batch1', expectedSessionId: 'sid-1', onlyOwned: true },
+    ],
     [['close', 'browser'], 'browser_admin', { command: { action: 'close_browser' } }],
     [
       [
         'snap',
-        '--full',
-        '--since',
-        's1',
+        '--mode',
+        'full',
         '--root',
         'e3',
-        '--frame',
+        '--frame-id',
         'f2',
-        '--boxes',
+        '--include-boxes',
+        '--no-include-frame-list',
         '--exclude-disabled',
         '--exclude-readonly',
+        '--exclude-offscreen',
+        '--max-value-length',
+        '100',
         '--limit',
         '50',
         '--offset',
@@ -73,14 +86,24 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
       'browser_snapshot',
       {
         mode: 'full',
-        since: 's1',
         root: 'e3',
         frameId: 'f2',
         includeBoxes: true,
+        includeFrameList: false,
         excludeDisabled: true,
         excludeReadonly: true,
+        excludeOffscreen: true,
+        maxValueLength: 100,
         limit: 50,
         offset: 10,
+      },
+    ],
+    [
+      ['snap', '--root-role', 'form', '--root-name', 'Order', '--root-exact'],
+      'browser_snapshot',
+      {
+        mode: 'interactive',
+        root: { role: 'form', name: 'Order', exact: true },
       },
     ],
     [
@@ -93,6 +116,7 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         '--exact',
         '--all-frames',
         '--visible',
+        '--no-enabled',
         '--limit',
         '5',
       ],
@@ -101,18 +125,26 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         target: { role: 'button', name: 'Save', exact: true },
         allFrames: true,
         visible: true,
+        enabled: false,
         limit: 5,
       },
     ],
     [['read', 'e1', 'e2'], 'browser_read', { refs: ['e1', 'e2'] }],
     [
-      ['wait', '#ready', '--state', 'attached', '--frame', 'f2'],
+      ['wait', '#ready', '--state', 'attached', '--frame-id', 'f2'],
       'browser_wait',
       { condition: { target: { css: '#ready' }, state: 'attached', frameId: 'f2' } },
     ],
-    [['shot', 'report.png'], 'browser_screenshot', { preset: 'original' }, 'report.png'],
+    [['shot', 'preview.jpg'], 'browser_screenshot', {}, 'preview.jpg'],
+    [['shot', 'report.png'], 'browser_screenshot', { format: 'png' }, 'report.png'],
     [
-      ['shot', 'preview.jpg', '--preview'],
+      ['shot', 'report.png', '--preset', 'original'],
+      'browser_screenshot',
+      { preset: 'original' },
+      'report.png',
+    ],
+    [
+      ['shot', 'preview.jpg', '--preset', 'preview'],
       'browser_screenshot',
       { preset: 'preview' },
       'preview.jpg',
@@ -130,7 +162,7 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         '1280',
       ],
       'browser_screenshot',
-      { preset: 'original', fullPage: true, format: 'jpeg', quality: 80, maxWidth: 1280 },
+      { fullPage: true, format: 'jpeg', quality: 80, maxWidth: 1280 },
       'out.jpg',
     ],
     [
@@ -142,23 +174,28 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
     [
       ['shot', 'card.png', '--css', '#invoice', '--frame-name', 'billing'],
       'browser_screenshot',
-      { preset: 'original', target: { css: '#invoice' }, frame: { name: 'billing' } },
+      { format: 'png', target: { css: '#invoice' }, frame: { name: 'billing' } },
       'card.png',
     ],
     [
       ['shot', '--save-as', 'report.png'],
       'browser_screenshot',
+      { saveAs: 'report.png', returnImage: false },
+    ],
+    [
+      ['shot', '--save-as', 'report.png', '--preset', 'original'],
+      'browser_screenshot',
       { preset: 'original', saveAs: 'report.png', returnImage: false },
     ],
     [
-      ['shot', '--save-as', 'preview.jpg', '--preview'],
-      'browser_screenshot',
-      { preset: 'preview', saveAs: 'preview.jpg', returnImage: false },
-    ],
-    [
-      ['click', 'e1', '--right', '--double'],
+      ['click', 'e1', '--button', 'right', '--click-count', '2'],
       'browser_act',
       { steps: [{ action: 'click', ref: 'e1', button: 'right', clickCount: 2 }] },
+    ],
+    [
+      ['click', '--role', 'button', '--name', 'Got it', '--optional'],
+      'browser_act',
+      { steps: [{ action: 'click', target: { role: 'button', name: 'Got it' }, optional: true }] },
     ],
     [['click', '10,20'], 'browser_act', { steps: [{ action: 'click_at', x: 10, y: 20 }] }],
     [
@@ -166,10 +203,15 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
       'browser_act',
       { steps: [{ action: 'fill', ref: 'e2', text: 'hello world', submit: true }] },
     ],
+    [
+      ['fill', '--css', '#promo', 'SAVE10', '--optional'],
+      'browser_act',
+      { steps: [{ action: 'fill', target: { css: '#promo' }, text: 'SAVE10', optional: true }] },
+    ],
     [['press', 'Enter'], 'browser_act', { steps: [{ action: 'press_key', key: 'Enter' }] }],
     [['dialog', 'accept', 'yes'], 'browser_dialog', { accept: true, promptText: 'yes' }],
     [
-      ['run', 'extract.js', '--parallel', '--arg-kv', 'id=42'],
+      ['run', 'extract.js', '--concurrency', 'parallel', '--arg-kv', 'id=42'],
       'browser_run_script',
       { scriptFile: 'extract.js', concurrency: 'parallel', arg: { id: '42' } },
     ],
@@ -183,6 +225,7 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         'Accept: application/json',
         '--response-type',
         'json',
+        '--no-require-ok',
       ],
       'browser_fetch',
       {
@@ -190,6 +233,7 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         method: 'POST',
         headers: { Accept: 'application/json' },
         responseType: 'json',
+        requireOk: false,
       },
     ],
     [
@@ -200,7 +244,8 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
         'e1',
         '--arg',
         '{"a":1}',
-        '--main',
+        '--world',
+        'main',
         '--save-as',
         'x.json',
         '--overwrite',
@@ -221,9 +266,14 @@ test('business CLI commands preserve canonical tool routing and arguments', asyn
       'browser_downloads',
       { action: 'wait', after: 2, filter: '*.csv' },
     ],
+    [
+      ['net', 'read', '--only-errors', '--limit', '5'],
+      'browser_network',
+      { onlyErrors: true, limit: 5 },
+    ],
     [['net', 'body', '--request-id', 'r1'], 'browser_response_body', { requestId: 'r1' }],
     [
-      ['console', 'start', '--runtime'],
+      ['console', 'start', '--include-runtime'],
       'browser_capture',
       { channel: 'console', action: 'start', includeRuntime: true },
     ],
@@ -264,43 +314,82 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
     /Missing value for --text/,
   );
 
-  // 3. Duplicate and conflict rejections.
+  // 3. Duplicate, uniform --no-* negation, and conflict rejections.
   await assert.rejects(
     () => buildCliPlan(['tabs', '--json', '--json'], ''),
     /Duplicate option: --json/,
   );
   await assert.rejects(
-    () => buildCliPlan(['open', '--snap', '--snap'], ''),
-    /Duplicate option: --snap/,
+    () => buildCliPlan(['open', '--snapshot', 'true', '--snapshot', 'false'], ''),
+    /Duplicate option: --snapshot/,
   );
   await assert.rejects(
-    () => buildCliPlan(['open', '--snap', '--diff'], ''),
-    /at most one of --snap, --diff, or --snapshot/,
+    () => buildCliPlan(['snap', '--include-boxes', '--no-include-boxes'], ''),
+    /Specify either --include-boxes or --no-include-boxes, not both/,
   );
   await assert.rejects(
-    () => buildCliPlan(['open', '--diff', '--snapshot', '{"mode":"full"}'], ''),
-    /at most one of --snap, --diff, or --snapshot/,
+    () => buildCliPlan(['snap', '--no-include-boxes', '--include-boxes'], ''),
+    /Specify either --include-boxes or --no-include-boxes, not both/,
   );
-  await assert.rejects(() => buildCliPlan(['snap', '--boxes', '--no-boxes'], ''), /not both/);
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--no-include-boxes', '--no-include-boxes'], ''),
+    /Duplicate option: --no-include-boxes/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--no-include-boxes=false'], ''),
+    /Option --no-include-boxes does not accept a value/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--include-frame-list', 'false'], ''),
+    /Unexpected extra argument/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['tabs', '--no-include-frame-list'], ''),
+    /Option --no-include-frame-list is not supported by stealthcdp tabs/,
+  );
+  for (const nonNeg of [
+    ['tabs', '--no-json'],
+    ['act', '--no-stdin'],
+    ['run', 'a.js', '--no-arg-stdin'],
+    ['tab-meta', 't1', '--no-clear-tag'],
+  ]) {
+    await assert.rejects(() => buildCliPlan(nonNeg, ''), /Unknown option:/);
+  }
   await assert.rejects(
     () => buildCliPlan(['find', '.a', '--visible', '--no-visible'], ''),
     /not both/,
   );
   await assert.rejects(
-    () => buildCliPlan(['find', '.a', '--enabled', '--disabled'], ''),
+    () => buildCliPlan(['find', '.a', '--enabled', '--no-enabled'], ''),
     /not both/,
   );
   await assert.rejects(
-    () => buildCliPlan(['snap', '--frame', 'f1', '--frame-name', 'checkout'], ''),
-    /Specify either --frame/,
+    () => buildCliPlan(['snap', '--frame-id', 'f1', '--frame-name', 'checkout'], ''),
+    /Specify either --frame-id/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--root-name', 'Order'], ''),
+    /Option --root-name requires --root-role/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--root-exact'], ''),
+    /Option --root-exact requires --root-role/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--root-role', 'form', '--root-css', '#f'], ''),
+    /Specify at most one of --root, --root-css, or --root-role/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--root-role', 'form', '--mode', 'diff'], ''),
+    /root cannot be combined with mode="diff"/,
   );
   await assert.rejects(
     () => buildCliPlan(['shot', 'local.png', '--save-as', 'remote.png'], ''),
     /not both/,
   );
   await assert.rejects(
-    () => buildCliPlan(['shot', '--preview', '--original'], ''),
-    /either --preview or --original/i,
+    () => buildCliPlan(['shot', '--preset', 'hd'], ''),
+    /Invalid --preset value/,
   );
   await assert.rejects(
     () => buildCliPlan(['shot', '--ref', 'e1', '--css', '#a'], ''),
@@ -338,6 +427,80 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
     () => buildCliPlan(['shot', 'report.png', '--quality', '80'], ''),
     /"quality" applies only/i,
   );
+  await assert.rejects(
+    () => buildCliPlan(['click', 'e1', '--optional'], ''),
+    /Option --optional requires a dynamic locator/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['click', '10,20', '--no-optional'], ''),
+    /Option --optional requires a dynamic locator/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['fill', 'e1', 'hello', '--optional'], ''),
+    /Option --optional requires a dynamic locator/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['click', 'e1', '--button', 'back'], ''),
+    /Invalid --button value/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['click', 'e1', '--click-count', '4'], ''),
+    /between 1 and 3/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['eval', 'return 1', '--world', 'other'], ''),
+    /Invalid --world value/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['run', 'a.js', '--concurrency', 'fast'], ''),
+    /Invalid --concurrency value/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['close', '--tag', 'batch', '--expected-tag', 'batch'], ''),
+    /Cannot combine --tag with/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['close', 'browser', '--only-owned'], ''),
+    /Cannot combine.*with browser/,
+  );
+
+  // Removed v0.8.x legacy flags are strictly rejected (no hidden alias drift).
+  for (const legacyArgv of [
+    ['snap', '--tab', 't1'],
+    ['tabs', '--lease', 'work'],
+    ['snap', '--frame', 'f1'],
+    ['snap', '--full'],
+    ['snap', '--viewport'],
+    ['snap', '--diff'],
+    ['snap', '--boxes'],
+    ['snap', '--no-boxes'],
+    ['snap', '--frame-list'],
+    ['snap', '--no-frame-list'],
+    ['open', '--snap'],
+    ['open', '--unique', '--tag', 'x'],
+    ['open', '--protect'],
+    ['open', '--tag', 'x', '--unique-tag', '--expected-previous-tab', 't1'],
+    ['open', 'https://a.test', '--clone-session-storage-from', 't1'],
+    ['tab-meta', 't1', '--unprotect'],
+    ['goto', 'https://a.test', '--reload'],
+    ['close', '--all'],
+    ['shot', '--preview'],
+    ['shot', '--original'],
+    ['find', '.a', '--disabled'],
+    ['click', 'e1', '--right'],
+    ['click', 'e1', '--double'],
+    ['eval', 'return 1', '--main'],
+    ['run', 'a.js', '--parallel'],
+    ['fetch', '/a', '--allow-error'],
+    ['net', 'read', '--errors'],
+    ['console', 'start', '--runtime'],
+  ]) {
+    await assert.rejects(
+      () => buildCliPlan(legacyArgv, ''),
+      /Unknown option:/,
+      `Legacy flag should be rejected: ${legacyArgv.join(' ')}`,
+    );
+  }
 
   // 4. Per-command help via main() prints targeted help to stdout (never global wall or stderr) and never connects.
   const stdoutLines: string[] = [];
@@ -359,7 +522,7 @@ test('parser handles --, --key=value, missing-value guards, duplicate/conflict c
   // `-h` after CLI subcommand boolean flags (and unknown server flags) prints help instead of being
   // swallowed as a flag value or executed as a positional argument.
   for (const [argv, pattern] of [
-    [['snap', '--diff', '-h'], /^stealthcdp snap —/],
+    [['snap', '--exclude-offscreen', '-h'], /^stealthcdp snap —/],
     [['tabs', '--json', '-h'], /^stealthcdp tabs —/],
     [['fill', '--submit', '-h'], /^stealthcdp fill —/],
     [['open', '--background', '-h'], /^stealthcdp open —/],
@@ -396,20 +559,16 @@ test('call and act enforce strict option whitelists and top-level conflict check
 
   // 1. call rejects all business options BEFORE connecting.
   await assert.rejects(
-    () => runCliSubcommand(['call', 'browser_tabs', '--tab', 't1'], deadConn),
-    /Option --tab is not supported by stealthcdp call/,
+    () => runCliSubcommand(['call', 'browser_tabs', '--tab-id', 't1'], deadConn),
+    /Option --tab-id is not supported by stealthcdp call/,
   );
   await assert.rejects(
     () => runCliSubcommand(['call', 'browser_admin', '--timeout', '5000'], deadConn),
     /Option --timeout is not supported by stealthcdp call/,
   );
   await assert.rejects(
-    () => runCliSubcommand(['call', 'browser_act', '--snap'], deadConn),
-    /Option --snap is not supported by stealthcdp call/,
-  );
-  await assert.rejects(
-    () => runCliSubcommand(['call', 'browser_act', '--diff'], deadConn),
-    /Option --diff is not supported by stealthcdp call/,
+    () => runCliSubcommand(['call', 'browser_act', '--snapshot', 'true'], deadConn),
+    /Option --snapshot is not supported by stealthcdp call/,
   );
   await assert.rejects(
     () => runCliSubcommand(['call', 'browser_handoff', '{}'], deadConn),
@@ -442,11 +601,12 @@ test('call and act enforce strict option whitelists and top-level conflict check
     [
       'act',
       '{"steps":[{"action":"click","ref":"e1"}]}',
-      '--tab',
+      '--tab-id',
       't1',
       '--timeout',
       '5000',
-      '--diff',
+      '--snapshot',
+      '{"mode":"diff"}',
     ],
     '',
   );
@@ -470,8 +630,8 @@ test('call and act enforce strict option whitelists and top-level conflict check
     {
       name: 'duplicate tabId (same value)',
       json: { tabId: 't1', steps: [{ action: 'fill', ref: 'e1', text: secretValue }] },
-      extraFlags: ['--tab', 't1'],
-      expectedPattern: /--tab.*tabId/,
+      extraFlags: ['--tab-id', 't1'],
+      expectedPattern: /--tab-id.*tabId/,
     },
     {
       name: 'duplicate timeout (same value)',
@@ -480,25 +640,19 @@ test('call and act enforce strict option whitelists and top-level conflict check
       expectedPattern: /--timeout.*timeout/,
     },
     {
-      name: 'snapshot:false + --snap',
+      name: 'snapshot:false + --snapshot true',
       json: { snapshot: false, steps: [{ action: 'fill', ref: 'e1', text: secretValue }] },
-      extraFlags: ['--snap'],
-      expectedPattern: /--snap.*snapshot/,
+      extraFlags: ['--snapshot', 'true'],
+      expectedPattern: /--snapshot.*snapshot/,
     },
     {
-      name: 'snapshot object + --diff',
+      name: 'snapshot object + --snapshot diff',
       json: {
         snapshot: { mode: 'interactive' },
         steps: [{ action: 'fill', ref: 'e1', text: secretValue }],
       },
-      extraFlags: ['--diff'],
-      expectedPattern: /--diff.*snapshot/,
-    },
-    {
-      name: '--snap + --diff together',
-      json: { steps: [{ action: 'fill', ref: 'e1', text: secretValue }] },
-      extraFlags: ['--snap', '--diff'],
-      expectedPattern: /--snap.*--diff/,
+      extraFlags: ['--snapshot', '{"mode":"diff"}'],
+      expectedPattern: /--snapshot.*snapshot/,
     },
   ];
 
@@ -607,10 +761,13 @@ test('server-args parser supports --key=value, alias conflict & duplicate checks
 test('CLI and MCP reject previously ignored option combinations and empty positional wait conflict', async (t) => {
   // 1. CLI pre-connection rejections (zero tool call / zero daemon).
   for (const [argv, pattern] of [
-    [['open', 'https://example.test', '--tab', 't1'], /not supported by stealthcdp open/],
-    [['downloads', 'get', '--id', '1', '--tab', 't1'], /not supported by stealthcdp downloads get/],
-    [['console', 'stop', '--runtime'], /not supported by stealthcdp console stop/],
-    [['console', 'clear', '--runtime'], /not supported by stealthcdp console clear/],
+    [['open', 'https://example.test', '--tab-id', 't1'], /not supported by stealthcdp open/],
+    [
+      ['downloads', 'get', '--id', '1', '--tab-id', 't1'],
+      /not supported by stealthcdp downloads get/,
+    ],
+    [['console', 'stop', '--include-runtime'], /not supported by stealthcdp console stop/],
+    [['console', 'clear', '--include-runtime'], /not supported by stealthcdp console clear/],
     [['fetch', '/a', '--overwrite'], /require --save-as/],
     [['wait', '', '--css', 'div'], /Specify only one locator/],
     [
@@ -981,7 +1138,7 @@ test('run and eval support --arg, --arg-file, and --arg-stdin with mutual exclus
     const missingScriptArgv = cmd === 'run' ? ['run', '--arg-stdin'] : ['eval', '--arg-stdin'];
     await assert.rejects(() => buildCliPlan(missingScriptArgv, poisonedStdin), /Usage:/);
     await assert.rejects(
-      () => buildCliPlan([...baseArgs, '--arg-stdin', '--boxes'], poisonedStdin),
+      () => buildCliPlan([...baseArgs, '--arg-stdin', '--include-boxes'], poisonedStdin),
       /not supported/,
     );
     if (cmd === 'run') {

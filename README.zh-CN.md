@@ -51,9 +51,9 @@ npx -y --package=stealthcdp stealthcdp-mcp --http --port 3100 --input-mode human
 
 ```sh
 stealthcdp daemon start --input-mode human
-stealthcdp open https://example.com --snap
-stealthcdp snap --diff
-stealthcdp shot preview.jpg --preview
+stealthcdp open https://example.com --snapshot true
+stealthcdp snap --mode diff
+stealthcdp shot preview.jpg
 stealthcdp tools
 stealthcdp daemon stop
 ```
@@ -63,7 +63,7 @@ stealthcdp daemon stop
 - **默认静默 CDP。** 默认使用 `transport: 'pipe'` 启动（不暴露本地 TCP 调试端口），禁用 `AutomationControlled`，默认路径绝不发送 `Runtime.enable`、`Runtime.addBinding`、`Console.enable`、`Debugger.enable` 或 `DOM.getDocument`。
 - **完整 iframe 与闭合 Shadow DOM 穿透。** 同进程与跨进程 `<iframe>`（OOPIF）路由至独立 CDP 会话；CSS（含 `>>>` 穿透组合符）、XPath、文本与原生 ARIA `{ role, name }` 查询均支持穿透 open 与 closed Shadow DOM。
 - **可信且拟人的交互输入。** 每次操作前校验可见性、稳定性与命中测试，已发出的输入绝不重放。可选 32 位 Mulberry32 种子驱动的 `human` 模式，提供可复现的 Fitts/最小加加速度曲线、微颤、HTML5/指针拖拽与字素级打字。
-- **统一运行时内核 + 长连接强类型客户端 + 精简 MCP/CLI 薄壳。** 默认 10 工具 `agent` 核心加按需扩展（含原生并发 `browser_fetch`、`browser_run_script` 等），严格只读的 6 工具 `--read-only` `inspect` 模式，一等公民本地长连接客户端 `stealthcdp/client`（`connectDaemon`、`ensureDaemon`、`daemonStatus`、`DaemonClient`、`ToolCallError`）彻底消除 CLI 冷启动与 Windows `cmd.exe` 转义坑，直连 RPC 精简 CLI（`daemon ensure|status`、`open --ephemeral`、`fetch --save-as`、`run --parallel`、`act`、`call`），以及支持写者优先共享读车道的有界多标签页并行调度（`--max-concurrent-tabs`，默认 `4`）。
+- **统一运行时内核 + 长连接强类型客户端 + 精简 MCP/CLI 薄壳。** 默认 10 工具 `agent` 核心加按需扩展（含原生并发 `browser_fetch`、`browser_run_script` 等），严格只读的 6 工具 `--read-only` `inspect` 模式，一等公民本地长连接客户端 `stealthcdp/client`（`connectDaemon`、`ensureDaemon`、`daemonStatus`、`DaemonClient`、`ToolCallError`）彻底消除 CLI 冷启动与 Windows `cmd.exe` 转义坑，与 Client/MCP 参数 1:1 对齐的直连 RPC CLI（`daemon ensure|status`、`open --ephemeral`、`fetch --save-as`、`run --concurrency parallel`、`act`、`call`），以及支持写者优先共享读车道的有界多标签页并行调度（`--max-concurrent-tabs`，默认 `4`）。
 
 ```mermaid
 flowchart TD
@@ -95,16 +95,16 @@ await tab.locator('my-modal >>> button.confirm').click();
 ### 截图与 Set-of-Marks 标注
 
 ```sh
-# 轻量视觉预览（jpeg q80、maxWidth 1280）与无损原图归档
-stealthcdp shot preview.jpg --preview
-stealthcdp shot report.png
-stealthcdp shot full.jpg --full-page --preview
+# 轻量视觉预览（默认：jpeg q80、maxWidth 1280）与无损原图归档
+stealthcdp shot preview.jpg
+stealthcdp shot report.png --preset original
+stealthcdp shot full.jpg --full-page
 
 # 按 CSS/ARIA 定位器截取单个元素（支持子 iframe 及超出视口高度的长元素）
 stealthcdp shot card.png --css "#pricing-card" --frame-name billing
 
 # 仅在服务端 downloadDir 落盘，零 Base64 图像回传（自动 returnImage=false）
-stealthcdp shot --save-as archive.png
+stealthcdp shot --save-as archive.png --preset original
 
 # Set-of-Marks 标注截图（高对比 5x7 字体与防重叠标签排版，仅支持 PNG）
 stealthcdp shot marks.png --marks interactive --include-frames

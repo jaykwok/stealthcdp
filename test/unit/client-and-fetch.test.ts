@@ -1094,7 +1094,7 @@ test('fetchToFile and browser_fetch enforce rejectContentTypes before disk write
     [
       'fetch',
       '/inline-html',
-      '--tab',
+      '--tab-id',
       tabId,
       '--reject-content-types',
       'text/*,application/json',
@@ -1536,4 +1536,254 @@ test('DaemonClient multi-agent onlyCurrentConnection/onlyOwned filtering, live c
   assert.equal(callRes.status, 200);
   const callText = await callRes.text();
   assert.match(callText, /onlyCurrentConnection requires a persistent socket or stdio connection/i);
+});
+
+test('DaemonClient typed convenience methods (back, forward, reload, find, read, wait, screenshot, dialog, downloads, role-root snapshot) route canonically', async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-client-parity-'));
+  t.after(() => removeTree(dir));
+
+  const chrome = await ScriptedChrome.start();
+  t.after(() => chrome.close());
+  const sessionFrames = new Map<string, string>();
+  let historyIndex = 1;
+  const historyUrls = ['https://parity.test/p1', 'https://parity.test/p2'];
+  chrome.handle('Page.navigate', (params, cmd) => {
+    const res = chrome.commitNavigation(
+      cmd.sessionId!,
+      String((params as { url?: string }).url ?? ''),
+    );
+    sessionFrames.set(cmd.sessionId!, res.frameId);
+    return res;
+  });
+  chrome.handle('Page.getNavigationHistory', () => ({
+    currentIndex: historyIndex,
+    entries: historyUrls.map((url, idx) => ({
+      id: idx + 1,
+      url,
+      userTypedURL: url,
+      title: `P${idx + 1}`,
+      transitionType: 'typed' as const,
+    })),
+  }));
+  chrome.handle('Page.navigateToHistoryEntry', (params, cmd) => {
+    const entryId = Number((params as { entryId?: number }).entryId ?? 1);
+    historyIndex = entryId - 1;
+    chrome.commitNavigation(cmd.sessionId!, historyUrls[historyIndex]!);
+    return undefined;
+  });
+  chrome.handle('Page.reload', (_params, cmd) => {
+    chrome.commitNavigation(cmd.sessionId!, historyUrls[historyIndex]!);
+    return undefined;
+  });
+  chrome.handle('Page.bringToFront', () => undefined);
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Runtime.releaseObject', () => undefined);
+  chrome.handle('Runtime.releaseObjectGroup', () => undefined);
+  chrome.handle('Browser.setDownloadBehavior', () => undefined);
+  chrome.handle('Page.handleJavaScriptDialog', () => undefined);
+  chrome.handle('Page.captureScreenshot', () => ({
+    data: Buffer.from([
+      0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+      0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+    ]).toString('base64'),
+  }));
+  chrome.handle('Page.getLayoutMetrics', () => ({
+    layoutViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 720 },
+    visualViewport: {
+      offsetX: 0,
+      offsetY: 0,
+      pageX: 0,
+      pageY: 0,
+      clientWidth: 1280,
+      clientHeight: 720,
+      scale: 1,
+      zoom: 1,
+    },
+    contentSize: { x: 0, y: 0, width: 1280, height: 720 },
+    cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 720 },
+    cssVisualViewport: {
+      offsetX: 0,
+      offsetY: 0,
+      pageX: 0,
+      pageY: 0,
+      clientWidth: 1280,
+      clientHeight: 720,
+      scale: 1,
+      zoom: 1,
+    },
+    cssContentSize: { x: 0, y: 0, width: 1280, height: 720 },
+  }));
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: 'root',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        childIds: ['form1', 'otherBtn'],
+      },
+      {
+        nodeId: 'form1',
+        ignored: false,
+        parentId: 'root',
+        backendDOMNodeId: 50,
+        role: { type: 'role', value: 'form' },
+        name: { type: 'computedString', value: 'Checkout' },
+        childIds: ['payBtn'],
+      },
+      {
+        nodeId: 'payBtn',
+        ignored: false,
+        parentId: 'form1',
+        backendDOMNodeId: 51,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Pay Now' },
+      },
+      {
+        nodeId: 'otherBtn',
+        ignored: false,
+        parentId: 'root',
+        backendDOMNodeId: 52,
+        role: { type: 'role', value: 'button' },
+        name: { type: 'computedString', value: 'Help' },
+      },
+    ],
+  }));
+  chrome.handle(
+    'DOMSnapshot.captureSnapshot',
+    (_params, cmd) =>
+      ({
+        documents: [
+          {
+            frameId: 0,
+            nodes: { backendNodeId: [51, 52] },
+            layout: {
+              nodeIndex: [0, 1],
+              bounds: [
+                [10, 10, 120, 32],
+                [10, 60, 120, 32],
+              ],
+            },
+          },
+        ],
+        strings: [cmd.sessionId ? (sessionFrames.get(cmd.sessionId) ?? '') : ''],
+      }) as never,
+  );
+  chrome.handle('DOM.resolveNode', (params) => ({
+    object: {
+      type: 'object',
+      objectId: `obj-${(params as { backendNodeId?: number }).backendNodeId ?? 0}`,
+    },
+  }));
+  chrome.handle('Runtime.callFunctionOn', (params) => {
+    const fn = String((params as { functionDeclaration?: string }).functionDeclaration ?? '');
+    if (fn === 'function(){return this.isConnected}') {
+      return { result: { type: 'boolean', value: true } };
+    }
+    if (fn.includes('readControlValue') || fn.includes('valueTruncated')) {
+      return {
+        result: {
+          type: 'object',
+          value: { tag: 'button', visible: true, enabled: true, text: 'Pay Now' },
+        },
+      };
+    }
+    return {
+      result: {
+        type: 'object',
+        value: [
+          {
+            ok: true,
+            value: {
+              tag: 'button',
+              text: 'Pay Now',
+              visible: true,
+              enabled: true,
+              box: { x: 10, y: 10, width: 120, height: 32 },
+            },
+          },
+        ],
+      },
+    };
+  });
+
+  const token = randomBytes(24).toString('hex');
+  const server = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'parity-user' },
+    browser: {
+      connect: { endpoint: chrome.endpoint },
+      downloadDir: dir,
+      extensions: ['downloads'],
+    },
+  });
+  t.after(() => server.close());
+
+  const client = await connectDaemon({ socketPath: server.path, token, leaseId: 'parity' });
+  t.after(() => client.close().catch(() => {}));
+
+  const { tabId } = await client.open('https://parity.test/p2');
+
+  // back / forward / reload (both omitted tabId and explicit tabId)
+  const backRes = (await client.back(tabId)) as { url: string };
+  assert.equal(backRes.url, 'https://parity.test/p1');
+  const fwdRes = (await client.forward()) as { url: string };
+  assert.equal(fwdRes.url, 'https://parity.test/p2');
+  const reloadActive = (await client.reload()) as { url: string };
+  assert.equal(reloadActive.url, 'https://parity.test/p2');
+  const reloadExplicit = (await client.reload(tabId, { waitUntil: 'load' })) as { url: string };
+  assert.equal(reloadExplicit.url, 'https://parity.test/p2');
+
+  // snapshot with root: { role, name, exact }
+  const roleSnap = (await client.snapshot(tabId, {
+    root: { role: 'form', name: 'Checkout', exact: true },
+    includeFrameList: false,
+  })) as { nodes: Array<{ ref: string; name: string }> };
+  assert.deepEqual(
+    roleSnap.nodes.map((n) => n.name),
+    ['Pay Now'],
+  );
+  const payRef = roleSnap.nodes[0]!.ref;
+
+  // find
+  const found = (await client.find({ role: 'button', name: 'Pay Now' }, { tabId, limit: 5 })) as {
+    elements: Array<{ ref: string }>;
+  };
+  assert.equal(found.elements.length, 1);
+
+  // read
+  const readRes = (await client.read([payRef], { tabId })) as {
+    items: Array<{ ref: string; found: boolean }>;
+  };
+  assert.equal(readRes.items[0]?.found, true);
+
+  // wait
+  const waitRes = (await client.wait({ tabId, ms: 5 })) as { matched: boolean };
+  assert.equal(waitRes.matched, true);
+
+  // screenshot (default preview returns jpeg mimeType; preset original returns png)
+  const previewShot = await client.screenshot({ tabId });
+  assert.equal(previewShot.image?.mimeType, 'image/jpeg');
+  const origShot = await client.screenshot({ tabId, preset: 'original' });
+  assert.equal(origShot.image?.mimeType, 'image/png');
+
+  // downloads
+  const dlList = (await client.downloads({ action: 'list', tabId })) as { downloads: unknown[] };
+  assert.deepEqual(dlList.downloads, []);
+
+  // dialog
+  const lease = server.manager.resolve('parity-user', 'parity', false);
+  const tab = server.manager.session('parity-user', lease.id).tab(tabId);
+  chrome.emit(
+    'Page.javascriptDialogOpening',
+    {
+      url: 'https://parity.test/p2',
+      frameId: tab.mainFrame.id,
+      message: 'Proceed?',
+      type: 'confirm',
+      hasBrowserHandler: true,
+    },
+    tab.session.id,
+  );
+  await client.wait({ tabId, ms: 5 });
+  const dlgRes = (await client.dialog(true, { tabId })) as { handled?: boolean };
+  assert.equal(dlgRes.handled, true);
 });

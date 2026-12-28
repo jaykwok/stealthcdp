@@ -10,11 +10,12 @@ import {
   takeFrameFlags,
   takeLocatorFlags,
 } from '../flags/locator.ts';
-import { POST_SNAP_BOOL, POST_SNAP_VALUE, takePostSnapshotFlags } from '../flags/snapshot.ts';
+import { POST_SNAP_VALUE, takePostSnapshotFlags } from '../flags/snapshot.ts';
 import {
   isPlainObject,
   parseEndpointArg,
   parseJsonObjectFlag,
+  parseNumberFlag,
   pickFlags,
   readJsonInput,
   takeBoolFlag,
@@ -23,7 +24,8 @@ import {
 import type { CliPlan, CommandContext, CommandDefinition } from '../types.ts';
 
 const WAIT_FOR_CHOICES = waitForEnum.options.join('|');
-const ACT_TOP_BOOL = [...CONN_BOOL, ...POST_SNAP_BOOL] as const;
+const VALID_MOUSE_BUTTONS = new Set<string>(['left', 'middle', 'right']);
+const ACT_TOP_BOOL = [...CONN_BOOL] as const;
 const ACT_TOP_VALUE = [
   ...CONN_VALUE,
   ...TAB_TIMEOUT_VALUE,
@@ -64,17 +66,20 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       group: 'interaction',
       summary: 'Click an element ref, x,y coordinates, or a unique dynamic locator',
       usage:
-        'stealthcdp click <ref|x,y> | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x> [--frame f2|--frame-name <n>|--frame-url <pat>] [--right] [--double] [--wait-for <m>] [--expect <json>] [--snap|--diff|--snapshot <json>]',
+        'stealthcdp click <ref|x,y> | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x> [--frame-id f2|--frame-name <n>|--frame-url <pat>] [--optional] [--button left|middle|right] [--click-count 1|2|3] [--wait-for <m>] [--expect <json>] [--snapshot <true|false|json>]',
       options: [
-        '--right / --double            right-click or double-click',
+        '--button <left|middle|right>  mouse button (default left)',
+        '--click-count <1|2|3>         click count (default 1; 2 for double-click)',
+        '--optional                    skip cleanly if dynamic target is missing or hidden (requires dynamic locator)',
         ...LOCATOR_HELP_OPTIONS,
         ...FRAME_HELP_OPTIONS,
         `--wait-for <${WAIT_FOR_CHOICES}>`,
         '--expect <json>               post-action expectation object',
-        '--snap | --diff | --snapshot <json>',
+        '--snapshot <true|false|json>  attach post-action snapshot',
       ],
       examples: [
-        ['click', 'e12', '--diff'],
+        ['click', 'e12', '--snapshot', '{"mode":"diff"}'],
+        ['click', '--role', 'button', '--name', 'Dismiss', '--optional'],
         [
           'click',
           '--role',
@@ -87,8 +92,8 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
           '{"modal":true}',
         ],
       ],
-      boolFlags: [...ACT_TOP_BOOL, ...LOCATOR_BOOL, '--right', '--double'],
-      valueFlags: [...ACT_TOP_VALUE, ...LOCATOR_VALUE, ...FRAME_VALUE],
+      boolFlags: [...ACT_TOP_BOOL, ...LOCATOR_BOOL, '--optional'],
+      valueFlags: [...ACT_TOP_VALUE, ...LOCATOR_VALUE, ...FRAME_VALUE, '--button', '--click-count'],
     },
     build(ctx) {
       const frameOpts = takeFrameFlags(ctx.flags);
@@ -109,7 +114,7 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
         }
         if (hasAnyFrameTarget(frameOpts)) {
           throw new TypeError(
-            'stealthcdp click with positional ref/coordinates cannot specify --frame/--frame-name/--frame-url; use a dynamic locator such as --css or --role',
+            'stealthcdp click with positional ref/coordinates cannot specify --frame-id/--frame-name/--frame-url; use a dynamic locator such as --css or --role',
           );
         }
         const target = parseEndpointArg(ctx.positionals[0]);
@@ -118,8 +123,34 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
             ? { action: 'click', ref: target.ref }
             : { action: 'click_at', x: target.x, y: target.y };
       }
-      if (takeBoolFlag(ctx.flags, '--right')) step.button = 'right';
-      if (takeBoolFlag(ctx.flags, '--double')) step.clickCount = 2;
+      const optional = takeBoolFlag(ctx.flags, '--optional');
+      if (optional !== undefined) {
+        if (step.action === 'click_at' || (optional === true && !loc.target)) {
+          throw new TypeError(
+            'Option --optional requires a dynamic locator (--css, --role, --text, or --xpath) in stealthcdp click',
+          );
+        }
+        step.optional = optional;
+      }
+      const button = takeStringFlag(ctx.flags, '--button');
+      if (button !== undefined) {
+        if (!VALID_MOUSE_BUTTONS.has(button)) {
+          throw new TypeError(
+            `Invalid --button value ${JSON.stringify(button)} in stealthcdp click (expected left, middle, or right)`,
+          );
+        }
+        step.button = button;
+      }
+      const clickCountRaw = takeStringFlag(ctx.flags, '--click-count');
+      if (clickCountRaw !== undefined) {
+        const count = parseNumberFlag('--click-count', clickCountRaw);
+        if (!Number.isSafeInteger(count) || count < 1 || count > 3) {
+          throw new RangeError(
+            'Option --click-count must be an integer between 1 and 3 in stealthcdp click',
+          );
+        }
+        step.clickCount = count;
+      }
       return buildActSingleStepPlan(ctx, step);
     },
   },
@@ -130,9 +161,10 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Replace field text on a ref or dynamic target, using inline text or host uploadDir --text-file',
       usage:
-        'stealthcdp fill (<ref> | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x>) (<text...> | --text-file <relPath>) [--frame...] [--submit] [--wait-for <m>] [--expect <json>] [--snap|--diff|--snapshot <json>]',
+        'stealthcdp fill (<ref> | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x>) (<text...> | --text-file <relPath>) [--frame-id...] [--optional] [--submit] [--wait-for <m>] [--expect <json>] [--snapshot <true|false|json>]',
       options: [
         '--text-file <relPath>         read UTF-8 text from host uploadDir (never read client-side)',
+        '--optional                    skip cleanly if dynamic target is missing or hidden (requires dynamic locator)',
         '--submit                      press Enter after filling',
         ...LOCATOR_HELP_OPTIONS,
         ...FRAME_HELP_OPTIONS,
@@ -151,7 +183,7 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
           'body.txt',
         ],
       ],
-      boolFlags: [...ACT_TOP_BOOL, ...LOCATOR_BOOL, '--submit'],
+      boolFlags: [...ACT_TOP_BOOL, ...LOCATOR_BOOL, '--submit', '--optional'],
       valueFlags: [...ACT_TOP_VALUE, ...LOCATOR_VALUE, ...FRAME_VALUE, '--text-file'],
     },
     build(ctx) {
@@ -180,7 +212,7 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       } else {
         if (hasAnyFrameTarget(frameOpts)) {
           throw new TypeError(
-            'stealthcdp fill with positional ref cannot specify --frame/--frame-name/--frame-url; use a dynamic locator such as --css or --role',
+            'stealthcdp fill with positional ref cannot specify --frame-id/--frame-name/--frame-url; use a dynamic locator such as --css or --role',
           );
         }
         if (textFile !== undefined) {
@@ -201,6 +233,15 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
           step.text = ctx.positionals.slice(1).join(' ');
         }
       }
+      const optional = takeBoolFlag(ctx.flags, '--optional');
+      if (optional !== undefined) {
+        if (optional === true && !loc.target) {
+          throw new TypeError(
+            'Option --optional requires a dynamic locator (--css, --role, --text, or --xpath) in stealthcdp fill',
+          );
+        }
+        step.optional = optional;
+      }
       pickFlags(ctx.flags, step, { '--submit': ['submit', 'bool'] });
       return buildActSingleStepPlan(ctx, step);
     },
@@ -211,8 +252,8 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       group: 'interaction',
       summary: 'Press a keyboard key or chord (e.g. Enter, Control+a)',
       usage:
-        'stealthcdp press <key> [--wait-for <m>] [--expect <json>] [--snap|--diff|--snapshot <json>]',
-      examples: [['press', 'Enter', '--diff']],
+        'stealthcdp press <key> [--wait-for <m>] [--expect <json>] [--snapshot <true|false|json>]',
+      examples: [['press', 'Enter', '--snapshot', '{"mode":"diff"}']],
       boolFlags: [...ACT_TOP_BOOL],
       valueFlags: [...ACT_TOP_VALUE],
     },
@@ -228,12 +269,12 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       name: 'dialog',
       group: 'interaction',
       summary: 'Accept or dismiss an open JavaScript alert/confirm/prompt dialog',
-      usage: 'stealthcdp dialog <accept|dismiss> [prompt] [--snap|--diff|--snapshot <json>]',
+      usage: 'stealthcdp dialog <accept|dismiss> [prompt] [--snapshot <true|false|json>]',
       examples: [
         ['dialog', 'accept', 'ok', '--snapshot', '{"mode":"interactive","root":"activeDialog"}'],
         ['dialog', 'dismiss'],
       ],
-      boolFlags: [...CONN_BOOL, ...POST_SNAP_BOOL],
+      boolFlags: [...CONN_BOOL],
       valueFlags: [...CONN_VALUE, ...TAB_TIMEOUT_VALUE, ...POST_SNAP_VALUE],
     },
     build(ctx) {
@@ -264,12 +305,12 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Send a complete browser_act JSON request (supports all 12 step actions: click, fill, type, select, check, hover, drag, scroll, upload, press_key, wait)',
       usage:
-        'stealthcdp act (<jsonObject> | --stdin | --file <path>) [--tab t1] [--timeout MS] [--snap|--diff]',
+        'stealthcdp act (<jsonObject> | --stdin | --file <path>) [--tab-id t1] [--timeout MS] [--snapshot <true|false|json>]',
       options: [
         '--stdin | --file <path>       read full browser_act JSON object (mutually exclusive with inline JSON)',
-        '--tab <t1>                    shorthand for top-level tabId (conflicts with JSON tabId)',
+        '--tab-id <t1>                 shorthand for top-level tabId (conflicts with JSON tabId)',
         '--timeout <ms>                shorthand for top-level timeout (conflicts with JSON timeout)',
-        '--snap | --diff               shorthand for top-level snapshot (conflicts with JSON snapshot)',
+        '--snapshot <true|false|json>  shorthand for top-level snapshot (conflicts with JSON snapshot)',
       ],
       notes: [
         'Use "act" for batch steps and actions such as select, check, scroll, hover, drag, type, and upload.',
@@ -284,21 +325,17 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
         [
           'act',
           '{"steps":[{"action":"click","ref":"e1"}],"expect":{"target":{"css":".mask"},"state":"hidden"}}',
-          '--tab',
+          '--tab-id',
           't1',
         ],
       ],
-      boolFlags: [...CONN_BOOL, '--stdin', '--snap', '--diff'],
-      valueFlags: [...CONN_VALUE, '--file', '--tab', '--timeout'],
+      boolFlags: [...CONN_BOOL, '--stdin'],
+      valueFlags: [...CONN_VALUE, '--file', ...TAB_TIMEOUT_VALUE, ...POST_SNAP_VALUE],
     },
     async build(ctx) {
       const fromStdin = takeBoolFlag(ctx.flags, '--stdin') === true;
       const filePath = takeStringFlag(ctx.flags, '--file');
-      const snapVal = takeBoolFlag(ctx.flags, '--snap');
-      const diffVal = takeBoolFlag(ctx.flags, '--diff');
-      if (snapVal !== undefined && diffVal !== undefined) {
-        throw new TypeError('Conflict in stealthcdp act: specify at most one of --snap or --diff');
-      }
+      const snapshotVal = takePostSnapshotFlags(ctx.flags);
       ctx.assertMaxPositionals(1, 'stealthcdp act (<jsonObject> | --stdin | --file <path>)');
       ctx.assertNoRemainingFlags('act');
       const parsed = await readJsonInput({
@@ -317,7 +354,7 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
       if (ctx.tabId !== undefined) {
         if (Object.hasOwn(parsed, 'tabId')) {
           throw new TypeError(
-            'Conflict in stealthcdp act: --tab cannot be combined with top-level JSON field "tabId"',
+            'Conflict in stealthcdp act: --tab-id cannot be combined with top-level JSON field "tabId"',
           );
         }
         toolArgs.tabId = ctx.tabId;
@@ -330,21 +367,13 @@ export const INTERACTION_COMMANDS: readonly CommandDefinition[] = [
         }
         toolArgs.timeout = ctx.timeout;
       }
-      if (snapVal !== undefined) {
+      if (snapshotVal !== undefined) {
         if (Object.hasOwn(parsed, 'snapshot')) {
           throw new TypeError(
-            'Conflict in stealthcdp act: --snap cannot be combined with top-level JSON field "snapshot"',
+            'Conflict in stealthcdp act: --snapshot cannot be combined with top-level JSON field "snapshot"',
           );
         }
-        toolArgs.snapshot = snapVal;
-      }
-      if (diffVal !== undefined) {
-        if (Object.hasOwn(parsed, 'snapshot')) {
-          throw new TypeError(
-            'Conflict in stealthcdp act: --diff cannot be combined with top-level JSON field "snapshot"',
-          );
-        }
-        toolArgs.snapshot = diffVal ? { mode: 'diff' } : false;
+        toolArgs.snapshot = snapshotVal;
       }
       return { kind: 'tool', toolName: 'browser_act', toolArgs, sourceCommand: 'act' };
     },

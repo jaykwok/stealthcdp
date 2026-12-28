@@ -15,6 +15,7 @@ import {
   type SnapshotFrameTarget,
   type SnapshotMode,
   type SnapshotRoot,
+  type SnapshotRootInput,
 } from '../snapshot/index.ts';
 import { validateFrameTarget } from '../targets.ts';
 import { result, type McpOpsContext, type NormalizedSnapshotRequest } from './schemas.ts';
@@ -225,7 +226,7 @@ export interface SnapshotArgs {
   mode?: SnapshotMode;
   frameId?: string;
   frame?: FrameLocator;
-  root?: string;
+  root?: SnapshotRootInput;
   rootCss?: string;
   includeBoxes?: boolean;
   includeFrameList?: boolean;

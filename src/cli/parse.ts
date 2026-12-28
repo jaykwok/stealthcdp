@@ -4,6 +4,18 @@ import { readBoundedRegularFile } from '../fs-utils.ts';
 
 const MAX_CLI_JSON_INPUT_BYTES = 1_048_576;
 
+/** Pure CLI operational switches that do not accept `--no-<flag>` negation. */
+const NON_NEGATABLE_BOOL_FLAGS = new Set<string>([
+  '--json',
+  '--stdin',
+  '--arg-stdin',
+  '--clear-tag',
+]);
+
+function isNegatableBool(set: ReadonlySet<string> | undefined, positiveName: string): boolean {
+  return Boolean(set?.has(positiveName)) && !NON_NEGATABLE_BOOL_FLAGS.has(positiveName);
+}
+
 interface ParsedArgv {
   flags: Map<string, string | boolean>;
   multiFlags: Map<string, string[]>;
@@ -33,11 +45,13 @@ function parseBoolLiteral(flag: string, raw: string): boolean {
 
 /**
  * Parses CLI subcommand tokens with support for `--` end-of-options, `--key=value`,
- * repeatable multi-value flags, strict duplicate rejection for single-value/bool flags,
- * and missing-value detection (preventing `--text --json` swallowing).
+ * uniform `--no-<bool>` negation for all negatable boolean flags, repeatable multi-value
+ * flags, strict duplicate/conflict rejection for single-value/bool flags, and missing-value
+ * detection (preventing `--text --json` swallowing).
  */
 export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): ParsedArgv {
   const flags = new Map<string, string | boolean>();
+  const negatedFlags = new Set<string>();
   const multiFlags = new Map<string, string[]>();
   const positionals: string[] = [];
   let endOfOptions = false;
@@ -67,6 +81,28 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
     const isAllowedMulti = spec.multiValueFlags?.has(name) === true;
 
     if (!isAllowedBool && !isAllowedValue && !isAllowedMulti) {
+      if (name.startsWith('--no-') && name.length > 5) {
+        const positiveName = `--${name.slice(5)}`;
+        if (isNegatableBool(spec.boolFlags, positiveName)) {
+          if (hasInlineValue) {
+            throw new TypeError(
+              `Option ${name} does not accept a value (use ${positiveName}=true|false or ${name})`,
+            );
+          }
+          if (flags.has(positiveName)) {
+            if (negatedFlags.has(positiveName)) {
+              throw new TypeError(`Duplicate option: ${name}`);
+            }
+            throw new TypeError(`Specify either ${positiveName} or ${name}, not both`);
+          }
+          flags.set(positiveName, false);
+          negatedFlags.add(positiveName);
+          continue;
+        }
+        if (isNegatableBool(spec.knownBoolFlags, positiveName)) {
+          throw new TypeError(`Option ${name} is not supported by stealthcdp ${spec.commandLabel}`);
+        }
+      }
       const isKnownElsewhere =
         Boolean(spec.knownBoolFlags?.has(name)) ||
         Boolean(spec.knownValueFlags?.has(name)) ||
@@ -78,6 +114,9 @@ export function parseArgv(args: readonly string[], spec: ParseOptionsSpec): Pars
     }
 
     if (!isAllowedMulti && flags.has(name)) {
+      if (isAllowedBool && negatedFlags.has(name)) {
+        throw new TypeError(`Specify either ${name} or --no-${name.slice(2)}, not both`);
+      }
       throw new TypeError(`Duplicate option: ${name}`);
     }
 
@@ -204,25 +243,6 @@ export function pickFlags(
       else target[key] = parseCsvListFlag(flag, value);
     }
   }
-}
-
-/**
- * Parses a tri-state boolean flag pair such as (`--visible` / `--no-visible`) or
- * (`--enabled` / `--disabled`), supporting `--positive=true|false` and rejecting conflicts.
- */
-export function takeTriStateBool(
-  flags: Map<string, string | boolean>,
-  positiveFlag: string,
-  negativeFlag: string,
-): boolean | undefined {
-  const pos = takeBoolFlag(flags, positiveFlag);
-  const neg = takeBoolFlag(flags, negativeFlag);
-  if (pos !== undefined && neg !== undefined) {
-    throw new TypeError(`Specify either ${positiveFlag} or ${negativeFlag}, not both`);
-  }
-  if (neg === true) return false;
-  if (neg === false) return true;
-  return pos;
 }
 
 export function parseEndpointArg(raw: string): { ref: string } | { x: number; y: number } {

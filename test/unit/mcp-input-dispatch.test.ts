@@ -1071,11 +1071,14 @@ test('dynamic target aborts on doc change between resolve and input, and CLI sna
     },
   ]);
   const leaseId = f.leaseId;
-  const cliOut = await runCliSubcommand(['snap', '--tab', tabId, '--exclude-readonly', '--json'], {
-    path: srv.path,
-    token: tok,
-    leaseId,
-  });
+  const cliOut = await runCliSubcommand(
+    ['snap', '--tab-id', tabId, '--exclude-readonly', '--json'],
+    {
+      path: srv.path,
+      token: tok,
+      leaseId,
+    },
+  );
   assert.equal(cliOut.exitCode, 0, cliOut.stderr || cliOut.stdout);
   assert.doesNotMatch(cliOut.stdout, /Readonly Code/);
   assert.match(cliOut.stdout, /Submit/);

@@ -2,29 +2,19 @@ import {
   MAX_SNAPSHOT_VALUE_CHARS,
   parseSnapshotRoot,
   type SnapshotMode,
+  type SnapshotRootInput,
 } from '../../mcp/snapshot/index.ts';
-import {
-  parseJsonFlag,
-  pickFlags,
-  takeBoolFlag,
-  takeStringFlag,
-  takeTriStateBool,
-} from '../parse.ts';
+import { parseJsonFlag, pickFlags, takeBoolFlag, takeStringFlag } from '../parse.ts';
 import { takeFrameFlags } from './locator.ts';
 
 const VALID_SNAP_MODES = new Set<string>(['interactive', 'viewport', 'full', 'diff']);
 
-export const POST_SNAP_BOOL = ['--snap', '--diff'] as const;
 export const POST_SNAP_VALUE = ['--snapshot'] as const;
 
 export const SNAP_BOOL = [
-  '--full',
-  '--viewport',
-  '--diff',
-  '--boxes',
-  '--no-boxes',
-  '--frame-list',
-  '--no-frame-list',
+  '--root-exact',
+  '--include-boxes',
+  '--include-frame-list',
   '--exclude-disabled',
   '--exclude-readonly',
   '--exclude-offscreen',
@@ -36,6 +26,8 @@ export const SNAP_VALUE = [
   '--since',
   '--root',
   '--root-css',
+  '--root-role',
+  '--root-name',
   '--roles',
   '--exclude-roles',
   '--max-value-length',
@@ -43,34 +35,18 @@ export const SNAP_VALUE = [
   '--offset',
 ] as const;
 
-/** Parses mutually exclusive `--snap`, `--diff`, and `--snapshot <json>` post-action options. */
+/** Parses `--snapshot <true|false|json>` post-action option. */
 export function takePostSnapshotFlags(flags: Map<string, string | boolean>): unknown | undefined {
-  const snapVal = takeBoolFlag(flags, '--snap');
-  const diffVal = takeBoolFlag(flags, '--diff');
   const snapshotRaw = takeStringFlag(flags, '--snapshot');
-  const count = [snapVal !== undefined, diffVal !== undefined, snapshotRaw !== undefined].filter(
-    Boolean,
-  ).length;
-  if (count > 1) {
-    throw new TypeError('Specify at most one of --snap, --diff, or --snapshot');
+  if (snapshotRaw === undefined) return undefined;
+  const parsed = parseJsonFlag('--snapshot', snapshotRaw);
+  if (
+    typeof parsed !== 'boolean' &&
+    (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+  ) {
+    throw new TypeError('Option --snapshot requires a JSON boolean or object');
   }
-  if (diffVal !== undefined) {
-    return diffVal ? { mode: 'diff' } : false;
-  }
-  if (snapVal !== undefined) {
-    return snapVal;
-  }
-  if (snapshotRaw !== undefined) {
-    const parsed = parseJsonFlag('--snapshot', snapshotRaw);
-    if (
-      typeof parsed !== 'boolean' &&
-      (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
-    ) {
-      throw new TypeError('Option --snapshot requires a JSON boolean or object');
-    }
-    return parsed;
-  }
-  return undefined;
+  return parsed;
 }
 
 /** Parses `stealthcdp snap` options into `browser_snapshot` arguments with static conflict checks. */
@@ -79,19 +55,6 @@ export function applySnapFlags(
   toolArgs: Record<string, unknown>,
 ): void {
   const rawMode = takeStringFlag(flags, '--mode');
-  const wantDiff = takeBoolFlag(flags, '--diff') === true;
-  const wantFull = takeBoolFlag(flags, '--full') === true;
-  const wantViewport = takeBoolFlag(flags, '--viewport') === true;
-  const modeSelectors = [rawMode !== undefined, wantDiff, wantFull, wantViewport].filter(
-    Boolean,
-  ).length;
-  if (modeSelectors > 1) {
-    throw new TypeError(
-      rawMode !== undefined
-        ? 'Specify at most one of --mode, --diff, --full, or --viewport in snap'
-        : 'Specify at most one of --diff, --full, or --viewport in snap',
-    );
-  }
   let explicitMode: SnapshotMode | undefined;
   if (rawMode !== undefined) {
     if (!VALID_SNAP_MODES.has(rawMode)) {
@@ -100,26 +63,49 @@ export function applySnapFlags(
       );
     }
     explicitMode = rawMode as SnapshotMode;
-  } else if (wantDiff) {
-    explicitMode = 'diff';
-  } else if (wantFull) {
-    explicitMode = 'full';
-  } else if (wantViewport) {
-    explicitMode = 'viewport';
   }
-  const boxes = takeTriStateBool(flags, '--boxes', '--no-boxes');
-  if (boxes !== undefined) toolArgs.includeBoxes = boxes;
-  const frameList = takeTriStateBool(flags, '--frame-list', '--no-frame-list');
-  if (frameList !== undefined) toolArgs.includeFrameList = frameList;
   Object.assign(toolArgs, takeFrameFlags(flags));
+  const rootRef = takeStringFlag(flags, '--root');
+  const rootCss = takeStringFlag(flags, '--root-css');
+  const rootRole = takeStringFlag(flags, '--root-role');
+  const rootName = takeStringFlag(flags, '--root-name');
+  const rootExact = takeBoolFlag(flags, '--root-exact');
+  if (rootName !== undefined && rootRole === undefined) {
+    throw new TypeError('Option --root-name requires --root-role in stealthcdp snap');
+  }
+  if (rootExact !== undefined && rootRole === undefined) {
+    throw new TypeError('Option --root-exact requires --root-role in stealthcdp snap');
+  }
+  const rootSelectors = [
+    rootRef !== undefined,
+    rootCss !== undefined,
+    rootRole !== undefined,
+  ].filter(Boolean).length;
+  if (rootSelectors > 1) {
+    throw new TypeError(
+      'Specify at most one of --root, --root-css, or --root-role in stealthcdp snap',
+    );
+  }
+  if (rootRef !== undefined) {
+    toolArgs.root = rootRef;
+  } else if (rootRole !== undefined) {
+    toolArgs.root = {
+      role: rootRole,
+      ...(rootName !== undefined ? { name: rootName } : {}),
+      ...(rootExact !== undefined ? { exact: rootExact } : {}),
+    };
+  }
+  if (rootCss !== undefined) {
+    toolArgs.rootCss = rootCss;
+  }
   pickFlags(flags, toolArgs, {
+    '--include-boxes': ['includeBoxes', 'bool'],
+    '--include-frame-list': ['includeFrameList', 'bool'],
     '--exclude-disabled': ['excludeDisabled', 'bool'],
     '--exclude-readonly': ['excludeReadonly', 'bool'],
     '--exclude-offscreen': ['excludeOffscreen', 'bool'],
     '--include-viewport-churn': ['includeViewportChurn', 'bool'],
     '--since': 'since',
-    '--root': 'root',
-    '--root-css': 'rootCss',
     '--roles': ['roles', 'csv'],
     '--exclude-roles': ['excludeRoles', 'csv'],
     '--max-value-length': ['maxValueLength', 'number'],
@@ -142,19 +128,14 @@ export function applySnapFlags(
   if (toolArgs.roles !== undefined && toolArgs.excludeRoles !== undefined) {
     throw new TypeError('Specify either --roles or --exclude-roles in stealthcdp snap, not both');
   }
-  if (toolArgs.root !== undefined && toolArgs.rootCss !== undefined) {
-    throw new TypeError('Specify either --root or --root-css in stealthcdp snap, not both');
-  }
-  if (toolArgs.rootCss !== undefined) {
-    parseSnapshotRoot(
-      {
-        root: toolArgs.root as string | undefined,
-        rootCss: toolArgs.rootCss as string | undefined,
-        mode: toolArgs.mode as SnapshotMode | undefined,
-        since: toolArgs.since as string | undefined,
-        offset: toolArgs.offset as number | undefined,
-      },
-      'snap',
-    );
-  }
+  parseSnapshotRoot(
+    {
+      root: toolArgs.root as SnapshotRootInput | undefined,
+      rootCss: toolArgs.rootCss as string | undefined,
+      mode: toolArgs.mode as SnapshotMode | undefined,
+      since: toolArgs.since as string | undefined,
+      offset: toolArgs.offset as number | undefined,
+    },
+    'snap',
+  );
 }

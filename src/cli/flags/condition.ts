@@ -130,7 +130,7 @@ export function applyWaitCommandFlags(
   }
   if (condCandidates.length === 0 && hasAnyFrameTarget(frameOpts)) {
     throw new TypeError(
-      'Option --frame/--frame-name/--frame-url requires a wait condition in stealthcdp wait',
+      'Option --frame-id/--frame-name/--frame-url requires a wait condition in stealthcdp wait',
     );
   }
   if (msVal === undefined && condCandidates.length === 0) {

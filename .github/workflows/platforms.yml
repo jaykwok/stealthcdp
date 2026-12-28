@@ -12,8 +12,12 @@ jobs:
         include:
           # The hosted macOS VM cannot resolve mDNS (.local) host candidates, so local WebRTC
           # never leaves ICE "new"; expose plain host addresses to the test browser instead.
+          # Use Chrome for Testing instead of the preinstalled consumer Google Chrome.app so
+          # Keystone background updates / com.google.Chrome.code_sign_clone cannot abort launches
+          # mid-suite under repeated CI restarts.
           - name: macos-arm64-chrome
             os: macos-latest
+            chrome: stable
             webrtc-args: --disable-features=WebRtcHideLocalIpsWithMdns
           - name: linux-arm64-chrome
             os: ubuntu-24.04-arm
@@ -64,14 +68,16 @@ jobs:
         uses: browser-actions/setup-chrome@v2
         with:
           chrome-version: ${{ steps.previous.outputs.milestone || matrix.chrome }}
-          install-dependencies: true
+          install-dependencies: ${{ runner.os == 'Linux' }}
       # Ubuntu restricts unprivileged user namespaces through AppArmor, which leaves an unpackaged
       # Chrome without a usable sandbox. Lift the restriction instead of passing --no-sandbox.
       - name: Use Chrome for Testing
         if: matrix.chrome
         shell: bash
         run: |
-          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
           echo "CHROME_PATH=${{ steps.chrome.outputs.chrome-path }}" >> "$GITHUB_ENV"
       - name: Use Edge
         if: matrix.edge

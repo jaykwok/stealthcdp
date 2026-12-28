@@ -335,15 +335,15 @@ test('browser_run_script supports post-run snapshot (with preflight validation a
 });
 
 test('strict CAS uniqueTag covers all 7 conflict/migration cases on tab_meta and open including concurrent open rollback', async (t) => {
-  // Static CLI flag checks for --unique / --expected-previous-tab / --expected-session-id / --only-owned
+  // Static CLI flag checks for --unique-tag / --expected-previous-tab-id / --expected-session-id / --only-owned
   const openUniquePlan = await buildCliPlan(
     [
       'open',
       'https://a.test',
       '--tag',
       'portal',
-      '--unique',
-      '--expected-previous-tab',
+      '--unique-tag',
+      '--expected-previous-tab-id',
       't1',
       '--expected-session-id',
       'sid-1',
@@ -357,7 +357,7 @@ test('strict CAS uniqueTag covers all 7 conflict/migration cases on tab_meta and
     assert.equal(openUniquePlan.plan.toolArgs.expectedSessionId, 'sid-1');
   }
   const metaUniquePlan = await buildCliPlan(
-    ['tab-meta', 't2', '--tag', 'portal', '--unique', '--expected-previous-tab', 't1'],
+    ['tab-meta', 't2', '--tag', 'portal', '--unique-tag', '--expected-previous-tab-id', 't1'],
     '',
   );
   assert.equal(metaUniquePlan.plan.kind, 'tool');
@@ -365,15 +365,18 @@ test('strict CAS uniqueTag covers all 7 conflict/migration cases on tab_meta and
   if (tabsOwnedPlan.plan.kind === 'tool') {
     assert.equal(tabsOwnedPlan.plan.toolArgs.onlyOwned, true);
   }
-  await assert.rejects(() => buildCliPlan(['tab-meta', 't2', '--unique'], ''), /requires --tag/);
   await assert.rejects(
-    () => buildCliPlan(['tab-meta', 't2', '--tag', 'x', '--expected-previous-tab', 't1'], ''),
-    /require --unique/,
+    () => buildCliPlan(['tab-meta', 't2', '--unique-tag'], ''),
+    /requires --tag/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['tab-meta', 't2', '--tag', 'x', '--expected-previous-tab-id', 't1'], ''),
+    /require --unique-tag/,
   );
   await assert.rejects(
     () =>
       buildCliPlan(
-        ['tab-meta', 't2', '--tag', 'x', '--unique', '--expected-previous-tab', 'active'],
+        ['tab-meta', 't2', '--tag', 'x', '--unique-tag', '--expected-previous-tab-id', 'active'],
         '',
       ),
     /not "active"/,
@@ -571,7 +574,7 @@ test('strict CAS uniqueTag covers all 7 conflict/migration cases on tab_meta and
 test('cloneSessionStorageFromTabId derives same-origin sessionStorage in memory via visitOrigins, works at maxConcurrentTabs=1, forbids cross-browser recovery, and never leaks secrets', async (t) => {
   // Static CLI parsing checks
   const cliClone = await buildCliPlan(
-    ['open', 'https://erp.example.test/orders', '--clone-session-storage-from', 't1'],
+    ['open', 'https://erp.example.test/orders', '--clone-session-storage-from-tab-id', 't1'],
     '',
   );
   assert.equal(cliClone.plan.kind, 'tool');
@@ -579,13 +582,13 @@ test('cloneSessionStorageFromTabId derives same-origin sessionStorage in memory 
     assert.equal(cliClone.plan.toolArgs.cloneSessionStorageFromTabId, 't1');
   }
   await assert.rejects(
-    () => buildCliPlan(['open', '--clone-session-storage-from', 't1'], ''),
+    () => buildCliPlan(['open', '--clone-session-storage-from-tab-id', 't1'], ''),
     /requires an explicit same-origin HTTP\(S\) URL/,
   );
   await assert.rejects(
     () =>
       buildCliPlan(
-        ['open', 'https://erp.example.test/a', '--clone-session-storage-from', 'active'],
+        ['open', 'https://erp.example.test/a', '--clone-session-storage-from-tab-id', 'active'],
         '',
       ),
     /not "active"/,

@@ -22,6 +22,7 @@ import {
   type SnapshotFrameTarget,
   type SnapshotMode,
   type SnapshotRoot,
+  type SnapshotRootInput,
 } from '../snapshot/index.ts';
 import {
   delayPairSchema,
@@ -96,6 +97,14 @@ export const snapshotRoleListSchema = z
 
 export const snapshotRootCssSchema = z.string().min(1).max(2000);
 
+export const snapshotRoleRootSchema = z.strictObject({
+  role: z.string().trim().min(1).max(100),
+  name: z.string().max(300).optional(),
+  exact: z.boolean().optional(),
+});
+
+export const snapshotRootSchema = z.union([refSchema, snapshotRoleRootSchema]);
+
 export const snapshotMaxValueLengthSchema = z.number().int().min(0).max(MAX_SNAPSHOT_VALUE_CHARS);
 
 const snapshotConfigBase = {
@@ -118,28 +127,28 @@ export const actSnapshotSchema = z
     z.boolean(),
     z.strictObject({
       ...snapshotConfigBase,
-      root: z.union([z.literal('activeDialog'), refSchema]).optional(),
+      root: z.union([z.literal('activeDialog'), refSchema, snapshotRoleRootSchema]).optional(),
     }),
   ])
   .default(false)
-  .describe('Post-action snapshot (bool or options object; root supports "activeDialog"|ref)');
+  .describe('Post-action snapshot (bool or options; root: "activeDialog"|ref|{role,name?,exact?})');
 
 export const modalSnapshotSchema = z
   .union([
     z.boolean(),
     z.strictObject({
       ...snapshotConfigBase,
-      root: z.literal('activeDialog').optional(),
+      root: z.union([z.literal('activeDialog'), snapshotRoleRootSchema]).optional(),
     }),
   ])
   .default(false)
-  .describe('Follow-up snapshot (bool or options object; root supports "activeDialog")');
+  .describe('Follow-up snapshot (bool or options; root: "activeDialog"|{role,name?,exact?})');
 
 export type SnapshotArg =
   | boolean
   | {
       mode?: SnapshotMode;
-      root?: string;
+      root?: SnapshotRootInput;
       rootCss?: string;
       excludeDisabled?: boolean;
       excludeReadonly?: boolean;
@@ -191,39 +200,25 @@ export function normalizeSnapshotArg(
 
 export const saveAsArtifactSchema = z
   .strictObject({
-    name: z
-      .string()
-      .min(1)
-      .max(255)
-      .describe('Plain destination file name inside downloadDir (no path separators)'),
-    overwrite: z
-      .boolean()
-      .optional()
-      .describe('When true, atomically replace an existing file instead of auto-suffixing'),
-    encoding: z
-      .enum(['auto', 'utf8', 'base64'])
-      .optional()
-      .describe(
-        'How to encode a string return value (auto writes strings as utf8 and objects as JSON)',
-      ),
+    name: z.string().min(1).max(255).describe('Plain file name inside downloadDir'),
+    overwrite: z.boolean().optional().describe('Replace existing file instead of auto-suffixing'),
+    encoding: z.enum(['auto', 'utf8', 'base64']).optional().describe('String return encoding'),
     minBytes: z
       .number()
       .int()
       .min(0)
       .max(MAX_STREAM_ARTIFACT_BYTES)
       .optional()
-      .describe('Require at least this many bytes before committing the file'),
+      .describe('Min output bytes'),
     expectedBytes: z
       .number()
       .int()
       .min(0)
       .max(MAX_STREAM_ARTIFACT_BYTES)
       .optional()
-      .describe('Require this exact byte length before committing the file'),
+      .describe('Exact output bytes'),
   })
-  .describe(
-    'Write script output (JSON, text, base64, Blob, or ArrayBuffer) directly inside downloadDir',
-  );
+  .describe('Save output inside downloadDir');
 
 export const scriptArgSchema = z
   .unknown()

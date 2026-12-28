@@ -1,6 +1,6 @@
 import { takeBoolFlag, takeStringFlag } from '../parse.ts';
 
-export const FRAME_VALUE = ['--frame', '--frame-name', '--frame-url'] as const;
+export const FRAME_VALUE = ['--frame-id', '--frame-name', '--frame-url'] as const;
 export const LOCATOR_BOOL = ['--exact'] as const;
 export const LOCATOR_VALUE = ['--role', '--name', '--text', '--css', '--xpath'] as const;
 
@@ -9,7 +9,7 @@ export const LOCATOR_HELP_OPTIONS = [
 ] as const;
 
 export const FRAME_HELP_OPTIONS = [
-  '--frame / --frame-name / --frame-url  child frame scope (with dynamic locator / condition)',
+  '--frame-id / --frame-name / --frame-url  child frame scope (with dynamic locator / condition)',
 ] as const;
 
 export interface FrameTargetArgs {
@@ -17,14 +17,14 @@ export interface FrameTargetArgs {
   frame?: { name?: string; url?: string };
 }
 
-/** Parses mutually exclusive `--frame` (frameId) vs `--frame-name` / `--frame-url` (logical frame). */
+/** Parses mutually exclusive `--frame-id` vs `--frame-name` / `--frame-url` (logical frame). */
 export function takeFrameFlags(flags: Map<string, string | boolean>): FrameTargetArgs {
-  const frameId = takeStringFlag(flags, '--frame');
+  const frameId = takeStringFlag(flags, '--frame-id');
   const frameName = takeStringFlag(flags, '--frame-name');
   const frameUrl = takeStringFlag(flags, '--frame-url');
   const hasLogical = frameName !== undefined || frameUrl !== undefined;
   if (frameId !== undefined && hasLogical) {
-    throw new TypeError('Specify either --frame (frameId) or --frame-name/--frame-url, not both');
+    throw new TypeError('Specify either --frame-id or --frame-name/--frame-url, not both');
   }
   if (frameId !== undefined) return { frameId };
   if (hasLogical) {

@@ -351,7 +351,7 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   const { tabId } = JSON.parse(openRes.stdout) as { tabId: string };
 
   const snap1 = await runCliSubcommand(
-    ['snap', '--tab', tabId, '--no-boxes', '--include-viewport-churn', '--json'],
+    ['snap', '--tab-id', tabId, '--no-include-boxes', '--include-viewport-churn', '--json'],
     conn,
   );
   assert.equal(snap1.exitCode, 0, snap1.stderr);
@@ -363,7 +363,10 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   );
   assert.equal(peek.exitCode, 0);
   assert.match(peek.stdout, /Submit/);
-  const diffAfterPeek = await runCliSubcommand(['snap', '--tab', tabId, '--diff', '--json'], conn);
+  const diffAfterPeek = await runCliSubcommand(
+    ['snap', '--tab-id', tabId, '--mode', 'diff', '--json'],
+    conn,
+  );
   assert.equal(diffAfterPeek.exitCode, 0);
   const diffObj = (
     diffAfterPeek.data as {
@@ -420,7 +423,7 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   // Local write failure clearly reports remote completion.
   await assert.rejects(
     () => runCliSubcommand(['shot', dir, '--json'], conn),
-    /Remote screenshot succeeded \(image\/png, \d+ bytes\), but failed to write local file/,
+    /Remote screenshot succeeded \(image\/jpeg, \d+ bytes\), but failed to write local file/,
   );
 
   // Server-side `--save-as` commits inside downloadDir.
@@ -452,20 +455,20 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
 
   // 5. `net read --resource-types` and `console read --levels` forward cleanly.
   assert.equal(
-    (await runCliSubcommand(['net', 'start', '--tab', tabId, '--json'], conn)).exitCode,
+    (await runCliSubcommand(['net', 'start', '--tab-id', tabId, '--json'], conn)).exitCode,
     0,
   );
   const netRead = await runCliSubcommand(
-    ['net', 'read', '--tab', tabId, '--resource-types', 'Fetch,XHR', '--limit', '10', '--json'],
+    ['net', 'read', '--tab-id', tabId, '--resource-types', 'Fetch,XHR', '--limit', '10', '--json'],
     conn,
   );
   assert.equal(netRead.exitCode, 0, netRead.stderr);
   assert.equal(
-    (await runCliSubcommand(['console', 'start', '--tab', tabId, '--json'], conn)).exitCode,
+    (await runCliSubcommand(['console', 'start', '--tab-id', tabId, '--json'], conn)).exitCode,
     0,
   );
   const consoleRead = await runCliSubcommand(
-    ['console', 'read', '--tab', tabId, '--levels', 'warning,error', '--limit', '10', '--json'],
+    ['console', 'read', '--tab-id', tabId, '--levels', 'warning,error', '--limit', '10', '--json'],
     conn,
   );
   assert.equal(consoleRead.exitCode, 0, consoleRead.stderr);
@@ -494,7 +497,17 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
     saveAs: { name: 'out.json', minBytes: 2, expectedBytes: 24 },
   });
   const runOk = await runCliSubcommand(
-    ['run', 'extract.js', '--tab', tabId, '--save-as', 'result.json', '--min-bytes', '2', '--json'],
+    [
+      'run',
+      'extract.js',
+      '--tab-id',
+      tabId,
+      '--save-as',
+      'result.json',
+      '--min-bytes',
+      '2',
+      '--json',
+    ],
     conn,
   );
   assert.equal(runOk.exitCode, 0, runOk.stderr);
@@ -504,12 +517,12 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   const argJsonFile = join(dir, 'run-arg.json');
   await writeFile(argJsonFile, '\uFEFF{"pid":"123"}', 'utf8');
   const runArgFile = await runCliSubcommand(
-    ['run', 'extract.js', '--tab', tabId, '--arg-file', argJsonFile, '--json'],
+    ['run', 'extract.js', '--tab-id', tabId, '--arg-file', argJsonFile, '--json'],
     conn,
   );
   assert.equal(runArgFile.exitCode, 0, runArgFile.stderr);
   const runArgStdin = await runCliSubcommand(
-    ['run', 'extract.js', '--tab', tabId, '--arg-stdin', '--json'],
+    ['run', 'extract.js', '--tab-id', tabId, '--arg-stdin', '--json'],
     conn,
     '{"pid":"456"}',
   );
@@ -519,7 +532,7 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
     [
       'run',
       'extract.js',
-      '--tab',
+      '--tab-id',
       tabId,
       '--save-as',
       'too-small.json',
@@ -647,7 +660,12 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   assert.doesNotMatch(JSON.stringify(fillTextFile.plan.toolArgs), /upload-secret-body/);
 
   const uploadPlan = await buildCliPlan(
-    ['act', '{"steps":[{"action":"upload","ref":"e7","files":["doc.pdf","note.txt"]}]}', '--diff'],
+    [
+      'act',
+      '{"steps":[{"action":"upload","ref":"e7","files":["doc.pdf","note.txt"]}]}',
+      '--snapshot',
+      '{"mode":"diff"}',
+    ],
     '',
   );
   assert.equal(uploadPlan.plan.kind, 'tool');
@@ -661,7 +679,8 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
   const timer = setTimeout(() => controller.abort(new Error('SIGINT')), 40);
   t.after(() => clearTimeout(timer));
   await assert.rejects(
-    () => runCliSubcommand(['wait', '--ms', '5000', '--tab', tabId], conn, '', controller.signal),
+    () =>
+      runCliSubcommand(['wait', '--ms', '5000', '--tab-id', tabId], conn, '', controller.signal),
     /Request cancelled while executing "browser_wait".*inspect page state before retrying/,
   );
 
@@ -671,10 +690,10 @@ test('CLI shortcuts, help examples, shot atomic save, resource peek, and AbortSi
     for (const example of spec.examples) {
       const built = await buildCliPlan(example, '');
       if (built.plan.kind !== 'tool') continue;
-      // Avoid writing real files to cwd for `shot preview.png ...` example by checking plan directly & redirecting shot path.
+      // Avoid writing real files to cwd for `shot preview.jpg ...` example by redirecting shot path (keeping extension!).
       const testArgs =
         spec.name === 'shot' && built.plan.shotOutputPath
-          ? [spec.name, join(dir, 'example-shot.png'), ...example.slice(2)]
+          ? [spec.name, join(dir, `example-${built.plan.shotOutputPath}`), ...example.slice(2)]
           : example;
       let res: Awaited<ReturnType<typeof runCliSubcommand>>;
       try {

@@ -29,7 +29,7 @@ test('U-1: run & eval support repeatable --arg-kv (pure string) and local UTF-8 
     [
       'run',
       'verify.js',
-      '--tab',
+      '--tab-id',
       't5',
       '--arg-file',
       baseFile,
@@ -45,7 +45,8 @@ test('U-1: run & eval support repeatable --arg-kv (pure string) and local UTF-8 
       'empty=',
       '--arg-text',
       `expected=${draftFile}`,
-      '--snap',
+      '--snapshot',
+      'true',
     ],
     '',
   );
@@ -66,9 +67,9 @@ test('U-1: run & eval support repeatable --arg-kv (pure string) and local UTF-8 
     });
   }
 
-  // Works on eval too (including --diff post-snapshot).
+  // Works on eval too (including --snapshot diff post-snapshot).
   const evalBuilt = await buildCliPlan(
-    ['eval', 'return arg', '--arg-kv', 'pid=78967425', '--diff'],
+    ['eval', 'return arg', '--arg-kv', 'pid=78967425', '--snapshot', '{"mode":"diff"}'],
     '',
   );
   assert.equal(evalBuilt.plan.kind, 'tool');
@@ -211,10 +212,10 @@ test('U-5 & U-3: CLI navigation --wait-* shorthands and snap --root-css/--roles/
   );
   await assert.rejects(
     () => buildCliPlan(['snap', '--root', 'e1', '--root-css', '#x'], ''),
-    /Specify either --root or --root-css/,
+    /Specify at most one of --root, --root-css, or --root-role/,
   );
   await assert.rejects(
-    () => buildCliPlan(['snap', '--diff', '--root-css', '#x'], ''),
+    () => buildCliPlan(['snap', '--mode', 'diff', '--root-css', '#x'], ''),
     /rootCss cannot be combined with mode="diff"/,
   );
 });

@@ -50,9 +50,9 @@ printf 'return { title: document.title };\n' > ./scripts/extract.js
 stealthcdp daemon start --input-mode human --script-dir ./scripts --upload-dir ./uploads \
   --extensions downloads,evaluate,run_script,network,console,admin
 
-stealthcdp open https://example.com --wait-until domcontentloaded --snap
-stealthcdp snap --diff
-stealthcdp shot preview.jpg --preview
+stealthcdp open https://example.com --wait-until domcontentloaded --snapshot true
+stealthcdp snap --mode diff
+stealthcdp shot preview.jpg
 stealthcdp run extract.js --save-as export.json --min-bytes 2
 stealthcdp tools
 stealthcdp daemon stop
@@ -65,28 +65,28 @@ stealthcdp daemon stop
 - **`toolset: 'agent'` (default)**: Registers **10 core tools** (`AGENT_MCP_TOOLS`) plus host-gated extensions (`AGENT_EXTENSION_TOOLS`). By default only `downloads` (when `downloadDir` is set), `evaluate`, and `handoff` (when available) are active; `fetch`, `run_script`, `network`, `console`, and `admin` are opt-in via `--extensions` / `extensions` (use `--extensions none` or `extensions: []` for the 10 core tools only). Unknown or legacy `disabledTools` values throw `TypeError`, and `disabledTools` never cascades implicitly (use `--read-only` / `toolset: 'inspect'` for strict read-only isolation).
 - **`toolset: 'inspect'` (default with `--read-only` / `readOnly: true`)**: Registers strictly the **6 read-only observation tools** (`INSPECT_MCP_TOOLS`, omitting `saveAs`, `returnImage`, `browser_capture`, and `browser_response_body`), plus read-only `browser_network` / `browser_console` only when explicitly listed in `extensions`. Combining `readOnly: true` with `toolset: 'agent'` throws `TypeError`.
 
-| Tool                    | Group       | Summary                                                                                                                                                                                                                                                                                 |
-| ----------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `browser_tabs`          | Observation | Lists tabs (`sessionId`, `tag`, `protected`, `owned`), frames (with `name`), dialogs, `activeTabId`, and `inputBlocked` without launching Chrome (`filter`, `tag`, `onlyOwned`, `onlyCurrentConnection`, `verbose`).                                                                    |
-| `browser_snapshot`      | Observation | Returns `[eN]` refs and `[sN]` snapshot IDs (`interactive` default, `diff`, `viewport`, `full`, `since`, `root`/`rootCss`, `roles`/`excludeRoles`, `excludeOffscreen`, `maxValueLength`, `includeFrameList`, `frameId`/`frame`, `valueTruncated`/`valueLength`).                        |
-| `browser_find`          | Observation | Queries open/closed Shadow DOM and frames by `{ role, css, text, xpath }` with optional `visible`/`enabled` filters.                                                                                                                                                                    |
-| `browser_read`          | Observation | Batch-reads live `value` (password-masked; emits `valueTruncated`/`valueLength` over 1,000 chars), `checked`, `selected*`, `disabled`, `readonly`, `visible`, `href`, `text`.                                                                                                           |
-| `browser_wait`          | Observation | Waits for a document-pinned `condition` (`target`/`ref` default `state: 'visible'`, `url`, `textGone`, `loadState`) or `ms`.                                                                                                                                                            |
-| `browser_screenshot`    | Observation | Captures viewport, `fullPage`, element (`ref`/`target`+`frame`), or Set-of-Marks (`marks`); defaults to `preset: 'preview'`, supports `original` & `returnImage: false`.                                                                                                                |
-| `browser_navigate`      | Core write  | `open` (`background`, `tag`, `protected`, `ephemeral: "connection"`, strict CAS `uniqueTag`, `cloneSessionStorageFromTabId`, exited-browser auto-recovery), `goto` (`reloadIfSameDocument`), `back`, `forward`, `reload`, and `tab_meta` (`tag`/`protected`/`uniqueTag`).               |
-| `browser_act`           | Core write  | Sequential, fail-fast 1–20 `steps` (`click`, `fill`, `type`, `select`, `check`, `drag`, `scroll`, `upload`, `wait`; `optional: true` on dynamic `target` steps; inline `fill` `verified`/`valueLength`/`valueTruncated`) + `expect` (compact `modal` summary) + `snapshot`.             |
-| `browser_dialog`        | Core write  | Accepts or dismisses native JS dialogs on the interrupt lane, with optional post-dialog `snapshot`.                                                                                                                                                                                     |
-| `browser_close_tab`     | Core write  | Closes an explicit `tabId` (rejects `"active"`; refuses `protected` tabs unless `force: true`; supports lock-checked `expectedTag`, `expectedSessionId`, and `onlyOwned` guards).                                                                                                       |
-| `browser_downloads`     | Extension   | `list` / `wait` / `get` downloads with `filter`, `path`, `sizeBytes`, `sha256`, and `wait_start`/`in_progress` diagnostics.                                                                                                                                                             |
-| `browser_evaluate`      | Extension   | Runs inline JS or sandboxed `--script-dir` `scriptFile` (`frameId`/`frame`, `arg`, `saveAs`, optional follow-up `snapshot`).                                                                                                                                                            |
-| `browser_fetch`         | Extension   | Executes authenticated isolated-world `fetch()` on the shared per-tab read lane (concurrent on the same tab), supporting inline `text`/`json`/`base64` or streaming binary `saveAs` (`requireOk` defaults to `true` with `saveAs`, `rejectContentTypes`, `contentDispositionFilename`). |
-| `browser_run_script`    | Extension   | Runs whitelisted `--script-dir` `.js`/`.mjs` scripts without exposing arbitrary inline JS evaluation (`run_script`, supports `concurrency: "parallel"` on the shared read lane without `ref`/`snapshot`, optional `saveAs` and `snapshot`).                                             |
-| `browser_network`       | Extension   | Reads captured HTTP requests/responses (`durationMs` to response headers or failure, `resourceTypes`, `onlyErrors`).                                                                                                                                                                    |
-| `browser_console`       | Extension   | Reads captured console/page error entries (`levels`, `limit`).                                                                                                                                                                                                                          |
-| `browser_capture`       | Extension   | Starts, stops, or clears `network` / `console` capture channels (writable sessions only).                                                                                                                                                                                               |
-| `browser_response_body` | Extension   | Reads captured response body bytes by `requestId` (opt-in `--allow-network-body`, writable sessions only).                                                                                                                                                                              |
-| `browser_handoff`       | Extension   | Pauses agent control for human intervention via MCP elicitation or authenticated HTTP remote viewer.                                                                                                                                                                                    |
-| `browser_admin`         | Extension   | Discriminated-union admin actions: `close_browser`, `input_policy_*`, `environment_*`, and `storage_*` (opt-in `admin`).                                                                                                                                                                |
+| Tool                    | Group       | Summary                                                                                                                                                                                                                                                                                             |
+| ----------------------- | ----------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `browser_tabs`          | Observation | Lists tabs (`sessionId`, `tag`, `protected`, `owned`), frames (with `name`), dialogs, `activeTabId`, and `inputBlocked` without launching Chrome (`filter`, `tag`, `onlyOwned`, `onlyCurrentConnection`, `verbose`).                                                                                |
+| `browser_snapshot`      | Observation | Returns `[eN]` refs and `[sN]` snapshot IDs (`interactive` default, `diff`, `viewport`, `full`, `since`, `root` ref or `{ role, name?, exact? }` / `rootCss`, `roles`/`excludeRoles`, `excludeOffscreen`, `maxValueLength`, `includeFrameList`, `frameId`/`frame`, `valueTruncated`/`valueLength`). |
+| `browser_find`          | Observation | Queries open/closed Shadow DOM and frames by `{ role, css, text, xpath }` with optional `visible`/`enabled` filters.                                                                                                                                                                                |
+| `browser_read`          | Observation | Batch-reads live `value` (password-masked; emits `valueTruncated`/`valueLength` over 1,000 chars), `checked`, `selected*`, `disabled`, `readonly`, `visible`, `href`, `text`.                                                                                                                       |
+| `browser_wait`          | Observation | Waits for a document-pinned `condition` (`target`/`ref` default `state: 'visible'`, `url`, `textGone`, `loadState`) or `ms`.                                                                                                                                                                        |
+| `browser_screenshot`    | Observation | Captures viewport, `fullPage`, element (`ref`/`target`+`frame`), or Set-of-Marks (`marks`); defaults to `preset: 'preview'`, supports `original` & `returnImage: false`.                                                                                                                            |
+| `browser_navigate`      | Core write  | `open` (`background`, `tag`, `protected`, `ephemeral: "connection"`, strict CAS `uniqueTag`, `cloneSessionStorageFromTabId`, exited-browser auto-recovery), `goto` (`reloadIfSameDocument`), `back`, `forward`, `reload`, and `tab_meta` (`tag`/`protected`/`uniqueTag`).                           |
+| `browser_act`           | Core write  | Sequential, fail-fast 1–20 `steps` (`click`, `fill`, `type`, `select`, `check`, `drag`, `scroll`, `upload`, `wait`; `optional: true` on dynamic `target` steps; inline `fill` `verified`/`valueLength`/`valueTruncated`) + `expect` (compact `modal` summary) + `snapshot`.                         |
+| `browser_dialog`        | Core write  | Accepts or dismisses native JS dialogs on the interrupt lane, with optional post-dialog `snapshot`.                                                                                                                                                                                                 |
+| `browser_close_tab`     | Core write  | Closes an explicit `tabId` (rejects `"active"`; refuses `protected` tabs unless `force: true`; supports lock-checked `expectedTag`, `expectedSessionId`, and `onlyOwned` guards).                                                                                                                   |
+| `browser_downloads`     | Extension   | `list` / `wait` / `get` downloads with `filter`, `path`, `sizeBytes`, `sha256`, and `wait_start`/`in_progress` diagnostics.                                                                                                                                                                         |
+| `browser_evaluate`      | Extension   | Runs inline JS or sandboxed `--script-dir` `scriptFile` (`frameId`/`frame`, `arg`, `saveAs`, optional follow-up `snapshot`).                                                                                                                                                                        |
+| `browser_fetch`         | Extension   | Executes authenticated isolated-world `fetch()` on the shared per-tab read lane (concurrent on the same tab), supporting inline `text`/`json`/`base64` or streaming binary `saveAs` (`requireOk` defaults to `true` with `saveAs`, `rejectContentTypes`, `contentDispositionFilename`).             |
+| `browser_run_script`    | Extension   | Runs whitelisted `--script-dir` `.js`/`.mjs` scripts without exposing arbitrary inline JS evaluation (`run_script`, supports `concurrency: "parallel"` on the shared read lane without `ref`/`snapshot`, optional `saveAs` and `snapshot`).                                                         |
+| `browser_network`       | Extension   | Reads captured HTTP requests/responses (`durationMs` to response headers or failure, `resourceTypes`, `onlyErrors`).                                                                                                                                                                                |
+| `browser_console`       | Extension   | Reads captured console/page error entries (`levels`, `limit`).                                                                                                                                                                                                                                      |
+| `browser_capture`       | Extension   | Starts, stops, or clears `network` / `console` capture channels (writable sessions only).                                                                                                                                                                                                           |
+| `browser_response_body` | Extension   | Reads captured response body bytes by `requestId` (opt-in `--allow-network-body`, writable sessions only).                                                                                                                                                                                          |
+| `browser_handoff`       | Extension   | Pauses agent control for human intervention via MCP elicitation or authenticated HTTP remote viewer.                                                                                                                                                                                                |
+| `browser_admin`         | Extension   | Discriminated-union admin actions: `close_browser`, `input_policy_*`, `environment_*`, and `storage_*` (opt-in `admin`).                                                                                                                                                                            |
 
 ## Common MCP Recipes
 
@@ -119,20 +119,20 @@ Prefer `browser_snapshot` (`mode: 'interactive'` or `'diff'`) over screenshots f
 
 `browser_screenshot` separates **visual observation**, **lossless archival**, and **disk-only saving** via two orthogonal parameters: `preset` (`"preview"` | `"original"`) and `returnImage` (`true` | `false`).
 
-- **Visual preview by default (`preset: "preview"`)**: MCP calls default to `format: "jpeg"`, `quality: 80`, and `maxWidth: 1280` across viewport, `fullPage`, and elements — eliminating HiDPI bloat in one capture. Explicit `format` (e.g. `preset: "preview", format: "png"` for crisp dense text), `quality`, `scale`, or `maxWidth` always take precedence.
+- **Visual preview by default (`preset: "preview"`)**: MCP, `DaemonClient.screenshot()`, and CLI `shot` all default to `format: "jpeg"`, `quality: 80`, and `maxWidth: 1280` across viewport, `fullPage`, and elements — eliminating HiDPI bloat in one capture. Explicit `format` (e.g. `preset: "preview", format: "png"` for crisp dense text), `quality`, `scale`, or `maxWidth` always take precedence.
 - **Lossless original archival (`preset: "original"`)**: Captures full-resolution PNG with no default `maxWidth` cap and **never** silently downgrades PNG to JPEG or re-captures a second frame.
 - **Disk-only saving (`saveAs` + `returnImage: false`)**: Writes atomically inside `downloadDir` and returns only compact metadata (`tabId`, `savedAs`, `mimeType`, `bytes`, `width`, `height`) with zero base64 image block or re-encoding overhead (subject to a 32 MB (`32,000,000`-byte) archive ceiling rather than the 4.5 MB (`4,500,000`-byte) inline cap). Known file extensions (`.png`, `.jpg`/`.jpeg`, `.webp`) are validated against the resolved format (and inferred when `format` is omitted).
 - **Uniform inline safety cap**: Every inline (`returnImage: true`) screenshot — including `marks`, elements, explicit `scale`, `jpeg`, and `webp` — enforces a uniform **4.5 MB** (`4,500,000`-byte) raw cap (staying safely under Socket's 8 MiB frame limit) with actionable guidance to switch to `preset: "preview"` or `saveAs` + `returnImage: false`.
 - **Element captures & Set-of-Marks**: Pass `ref` or dynamic `target` (+ optional `frameId` / `frame`); elements capture with `captureBeyondViewport: true` so tall elements are not clipped. `marks: "interactive" | "all"` draws high-contrast 5×7 bordered badges with automatic collision avoidance (PNG-only; `maxWidth: 1280` under `preview`, uncapped under `original`; supports `includeFrames: true`).
 
-| Mode / Option                                  | Compatible With                                                   | Notes                                                                                                                           |
-| ---------------------------------------------- | ----------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------- |
-| `preset: "preview"` (MCP default)              | Any mode; explicit `format`/`quality`/`scale`/`maxWidth` override | `jpeg` q80, `maxWidth: 1280` (`marks` stays `png` at `1280` px).                                                                |
-| `preset: "original"` (CLI non-`marks` default) | Any mode; explicit overrides allowed                              | Lossless full-resolution `png`; never silently downgrades format (`marks` defaults to `preview` unless `--original` is passed). |
-| `fullPage: true`                               | `preset`, `format`, `quality`, `scale` or `maxWidth`              | Cannot combine with `ref`, `target`, or `marks`.                                                                                |
-| `ref` or `target`                              | `preset`, `format`, `quality`, `scale` or `maxWidth` (+ `frame`)  | Captures beyond viewport; mutually exclusive with `fullPage`/`marks`.                                                           |
-| `marks: "interactive"\|"all"`                  | `preset`, `includeFrames`, `scale` or `maxWidth`, `format: "png"` | PNG-only; does not advance `browser_snapshot` `diff` baseline.                                                                  |
-| `saveAs` + `returnImage: false`                | Any capture mode (writable `downloadDir`)                         | Saves atomically to `downloadDir`; omits base64 block (up to 32 MB).                                                            |
+| Mode / Option                   | Compatible With                                                   | Notes                                                                                                    |
+| ------------------------------- | ----------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `preset: "preview"` (default)   | Any mode; explicit `format`/`quality`/`scale`/`maxWidth` override | Unified default across MCP, Client, and CLI: `jpeg` q80, `maxWidth: 1280` (`marks` stays `png` at 1280). |
+| `preset: "original"`            | Any mode; explicit overrides allowed                              | Lossless full-resolution `png` (pass `--preset original` in CLI); never silently downgrades format.      |
+| `fullPage: true`                | `preset`, `format`, `quality`, `scale` or `maxWidth`              | Cannot combine with `ref`, `target`, or `marks`.                                                         |
+| `ref` or `target`               | `preset`, `format`, `quality`, `scale` or `maxWidth` (+ `frame`)  | Captures beyond viewport; mutually exclusive with `fullPage`/`marks`.                                    |
+| `marks: "interactive"\|"all"`   | `preset`, `includeFrames`, `scale` or `maxWidth`, `format: "png"` | PNG-only; does not advance `browser_snapshot` `diff` baseline.                                           |
+| `saveAs` + `returnImage: false` | Any capture mode (writable `downloadDir`)                         | Saves atomically to `downloadDir`; omits base64 block (up to 32 MB).                                     |
 
 ```json
 {
@@ -145,14 +145,14 @@ Prefer `browser_snapshot` (`mode: 'interactive'` or `'diff'`) over screenshots f
 ```
 
 ```bash
-# Compact visual preview vs full-res local archive vs server-side disk-only archive
-stealthcdp shot preview.jpg --preview
-stealthcdp shot report.png
-stealthcdp shot full.jpg --full-page --preview
+# Compact visual preview (default) vs full-res local archive vs server-side disk-only archive
+stealthcdp shot preview.jpg
+stealthcdp shot report.png --preset original
+stealthcdp shot full.jpg --full-page
 stealthcdp shot card.png --css "#invoice-summary" --frame-name billing
 stealthcdp shot marks.png --marks interactive --include-frames
-stealthcdp shot --save-as archive.png              # automatically sets returnImage=false
-stealthcdp shot --save-as preview.jpg --preview    # compressed preview saved server-side only
+stealthcdp shot --save-as archive.png --preset original  # automatically sets returnImage=false
+stealthcdp shot --save-as preview.jpg                    # compressed preview saved server-side only
 ```
 
 ### 3. Whitelisted Scripts & Artifact Saving
@@ -189,7 +189,7 @@ Only writable **`browser_navigate({ action: "open" })`** (including `stealthcdp 
 - **What recovery does**: runs `beforeAction` approval first (denied approvals cause zero cleanup or launch), releases stale refs/tabs/download cursors/allocations, serializes browser pool teardown across leases so persistent `userDataDir` locks clear before relaunch, acquires a fresh browser, and opens the requested tab.
 - **Recovery receipt**: includes `browserRecovered: true` in the result (and in error receipts if post-recovery navigation or `expect` fails, so callers know prior tabs/refs were reset). Normal `open` calls omit `browserRecovered`.
 - **When recovery is refused**: Chrome is still running after a transient CDP drop, the browser is an external `--endpoint` connection or handed-off process (`!browser.owned`), `input.blocked` is set on a live connection, `cloneSessionStorageFromTabId` is specified (preventing cross-browser storage derivation), or the session is read-only / `inspect`.
-- **Same-origin `sessionStorage` derivation (`cloneSessionStorageFromTabId`)**: `browser_navigate({ action: "open", url, cloneSessionStorageFromTabId })` (CLI `open --clone-session-storage-from <tabId>`) runs a two-phase lock-safe flow (never nesting `tab_shared` and `open` permits, so `maxConcurrentTabs: 1` never deadlocks): Phase 1 runs `beforeAction` first, verifies that the source tab is live, non-crashed, dialog-free, in the same session and `BrowserContext`, and strictly same-origin with `url`, and reads `sessionStorage` in an isolated world (2 MiB UTF-8 byte cap; never echoed in logs, receipts, or error messages); Phase 2 re-verifies the exact `(sessionId, browser, context)` identity along with the source tab's liveness and same-origin document identity (disabling browser auto-recovery), creates the tab, seeds non-empty `sessionStorage` in memory via temporary `visitOrigins` before `tab.goto(url)` (never installing `Page.addScriptToEvaluateOnNewDocument`), and automatically closes the new tab on seed or navigation failure (marking `retryable: false` if cleanup close itself fails). Note that StealthCDP never writes derived tokens to SDK state files, though Chrome itself manages its own in-process storage.
+- **Same-origin `sessionStorage` derivation (`cloneSessionStorageFromTabId`)**: `browser_navigate({ action: "open", url, cloneSessionStorageFromTabId })` (CLI `open --clone-session-storage-from-tab-id <tabId>`) runs a two-phase lock-safe flow (never nesting `tab_shared` and `open` permits, so `maxConcurrentTabs: 1` never deadlocks): Phase 1 runs `beforeAction` first, verifies that the source tab is live, non-crashed, dialog-free, in the same session and `BrowserContext`, and strictly same-origin with `url`, and reads `sessionStorage` in an isolated world (2 MiB UTF-8 byte cap; never echoed in logs, receipts, or error messages); Phase 2 re-verifies the exact `(sessionId, browser, context)` identity along with the source tab's liveness and same-origin document identity (disabling browser auto-recovery), creates the tab, seeds non-empty `sessionStorage` in memory via temporary `visitOrigins` before `tab.goto(url)` (never installing `Page.addScriptToEvaluateOnNewDocument`), and automatically closes the new tab on seed or navigation failure (marking `retryable: false` if cleanup close itself fails). Note that StealthCDP never writes derived tokens to SDK state files, though Chrome itself manages its own in-process storage.
 
 ### Navigation, Dispatch & Batch Safety
 
@@ -201,7 +201,7 @@ Only writable **`browser_navigate({ action: "open" })`** (including `stealthcdp 
   - Inline `fill` receipts return `valueLength`, `valueTruncated` (over 500-char preview), and in-page full-text `verified` (computed inside the page without shipping long rich text back to Node; omitted for virtualized `proxy-textarea` editors, non-replace `type`, and sensitive controls, while preserving password and `textFile` redaction).
   - `expect: { modal: true }` extracts a bounded compact summary (`role`, `name`, `text` ≤ 500 chars omitting input values and button labels, and up to 12 `buttons` with minted `[eN]` `ref`, `name`, `focused`, and optional `disabled`, walking at most 500 AX nodes) directly from the same `Accessibility.getFullAXTree` capture with zero extra CDP calls; native JavaScript dialogs keep their native `{ dialog }` shape with no fabricated buttons.
   - Also supports dispatch-boundary `newDocument: true` gating, step-level `value` / `matchStepIndex` + `stableMs` verification (rejecting virtualized `proxy-textarea` buffers), `expect.anyOf` (2–5 non-nested branches), `modalGone`, `download`, `newTab`, passive `windowOpens`, and `observedChange` (`"dom"` / `"dialog"`).
-- **Snapshots & `inputBlocked`**: `browser_snapshot` filters `roles` / `excludeRoles` and `excludeOffscreen: true` before pagination (traversing children of filtered containers while preserving `activeDialog`; `excludeOffscreen` stays independent of `viewportOnly`, preserves nodes without layout boxes, and enters diff scope & cache keys), supports `maxValueLength` (`0`–`10000`, default `500`; `0` omits non-secret value previews while keeping `valueTruncated`, `valueLength`, and full-value diff detection via an internal non-serialized digest; password values stay masked as `'••••'`), supports `includeFrameList: false` (omits `frames` and `Other frames:` while preserving `frameId` and `Iframe` `childFrameId`, excluded from diff cache keys), supports unique CSS subtree scoping via `rootCss` (never widening to full page or polluting full-page diff baselines), inherits omitted filter options on `diff` / `since: 'sN'` (`browser_read` emits `valueTruncated`/`valueLength` over 1,000 chars), folds repeated `about:blank` frames, suppresses scroll `offscreen` ↔ `in-viewport` churn by default (`includeViewportChurn: true` opts back in), and keeps `browser://tabs/{tabId}/snapshot` reads and `marks` screenshots from advancing the `diff` baseline. When `browser_tabs` or `browser://state` reports `inputBlocked: true`, open a new browser session instead of refreshing refs.
+- **Snapshots & `inputBlocked`**: `browser_snapshot` filters `roles` / `excludeRoles` and `excludeOffscreen: true` before pagination (traversing children of filtered containers while preserving `activeDialog`; `excludeOffscreen` stays independent of `viewportOnly`, preserves nodes without layout boxes, and enters diff scope & cache keys), supports `maxValueLength` (`0`–`10000`, default `500`; `0` omits non-secret value previews while keeping `valueTruncated`, `valueLength`, and full-value diff detection via an internal non-serialized digest; password values stay masked as `'••••'`), supports `includeFrameList: false` (omits `frames` and `Other frames:` while preserving `frameId` and `Iframe` `childFrameId`, excluded from diff cache keys), supports strict unique subtree scoping via `root` (ref or ARIA `{ role, name?, exact? }` resolved in-memory from `Accessibility.getFullAXTree` with zero extra DOM/Runtime calls; CLI `--root-role` / `--root-name` / `--root-exact`) or `rootCss` (mutually exclusive, never widening to full page or polluting full-page diff baselines; also supported in post-action snapshots), inherits omitted filter options on `diff` / `since: 'sN'` (`browser_read` emits `valueTruncated`/`valueLength` over 1,000 chars), folds repeated `about:blank` frames, suppresses scroll `offscreen` ↔ `in-viewport` churn by default (`includeViewportChurn: true` opts back in), and keeps `browser://tabs/{tabId}/snapshot` reads and `marks` screenshots from advancing the `diff` baseline. When `browser_tabs` or `browser://state` reports `inputBlocked: true`, open a new browser session instead of refreshing refs.
 - **Tab metadata, filtering, ownership & strict CAS `uniqueTag`**: `tag`, `protected`, `owned`, and internal read-only `creatorConnectionId` (preserved across `tab_meta` updates and independent of `ephemeral: "connection"` disconnect cleanup) are in-memory metadata scoped to the current `sessionId` (cleared on daemon/session restart). In `browser_tabs`, `onlyOwned: true` excludes external (`owned: false`) tabs and `onlyCurrentConnection: true` (persistent local socket/stdio connections only; rejected on stateless HTTP) returns tabs opened by the current connection; both are **query filters**, not hard cross-client access control within a shared lease, and set `activeTabId: null` when the active tab is filtered out while preserving the unfiltered session count in `totalTabs`. Setting `uniqueTag: true` on `browser_navigate({ action: "tab_meta" | "open" })` enforces strict compare-and-swap (CAS) in a single synchronous critical section: it succeeds directly when no other tab holds `tag`, rejects conflicts by default (`reason: "tag-conflict"`, `conflictTabIds`) or when the sole holder is protected (`reason: "tab-protected"`), migrates atomically only when `expectedPreviousTabId` matches the sole unprotected holder (and `expectedSessionId`, if given, matches), returns `clearedTagFrom` while leaving the old tab's `protected`/`owned`/`creatorConnectionId` intact, and closes any newly opened tab on commit conflict during `open`. While `tabs --tag` uses substring/`*` glob filtering, `stealthcdp close --tag <tag>` uses **exact** tag matching, skips external (`owned: false`) and protected tabs (`--force` only bypasses `protected`), and passes `expectedTag`, `expectedSessionId`, and `onlyOwned: true` so the server re-verifies each tab under its per-tab lock before closing (reporting concurrent changes in `skippedChanged`).
 
 ### Script Phases & Artifact Limits
@@ -221,7 +221,16 @@ import {
   daemonStatus,
   DaemonClient,
   ToolCallError,
+  type ClientDialogOptions,
+  type ClientDownloadsOptions,
+  type ClientFindOptions,
+  type ClientLocator,
+  type ClientNavigateHistoryOptions,
+  type ClientScreenshotOptions,
+  type ClientScreenshotResult,
   type ClientSnapshotOptions,
+  type ClientSnapshotRoleRoot,
+  type ClientWaitOptions,
   type DaemonConcurrencyStats,
   type TabMetaOptions,
 } from 'stealthcdp/client';
@@ -240,13 +249,31 @@ try {
     background: true,
     ephemeral: 'connection',
   });
+  const roleRoot: ClientSnapshotRoleRoot = { role: 'form', name: 'Order', exact: true };
   const snapOpts: ClientSnapshotOptions = {
     mode: 'interactive',
+    root: roleRoot,
     excludeOffscreen: true,
     includeFrameList: false,
     maxValueLength: 100,
   };
   await client.snapshot(tabId, snapOpts);
+  const locator: ClientLocator = { role: 'button', name: 'Submit' };
+  const findOpts: ClientFindOptions = { tabId, limit: 5 };
+  await client.find(locator, findOpts);
+  await client.read(['e1'], { tabId });
+  const waitOpts: ClientWaitOptions = { tabId, ms: 50 };
+  await client.wait(waitOpts);
+  const shotOpts: ClientScreenshotOptions = { tabId, preset: 'preview' };
+  const shot: ClientScreenshotResult = await client.screenshot(shotOpts);
+  const navOpts: ClientNavigateHistoryOptions = { waitUntil: 'load' };
+  await client.reload(tabId, navOpts);
+  await client.back(tabId);
+  await client.forward(tabId);
+  const dlOpts: ClientDownloadsOptions = { action: 'list', tabId };
+  await client.downloads(dlOpts);
+  const dlgOpts: ClientDialogOptions = { tabId };
+  void dlgOpts;
   const metaOpts: TabMetaOptions = { tag: 'worker:inbox', uniqueTag: true };
   await client.tabMeta(tabId, metaOpts);
   await client.tabs({ onlyCurrentConnection: true });
@@ -267,6 +294,7 @@ try {
   console.log(
     files.length,
     files[0]?.contentDispositionFilename,
+    shot.mimeType,
     client instanceof DaemonClient,
     typeof connectDaemon,
     typeof ToolCallError,
@@ -278,20 +306,20 @@ try {
 
 ## Zero-Token CLI (`stealthcdp <cmd>`)
 
-The local CLI runs directly over the authenticated local daemon RPC socket using three streamlined layers:
+The local CLI runs directly over the authenticated local daemon RPC socket with **1:1 canonical parameter alignment** against `DaemonClient` and the MCP schemas (every CLI flag is the exact kebab-case equivalent of its Client/MCP field name, and every negatable boolean flag uniformly accepts `--<name>`, `--no-<name>`, or `--<name>=true|false`):
 
 1. **Shortcuts** for daily browser automation (`open`, `goto`, `back`, `forward`, `reload`, `tabs`, `tab-meta`, `close`, `snap`, `find`, `read`, `wait`, `shot`, `click`, `fill`, `press`, `dialog`, `eval`, `run`, `fetch`, `downloads`, `net`, `console`). Single-step mirrors (`type`, `select`, `check`, `hover`, `drag`, `scroll`, `upload`) and `chain` were removed in `v0.8.0`: use `act` for full 12-action batches and `stealthcdp/client` for multi-step or parallel orchestration.
-2. **Full `act` requests** accepting a complete `browser_act` JSON object via inline argument, `--stdin`, or `--file <path>`, plus `--tab`, `--timeout`, `--snap`, and `--diff` (rejecting any overlap with top-level JSON keys before connecting).
-3. **Direct operation & resource access** (`tools`, `describe <tool>`, `call <tool>`, `resource list|read <uri>`) exposing every daemon operation and future field without waiting for dedicated CLI flags. `call` accepts only `--stdin`, `--file`, `--lease`, `--socket-path`, `--token-env`, and `--json` and forwards the JSON object verbatim. (`browser_handoff` fails fast in the local CLI because it requires an interactive MCP elicitation or HTTP client.)
+2. **Full `act` requests** accepting a complete `browser_act` JSON object via inline argument, `--stdin`, or `--file <path>`, plus `--tab-id`, `--timeout`, and `--snapshot` (rejecting any overlap with top-level JSON keys before connecting).
+3. **Direct operation & resource access** (`tools`, `describe <tool>`, `call <tool>`, `resource list|read <uri>`) exposing every daemon operation and future field without waiting for dedicated CLI flags. `call` accepts only `--stdin`, `--file`, `--lease-id`, `--socket-path`, `--token-env`, and `--json` and forwards the JSON object verbatim. (`browser_handoff` fails fast in the local CLI because it requires an interactive MCP elicitation or HTTP client.)
 
-| Category           | Commands                                                                                         | Key Options                                                                                                                                                                                                                                                            |
-| ------------------ | ------------------------------------------------------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Daemon             | `daemon start\|ensure\|status\|stop`                                                             | Server flags on `start`/`ensure`, `--restart-on-mismatch` on `ensure`, `--json`                                                                                                                                                                                        |
-| Navigation         | `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `tab-meta`, `close <tabId\|--tag\|browser>` | `--wait-until`, `--wait-text`/`--wait-css`/`--wait-frame-name`, `--background`, `--tag`, `--unique`/`--expected-previous-tab`/`--expected-session-id`, `--clone-session-storage-from`, `--only-owned`, `--protect`/`--unprotect`, `--ephemeral`, `--force`, `--reload` |
-| Observation        | `snap`, `find`, `read`, `wait`, `shot`                                                           | `--mode`, `--root`/`--root-css`, `--roles`/`--exclude-roles`, `--exclude-disabled`, `--exclude-offscreen`, `--max-value-length`, `--no-frame-list`, `--frame`/`--frame-name`/`--frame-url`, `--since`, `--marks`, `--preview`/`--original`                             |
-| Interaction        | `click`, `fill`, `press`, `dialog`, `act`                                                        | Dynamic `--css`/`--role`/`--name`/`--text`/`--xpath`, `--text-file`, `--wait-for`, `--expect`, `--stdin`, `--file`                                                                                                                                                     |
-| Scripts & DevTools | `eval`, `run`, `fetch`, `downloads`, `net`, `console`                                            | `--parallel`, `--method`, `--header`, `--body`, `--reject-content-types`, `--arg`/`--arg-kv`/`--arg-text`, `--save-as`, `--snap`/`--diff`, `--resource-types`, `--levels`                                                                                              |
-| Direct RPC         | `tools`, `describe <tool>`, `call <tool>`, `resource list\|read <uri>`                           | `--stdin`, `--file`, `--json`, `--lease`, `--socket-path`, `--token-env`                                                                                                                                                                                               |
+| Category           | Commands                                                                                         | Key Options                                                                                                                                                                                                                                                                                                                                            |
+| ------------------ | ------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Daemon             | `daemon start\|ensure\|status\|stop`                                                             | Server flags on `start`/`ensure`, `--restart-on-mismatch` on `ensure`, `--json`                                                                                                                                                                                                                                                                        |
+| Navigation         | `open`, `goto`, `back`, `forward`, `reload`, `tabs`, `tab-meta`, `close <tabId\|--tag\|browser>` | `--tab-id`, `--wait-until`, `--wait-text`/`--wait-css`/`--wait-frame-name`, `--background`, `--tag`, `--unique-tag`/`--expected-previous-tab-id`/`--expected-session-id`, `--clone-session-storage-from-tab-id`, `--only-owned`, `--protected`/`--no-protected`, `--ephemeral`, `--expected-tag`, `--force`, `--reload-if-same-document`, `--snapshot` |
+| Observation        | `snap`, `find`, `read`, `wait`, `shot`                                                           | `--mode`, `--root`/`--root-css`/`--root-role`+`--root-name`+`--root-exact`, `--roles`/`--exclude-roles`, `--include-boxes`/`--include-frame-list`, `--exclude-disabled`, `--exclude-readonly`, `--exclude-offscreen`, `--max-value-length`, `--frame-id`/`--frame-name`/`--frame-url`, `--since`, `--marks`, `--preset`                                |
+| Interaction        | `click`, `fill`, `press`, `dialog`, `act`                                                        | Dynamic `--css`/`--role`/`--name`/`--text`/`--xpath`, `--optional`, `--button`, `--click-count`, `--text-file`, `--wait-for`, `--expect`, `--snapshot`, `--stdin`, `--file`                                                                                                                                                                            |
+| Scripts & DevTools | `eval`, `run`, `fetch`, `downloads`, `net`, `console`                                            | `--world`, `--concurrency`, `--method`, `--header`, `--body`, `--require-ok`/`--no-require-ok`, `--reject-content-types`, `--arg`/`--arg-kv`/`--arg-text`, `--save-as`, `--snapshot`, `--only-errors`, `--include-runtime`, `--resource-types`, `--levels`                                                                                             |
+| Direct RPC         | `tools`, `describe <tool>`, `call <tool>`, `resource list\|read <uri>`                           | `--stdin`, `--file`, `--json`, `--lease-id`, `--socket-path`, `--token-env`                                                                                                                                                                                                                                                                            |
 
 Key CLI behaviors:
 
@@ -300,7 +328,7 @@ Key CLI behaviors:
 - **Read-only filtering** with `browser_snapshot` (`excludeReadonly: true`) or `snap --exclude-readonly` preserves refs and `readonly` state for enabled comboboxes, controls with popup or expand/collapse states (including collapsed controls), and inputs with their own pointer cursor. For an inherited pointer cursor, the filter checks up to 16 ancestors for a clickable wrapper with a pointer cursor and a single visible field. It stops at boundaries such as labels, forms, and table rows. `isClickable` alone cannot distinguish a picker from an ordinary input. For legacy pickers without these signals, disable the filter or use `browser_find`.
 - **Default daemon extensions**: Starting a daemon without explicit `--toolset`, `--extensions`, or `--read-only` enables `downloads,evaluate,fetch,network,console,admin`. Passing `--script-dir` alone does **not** auto-enable `run_script`; opt in explicitly with `--script-dir ./scripts --extensions run_script`.
 - **Strict startup & health checks**: `stealthcdp daemon start` with explicit flags pre-validates all server options and refuses to silently reuse an already-running daemon (use `daemon ensure` for idempotent startup, or stop it first / isolate via `STEALTHCDP_CLI_STATE`). Health probes use a zero-lease authenticated `ping` handshake and never fall back to a lease-allocating handshake even under connection saturation.
-- **Parsing, help & limits**: `--help` / `<cmd> --help` writes to `stdout` (exit `0`, never starts a daemon); errors go to `stderr`. Subcommands support `--` and `--key=value` (`--flag=true|false`), forward `SIGINT`, and save local `shot <file>` atomically. Raw JSON inputs cap at **1 MiB** (single-BOM stripping + strict RFC 8259 whitespace), `eval`/`run` pre-check serialized `arg` at **32,768 UTF-16 code units**, and outbound socket frames check the **256 KiB** default UTF-8 limit pre-send without dropping the connection.
+- **Parsing, help & limits**: `--help` / `<cmd> --help` writes to `stdout` (exit `0`, never starts a daemon); errors go to `stderr`. Subcommands support `--`, `--key=value`, and uniform boolean negation (`--<flag>`, `--no-<flag>`, `--<flag>=true|false`; space-separated `--flag false` is rejected to prevent positional ambiguity), forward `SIGINT`, and save local `shot <file>` atomically. Raw JSON inputs cap at **1 MiB** (single-BOM stripping + strict RFC 8259 whitespace), `eval`/`run` pre-check serialized `arg` at **32,768 UTF-16 code units**, and outbound socket frames check the **256 KiB** default UTF-8 limit pre-send without dropping the connection.
 
 ### Agent Isolation & PowerShell Safe Arguments
 
@@ -321,7 +349,7 @@ stealthcdp daemon start `
 stealthcdp open https://example.com --tag batch1 --wait-text "Dashboard" --timeout 15000
 
 # Pass flat string parameters (--arg-kv, no type coercion) and local UTF-8 files (--arg-text)
-stealthcdp run extract.js --arg-kv id=000123 --arg-text expected=.\draft.txt --snap
+stealthcdp run extract.js --arg-kv id=000123 --arg-text expected=.\draft.txt --snapshot true
 
 # Or compose with UTF-8 --arg-file / --arg-stdin when nested JSON is needed
 [System.IO.File]::WriteAllText("$PWD\args.json", '{"pid":"123"}', [System.Text.UTF8Encoding]::new($false))

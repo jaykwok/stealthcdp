@@ -92,7 +92,7 @@ test('CLI executes main() when invoked through a symlink (npm bin layout)', asyn
   assert.equal(result.stdout.trim(), PACKAGE.version);
 });
 
-test('CLI close honors --tab without closing the whole browser and supports --all', async (t) => {
+test('CLI close honors --tab-id without closing the whole browser and supports close browser', async (t) => {
   const chrome = await ScriptedChrome.start();
   t.after(() => chrome.close());
   chrome.handle('Page.bringToFront', () => {});
@@ -115,8 +115,8 @@ test('CLI close honors --tab without closing the whole browser and supports --al
   const tab2 = (JSON.parse(open2.stdout) as { tabId: string }).tabId;
   assert.notEqual(tab1, tab2);
 
-  // `close --tab <id>` closes ONLY the targeted tab, keeping the browser and other tab open.
-  const closeTabOut = await runCliSubcommand(['close', '--tab', tab1, '--json'], conn);
+  // `close --tab-id <id>` closes ONLY the targeted tab, keeping the browser and other tab open.
+  const closeTabOut = await runCliSubcommand(['close', '--tab-id', tab1, '--json'], conn);
   assert.equal(closeTabOut.exitCode, 0, closeTabOut.stderr);
   const tabsAfter = JSON.parse((await runCliSubcommand(['tabs', '--json'], conn)).stdout) as {
     connected: boolean;
@@ -136,8 +136,7 @@ test('CLI close honors --tab without closing the whole browser and supports --al
   await expect(runCliSubcommand(['close', '--ref', tab2], conn)).rejects.toThrow(
     /Option --ref is not supported by stealthcdp close/,
   );
-  await expect(runCliSubcommand(['close', tab2, '--all'], conn)).rejects.toThrow(TypeError);
-  await expect(runCliSubcommand(['close', '--all', '--tab', tab2], conn)).rejects.toThrow(
+  await expect(runCliSubcommand(['close', 'browser', '--tab-id', tab2], conn)).rejects.toThrow(
     TypeError,
   );
   await expect(runCliSubcommand(['close', '--bogus'], conn)).rejects.toThrow(/Unknown option/);
@@ -157,8 +156,8 @@ test('CLI close honors --tab without closing the whole browser and supports --al
     /does not accept extra arguments/,
   );
   await expect(
-    runCliSubcommand(['close', '--tab', tab2, '--tab', 't99'], deadConn),
-  ).rejects.toThrow(/Duplicate option: --tab/);
+    runCliSubcommand(['close', '--tab-id', tab2, '--tab-id', 't99'], deadConn),
+  ).rejects.toThrow(/Duplicate option: --tab-id/);
   await expect(runCliSubcommand(['dialog'], deadConn)).rejects.toThrow(
     /Usage: stealthcdp dialog <accept\|dismiss>/,
   );
@@ -174,8 +173,8 @@ test('CLI close honors --tab without closing the whole browser and supports --al
   await expect(
     runCliSubcommand(['wait', '--url', 'https://example.test', '--state', 'hidden'], deadConn),
   ).rejects.toThrow(/Option --state applies only/);
-  await expect(runCliSubcommand(['tabs', '--tab', tab2], deadConn)).rejects.toThrow(
-    /Option --tab is not supported by stealthcdp tabs/,
+  await expect(runCliSubcommand(['tabs', '--tab-id', tab2], deadConn)).rejects.toThrow(
+    /Option --tab-id is not supported by stealthcdp tabs/,
   );
   await expect(runCliSubcommand(['net', 'body'], deadConn)).rejects.toThrow(
     /Usage: stealthcdp net body --request-id/,
@@ -187,8 +186,8 @@ test('CLI close honors --tab without closing the whole browser and supports --al
     /Invalid numeric value for --limit/,
   );
   await expect(runCliSubcommand(['close', 'active'], deadConn)).rejects.toThrow(/not "active"/);
-  await expect(runCliSubcommand(['close', 't1', '--tab', 't1'], deadConn)).rejects.toThrow(
-    /Pass either a positional tabId or --tab <id>, not both/,
+  await expect(runCliSubcommand(['close', 't1', '--tab-id', 't1'], deadConn)).rejects.toThrow(
+    /Pass either a positional tabId or --tab-id <id>, not both/,
   );
   await expect(runCliSubcommand(['tabs', '--timeout', '1000'], deadConn)).rejects.toThrow(
     /Option --timeout is not supported by stealthcdp tabs/,
@@ -209,8 +208,8 @@ test('CLI close honors --tab without closing the whole browser and supports --al
     [tab2],
   );
 
-  // `close --all` works both standalone and with `--json`.
-  const closeAllOut = await runCliSubcommand(['close', '--all'], conn);
+  // `close browser` closes the entire browser.
+  const closeAllOut = await runCliSubcommand(['close', 'browser'], conn);
   assert.equal(closeAllOut.exitCode, 0, closeAllOut.stderr);
   const tabsFinal = JSON.parse((await runCliSubcommand(['tabs', '--json'], conn)).stdout) as {
     connected: boolean;
@@ -241,12 +240,12 @@ test('CLI action subcommands dispatch canonical browser_act steps batches', asyn
   const { tabId } = JSON.parse((await runCliSubcommand(['open', '--json'], conn)).stdout) as {
     tabId: string;
   };
-  const pressed = await runCliSubcommand(['press', 'Enter', '--tab', tabId, '--json'], conn);
+  const pressed = await runCliSubcommand(['press', 'Enter', '--tab-id', tabId, '--json'], conn);
   assert.equal(pressed.exitCode, 0, pressed.stderr);
   assert.deepEqual((pressed.data as { stepResults: unknown[] }).stepResults, [
     { index: 0, action: 'press_key', pressed: 'Enter' },
   ]);
-  const clicked = await runCliSubcommand(['click', '12,34', '--tab', tabId, '--json'], conn);
+  const clicked = await runCliSubcommand(['click', '12,34', '--tab-id', tabId, '--json'], conn);
   assert.equal(clicked.exitCode, 0, clicked.stderr);
   assert.deepEqual((clicked.data as { stepResults: unknown[] }).stepResults, [
     { index: 0, action: 'click_at', point: { x: 12, y: 34 } },
@@ -695,17 +694,18 @@ test('CLI snap --since preserves --full/--viewport mode and net/console read for
 
   // Full and viewport snapshots keep their own mode when `--since` is passed (never forced into mode="diff").
   const fullBase = JSON.parse(
-    (await runCliSubcommand(['snap', '--full', '--tab', tabId, '--json'], conn)).stdout,
+    (await runCliSubcommand(['snap', '--mode', 'full', '--tab-id', tabId, '--json'], conn)).stdout,
   ) as { snapshotId: string };
   const vpBase = JSON.parse(
-    (await runCliSubcommand(['snap', '--viewport', '--tab', tabId, '--json'], conn)).stdout,
+    (await runCliSubcommand(['snap', '--mode', 'viewport', '--tab-id', tabId, '--json'], conn))
+      .stdout,
   ) as { snapshotId: string };
 
   buttonName = 'Beta';
   const fullDiff = JSON.parse(
     (
       await runCliSubcommand(
-        ['snap', '--full', '--since', fullBase.snapshotId, '--tab', tabId, '--json'],
+        ['snap', '--mode', 'full', '--since', fullBase.snapshotId, '--tab-id', tabId, '--json'],
         conn,
       )
     ).stdout,
@@ -720,7 +720,7 @@ test('CLI snap --since preserves --full/--viewport mode and net/console read for
   const vpDiff = JSON.parse(
     (
       await runCliSubcommand(
-        ['snap', '--viewport', '--since', vpBase.snapshotId, '--tab', tabId, '--json'],
+        ['snap', '--mode', 'viewport', '--since', vpBase.snapshotId, '--tab-id', tabId, '--json'],
         conn,
       )
     ).stdout,
@@ -732,13 +732,13 @@ test('CLI snap --since preserves --full/--viewport mode and net/console read for
   assert.equal(vpDiff.diff?.baselineSnapshotId, vpBase.snapshotId);
   assert.equal(vpDiff.diff?.changed[0]?.node.name, 'Beta');
 
-  // Conflicting snapshot mode flags fail fast.
-  await expect(runCliSubcommand(['snap', '--diff', '--full'], conn)).rejects.toThrow(
-    /Specify at most one of --diff, --full, or --viewport/,
-  );
+  // Duplicate --mode fails fast.
+  await expect(
+    runCliSubcommand(['snap', '--mode', 'diff', '--mode', 'full'], conn),
+  ).rejects.toThrow(/Duplicate option: --mode/);
 
   // `net read --limit` and `console read --limit` forward `limit`; `downloads list --limit` is rejected.
-  await runCliSubcommand(['net', 'start', '--tab', tabId, '--json'], conn);
+  await runCliSubcommand(['net', 'start', '--tab-id', tabId, '--json'], conn);
   for (let i = 1; i <= 4; i++) {
     chrome.emit(
       'Network.requestWillBeSent',
@@ -776,13 +776,13 @@ test('CLI snap --since preserves --full/--viewport mode and net/console read for
   }
   await browser.cdp.send('Browser.getVersion');
   const netRead = JSON.parse(
-    (await runCliSubcommand(['net', 'read', '--tab', tabId, '--limit', '2', '--json'], conn))
+    (await runCliSubcommand(['net', 'read', '--tab-id', tabId, '--limit', '2', '--json'], conn))
       .stdout,
   ) as { total: number; entries: unknown[] };
   assert.equal(netRead.total, 4);
   assert.equal(netRead.entries.length, 2);
 
-  await runCliSubcommand(['console', 'start', '--tab', tabId, '--json'], conn);
+  await runCliSubcommand(['console', 'start', '--tab-id', tabId, '--json'], conn);
   for (let i = 1; i <= 4; i++) {
     chrome.emit(
       'Log.entryAdded',
@@ -792,7 +792,7 @@ test('CLI snap --since preserves --full/--viewport mode and net/console read for
   }
   await browser.cdp.send('Browser.getVersion');
   const conRead = JSON.parse(
-    (await runCliSubcommand(['console', 'read', '--tab', tabId, '--limit', '2', '--json'], conn))
+    (await runCliSubcommand(['console', 'read', '--tab-id', tabId, '--limit', '2', '--json'], conn))
       .stdout,
   ) as { total: number; entries: unknown[] };
   assert.equal(conRead.total, 4);
@@ -846,23 +846,23 @@ test('stealthcdp zero-token CLI subcommands communicate over local socket daemon
   expect(tabsOut.exitCode).toBe(0);
   expect(JSON.parse(tabsOut.stdout)).toMatchObject({ connected: true, activeTabId: 't1' });
 
-  const snapOut = await runCliSubcommand(['snap', '--tab', 't1'], conn);
+  const snapOut = await runCliSubcommand(['snap', '--tab-id', 't1'], conn);
   expect(snapOut.exitCode).toBe(0);
   expect(snapOut.stdout).toContain('button "Continue" [e1]');
 
-  const closeOut = await runCliSubcommand(['close', '--all', '--json'], conn);
+  const closeOut = await runCliSubcommand(['close', 'browser', '--json'], conn);
   expect(closeOut.exitCode).toBe(0);
   expect(JSON.parse(closeOut.stdout)).toEqual({ connected: false });
 });
 
-test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and rejects removed batch & invalid combos', async () => {
+test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --snapshot and rejects removed batch & invalid combos', async () => {
   await assert.rejects(
     () => runCliSubcommand(['click', 'e1', '--stdin']),
     /Option --stdin is not supported by stealthcdp click/,
   );
   await assert.rejects(
-    () => runCliSubcommand(['tabs', '--diff']),
-    /Option --diff is not supported by stealthcdp tabs/,
+    () => runCliSubcommand(['tabs', '--snapshot', 'true']),
+    /Option --snapshot is not supported by stealthcdp tabs/,
   );
   const dummy = { path: 'unused.sock', token: 'x'.repeat(32) };
   await assert.rejects(
@@ -907,7 +907,7 @@ test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and
         }) as unknown as Protocol.Page.GetLayoutMetricsResponse,
     );
     const conn = { path: server.path, token };
-    const opened = await runCliSubcommand(['open', '--snap', '--json'], conn);
+    const opened = await runCliSubcommand(['open', '--snapshot', 'true', '--json'], conn);
     assert.equal(opened.exitCode, 0, opened.stderr);
     const payloadBuf = Buffer.concat([
       Buffer.from([0xef, 0xbb, 0xbf]),
@@ -919,7 +919,7 @@ test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and
       yield payloadBuf.subarray(10);
     }
     const acted = await runCliSubcommand(
-      ['act', '--stdin', '--diff', '--json'],
+      ['act', '--stdin', '--snapshot', '{"mode":"diff"}', '--json'],
       conn,
       splitChunks(),
     );
@@ -929,9 +929,18 @@ test('CLI thin client supports act --stdin (BOM + chunked UTF-8) with --diff and
       snapshotDiff?: unknown;
     };
     assert.equal(parsed.completedSteps, 1);
-    assert.ok(parsed.snapshotDiff, 'expected incremental snapshotDiff when --diff follows --snap');
+    assert.ok(
+      parsed.snapshotDiff,
+      'expected incremental snapshotDiff when --snapshot diff follows --snapshot true',
+    );
     const hovered = await runCliSubcommand(
-      ['act', '{"steps":[{"action":"hover","x":10,"y":10}]}', '--diff', '--json'],
+      [
+        'act',
+        '{"steps":[{"action":"hover","x":10,"y":10}]}',
+        '--snapshot',
+        '{"mode":"diff"}',
+        '--json',
+      ],
       conn,
     );
     assert.equal(hovered.exitCode, 0, hovered.stderr);
@@ -1024,30 +1033,30 @@ test('CLI thin client supports snap --offset, find --frame/--limit, wait --ms/--
   assert.equal((page2.data as { nodes: Array<{ name: string }> }).nodes[0]?.name, 'Action 2');
 
   // Snapshot efficiency sanity: interactive < full, and unchanged diff < interactive.
-  const fullSnap = await runCliSubcommand(['snap', '--full'], conn);
+  const fullSnap = await runCliSubcommand(['snap', '--mode', 'full'], conn);
   const interactiveSnap = await runCliSubcommand(['snap'], conn);
-  const diffSnap = await runCliSubcommand(['snap', '--diff'], conn);
+  const diffSnap = await runCliSubcommand(['snap', '--mode', 'diff'], conn);
   assert.equal(fullSnap.exitCode, 0);
   assert.equal(interactiveSnap.exitCode, 0);
   assert.equal(diffSnap.exitCode, 0);
   assert.ok(interactiveSnap.stdout.length < fullSnap.stdout.length);
   assert.ok(diffSnap.stdout.length < interactiveSnap.stdout.length);
 
-  // wait --ms and --frame/--url work via CLI.
+  // wait --ms and --frame-id/--url work via CLI.
   const waitMs = await runCliSubcommand(['wait', '--ms', '5', '--json'], conn);
   assert.equal(waitMs.exitCode, 0);
   assert.equal((waitMs.data as { matched: boolean }).matched, true);
 
   const waitUrl = await runCliSubcommand(
-    ['wait', '--url', 'about:blank', '--frame', 'f1', '--json'],
+    ['wait', '--url', 'about:blank', '--frame-id', 'f1', '--json'],
     conn,
   );
   assert.equal(waitUrl.exitCode, 0);
   assert.equal((waitUrl.data as { matched: boolean }).matched, true);
 
-  // find --role --frame --limit works via CLI.
+  // find --role --frame-id --limit works via CLI.
   const found = await runCliSubcommand(
-    ['find', '--role', 'button', '--frame', 'f1', '--limit', '1', '--json'],
+    ['find', '--role', 'button', '--frame-id', 'f1', '--limit', '1', '--json'],
     conn,
   );
   assert.equal(found.exitCode, 0);

@@ -651,7 +651,7 @@ export class Element {
       try {
         await poll(
           async () => ((await read()).checked === checked ? true : undefined),
-          narrower(this.step(), { timeout: 1000 }),
+          narrower(this.step(), { timeout: 2000 }),
           'requested checked state',
         );
       } catch (error) {

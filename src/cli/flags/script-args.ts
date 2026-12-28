@@ -12,19 +12,13 @@ import {
 } from '../parse.ts';
 import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from './connection.ts';
 import { FRAME_VALUE, takeFrameFlags } from './locator.ts';
-import { POST_SNAP_BOOL, POST_SNAP_VALUE, takePostSnapshotFlags } from './snapshot.ts';
+import { POST_SNAP_VALUE, takePostSnapshotFlags } from './snapshot.ts';
 
 const FORBIDDEN_ARG_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 /** Generous UTF-8 byte ceiling before checking the 32,768 UTF-16 JSON char `scriptArgSchema` cap. */
 const MAX_ARG_TEXT_FILE_BYTES = 131_072;
 
-export const SCRIPT_BOOL = [
-  ...CONN_BOOL,
-  '--main',
-  '--overwrite',
-  '--arg-stdin',
-  ...POST_SNAP_BOOL,
-] as const;
+export const SCRIPT_BOOL = [...CONN_BOOL, '--overwrite', '--arg-stdin'] as const;
 
 export const SCRIPT_VALUE = [
   ...CONN_VALUE,
@@ -33,6 +27,7 @@ export const SCRIPT_VALUE = [
   '--ref',
   '--arg',
   '--arg-file',
+  '--world',
   '--save-as',
   '--encoding',
   '--min-bytes',
@@ -104,7 +99,15 @@ export async function applyScriptExecutionFlags(
   const argFromStdin = takeBoolFlag(flags, '--arg-stdin') === true;
   const rawKv = takeMultiStringFlag(multiFlags, '--arg-kv');
   const rawText = takeMultiStringFlag(multiFlags, '--arg-text');
-  if (takeBoolFlag(flags, '--main')) toolArgs.world = 'main';
+  const world = takeStringFlag(flags, '--world');
+  if (world !== undefined) {
+    if (world !== 'isolated' && world !== 'main') {
+      throw new TypeError(
+        `Invalid --world value ${JSON.stringify(world)} in stealthcdp ${cmd} (expected isolated or main)`,
+      );
+    }
+    toolArgs.world = world;
+  }
   applySaveAsFlags(flags, toolArgs);
   const snapshot = takePostSnapshotFlags(flags);
   if (snapshot !== undefined) toolArgs.snapshot = snapshot;

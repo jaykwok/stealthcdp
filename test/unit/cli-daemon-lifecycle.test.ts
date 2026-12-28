@@ -57,7 +57,7 @@ test('daemon status uses zero-lease ping, falls back for legacy daemons without 
   assert.equal(st1Json.config.maxConcurrentTabs, 4);
   assert.equal(server.manager.stats().leases, 0);
 
-  const toolsOut = await runCliSubcommand(['tools', '--lease', 'work'], {
+  const toolsOut = await runCliSubcommand(['tools', '--lease-id', 'work'], {
     path: server.path,
     token: token1,
   });
@@ -385,7 +385,7 @@ test('daemon status uses zero-lease ping, falls back for legacy daemons without 
   );
   for (const s of fillers) s.destroy();
   await sleep(40);
-  const workAfterCap = await runCliSubcommand(['tools', '--lease', 'work'], {
+  const workAfterCap = await runCliSubcommand(['tools', '--lease-id', 'work'], {
     path: cappedServer.path,
     token: cappedToken,
   });

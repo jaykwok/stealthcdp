@@ -9,25 +9,19 @@ import {
   SCRIPT_MULTI,
   SCRIPT_VALUE,
 } from '../flags/script-args.ts';
-import {
-  parseNumberFlag,
-  takeBoolFlag,
-  takeMultiStringFlag,
-  takeStringFlag,
-  takeTriStateBool,
-} from '../parse.ts';
+import { parseNumberFlag, takeBoolFlag, takeMultiStringFlag, takeStringFlag } from '../parse.ts';
 import type { CommandDefinition } from '../types.ts';
 
 const SCRIPT_ARG_OPTIONS = [
-  '--frame / --frame-name / --frame-url  execute inside a child frame',
+  '--frame-id / --frame-name / --frame-url  execute inside a child frame',
   '--ref <e12>                   bind element ref as "el"',
   '--arg <json> | --arg-file <path> | --arg-stdin  pass JSON base argument (<=32768 JSON chars)',
   '--arg-kv <key=value>          repeatable string property merged into arg object (no type coercion)',
   '--arg-text <key=path>         repeatable local UTF-8 file merged into arg[key] as string',
-  '--main                        run in page main world instead of isolated world',
+  '--world <isolated|main>       execution world (default isolated)',
   '--save-as <name>              save output inside server downloadDir',
   '--overwrite / --encoding / --min-bytes / --expected-bytes  require --save-as',
-  '--snap | --diff | --snapshot <json>   attach post-script snapshot',
+  '--snapshot <true|false|json>  attach post-script snapshot',
 ] as const;
 
 export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
@@ -37,7 +31,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       group: 'scripts',
       summary: 'Run an inline JS script or --script-file via browser_evaluate',
       usage:
-        'stealthcdp eval (<js> | --script-file <file>) [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--arg-kv k=v]... [--arg-text k=file]... [--main] [--save-as <name> ...] [--snap|--diff|--snapshot <json>]',
+        'stealthcdp eval (<js> | --script-file <file>) [--frame-id f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--arg-kv k=v]... [--arg-text k=file]... [--world isolated|main] [--save-as <name> ...] [--snapshot <true|false|json>]',
       options: [
         '--script-file <file>          run a scriptFile via browser_evaluate (use "run" for whitelisted browser_run_script)',
         ...SCRIPT_ARG_OPTIONS,
@@ -101,9 +95,9 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Run a host-whitelisted script from --script-dir via browser_run_script (never falls back to eval)',
       usage:
-        'stealthcdp run <scriptFile> [--parallel] [--frame f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--arg-kv k=v]... [--arg-text k=file]... [--main] [--save-as <name> ...] [--snap|--diff|--snapshot <json>]',
+        'stealthcdp run <scriptFile> [--concurrency serial|parallel] [--frame-id f2|--frame-name <n>|--frame-url <pat>] [--ref e12] [--arg <json> | --arg-file <path> | --arg-stdin] [--arg-kv k=v]... [--arg-text k=file]... [--world isolated|main] [--save-as <name> ...] [--snapshot <true|false|json>]',
       options: [
-        '--parallel                    run on the shared per-tab read lane concurrently with other parallel run calls (requires no --ref and no post-snapshot)',
+        '--concurrency <serial|parallel>  serial (default) or parallel on shared per-tab read lane (parallel requires no --ref and no post-snapshot)',
         ...SCRIPT_ARG_OPTIONS,
       ],
       notes: [
@@ -124,8 +118,8 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
           '10',
         ],
       ],
-      boolFlags: [...SCRIPT_BOOL, '--parallel'],
-      valueFlags: [...SCRIPT_VALUE],
+      boolFlags: [...SCRIPT_BOOL],
+      valueFlags: [...SCRIPT_VALUE, '--concurrency'],
       multiValueFlags: [...SCRIPT_MULTI],
     },
     async build(ctx) {
@@ -137,7 +131,15 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       const toolArgs: Record<string, unknown> = { scriptFile };
       if (ctx.tabId !== undefined) toolArgs.tabId = ctx.tabId;
       if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
-      if (takeBoolFlag(ctx.flags, '--parallel')) toolArgs.concurrency = 'parallel';
+      const concurrency = takeStringFlag(ctx.flags, '--concurrency');
+      if (concurrency !== undefined) {
+        if (concurrency !== 'serial' && concurrency !== 'parallel') {
+          throw new TypeError(
+            `Invalid --concurrency value ${JSON.stringify(concurrency)} in stealthcdp run (expected serial or parallel)`,
+          );
+        }
+        toolArgs.concurrency = concurrency;
+      }
       await applyScriptExecutionFlags(
         ctx.flags,
         ctx.multiFlags,
@@ -157,7 +159,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Execute an authenticated fetch() on the shared per-tab read lane (inline or streaming --save-as into downloadDir)',
       usage:
-        'stealthcdp fetch <url> [--method GET|POST|...] [--header "Name: Value"]... [--body <text>] [--response-type text|json|base64] [--save-as <name> [--overwrite] [--min-bytes N] [--expected-bytes N]] [--require-ok|--allow-error] [--reject-content-types <m1,m2>] [--frame...]',
+        'stealthcdp fetch <url> [--method GET|POST|...] [--header "Name: Value"]... [--body <text>] [--response-type text|json|base64] [--save-as <name> [--overwrite] [--min-bytes N] [--expected-bytes N]] [--require-ok|--no-require-ok] [--reject-content-types <m1,m2>] [--frame-id...]',
       options: [
         '--method <verb>               HTTP method (default GET)',
         '--header <Name: Value>        repeatable request header',
@@ -166,10 +168,10 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         '--response-type <type>        text (default) | json | base64 (cannot combine with --save-as)',
         '--save-as <name>              stream response bytes directly into server downloadDir',
         '--overwrite / --min-bytes / --expected-bytes  require --save-as',
-        '--require-ok | --allow-error  fail or allow non-2xx HTTP responses (defaults to require-ok with --save-as)',
+        '--require-ok | --no-require-ok  fail or allow non-2xx HTTP responses (defaults to true with --save-as)',
         '--reject-content-types <csv>  reject responses matching MIME type or type/* before reading body or writing disk',
         '--max-bytes <N>               maximum response body size in bytes',
-        '--frame / --frame-name / --frame-url  run inside a child iframe',
+        '--frame-id / --frame-name / --frame-url  run inside a child iframe',
       ],
       examples: [
         ['fetch', '/api/orders', '--response-type', 'json', '--json'],
@@ -183,7 +185,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
           '--overwrite',
         ],
       ],
-      boolFlags: [...CONN_BOOL, '--overwrite', '--require-ok', '--allow-error'],
+      boolFlags: [...CONN_BOOL, '--overwrite', '--require-ok'],
       valueFlags: [
         ...CONN_VALUE,
         ...TAB_TIMEOUT_VALUE,
@@ -219,7 +221,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       const maxBytesRaw = takeStringFlag(ctx.flags, '--max-bytes');
       if (maxBytesRaw !== undefined)
         toolArgs.maxBytes = parseNumberFlag('--max-bytes', maxBytesRaw);
-      const requireOk = takeTriStateBool(ctx.flags, '--require-ok', '--allow-error');
+      const requireOk = takeBoolFlag(ctx.flags, '--require-ok');
       if (requireOk !== undefined) toolArgs.requireOk = requireOk;
       const rejectCtRaw = takeStringFlag(ctx.flags, '--reject-content-types');
       if (rejectCtRaw !== undefined) {

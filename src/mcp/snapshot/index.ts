@@ -16,7 +16,9 @@ export type {
   SnapshotNode,
   SnapshotOptions,
   SnapshotQuery,
+  SnapshotRoleRoot,
   SnapshotRoot,
+  SnapshotRootInput,
   SnapshotScroll,
 } from './types.ts';
 export {
@@ -36,6 +38,7 @@ export {
 export {
   axSubtreeContainsText,
   extractActiveModalDetails,
+  findUniqueRoleRootNode,
   selectActiveDialogNode,
   selectNodes,
 } from './select.ts';

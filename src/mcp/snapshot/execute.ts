@@ -13,7 +13,13 @@ import { frameGeometry } from './capture.ts';
 import { diffSnapshots } from './diff.ts';
 import { sliceWithFocus } from './paginate.ts';
 import { snapshotCacheKeyFromQuery } from './query.ts';
-import { axProperty, LANDMARK_ROLES, selectActiveDialogNode, selectNodes } from './select.ts';
+import {
+  axProperty,
+  findUniqueRoleRootNode,
+  LANDMARK_ROLES,
+  selectActiveDialogNode,
+  selectNodes,
+} from './select.ts';
 import type {
   FrameGeometry,
   Snapshot,
@@ -141,7 +147,7 @@ async function resolveSnapshotScope(
     generation,
     ...(rootElement ? { rootElement } : {}),
     ...(rootBackendNodeId !== undefined ? { rootBackendNodeId } : {}),
-    hasExplicitRoot: rootBackendNodeId !== undefined,
+    hasExplicitRoot: rootBackendNodeId !== undefined || query.root?.kind === 'role',
     assertCurrent,
   };
 }
@@ -180,8 +186,35 @@ export async function executeSnapshot(
     host.registry.titles.set(frame.tab.id, geometry.title);
   }
 
+  let rootNodeId: string | undefined;
+  if (query.root?.kind === 'role') {
+    const roleMatch = findUniqueRoleRootNode(nodes, query.root);
+    if (roleMatch.status === 'missing') {
+      throw new ActionabilityError(
+        `Snapshot root ${JSON.stringify({
+          role: query.root.role,
+          ...(query.root.name !== undefined ? { name: query.root.name } : {}),
+          ...(query.root.exact !== undefined ? { exact: query.root.exact } : {}),
+        })} matched no elements`,
+        { reason: 'target-not-found' },
+      );
+    }
+    if (roleMatch.status === 'ambiguous') {
+      throw new ActionabilityError(
+        `Ambiguous snapshot root ${JSON.stringify({
+          role: query.root.role,
+          ...(query.root.name !== undefined ? { name: query.root.name } : {}),
+          ...(query.root.exact !== undefined ? { exact: query.root.exact } : {}),
+        })} matched ${roleMatch.count} elements; narrow role/name or set exact: true`,
+        { reason: 'target-ambiguous' },
+      );
+    }
+    rootNodeId = roleMatch.node.nodeId;
+  }
+
   const { selected, capped, rootFound } = selectNodes(nodes, {
     root: rootBackendNodeId,
+    rootNodeId,
     interactiveOnly: query.interactiveOnly,
     excludeDisabled: filters.excludeDisabled,
     excludeReadonly: filters.excludeReadonly,

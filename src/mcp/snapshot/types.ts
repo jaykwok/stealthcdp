@@ -5,9 +5,23 @@ export type { Box };
 
 export type SnapshotMode = 'interactive' | 'viewport' | 'full' | 'diff';
 
+export interface SnapshotRoleRoot {
+  readonly role: string;
+  readonly name?: string;
+  readonly exact?: boolean;
+}
+
+export type SnapshotRootInput = string | SnapshotRoleRoot;
+
 export type SnapshotRoot =
   | { readonly kind: 'ref'; readonly ref: string }
   | { readonly kind: 'css'; readonly css: string }
+  | {
+      readonly kind: 'role';
+      readonly role: string;
+      readonly name?: string;
+      readonly exact?: boolean;
+    }
   | { readonly kind: 'activeDialog' };
 
 export interface SnapshotFrameTarget {
@@ -83,8 +97,8 @@ export interface SnapshotOptions extends SnapshotFilters {
   includeBoxes?: boolean;
   /** Include tab-level `frames` directory metadata and `Other frames:` summary (defaults to `true`). */
   includeFrameList?: boolean;
-  /** Ref of an element whose subtree is returned instead of the whole frame. */
-  root?: string;
+  /** Ref (`"e12"`), `"activeDialog"`, or unique ARIA `{ role, name?, exact? }` subtree root. */
+  root?: SnapshotRootInput;
   /** CSS selector (supports `>>>` shadow piercing) matching a unique container root inside the target frame. */
   rootCss?: string;
 }
@@ -251,6 +265,7 @@ export interface FrameGeometry {
 
 export interface SelectNodesOptions {
   root?: number;
+  rootNodeId?: string;
   interactiveOnly?: boolean;
   excludeDisabled?: boolean;
   excludeReadonly?: boolean;

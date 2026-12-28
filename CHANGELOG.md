@@ -2,6 +2,54 @@
 
 All notable changes to **StealthCDP** (`stealthcdp`) are recorded here. The project follows [Semantic Versioning](https://semver.org/); before `1.0.0`, minor versions may contain breaking changes.
 
+## 0.9.0 — 2026-12-28
+
+### Breaking Changes
+
+- **1:1 canonical CLI ↔ Client/MCP flag & default alignment (`src/cli/`)**:
+  - Aligned every CLI option 1:1 in kebab-case with `DaemonClient` and MCP tool schema field names, removing legacy shorthand aliases and adding uniform `--<name>` / `--no-<name>` / `--<name>=true|false` parsing for all negatable boolean flags (space-separated `--flag false` remains rejected to prevent positional ambiguity).
+  - Unified CLI `shot` default `preset` to `"preview"` (matching `browser_screenshot` and `DaemonClient.screenshot()`; pass `--preset original` for full-resolution lossless PNG).
+  - Migration table:
+
+| Scope                | Old (v0.8.x)                                         | New (v0.9.0)                                           |
+| -------------------- | ---------------------------------------------------- | ------------------------------------------------------ |
+| Global               | `--tab <id>`                                         | `--tab-id <id>`                                        |
+| Global               | `--lease <id>`                                       | `--lease-id <id>`                                      |
+| Frame                | `--frame <id>`                                       | `--frame-id <id>`                                      |
+| Post-action snapshot | `--snap` / `--diff`                                  | `--snapshot true` / `--snapshot '{"mode":"diff"}'`     |
+| `snap`               | `--full` / `--viewport` / `--diff`                   | `--mode full` / `--mode viewport` / `--mode diff`      |
+| `snap`               | `--boxes` / `--no-boxes`                             | `--include-boxes` / `--no-include-boxes`               |
+| `snap`               | `--frame-list` / `--no-frame-list`                   | `--include-frame-list` / `--no-include-frame-list`     |
+| `shot`               | `--preview` / `--original` (old default: `original`) | `--preset preview` (new default) / `--preset original` |
+| `open` / `tab-meta`  | `--unique`                                           | `--unique-tag`                                         |
+| `open` / `tab-meta`  | `--expected-previous-tab <id>`                       | `--expected-previous-tab-id <id>`                      |
+| `open` / `tab-meta`  | `--protect` / `--unprotect`                          | `--protected` / `--no-protected`                       |
+| `open`               | `--clone-session-storage-from <id>`                  | `--clone-session-storage-from-tab-id <id>`             |
+| `goto`               | `--reload`                                           | `--reload-if-same-document`                            |
+| `close`              | `--all`                                              | `close browser`                                        |
+| `find`               | `--disabled`                                         | `--no-enabled`                                         |
+| `click`              | `--right` / `--double`                               | `--button right` / `--click-count 2`                   |
+| `eval` / `run`       | `--main`                                             | `--world main`                                         |
+| `run`                | `--parallel`                                         | `--concurrency parallel`                               |
+| `fetch`              | `--allow-error`                                      | `--no-require-ok`                                      |
+| `net` / `console`    | `--errors`                                           | `--only-errors`                                        |
+| `console start`      | `--runtime`                                          | `--include-runtime`                                    |
+
+### Added
+
+- **ARIA semantic subtree root `root: { role, name?, exact? }` (`src/mcp/snapshot/`, `src/mcp/ops/schemas.ts`, `src/client/index.ts`, `src/cli/flags/snapshot.ts`)**:
+  - Extended `browser_snapshot`, attached post-action snapshots (`actSnapshotSchema` / `modalSnapshotSchema`), `DaemonClient.snapshot()`, and CLI `snap` (`--root-role <r>`, `--root-name <n>`, `--root-exact`) with in-memory ARIA role subtree scoping resolved directly from `Accessibility.getFullAXTree` with zero extra DOM/Runtime CDP calls.
+  - Enforces strict unique matching (`ActionabilityError` with `reason: 'target-not-found'` / `'target-ambiguous'`, never widening to full page), preserves full-page diff baselines, and remains mutually exclusive with `rootCss`, `mode: "diff"`, and `since`.
+- **Full CLI ↔ Client typed parity (`src/client/index.ts`, `src/cli/commands/`)**:
+  - Expanded `DaemonClient` with typed convenience methods matching every CLI/MCP shortcut: `back()`, `forward()`, `reload(tabId?, ...)`, `find()`, `read()`, `wait()`, `screenshot()` (returning both structured metadata and base64 `image`), `dialog()`, and `downloads()`, alongside exported option/result types (`ClientSnapshotRoleRoot`, `ClientLocator`, `ClientNavigateHistoryOptions`, `ClientFindOptions`, `ClientWaitOptions`, `ClientScreenshotOptions`, `ClientScreenshotResult`, `ClientDialogOptions`, `ClientDownloadsOptions`).
+  - Added CLI `--optional` on `click` and `fill` (for dynamic locators) and single-tab preconditions (`--expected-tag`, `--expected-session-id`, `--only-owned`) on CLI `close`.
+
+### Fixed
+
+- **Checkbox state verification & macOS CI stability (`src/dom/element.ts`, `.github/workflows/platforms.yml`, `.github/workflows/test.yml`)**:
+  - Widened `Element.setChecked()` post-click state settlement polling from `1000` ms to `2000` ms so slower software-rendered / CI frames settle reliably after click dispatch.
+  - Switched macOS CI Chrome jobs from Homebrew cask installs to Chrome for Testing (`browser-actions/setup-chrome` `stable`) to eliminate runner Homebrew flake and timeout stalls.
+
 ## 0.8.1 — 2026-12-28
 
 ### Added

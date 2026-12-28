@@ -17,7 +17,7 @@ import {
   takeLocatorFlags,
 } from '../flags/locator.ts';
 import { applySnapFlags, SNAP_BOOL, SNAP_VALUE } from '../flags/snapshot.ts';
-import { pickFlags, takeBoolFlag, takeStringFlag, takeTriStateBool } from '../parse.ts';
+import { pickFlags, takeStringFlag } from '../parse.ts';
 import type { CommandDefinition } from '../types.ts';
 
 const LOAD_STATE_CHOICES = loadStateSchema.options.join('|');
@@ -29,45 +29,51 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
       group: 'observation',
       summary: 'Read an accessibility + layout snapshot with [e12] refs and [sN] snapshot IDs',
       usage:
-        'stealthcdp snap [--mode <m>|--full|--viewport|--diff] [--since sN] [--frame f2|--frame-name <n>|--frame-url <pat>] [--root e12|--root-css <sel>] [--roles <csv>|--exclude-roles <csv>] [--boxes|--no-boxes] [--frame-list|--no-frame-list] [--exclude-disabled] [--exclude-readonly] [--exclude-offscreen] [--max-value-length N] [--include-viewport-churn] [--limit N] [--offset N]',
+        'stealthcdp snap [--mode interactive|viewport|full|diff] [--since sN] [--frame-id f2|--frame-name <n>|--frame-url <pat>] [--root e12|--root-css <sel>|--root-role <r> [--root-name <n>] [--root-exact]] [--roles <csv>|--exclude-roles <csv>] [--include-boxes|--no-include-boxes] [--include-frame-list|--no-include-frame-list] [--exclude-disabled] [--exclude-readonly] [--exclude-offscreen] [--max-value-length N] [--include-viewport-churn] [--limit N] [--offset N]',
       options: [
-        '--mode <interactive|viewport|full|diff>   snapshot mode (mutually exclusive with --full/--viewport/--diff)',
-        '--full | --viewport | --diff     snapshot mode shorthands (default interactive)',
-        '--since <sN>                     diff against an explicit snapshot ID',
-        '--frame <id>                     target frame by CDP ID or alias (f1, f2)',
-        '--frame-name <name>              target child iframe by exact iframe name',
-        '--frame-url <pat>                target child iframe by URL substring or * glob',
-        '--root <ref>                     subtree root ref',
-        '--root-css <selector>            subtree root CSS selector (unique match, supports >>>)',
-        '--roles <r1,r2>                  include only matching ARIA roles (mutually exclusive with --exclude-roles)',
-        '--exclude-roles <r1,r2>          omit matching ARIA roles (mutually exclusive with --roles)',
-        '--boxes | --no-boxes             explicitly include or omit bounding boxes',
-        '--frame-list | --no-frame-list   include or omit tab frames list metadata (default true)',
-        '--exclude-disabled               omit disabled controls',
-        '--exclude-readonly               omit readonly controls except likely enabled picker triggers',
-        '--exclude-offscreen              omit nodes confirmed outside the viewport (independent of mode)',
-        '--max-value-length <0-10000>     max characters retained in node value previews (default 500)',
-        '--include-viewport-churn         include offscreen/in-viewport flips in diffs',
-        '--limit <N> / --offset <N>       paginate snapshot nodes',
+        '--mode <interactive|viewport|full|diff>   snapshot mode (default interactive)',
+        '--since <sN>                              diff against an explicit snapshot ID',
+        '--frame-id <id>                           target frame by CDP ID or alias (f1, f2)',
+        '--frame-name <name>                       target child iframe by exact iframe name',
+        '--frame-url <pat>                         target child iframe by URL substring or * glob',
+        '--root <ref>                              subtree root ref',
+        '--root-css <selector>                     subtree root CSS selector (unique match, supports >>>)',
+        '--root-role <role>                        subtree root ARIA role (unique match in AX tree)',
+        '--root-name <name>                        accessible name for --root-role',
+        '--root-exact                              exact accessible name match for --root-role',
+        '--roles <r1,r2>                           include only matching ARIA roles (mutually exclusive with --exclude-roles)',
+        '--exclude-roles <r1,r2>                   omit matching ARIA roles (mutually exclusive with --roles)',
+        '--include-boxes | --no-include-boxes      explicitly include or omit bounding boxes',
+        '--include-frame-list | --no-include-frame-list  include or omit tab frames list metadata (default true)',
+        '--exclude-disabled                        omit disabled controls',
+        '--exclude-readonly                        omit readonly controls except likely enabled picker triggers',
+        '--exclude-offscreen                       omit nodes confirmed outside the viewport (independent of mode)',
+        '--max-value-length <0-10000>              max characters retained in node value previews (default 500)',
+        '--include-viewport-churn                  include offscreen/in-viewport flips in diffs',
+        '--limit <N> / --offset <N>                paginate snapshot nodes',
       ],
       examples: [
-        ['snap', '--diff', '--exclude-readonly'],
+        ['snap', '--mode', 'diff', '--exclude-readonly'],
         [
           'snap',
           '--mode',
           'interactive',
           '--exclude-offscreen',
-          '--no-frame-list',
+          '--no-include-frame-list',
           '--max-value-length',
           '100',
         ],
-        ['snap', '--frame-name', 'checkout', '--no-boxes', '--limit', '80'],
+        ['snap', '--root-role', 'form', '--root-name', 'Order'],
+        ['snap', '--frame-name', 'checkout', '--no-include-boxes', '--limit', '80'],
       ],
       boolFlags: [...CONN_BOOL, ...SNAP_BOOL],
       valueFlags: [...CONN_VALUE, ...TAB_TIMEOUT_VALUE, ...FRAME_VALUE, ...SNAP_VALUE],
     },
     build(ctx) {
-      ctx.assertMaxPositionals(0, 'stealthcdp snap [--full|--viewport|--diff] [--since sN]');
+      ctx.assertMaxPositionals(
+        0,
+        'stealthcdp snap [--mode interactive|viewport|full|diff] [--since sN]',
+      );
       const toolArgs: Record<string, unknown> = {};
       if (ctx.tabId !== undefined) toolArgs.tabId = ctx.tabId;
       if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
@@ -82,30 +88,22 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
       group: 'observation',
       summary: 'Locate elements by CSS, text, ARIA role, or XPath across Shadow DOM and frames',
       usage:
-        'stealthcdp find <css> | --css <sel> | --text <t> | --role <r> [--name <n>] | --xpath <x> [--exact] [--frame f2|--frame-name <n>|--frame-url <pat>|--all-frames] [--visible|--no-visible] [--enabled|--disabled] [--limit N]',
+        'stealthcdp find <css> | --css <sel> | --text <t> | --role <r> [--name <n>] | --xpath <x> [--exact] [--frame-id f2|--frame-name <n>|--frame-url <pat>|--all-frames] [--visible|--no-visible] [--enabled|--no-enabled] [--limit N]',
       options: [
         '--css / --text / --role / --xpath   choose one locator',
         '--name <n>                          accessible name (with --role)',
         '--exact                             exact match (with --role or --text)',
-        '--frame / --frame-name / --frame-url  scope to one frame',
+        '--frame-id / --frame-name / --frame-url  scope to one frame',
         '--all-frames                        search across all frames',
         '--visible | --no-visible            require visible or include hidden elements',
-        '--enabled | --disabled              filter by enabled state',
+        '--enabled | --no-enabled            filter by enabled state',
         '--limit <N>                         maximum matches (1-50)',
       ],
       examples: [
         ['find', '--role', 'button', '--name', 'Submit', '--exact'],
         ['find', '--css', '.item', '--frame-name', 'checkout', '--no-visible', '--enabled'],
       ],
-      boolFlags: [
-        ...CONN_BOOL,
-        ...LOCATOR_BOOL,
-        '--all-frames',
-        '--visible',
-        '--no-visible',
-        '--enabled',
-        '--disabled',
-      ],
+      boolFlags: [...CONN_BOOL, ...LOCATOR_BOOL, '--all-frames', '--visible', '--enabled'],
       valueFlags: [
         ...CONN_VALUE,
         ...TAB_TIMEOUT_VALUE,
@@ -121,17 +119,15 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
       if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
       const frameOpts = takeFrameFlags(ctx.flags);
       Object.assign(toolArgs, frameOpts);
-      const visible = takeTriStateBool(ctx.flags, '--visible', '--no-visible');
-      if (visible !== undefined) toolArgs.visible = visible;
-      const enabled = takeTriStateBool(ctx.flags, '--enabled', '--disabled');
-      if (enabled !== undefined) toolArgs.enabled = enabled;
       pickFlags(ctx.flags, toolArgs, {
+        '--visible': ['visible', 'bool'],
+        '--enabled': ['enabled', 'bool'],
         '--all-frames': ['allFrames', 'bool'],
         '--limit': ['limit', 'number'],
       });
       if (toolArgs.allFrames === true && hasAnyFrameTarget(frameOpts)) {
         throw new TypeError(
-          'Specify either --all-frames or --frame/--frame-name/--frame-url in stealthcdp find, not both',
+          'Specify either --all-frames or --frame-id/--frame-name/--frame-url in stealthcdp find, not both',
         );
       }
       const loc = takeLocatorFlags(ctx.flags, 'find', {
@@ -170,7 +166,7 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
       group: 'observation',
       summary: 'Wait for a fixed ms delay, a page condition, or both in sequence',
       usage:
-        'stealthcdp wait [css] [--ms N] [--css <sel>|--text <t>|--role <r> [--name <n>]|--xpath <x>|--ref <e>|--text-gone <t>|--url <pat>|--load-state <s>] [--state <s>] [--frame f2|--frame-name <n>|--frame-url <pat>]',
+        'stealthcdp wait [css] [--ms N] [--css <sel>|--text <t>|--role <r> [--name <n>]|--xpath <x>|--ref <e>|--text-gone <t>|--url <pat>|--load-state <s>] [--state <s>] [--frame-id f2|--frame-name <n>|--frame-url <pat>]',
       options: [
         '--ms <N>                      fixed wait duration in ms (may combine with one condition)',
         '--state <state>               visible (default) | attached | hidden | detached | enabled',
@@ -218,12 +214,11 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Capture a viewport, element (ref or locator), full-page, or Set-of-Marks screenshot',
       usage:
-        'stealthcdp shot [local-file.png] [--save-as <name>] [--preview|--original] [--ref e12 | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x>] [--frame...] [--full-page] [--marks interactive|all] [--include-frames] [--format png|jpeg|webp] [--quality N] [--scale N] [--max-width N]',
+        'stealthcdp shot [local-file.jpg] [--save-as <name>] [--preset preview|original] [--ref e12 | --css <sel> | --role <r> [--name <n>] | --text <t> | --xpath <x>] [--frame-id...] [--full-page] [--marks interactive|all] [--include-frames] [--format png|jpeg|webp] [--quality N] [--scale N] [--max-width N]',
       options: [
-        '[local-file.png]              save image locally (mutually exclusive with --save-as; defaults to full-res original)',
+        '[local-file.jpg]              save image locally (mutually exclusive with --save-as; defaults to preview preset)',
         '--save-as <name>              save inside server downloadDir (automatically sets returnImage=false)',
-        '--preview                     compact visual preview preset (jpeg q80, max-width 1280)',
-        '--original                    lossless full-resolution preset (png unless format/extension overrides)',
+        '--preset <preview|original>   preview (default: jpeg q80, max-width 1280) or original (lossless full-res png)',
         '--ref <e12>                   capture a single element by ref',
         ...LOCATOR_HELP_OPTIONS,
         ...FRAME_HELP_OPTIONS,
@@ -236,24 +231,19 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
         '--max-width <32-16384>        downscale maximum width in px',
       ],
       examples: [
-        ['shot', 'preview.jpg', '--preview'],
+        ['shot', 'preview.jpg'],
+        ['shot', 'full.png', '--preset', 'original'],
         ['shot', 'marks.png', '--marks', 'interactive', '--include-frames', '--max-width', '1280'],
         ['shot', 'invoice.png', '--css', '#invoice'],
         ['shot', '--save-as', 'report.png'],
       ],
-      boolFlags: [
-        ...CONN_BOOL,
-        ...LOCATOR_BOOL,
-        '--full-page',
-        '--include-frames',
-        '--preview',
-        '--original',
-      ],
+      boolFlags: [...CONN_BOOL, ...LOCATOR_BOOL, '--full-page', '--include-frames'],
       valueFlags: [
         ...CONN_VALUE,
         ...TAB_TIMEOUT_VALUE,
         ...LOCATOR_VALUE,
         ...FRAME_VALUE,
+        '--preset',
         '--ref',
         '--marks',
         '--format',
@@ -264,7 +254,7 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
       ],
     },
     build(ctx) {
-      ctx.assertMaxPositionals(1, 'stealthcdp shot [file.png]');
+      ctx.assertMaxPositionals(1, 'stealthcdp shot [file.jpg]');
       const toolArgs: Record<string, unknown> = {};
       if (ctx.tabId !== undefined) toolArgs.tabId = ctx.tabId;
       if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
@@ -275,10 +265,14 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
           'Specify either a local file path or server-side --save-as in stealthcdp shot, not both',
         );
       }
-      const preview = takeBoolFlag(ctx.flags, '--preview');
-      const original = takeBoolFlag(ctx.flags, '--original');
-      if (preview && original) {
-        throw new TypeError('Specify either --preview or --original in stealthcdp shot, not both');
+      const preset = takeStringFlag(ctx.flags, '--preset');
+      if (preset !== undefined) {
+        if (preset !== 'preview' && preset !== 'original') {
+          throw new TypeError(
+            `Invalid --preset value ${JSON.stringify(preset)} in stealthcdp shot (expected preview or original)`,
+          );
+        }
+        toolArgs.preset = preset;
       }
       if (serverSaveAs !== undefined) {
         toolArgs.saveAs = serverSaveAs;
@@ -296,19 +290,12 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
         '--scale': ['scale', 'number'],
         '--max-width': ['maxWidth', 'number'],
       });
-      if (preview) {
-        toolArgs.preset = 'preview';
-      } else if (original) {
-        toolArgs.preset = 'original';
-      } else if (toolArgs.marks === undefined) {
-        toolArgs.preset = 'original';
-      }
       if (loc.target && toolArgs.ref !== undefined) {
         throw new TypeError('Specify either --ref or locator flags in stealthcdp shot, not both');
       }
       if (hasAnyFrameTarget(frameOpts) && !loc.target) {
         throw new TypeError(
-          'stealthcdp shot requires a dynamic locator (--css, --role, --text, or --xpath) with --frame/--frame-name/--frame-url',
+          'stealthcdp shot requires a dynamic locator (--css, --role, --text, or --xpath) with --frame-id/--frame-name/--frame-url',
         );
       }
       if (loc.target) {
@@ -323,7 +310,8 @@ export const OBSERVATION_COMMANDS: readonly CommandDefinition[] = [
         shotOutputPath !== undefined &&
         extFormat !== undefined
       ) {
-        const defaultFmt = toolArgs.preset === 'preview' ? 'jpeg' : 'png';
+        const effectivePreset = (toolArgs.preset as ScreenshotArgs['preset']) ?? 'preview';
+        const defaultFmt = effectivePreset === 'preview' ? 'jpeg' : 'png';
         if (extFormat !== defaultFmt) toolArgs.format = extFormat;
       }
       // Delegate all shared option conflict checks (marks/fullPage/format/quality/scale/maxWidth/ext)

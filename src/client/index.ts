@@ -108,11 +108,23 @@ export interface DaemonCallOptions {
   signal?: AbortSignal;
 }
 
+export interface ClientSnapshotRoleRoot {
+  role: string;
+  name?: string;
+  exact?: boolean;
+}
+
+export type ClientLocator =
+  | { role: string; name?: string; exact?: boolean }
+  | { css: string }
+  | { text: string; exact?: boolean }
+  | { xpath: string };
+
 export interface ClientSnapshotOptions {
   mode?: 'interactive' | 'viewport' | 'full' | 'diff';
   frameId?: string;
   frame?: { name?: string; url?: string };
-  root?: string;
+  root?: string | ClientSnapshotRoleRoot;
   rootCss?: string;
   since?: string;
   excludeDisabled?: boolean;
@@ -126,6 +138,83 @@ export interface ClientSnapshotOptions {
   includeBoxes?: boolean;
   limit?: number;
   offset?: number;
+  timeout?: number;
+}
+
+export interface ClientNavigateHistoryOptions {
+  waitUntil?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
+  expect?: Record<string, unknown>;
+  snapshot?: boolean | Record<string, unknown>;
+  timeout?: number;
+}
+
+export interface ClientFindOptions {
+  tabId?: string;
+  frameId?: string;
+  frame?: { name?: string; url?: string };
+  allFrames?: boolean;
+  visible?: boolean;
+  enabled?: boolean;
+  limit?: number;
+  timeout?: number;
+}
+
+export interface ClientWaitOptions {
+  tabId?: string;
+  condition?: Record<string, unknown>;
+  ms?: number;
+  timeout?: number;
+}
+
+export interface ClientScreenshotOptions {
+  tabId?: string;
+  preset?: 'preview' | 'original';
+  ref?: string;
+  target?: ClientLocator;
+  frameId?: string;
+  frame?: { name?: string; url?: string };
+  fullPage?: boolean;
+  marks?: 'interactive' | 'all';
+  includeFrames?: boolean;
+  format?: 'png' | 'jpeg' | 'webp';
+  quality?: number;
+  scale?: number;
+  maxWidth?: number;
+  saveAs?: string;
+  returnImage?: boolean;
+  timeout?: number;
+}
+
+export interface ClientScreenshotResult {
+  tabId: string;
+  mimeType: 'image/png' | 'image/jpeg' | 'image/webp';
+  bytes: number;
+  width?: number;
+  height?: number;
+  ref?: string;
+  frameId?: string;
+  marks?: ReadonlyArray<Record<string, unknown>>;
+  truncated?: boolean;
+  savedAs?: string;
+  returnImage?: boolean;
+  /** Base64-encoded image payload returned when `returnImage` is true (default). */
+  image?: { data: string; mimeType: string };
+  [k: string]: unknown;
+}
+
+export interface ClientDialogOptions {
+  tabId?: string;
+  promptText?: string;
+  snapshot?: boolean | Record<string, unknown>;
+  timeout?: number;
+}
+
+export interface ClientDownloadsOptions {
+  action?: 'list' | 'wait' | 'get';
+  tabId?: string;
+  after?: number;
+  filter?: string;
+  id?: string;
   timeout?: number;
 }
 
@@ -607,19 +696,26 @@ export class DaemonClient {
     );
   }
 
-  reload(
-    tabId: string,
-    args: {
-      waitUntil?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
-      expect?: Record<string, unknown>;
-      snapshot?: boolean | Record<string, unknown>;
-      timeout?: number;
-    } = {},
-    options?: DaemonCallOptions,
-  ) {
+  back(tabId?: string, args: ClientNavigateHistoryOptions = {}, options?: DaemonCallOptions) {
     return this.call<Record<string, unknown>>(
       'browser_navigate',
-      { action: 'reload', tabId, ...args },
+      { action: 'back', ...(tabId !== undefined ? { tabId } : {}), ...args },
+      options,
+    );
+  }
+
+  forward(tabId?: string, args: ClientNavigateHistoryOptions = {}, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>(
+      'browser_navigate',
+      { action: 'forward', ...(tabId !== undefined ? { tabId } : {}), ...args },
+      options,
+    );
+  }
+
+  reload(tabId?: string, args: ClientNavigateHistoryOptions = {}, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>(
+      'browser_navigate',
+      { action: 'reload', ...(tabId !== undefined ? { tabId } : {}), ...args },
       options,
     );
   }
@@ -644,6 +740,57 @@ export class DaemonClient {
       { ...(tabId !== undefined ? { tabId } : {}), ...args },
       options,
     );
+  }
+
+  find(target: ClientLocator, args: ClientFindOptions = {}, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>('browser_find', { target, ...args }, options);
+  }
+
+  read(
+    refs: readonly string[],
+    args: { tabId?: string; timeout?: number } = {},
+    options?: DaemonCallOptions,
+  ) {
+    return this.call<Record<string, unknown>>(
+      'browser_read',
+      { refs: [...refs], ...args },
+      options,
+    );
+  }
+
+  wait(args: ClientWaitOptions, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>('browser_wait', { ...args }, options);
+  }
+
+  async screenshot(
+    args: ClientScreenshotOptions = {},
+    options?: DaemonCallOptions,
+  ): Promise<ClientScreenshotResult> {
+    const outcome = await this.callRaw('browser_screenshot', { ...args }, options);
+    if (outcome.isError) {
+      const msg =
+        (typeof outcome.data?.message === 'string' && outcome.data.message) ||
+        outcome.text ||
+        'Tool "browser_screenshot" failed';
+      throw new ToolCallError('browser_screenshot', msg, {
+        structured: outcome.data,
+        retryable:
+          typeof outcome.data?.retryable === 'boolean' ? outcome.data.retryable : undefined,
+      });
+    }
+    const base = (outcome.data ?? {}) as Record<string, unknown>;
+    return {
+      ...base,
+      ...(outcome.image ? { image: outcome.image } : {}),
+    } as ClientScreenshotResult;
+  }
+
+  dialog(accept: boolean, args: ClientDialogOptions = {}, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>('browser_dialog', { accept, ...args }, options);
+  }
+
+  downloads(args: ClientDownloadsOptions = {}, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>('browser_downloads', { ...args }, options);
   }
 
   act(

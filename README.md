@@ -51,9 +51,9 @@ Agents with shell access can skip MCP tool schemas completely and drive a persis
 
 ```sh
 stealthcdp daemon start --input-mode human
-stealthcdp open https://example.com --snap
-stealthcdp snap --diff
-stealthcdp shot preview.jpg --preview
+stealthcdp open https://example.com --snapshot true
+stealthcdp snap --mode diff
+stealthcdp shot preview.jpg
 stealthcdp tools
 stealthcdp daemon stop
 ```
@@ -63,7 +63,7 @@ stealthcdp daemon stop
 - **Quiet CDP by default.** Launches over `transport: 'pipe'` (no open TCP debugging port), disables `AutomationControlled`, and never sends `Runtime.enable`, `Runtime.addBinding`, `Console.enable`, `Debugger.enable`, or `DOM.getDocument` on default paths.
 - **Full iframe & closed Shadow DOM support.** Same-process and out-of-process iframes (OOPIFs) route through dedicated CDP sessions. CSS (including `>>>` shadow piercing), XPath, text, and native ARIA `{ role, name }` queries pierce both open and closed Shadow DOM.
 - **Trusted, realistic input.** Every action checks visibility, stability, and hit-testing before dispatching and never replays already-dispatched input. Optional seeded `human` mode generates reproducible Mulberry32 Fitts/minimum-jerk mouse paths, micro-tremor, HTML5/pointer drags, and grapheme-aware typing.
-- **Unified Runtime Kernel + Typed Daemon Client + Compact MCP/CLI Shells.** Ships a 10-tool `agent` core plus opt-in extensions (`browser_fetch`, `browser_run_script`, etc.), a strict 6-tool `--read-only` `inspect` mode, a persistent multiplexed `stealthcdp/client` (`connectDaemon`, `ensureDaemon`, `daemonStatus`, `DaemonClient`, `ToolCallError`) that eliminates CLI cold start and Windows `cmd.exe` escaping, a streamlined direct-RPC CLI (`daemon ensure|status`, `open --ephemeral`, `fetch --save-as`, `run --parallel`, `act`, `call`), and bounded per-tab concurrency (`--max-concurrent-tabs`, default `4`) with a writer-preferring shared read lane for concurrent same-tab `fetch` and `run_script` calls.
+- **Unified Runtime Kernel + Typed Daemon Client + Compact MCP/CLI Shells.** Ships a 10-tool `agent` core plus opt-in extensions (`browser_fetch`, `browser_run_script`, etc.), a strict 6-tool `--read-only` `inspect` mode, a persistent multiplexed `stealthcdp/client` (`connectDaemon`, `ensureDaemon`, `daemonStatus`, `DaemonClient`, `ToolCallError`) that eliminates CLI cold start and Windows `cmd.exe` escaping, a 1:1 parameter-aligned direct-RPC CLI (`daemon ensure|status`, `open --ephemeral`, `fetch --save-as`, `run --concurrency parallel`, `act`, `call`), and bounded per-tab concurrency (`--max-concurrent-tabs`, default `4`) with a writer-preferring shared read lane for concurrent same-tab `fetch` and `run_script` calls.
 
 ```mermaid
 flowchart TD
@@ -95,16 +95,16 @@ await tab.locator('my-modal >>> button.confirm').click();
 ### Screenshots & Set-of-Marks
 
 ```sh
-# Compact visual preview (jpeg q80, maxWidth 1280) vs full-resolution local archive
-stealthcdp shot preview.jpg --preview
-stealthcdp shot report.png
-stealthcdp shot full.jpg --full-page --preview
+# Compact visual preview (default: jpeg q80, maxWidth 1280) vs full-resolution local archive
+stealthcdp shot preview.jpg
+stealthcdp shot report.png --preset original
+stealthcdp shot full.jpg --full-page
 
 # Capture a single element by CSS/ARIA locator (even inside an iframe or taller than viewport)
 stealthcdp shot card.png --css "#pricing-card" --frame-name billing
 
 # Save inside server downloadDir with zero base64 image transfer (auto returnImage=false)
-stealthcdp shot --save-as archive.png
+stealthcdp shot --save-as archive.png --preset original
 
 # Set-of-Marks (5x7 high-contrast badges with collision avoidance, PNG only)
 stealthcdp shot marks.png --marks interactive --include-frames

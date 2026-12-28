@@ -8,6 +8,7 @@ import type {
   SnapshotOptions,
   SnapshotQuery,
   SnapshotRoot,
+  SnapshotRootInput,
 } from './types.ts';
 import { DEFAULT_SNAPSHOT_MAX_VALUE_CHARS, MAX_SNAPSHOT_VALUE_CHARS } from './values.ts';
 
@@ -114,7 +115,7 @@ function resolveSnapshotFilters(
  */
 export function parseSnapshotRoot(
   options: {
-    root?: string;
+    root?: SnapshotRootInput;
     rootCss?: string;
     mode?: SnapshotMode;
     since?: string;
@@ -140,9 +141,36 @@ export function parseSnapshotRoot(
     throw new TypeError('"diff" / "since" cannot be combined with non-zero "offset"');
   }
   if (options.root !== undefined) {
-    return options.root === 'activeDialog'
-      ? { kind: 'activeDialog' }
-      : { kind: 'ref', ref: options.root };
+    if (typeof options.root === 'string') {
+      return options.root === 'activeDialog'
+        ? { kind: 'activeDialog' }
+        : { kind: 'ref', ref: options.root };
+    }
+    const role =
+      typeof options.root.role === 'string' ? options.root.role.trim().toLowerCase() : '';
+    if (!role) {
+      throw new TypeError(`${label}.root.role must be a non-empty ARIA role name`);
+    }
+    if (/[,\s]/.test(role)) {
+      throw new TypeError(
+        `${label}.root.role must not contain commas or whitespace: ${JSON.stringify(options.root.role)}`,
+      );
+    }
+    if (role.length > MAX_ROLE_NAME_LENGTH) {
+      throw new RangeError(`${label}.root.role exceeds ${MAX_ROLE_NAME_LENGTH} characters`);
+    }
+    if (options.root.name !== undefined && typeof options.root.name !== 'string') {
+      throw new TypeError(`${label}.root.name must be a string`);
+    }
+    if (options.root.exact !== undefined && typeof options.root.exact !== 'boolean') {
+      throw new TypeError(`${label}.root.exact must be a boolean`);
+    }
+    return {
+      kind: 'role',
+      role,
+      ...(options.root.name !== undefined ? { name: options.root.name } : {}),
+      ...(options.root.exact !== undefined ? { exact: options.root.exact } : {}),
+    };
   }
   if (options.rootCss !== undefined) {
     return { kind: 'css', css: options.rootCss };

@@ -49,10 +49,10 @@ export const PROTOCOL_COMMANDS: readonly CommandDefinition[] = [
       usage: 'stealthcdp call <toolName> [<jsonObject> | --stdin | --file <path>] [--json]',
       options: [
         '--stdin | --file <path>       read JSON arguments object (omit input to pass {})',
-        '--lease / --socket-path / --token-env / --json  connection and output options only',
+        '--lease-id / --socket-path / --token-env / --json  connection and output options only',
       ],
       notes: [
-        'Passes the JSON object verbatim as operation arguments (no CLI business flags such as --tab or --timeout).',
+        'Passes the JSON object verbatim as operation arguments (no CLI business flags such as --tab-id or --timeout).',
         'Supports all exposed tools including browser_admin sub-commands and browser_fetch.',
         'For multi-step or concurrent orchestration, use the typed long-lived client API ("stealthcdp/client").',
       ],
