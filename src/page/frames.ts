@@ -398,18 +398,20 @@ export class Frame {
     origin?: string,
     values?: Record<string, string>,
     clear?: boolean,
-    options?: WaitOptions,
+    options?: WaitOptions & { beforeDispatch?: () => void },
   ): Promise<Record<string, string> | undefined> {
     const expected = origin === undefined ? undefined : (httpOrigin(origin) ?? origin);
     const arg =
       values === undefined ? { kind, origin: expected } : { values, kind, clear, origin: expected };
     if (!options) return this.evaluate(runStorage, arg, { world: 'isolated' });
-    const step = budget(options, 'Storage access');
+    const { beforeDispatch, ...waitOpts } = options;
+    const step = budget(waitOpts, 'Storage access');
     return this.evaluate(runStorage, arg, {
       world: 'isolated',
       ...step(),
       beforeDispatch: () => {
         step();
+        beforeDispatch?.();
       },
     });
   }
@@ -430,7 +432,10 @@ export class Frame {
     kind: 'local' | 'session' = 'local',
     clear = false,
     origin?: string,
-    options?: WaitOptions,
+    options?: WaitOptions & {
+      /** @internal Synchronous guard invoked right before dispatching the storage write CDP command. */
+      beforeDispatch?: () => void;
+    },
   ): Promise<void> {
     await this.storageContext(kind, origin, values, clear, options);
   }

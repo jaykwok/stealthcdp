@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
+import { buildCliPlan } from '../../src/cli/index.ts';
 import { McpRegistry } from '../../src/mcp/registry.ts';
 import type { Snapshot } from '../../src/mcp/snapshot/index.ts';
 import { removeTree } from '../../src/utils.ts';
@@ -331,4 +332,621 @@ test('browser_run_script supports post-run snapshot (with preflight validation a
   assert.equal(dialogPayload.snapshot, undefined);
   assert.equal(dialogPayload.snapshotSkipped, 'dialog');
   assert.equal(dialogPayload.dialog?.message, 'Saved!');
+});
+
+test('strict CAS uniqueTag covers all 7 conflict/migration cases on tab_meta and open including concurrent open rollback', async (t) => {
+  // Static CLI flag checks for --unique / --expected-previous-tab / --expected-session-id / --only-owned
+  const openUniquePlan = await buildCliPlan(
+    [
+      'open',
+      'https://a.test',
+      '--tag',
+      'portal',
+      '--unique',
+      '--expected-previous-tab',
+      't1',
+      '--expected-session-id',
+      'sid-1',
+    ],
+    '',
+  );
+  assert.equal(openUniquePlan.plan.kind, 'tool');
+  if (openUniquePlan.plan.kind === 'tool') {
+    assert.equal(openUniquePlan.plan.toolArgs.uniqueTag, true);
+    assert.equal(openUniquePlan.plan.toolArgs.expectedPreviousTabId, 't1');
+    assert.equal(openUniquePlan.plan.toolArgs.expectedSessionId, 'sid-1');
+  }
+  const metaUniquePlan = await buildCliPlan(
+    ['tab-meta', 't2', '--tag', 'portal', '--unique', '--expected-previous-tab', 't1'],
+    '',
+  );
+  assert.equal(metaUniquePlan.plan.kind, 'tool');
+  const tabsOwnedPlan = await buildCliPlan(['tabs', '--only-owned'], '');
+  if (tabsOwnedPlan.plan.kind === 'tool') {
+    assert.equal(tabsOwnedPlan.plan.toolArgs.onlyOwned, true);
+  }
+  await assert.rejects(() => buildCliPlan(['tab-meta', 't2', '--unique'], ''), /requires --tag/);
+  await assert.rejects(
+    () => buildCliPlan(['tab-meta', 't2', '--tag', 'x', '--expected-previous-tab', 't1'], ''),
+    /require --unique/,
+  );
+  await assert.rejects(
+    () =>
+      buildCliPlan(
+        ['tab-meta', 't2', '--tag', 'x', '--unique', '--expected-previous-tab', 'active'],
+        '',
+      ),
+    /not "active"/,
+  );
+
+  let mutateDuringOpen: (() => void) | undefined;
+  const f = await createAgentFixture(t);
+  f.chrome.handle('Page.navigate', (params, cmd) =>
+    f.chrome.commitNavigation(cmd.sessionId!, String((params as { url?: string }).url ?? '')),
+  );
+  const origCreateTarget = f.chrome.handle.bind(f.chrome);
+  void origCreateTarget;
+
+  // 1. Open t1 with uniqueTag:true (no existing holder -> succeeds).
+  const open1 = reported(
+    await f.tool('browser_navigate', {
+      action: 'open',
+      url: 'https://one.example.test',
+      tag: 'report',
+      uniqueTag: true,
+    }),
+  ) as { tabId: string; sessionId: string; tag: string; clearedTagFrom?: string[] };
+  const t1 = open1.tabId;
+  const sid = open1.sessionId;
+  assert.equal(open1.tag, 'report');
+  assert.equal(open1.clearedTagFrom, undefined);
+
+  // 2. Idempotent re-tag on same tab t1 without conflicts -> succeeds.
+  const idem = reported(
+    await f.tool('browser_navigate', {
+      action: 'tab_meta',
+      tabId: t1,
+      tag: 'report',
+      uniqueTag: true,
+    }),
+  ) as { tag: string; clearedTagFrom?: string[] };
+  assert.equal(idem.tag, 'report');
+  assert.equal(idem.clearedTagFrom, undefined);
+
+  // Open t2 without tag.
+  const t2 = String(
+    reported(await f.tool('browser_navigate', { action: 'open', url: 'https://two.example.test' }))
+      .tabId,
+  );
+
+  // 3. Conflict without expectedPreviousTabId -> refused with conflictTabIds:[t1].
+  const conflictNoExp = await f.tool('browser_navigate', {
+    action: 'tab_meta',
+    tabId: t2,
+    tag: 'report',
+    uniqueTag: true,
+  });
+  assert.equal(conflictNoExp.isError, true);
+  assert.equal(reported(conflictNoExp).reason, 'tag-conflict');
+  assert.deepEqual(reported(conflictNoExp).conflictTabIds, [t1]);
+
+  // 4. expectedSessionId mismatch -> refused with session-mismatch.
+  const wrongSid = await f.tool('browser_navigate', {
+    action: 'tab_meta',
+    tabId: t2,
+    tag: 'report',
+    uniqueTag: true,
+    expectedPreviousTabId: t1,
+    expectedSessionId: 'wrong-sid',
+  });
+  assert.equal(wrongSid.isError, true);
+  assert.equal(reported(wrongSid).reason, 'session-mismatch');
+
+  // 5. Protected holder refuses migration even with matching expectedPreviousTabId.
+  await f.tool('browser_navigate', { action: 'tab_meta', tabId: t1, protected: true });
+  const protConflict = await f.tool('browser_navigate', {
+    action: 'tab_meta',
+    tabId: t2,
+    tag: 'report',
+    uniqueTag: true,
+    expectedPreviousTabId: t1,
+  });
+  assert.equal(protConflict.isError, true);
+  assert.equal(reported(protConflict).reason, 'tab-protected');
+  assert.deepEqual(reported(protConflict).conflictTabIds, [t1]);
+  await f.tool('browser_navigate', { action: 'tab_meta', tabId: t1, protected: false });
+
+  // 6. Matching unprotected sole holder -> migrates atomically, clears old tag, preserves owned, returns clearedTagFrom.
+  const migrated = reported(
+    await f.tool('browser_navigate', {
+      action: 'tab_meta',
+      tabId: t2,
+      tag: 'report',
+      uniqueTag: true,
+      expectedPreviousTabId: t1,
+      expectedSessionId: sid,
+    }),
+  ) as { tag: string; clearedTagFrom?: string[] };
+  assert.equal(migrated.tag, 'report');
+  assert.deepEqual(migrated.clearedTagFrom, [t1]);
+  assert.equal(f.session.getTabMeta(t1).tag, undefined);
+  assert.equal(f.session.getTabMeta(t1).owned, true);
+
+  // 7. Old holder changed (expectedPreviousTabId=t1 while t2 now holds it) -> refused!
+  const stalePrev = await f.tool('browser_navigate', {
+    action: 'tab_meta',
+    tabId: t1,
+    tag: 'report',
+    uniqueTag: true,
+    expectedPreviousTabId: t1,
+  });
+  assert.equal(stalePrev.isError, true);
+  assert.equal(reported(stalePrev).reason, 'tag-conflict');
+  assert.deepEqual(reported(stalePrev).conflictTabIds, [t2]);
+
+  // 8. Multiple tabs holding same tag -> refused even when expectedPreviousTabId is passed.
+  await f.tool('browser_navigate', { action: 'tab_meta', tabId: t1, tag: 'dup' });
+  await f.tool('browser_navigate', { action: 'tab_meta', tabId: t2, tag: 'dup' });
+  const multiConflict = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://three.example.test',
+    tag: 'dup',
+    uniqueTag: true,
+    expectedPreviousTabId: t1,
+  });
+  assert.equal(multiConflict.isError, true);
+  assert.equal(reported(multiConflict).reason, 'tag-conflict');
+  assert.equal((reported(multiConflict).conflictTabIds as string[]).length, 2);
+
+  // 9. open with uniqueTag:true migrates cleanly from sole unprotected holder t2 -> t3.
+  await f.tool('browser_navigate', { action: 'tab_meta', tabId: t2, tag: 'report' });
+  const openMigrated = reported(
+    await f.tool('browser_navigate', {
+      action: 'open',
+      url: 'https://three.example.test',
+      tag: 'report',
+      uniqueTag: true,
+      expectedPreviousTabId: t2,
+      expectedSessionId: sid,
+    }),
+  ) as { tabId: string; tag: string; clearedTagFrom?: string[] };
+  const t3 = openMigrated.tabId;
+  assert.equal(openMigrated.tag, 'report');
+  assert.deepEqual(openMigrated.clearedTagFrom, [t2]);
+  assert.equal(f.session.getTabMeta(t2).tag, undefined);
+
+  // 10. Concurrent tag change DURING open creation -> closes newly opened tab and keeps existing tag intact!
+  const beforeCount = f.session.tabs().length;
+  mutateDuringOpen = () => {
+    // Concurrent actor moves 'report' onto t1 while open is still creating its new tab!
+    f.session.setTabMeta(t1, { tag: 'report' });
+  };
+  const origNewTab = f.session.newTab.bind(f.session);
+  f.session.newTab = async (...args) => {
+    const created = await origNewTab(...args);
+    mutateDuringOpen?.();
+    mutateDuringOpen = undefined;
+    return created;
+  };
+  const raceOpen = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://race.example.test',
+    tag: 'report',
+    uniqueTag: true,
+    expectedPreviousTabId: t3,
+  });
+  assert.equal(raceOpen.isError, true);
+  assert.equal(reported(raceOpen).reason, 'tag-conflict');
+  assert.equal(
+    f.session.tabs().length,
+    beforeCount,
+    'uncommitted open tab must be closed on commit conflict',
+  );
+  assert.equal(f.session.getTabMeta(t3).tag, 'report', 'old holder tag must stay untouched');
+
+  // 11. Target tab closed BEFORE commitUniqueTag -> rejects with DisconnectedError and preserves old holder tag!
+  f.session.setTabMeta(t1, { tag: null });
+  f.session.newTab = async (...args) => {
+    const created = await origNewTab(...args);
+    await created.close();
+    return created;
+  };
+  const closedDest = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://closed-dest.example.test',
+    tag: 'report',
+    uniqueTag: true,
+    expectedPreviousTabId: t3,
+  });
+  assert.equal(closedDest.isError, true);
+  assert.equal(reported(closedDest).error, 'DisconnectedError');
+  assert.equal(
+    f.session.getTabMeta(t3).tag,
+    'report',
+    'closing the destination tab must never strip the existing holder tag',
+  );
+  f.session.newTab = origNewTab;
+});
+
+test('cloneSessionStorageFromTabId derives same-origin sessionStorage in memory via visitOrigins, works at maxConcurrentTabs=1, forbids cross-browser recovery, and never leaks secrets', async (t) => {
+  // Static CLI parsing checks
+  const cliClone = await buildCliPlan(
+    ['open', 'https://erp.example.test/orders', '--clone-session-storage-from', 't1'],
+    '',
+  );
+  assert.equal(cliClone.plan.kind, 'tool');
+  if (cliClone.plan.kind === 'tool') {
+    assert.equal(cliClone.plan.toolArgs.cloneSessionStorageFromTabId, 't1');
+  }
+  await assert.rejects(
+    () => buildCliPlan(['open', '--clone-session-storage-from', 't1'], ''),
+    /requires an explicit same-origin HTTP\(S\) URL/,
+  );
+  await assert.rejects(
+    () =>
+      buildCliPlan(
+        ['open', 'https://erp.example.test/a', '--clone-session-storage-from', 'active'],
+        '',
+      ),
+    /not "active"/,
+  );
+
+  // Run with maxConcurrentTabs: 1 to prove two-phase scheduling NEVER self-deadlocks!
+  const secretToken = 'JWT-SUPER-SECRET-TOKEN-9911';
+  let allowOpen = true;
+  let guardCalls = 0;
+  let sourceStorage: Record<string, string> = { auth_token: secretToken, tenant: 'acme' };
+  const writtenPerSession = new Map<string, Record<string, string>>();
+  let swapBrowserAfterRead = false;
+  let failSeedError = false;
+  let failCloseTarget = false;
+  let onBeforeOpenHook: (() => Promise<void>) | undefined;
+  let onTempOriginNavHook: ((url: string) => Promise<void>) | undefined;
+  let onDestWorldHook: ((sessionId: string) => Promise<void>) | undefined;
+  let storageReads = 0;
+
+  let fixtureRef: Awaited<ReturnType<typeof createAgentFixture>> | undefined;
+  const f = await createAgentFixture(t, {
+    maxConcurrentTabs: 1,
+    beforeAction: async (ctx) => {
+      if (ctx.action === 'open') {
+        guardCalls++;
+        if (onBeforeOpenHook) {
+          const hook = onBeforeOpenHook;
+          onBeforeOpenHook = undefined;
+          await hook();
+        }
+        if (!allowOpen) throw new Error('open denied by policy');
+      }
+    },
+  });
+  fixtureRef = f;
+
+  f.chrome.handle('Page.createIsolatedWorld', async (_params, cmd) => {
+    if (onDestWorldHook && cmd.sessionId) {
+      await onDestWorldHook(cmd.sessionId);
+    }
+    return { executionContextId: 55 };
+  });
+  f.chrome.handle('Network.setBypassServiceWorker', () => undefined);
+  f.chrome.handle('Fetch.enable', () => undefined);
+  f.chrome.handle('Fetch.disable', () => undefined);
+  f.chrome.handle('Fetch.fulfillRequest', () => undefined);
+  f.chrome.handle('Fetch.failRequest', () => undefined);
+  f.chrome.handle('Page.navigate', async (params, cmd) => {
+    const url = String((params as { url?: string }).url ?? '');
+    if (onTempOriginNavHook && url === 'https://erp.example.test/') {
+      const hook = onTempOriginNavHook;
+      onTempOriginNavHook = undefined;
+      await hook(url);
+    }
+    return f.chrome.commitNavigation(cmd.sessionId!, url);
+  });
+  f.chrome.handle('Runtime.callFunctionOn', (params, cmd) => {
+    const p = params as {
+      functionDeclaration?: string;
+      arguments?: Array<{
+        value?: { kind?: string; origin?: string; values?: Record<string, string> };
+      }>;
+    };
+    const arg = p.arguments?.[0]?.value;
+    if (arg?.kind === 'session' && arg.values === undefined) {
+      storageReads++;
+      if (swapBrowserAfterRead && fixtureRef) {
+        swapBrowserAfterRead = false;
+        // Simulate session reset / browser identity change between Phase 1 and Phase 2!
+        const origIdentity = fixtureRef.session.liveBrowserIdentity.bind(fixtureRef.session);
+        let calls = 0;
+        fixtureRef.session.liveBrowserIdentity = () => {
+          calls++;
+          const base = origIdentity();
+          if (calls >= 2 && base) {
+            return { ...base, sessionId: 'restarted-session-id' };
+          }
+          return base;
+        };
+      }
+      return { result: { type: 'object', value: { ...sourceStorage } } };
+    }
+    if (arg?.kind === 'session' && arg.values !== undefined) {
+      if (failSeedError) {
+        throw new Error('simulated seed failure');
+      }
+      writtenPerSession.set(cmd.sessionId!, { ...arg.values });
+      return { result: { type: 'undefined' } };
+    }
+    return { result: { type: 'undefined' } };
+  });
+
+  // Open source tab t1 on https://erp.example.test/dashboard
+  const t1 = String(
+    reported(
+      await f.tool('browser_navigate', {
+        action: 'open',
+        url: 'https://erp.example.test/dashboard',
+      }),
+    ).tabId,
+  );
+
+  // 1. Happy path at maxConcurrentTabs=1: clones sessionStorage BEFORE real navigation, zero addScriptToEvaluateOnNewDocument!
+  const beforeCmdCount = f.chrome.commands.length;
+  guardCalls = 0;
+  const derivedRes = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/orders/42',
+    cloneSessionStorageFromTabId: t1,
+  });
+  assert.notEqual(derivedRes.isError, true, JSON.stringify(reported(derivedRes)));
+  const derived = reported(derivedRes) as { tabId: string; url: string };
+  assert.equal(derived.url, 'https://erp.example.test/orders/42');
+  assert.equal(guardCalls, 1, 'beforeAction should run exactly once');
+  const derivedSessionId = f.session.tab(derived.tabId).session.id!;
+  assert.deepEqual(writtenPerSession.get(derivedSessionId), {
+    auth_token: secretToken,
+    tenant: 'acme',
+  });
+  // Verify NO Page.addScriptToEvaluateOnNewDocument was ever sent and NO secret leaked in response or event log!
+  const sentMethods = f.chrome.commands.slice(beforeCmdCount).map((c) => c.method);
+  assert.equal(sentMethods.includes('Page.addScriptToEvaluateOnNewDocument'), false);
+  assert.ok(!JSON.stringify(derivedRes).includes(secretToken));
+  assert.ok(!JSON.stringify(f.session.eventLog()).includes(secretToken));
+
+  // Verify seeding navigation happened BEFORE final target URL navigation on the new tab!
+  const navUrls = f.chrome.commands
+    .slice(beforeCmdCount)
+    .filter((c) => c.method === 'Page.navigate' && c.sessionId === derivedSessionId)
+    .map((c) => String((c.params as { url?: string }).url));
+  assert.deepEqual(navUrls, [
+    'https://erp.example.test/',
+    'about:blank',
+    'https://erp.example.test/orders/42',
+  ]);
+
+  // 2. Empty sessionStorage skips visitOrigins completely (direct navigation only).
+  sourceStorage = {};
+  const beforeEmpty = f.chrome.commands.length;
+  const emptyRes = reported(
+    await f.tool('browser_navigate', {
+      action: 'open',
+      url: 'https://erp.example.test/empty',
+      cloneSessionStorageFromTabId: t1,
+    }),
+  ) as { tabId: string };
+  const emptySid = f.session.tab(emptyRes.tabId).session.id!;
+  const emptyNavs = f.chrome.commands
+    .slice(beforeEmpty)
+    .filter((c) => c.method === 'Page.navigate' && c.sessionId === emptySid)
+    .map((c) => String((c.params as { url?: string }).url));
+  assert.deepEqual(emptyNavs, ['https://erp.example.test/empty']);
+  sourceStorage = { auth_token: secretToken };
+
+  // 3. Cross-origin target rejected cleanly before creating any tab.
+  const tabsBeforeCross = f.session.tabs().length;
+  const crossOrigin = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://other-origin.example.test/orders',
+    cloneSessionStorageFromTabId: t1,
+  });
+  assert.equal(crossOrigin.isError, true);
+  assert.match(String(reported(crossOrigin).message), /across origins/);
+  assert.equal(f.session.tabs().length, tabsBeforeCross);
+
+  // 4. beforeAction denial blocks BEFORE reading sessionStorage.
+  allowOpen = false;
+  const denied = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/denied',
+    cloneSessionStorageFromTabId: t1,
+  });
+  assert.equal(denied.isError, true);
+  assert.match(String(reported(denied).message), /open denied by policy/);
+  allowOpen = true;
+
+  // 5. >2 MiB sessionStorage rejected without echoing secret values.
+  sourceStorage = { huge: 'X'.repeat(2 * 1024 * 1024 + 10) };
+  const oversize = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/big',
+    cloneSessionStorageFromTabId: t1,
+  });
+  assert.equal(oversize.isError, true);
+  assert.match(String(reported(oversize).message), /clone limit/);
+  assert.ok(!JSON.stringify(oversize).includes('XXXX'));
+  sourceStorage = { auth_token: secretToken };
+
+  // 6. Seed failure + close failure reports retryable:false (unrecovered resource) and never leaks secret!
+  failSeedError = true;
+  failCloseTarget = true;
+  f.chrome.handle('Target.closeTarget', (params) => {
+    if (failCloseTarget) throw new Error('close refused');
+    const tid = (params as { targetId?: string })?.targetId;
+    if (tid) f.chrome.destroyTarget(tid);
+    return { success: true };
+  });
+  const seedFailed = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/fail-seed',
+    cloneSessionStorageFromTabId: t1,
+  });
+  assert.equal(seedFailed.isError, true);
+  assert.equal(reported(seedFailed).retryable, false);
+  assert.ok(!JSON.stringify(seedFailed).includes(secretToken));
+  failSeedError = false;
+  failCloseTarget = false;
+
+  // 7. Browser/session identity change between Phase 1 and Phase 2 aborts Phase 2 without injecting!
+  swapBrowserAfterRead = true;
+  const swapped = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/after-swap',
+    cloneSessionStorageFromTabId: t1,
+  });
+  assert.equal(swapped.isError, true);
+  assert.match(String(reported(swapped).message), /Browser session or context changed/);
+
+  // 8. Source tab navigating or closing while queued between Phase 1 and Phase 2 aborts open with zero seeding!
+  const tSrc = reported(
+    await f.tool('browser_navigate', { action: 'open', url: 'https://erp.example.test/src-live' }),
+  ).tabId as string;
+  const srcTab = f.session.tab(tSrc);
+  const origRunWithDeadline = f.session.runWithDeadline.bind(f.session);
+  let phase2Action: 'navigate' | 'close' | undefined = 'navigate';
+  f.session.runWithDeadline = async (...args) => {
+    const opts = args[3];
+    if (
+      opts &&
+      typeof opts === 'object' &&
+      'mode' in opts &&
+      opts.mode === 'open' &&
+      phase2Action
+    ) {
+      const action = phase2Action;
+      phase2Action = undefined;
+      if (action === 'navigate') {
+        f.chrome.commitNavigation(srcTab.session.id!, 'https://other.example.test/away');
+        for (let i = 0; i < 100 && srcTab.url !== 'https://other.example.test/away'; i++) {
+          await new Promise((r) => setTimeout(r, 5));
+        }
+      } else {
+        await srcTab.close();
+      }
+    }
+    return origRunWithDeadline(...args);
+  };
+  const seedsBeforeNavRace = writtenPerSession.size;
+  const navRace = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/dest-nav-race',
+    cloneSessionStorageFromTabId: tSrc,
+  });
+  assert.equal(navRace.isError, true);
+  assert.match(String(reported(navRace).message), /navigated while cloning/);
+  assert.equal(writtenPerSession.size, seedsBeforeNavRace);
+
+  // Navigate source back to same origin, then close it right before Phase 2 open.
+  f.chrome.commitNavigation(srcTab.session.id!, 'https://erp.example.test/src-live');
+  for (let i = 0; i < 100 && srcTab.url !== 'https://erp.example.test/src-live'; i++) {
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  phase2Action = 'close';
+  const seedsBeforeCloseRace = writtenPerSession.size;
+  const closeRace = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/dest-close-race',
+    cloneSessionStorageFromTabId: tSrc,
+  });
+  assert.equal(closeRace.isError, true);
+  assert.match(String(reported(closeRace).message), /closed while cloning/);
+  assert.equal(writtenPerSession.size, seedsBeforeCloseRace);
+  f.session.runWithDeadline = origRunWithDeadline;
+
+  // 9. Same-origin cross-document navigation during beforeAction approval aborts BEFORE reading storage!
+  const tApprovalSrc = reported(
+    await f.tool('browser_navigate', { action: 'open', url: 'https://erp.example.test/approval' }),
+  ).tabId as string;
+  const approvalSrcTab = f.session.tab(tApprovalSrc);
+  const readsBeforeApproval = storageReads;
+  const writesBeforeApproval = writtenPerSession.size;
+  onBeforeOpenHook = async () => {
+    const prevCommit = approvalSrcTab.mainFrame.documentCommit;
+    f.chrome.commitNavigation(approvalSrcTab.session.id!, 'https://erp.example.test/replaced');
+    for (let i = 0; i < 100 && approvalSrcTab.mainFrame.documentCommit === prevCommit; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  const approvalNavRace = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/dest-approval',
+    cloneSessionStorageFromTabId: tApprovalSrc,
+  });
+  assert.equal(approvalNavRace.isError, true);
+  assert.match(String(reported(approvalNavRace).message), /navigated while awaiting approval/);
+  assert.equal(storageReads, readsBeforeApproval, 'must not read storage after approval-time nav');
+  assert.equal(writtenPerSession.size, writesBeforeApproval);
+
+  // 10. Source tab closing during visitOrigins temp-document load aborts before setStorage and closes new tab!
+  const tabsBeforeSetupRace = f.session.tabs().length;
+  const writesBeforeSetupRace = writtenPerSession.size;
+  onTempOriginNavHook = async () => {
+    await approvalSrcTab.close();
+  };
+  const setupCloseRace = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/dest-setup',
+    cloneSessionStorageFromTabId: tApprovalSrc,
+  });
+  assert.equal(setupCloseRace.isError, true);
+  assert.match(String(reported(setupCloseRace).message), /closed while cloning/);
+  assert.equal(writtenPerSession.size, writesBeforeSetupRace, 'must abort before writing storage');
+  assert.equal(
+    f.session.tabs().length,
+    tabsBeforeSetupRace - 1,
+    'both closed source and rolled-back destination must be gone',
+  );
+
+  // 11. Source tab navigating or closing during target's Page.createIsolatedWorld aborts in beforeDispatch with zero writes!
+  const tWorldSrc = reported(
+    await f.tool('browser_navigate', { action: 'open', url: 'https://erp.example.test/world-src' }),
+  ).tabId as string;
+  const worldSrcTab = f.session.tab(tWorldSrc);
+
+  // 11a. Same-origin cross-document navigation during target isolated-world creation
+  const tabsBeforeWorldNav = f.session.tabs().length;
+  const writesBeforeWorldNav = writtenPerSession.size;
+  onDestWorldHook = async (sessionId) => {
+    if (sessionId === worldSrcTab.session.id) return;
+    onDestWorldHook = undefined;
+    const prevCommit = worldSrcTab.mainFrame.documentCommit;
+    f.chrome.commitNavigation(worldSrcTab.session.id!, 'https://erp.example.test/world-other');
+    for (let i = 0; i < 100 && worldSrcTab.mainFrame.documentCommit === prevCommit; i++) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+  };
+  const worldNavRace = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/dest-world-nav',
+    cloneSessionStorageFromTabId: tWorldSrc,
+  });
+  assert.equal(worldNavRace.isError, true);
+  assert.match(String(reported(worldNavRace).message), /navigated while cloning/);
+  assert.equal(writtenPerSession.size, writesBeforeWorldNav);
+  assert.equal(f.session.tabs().length, tabsBeforeWorldNav);
+
+  // 11b. Source tab closing during target isolated-world creation
+  const tabsBeforeWorldClose = f.session.tabs().length;
+  const writesBeforeWorldClose = writtenPerSession.size;
+  onDestWorldHook = async (sessionId) => {
+    if (sessionId === worldSrcTab.session.id) return;
+    onDestWorldHook = undefined;
+    await worldSrcTab.close();
+  };
+  const worldCloseRace = await f.tool('browser_navigate', {
+    action: 'open',
+    url: 'https://erp.example.test/dest-world-close',
+    cloneSessionStorageFromTabId: tWorldSrc,
+  });
+  assert.equal(worldCloseRace.isError, true);
+  assert.match(String(reported(worldCloseRace).message), /closed while cloning/);
+  assert.equal(writtenPerSession.size, writesBeforeWorldClose);
+  assert.equal(f.session.tabs().length, tabsBeforeWorldClose - 1);
 });

@@ -490,7 +490,10 @@ export function readElementControlValue(
   el: HTMLElement,
   childTarget?: EditableChildTarget | null,
 ): string | boolean | string[] | null {
-  return readPostEditControlInPage(el, childTarget).value;
+  return readPostEditControlInPage(el, {
+    childTarget: childTarget ?? null,
+    maxPreviewLength: null,
+  }).value;
 }
 withBrowserHelpers(readElementControlValue, [
   resolveEditableChildInPage,
@@ -498,30 +501,69 @@ withBrowserHelpers(readElementControlValue, [
   readPostEditControlInPage,
 ]);
 
+export interface PostEditReadArg {
+  childTarget?: EditableChildTarget | null;
+  expected?: string;
+  /** Preview cap in UTF-16 code units (`500` by default; `null` disables truncation). */
+  maxPreviewLength?: number | null;
+}
+
 export interface PostEditControlState {
   value: string | boolean | string[] | null;
   isProxy: boolean;
+  valueLength?: number;
+  valueTruncated?: boolean;
+  verified?: boolean;
 }
 
 /**
- * Reads an edited control's masked/typed value and whether the resolved target is a virtualized
- * proxy `<textarea>`, resolving child identity and checking `isProxyBufferTextarea()` once.
+ * Reads an edited control's masked/typed value, truncation metadata, optional exact full-value
+ * verification (`expected`), and whether the resolved target is a virtualized proxy `<textarea>`,
+ * resolving child identity and checking `isProxyBufferTextarea()` once.
  */
 export function readPostEditControlInPage(
   el: HTMLElement,
-  childTarget?: EditableChildTarget | null,
+  arg?: EditableChildTarget | PostEditReadArg | null,
 ): PostEditControlState {
+  const hasOptions = Boolean(
+    arg &&
+    typeof arg === 'object' &&
+    ('childTarget' in arg || 'expected' in arg || 'maxPreviewLength' in arg),
+  );
+  const childTarget = hasOptions
+    ? (arg as PostEditReadArg).childTarget
+    : (arg as EditableChildTarget | null | undefined);
+  const expected = hasOptions ? (arg as PostEditReadArg).expected : undefined;
+  const maxPreviewLength =
+    hasOptions && 'maxPreviewLength' in (arg as PostEditReadArg)
+      ? (arg as PostEditReadArg).maxPreviewLength
+      : 500;
   const target = resolveEditableChildInPage(el, childTarget);
   if (!target) return { value: null, isProxy: false };
+  const formatStringValue = (raw: string): PostEditControlState => {
+    const truncated =
+      maxPreviewLength !== null && maxPreviewLength !== undefined && raw.length > maxPreviewLength;
+    return {
+      value: truncated ? raw.slice(0, maxPreviewLength) : raw,
+      isProxy: false,
+      ...(truncated ? { valueTruncated: true, valueLength: raw.length } : {}),
+      ...(expected !== undefined ? { verified: raw === expected } : {}),
+    };
+  };
   if (target instanceof HTMLTextAreaElement) {
     if (isProxyBufferTextarea(target)) return { value: null, isProxy: true };
-    return { value: target.value, isProxy: false };
+    return formatStringValue(target.value);
   }
   if (target instanceof HTMLInputElement) {
     const t = (target.type || 'text').toLowerCase();
-    if (t === 'password') return { value: target.value ? '••••' : '', isProxy: false };
+    if (t === 'password') {
+      return {
+        value: target.value ? '••••' : '',
+        isProxy: false,
+      };
+    }
     if (t === 'checkbox' || t === 'radio') return { value: target.checked, isProxy: false };
-    return { value: target.value, isProxy: false };
+    return formatStringValue(target.value);
   }
   if (target instanceof HTMLSelectElement) {
     return {
@@ -534,7 +576,7 @@ export function readPostEditControlInPage(
     return { value: ariaChecked === 'true', isProxy: false };
   }
   if (target.isContentEditable) {
-    return { value: (target.textContent ?? '').slice(0, 500), isProxy: false };
+    return formatStringValue(target.textContent ?? '');
   }
   return { value: null, isProxy: false };
 }
@@ -994,12 +1036,16 @@ export async function pageFetch({
   init,
   responseType,
   maxBytes,
+  requireOk,
+  rejectContentTypes,
 }: {
   id: string;
   url: string;
   init: Record<string, unknown>;
   responseType: string;
   maxBytes: number;
+  requireOk?: boolean;
+  rejectContentTypes?: string[];
 }): Promise<{
   url: string;
   status: number;
@@ -1008,6 +1054,8 @@ export async function pageFetch({
   redirected: boolean;
   type: string;
   headers: Record<string, string>;
+  mediaType?: string;
+  rejectedContentType?: string;
   body: unknown;
 }> {
   const registry = ((
@@ -1017,6 +1065,49 @@ export async function pageFetch({
   registry.set(id, controller);
   try {
     const response = await fetch(url, { ...init, signal: controller.signal } as RequestInit);
+    const headers = Object.fromEntries(response.headers);
+    const rawContentType = response.headers.get('content-type') || '';
+    const mediaType = rawContentType.split(';')[0]?.trim().toLowerCase() || '';
+    if (requireOk && !response.ok) {
+      try {
+        await response.body?.cancel?.();
+      } catch {}
+      return {
+        url: response.url,
+        status: response.status,
+        statusText: response.statusText,
+        ok: response.ok,
+        redirected: response.redirected,
+        type: response.type,
+        headers,
+        mediaType,
+        body: null,
+      };
+    }
+    if (
+      mediaType &&
+      Array.isArray(rejectContentTypes) &&
+      rejectContentTypes.some(
+        (pat) =>
+          pat === mediaType || (pat.endsWith('/*') && mediaType.startsWith(pat.slice(0, -1))),
+      )
+    ) {
+      try {
+        await response.body?.cancel?.();
+      } catch {}
+      return {
+        url: response.url,
+        status: response.status,
+        statusText: response.statusText,
+        ok: response.ok,
+        redirected: response.redirected,
+        type: response.type,
+        headers,
+        mediaType,
+        rejectedContentType: mediaType,
+        body: null,
+      };
+    }
     const chunks: Uint8Array[] = [];
     let size = 0;
     const reader = response.body?.getReader();
@@ -1054,7 +1145,7 @@ export async function pageFetch({
       ok: response.ok,
       redirected: response.redirected,
       type: response.type,
-      headers: Object.fromEntries(response.headers),
+      headers,
       body,
     };
   } finally {
@@ -1081,12 +1172,14 @@ export async function pageFetchBlob({
   init,
   maxBytes,
   requireOk,
+  rejectContentTypes,
 }: {
   id: string;
   url: string;
   init: Record<string, unknown>;
   maxBytes: number;
   requireOk: boolean;
+  rejectContentTypes?: string[];
 }): Promise<{
   url: string;
   status: number;
@@ -1096,6 +1189,7 @@ export async function pageFetchBlob({
   type: string;
   headers: Record<string, string>;
   mediaType: string;
+  rejectedContentType?: string;
   size: number;
   kind: 'none' | 'blob' | 'buffer';
   data: Blob | Uint8Array | null;
@@ -1125,6 +1219,21 @@ export async function pageFetchBlob({
         await response.body?.cancel?.();
       } catch {}
       return { ...base, size: 0, kind: 'none', data: null };
+    }
+    const normalizedType = mediaType.toLowerCase();
+    if (
+      normalizedType &&
+      Array.isArray(rejectContentTypes) &&
+      rejectContentTypes.some(
+        (pat) =>
+          pat === normalizedType ||
+          (pat.endsWith('/*') && normalizedType.startsWith(pat.slice(0, -1))),
+      )
+    ) {
+      try {
+        await response.body?.cancel?.();
+      } catch {}
+      return { ...base, rejectedContentType: normalizedType, size: 0, kind: 'none', data: null };
     }
     const chunks: Uint8Array[] = [];
     let size = 0;

@@ -179,7 +179,7 @@ export function renderSnapshot(snapshot: Snapshot): string {
       }),
     );
   }
-  const others = snapshot.frames.filter((f) => f.frameId !== snapshot.frameId);
+  const others = (snapshot.frames ?? []).filter((f) => f.frameId !== snapshot.frameId);
   if (snapshot.landmarks?.length && !snapshot.offset) {
     const parts = snapshot.landmarks.map((lm) => {
       const name = lm.name ? ` ${quote(lm.name)}` : '';

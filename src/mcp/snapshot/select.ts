@@ -691,3 +691,84 @@ export function axSubtreeContainsText(
   }
   return false;
 }
+
+const MODAL_SKIP_VALUE_ROLES = new Set([
+  'textbox',
+  'searchbox',
+  'combobox',
+  'spinbutton',
+  'slider',
+  'listbox',
+  'option',
+]);
+const MAX_MODAL_SUMMARY_NODES = 500;
+const MAX_MODAL_SUMMARY_TEXT = 500;
+const MAX_MODAL_SUMMARY_BUTTONS = 12;
+
+/**
+ * Bounded in-memory extraction of compact modal body text and button nodes from the same AX tree
+ * capture used by `probeActiveModal` (never reads input values or issues extra CDP requests).
+ */
+export function extractActiveModalDetails(
+  nodesById: ReadonlyMap<string, AXNode>,
+  root: AXNode,
+): {
+  text?: string;
+  buttons: Array<{ node: AXNode; name: string; focused: boolean; disabled: boolean }>;
+} {
+  const rootName = normalizeText(String(root.name?.value ?? ''));
+  const seen = new Set<string>();
+  const stack: AXNode[] = [root];
+  const textParts: string[] = [];
+  const buttons: Array<{ node: AXNode; name: string; focused: boolean; disabled: boolean }> = [];
+  let visited = 0;
+  let textLen = 0;
+
+  while (stack.length > 0 && visited < MAX_MODAL_SUMMARY_NODES) {
+    const cur = stack.pop()!;
+    if (seen.has(cur.nodeId)) continue;
+    seen.add(cur.nodeId);
+    if (isHiddenIgnored(cur)) continue;
+    visited++;
+
+    const role = String(cur.role?.value ?? '');
+    if (!cur.ignored) {
+      if (MODAL_SKIP_VALUE_ROLES.has(role)) continue;
+      if (role === 'button') {
+        if (buttons.length < MAX_MODAL_SUMMARY_BUTTONS) {
+          buttons.push({
+            node: cur,
+            name: normalizeText(String(cur.name?.value ?? '')).slice(0, 200),
+            focused: axProperty(cur, 'focused') === true,
+            disabled: axProperty(cur, 'disabled') === true,
+          });
+        }
+        continue;
+      }
+      if (role === 'StaticText' && textLen <= MAX_MODAL_SUMMARY_TEXT) {
+        const piece = normalizeText(String(cur.name?.value ?? ''));
+        if (piece && !(textParts.length === 0 && rootName && piece === rootName)) {
+          textParts.push(piece);
+          textLen += piece.length + (textParts.length > 1 ? 1 : 0);
+        }
+      }
+    }
+
+    const children = cur.childIds ?? [];
+    for (let i = children.length - 1; i >= 0; i--) {
+      const child = nodesById.get(children[i]!);
+      if (child && !seen.has(child.nodeId)) stack.push(child);
+    }
+  }
+
+  let rawText = normalizeText(textParts.join(' '));
+  if (!rawText) {
+    const rootDesc = normalizeText(String(root.description?.value ?? ''));
+    if (rootDesc && rootDesc !== rootName) rawText = rootDesc;
+  }
+  const text =
+    rawText.length > MAX_MODAL_SUMMARY_TEXT
+      ? `${rawText.slice(0, MAX_MODAL_SUMMARY_TEXT - 1).trimEnd()}…`
+      : rawText || undefined;
+  return { ...(text ? { text } : {}), buttons };
+}

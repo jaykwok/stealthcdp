@@ -15,6 +15,7 @@ import { MAX_STREAM_ARTIFACT_BYTES } from '../scripts.ts';
 import type { BrowserMcpSession } from '../session.ts';
 import {
   MAX_ROLE_FILTERS,
+  MAX_SNAPSHOT_VALUE_CHARS,
   parseSnapshotFilterOverrides,
   parseSnapshotRoot,
   type NormalizedFilterOverrides,
@@ -81,12 +82,10 @@ export const tabTagSchema = z
 
 export const waitUntilSchema = z
   .enum(['commit', 'domcontentloaded', 'load', 'networkidle'])
-  .default('load')
-  .describe('Navigation milestone; networkidle waits for 500 ms without network requests');
+  .default('load');
 
 export const waitForEnum = z.enum(['none', 'auto', 'settle', 'load']);
-export const waitForDesc =
-  'After acting: auto waits briefly for navigation; settle also waits for SPA DOM/resource quiet; load expects navigation; none returns immediately';
+export const waitForDesc = 'Post-action wait: none, auto, settle (SPA quiet), or load';
 
 export const snapshotModeEnum = z.enum(['interactive', 'viewport', 'full', 'diff']);
 
@@ -97,11 +96,16 @@ export const snapshotRoleListSchema = z
 
 export const snapshotRootCssSchema = z.string().min(1).max(2000);
 
+export const snapshotMaxValueLengthSchema = z.number().int().min(0).max(MAX_SNAPSHOT_VALUE_CHARS);
+
 const snapshotConfigBase = {
   mode: snapshotModeEnum.optional(),
   rootCss: snapshotRootCssSchema.optional(),
   excludeDisabled: z.boolean().optional(),
   excludeReadonly: z.boolean().optional(),
+  excludeOffscreen: z.boolean().optional(),
+  maxValueLength: snapshotMaxValueLengthSchema.optional(),
+  includeFrameList: z.boolean().optional(),
   roles: snapshotRoleListSchema.optional(),
   excludeRoles: snapshotRoleListSchema.optional(),
   limit: z.number().int().min(1).max(500).optional(),
@@ -118,9 +122,7 @@ export const actSnapshotSchema = z
     }),
   ])
   .default(false)
-  .describe(
-    'Follow-up snapshot: bool or {mode?,root?("activeDialog"|ref),rootCss?,excludeDisabled?,excludeReadonly?,roles?,excludeRoles?,limit?,frameId?,frame?}',
-  );
+  .describe('Post-action snapshot (bool or options object; root supports "activeDialog"|ref)');
 
 export const modalSnapshotSchema = z
   .union([
@@ -131,9 +133,7 @@ export const modalSnapshotSchema = z
     }),
   ])
   .default(false)
-  .describe(
-    'Follow-up snapshot: bool or {mode?,root?("activeDialog"),rootCss?,excludeDisabled?,excludeReadonly?,roles?,excludeRoles?,limit?,frameId?,frame?}',
-  );
+  .describe('Follow-up snapshot (bool or options object; root supports "activeDialog")');
 
 export type SnapshotArg =
   | boolean
@@ -143,6 +143,9 @@ export type SnapshotArg =
       rootCss?: string;
       excludeDisabled?: boolean;
       excludeReadonly?: boolean;
+      excludeOffscreen?: boolean;
+      maxValueLength?: number;
+      includeFrameList?: boolean;
       roles?: readonly string[];
       excludeRoles?: readonly string[];
       limit?: number;
@@ -155,6 +158,7 @@ export interface NormalizedSnapshotRequest {
   readonly mode: SnapshotMode;
   readonly root?: SnapshotRoot;
   readonly filters?: NormalizedFilterOverrides;
+  readonly includeFrameList?: boolean;
   readonly limit?: number;
   readonly frameTarget?: SnapshotFrameTarget;
 }
@@ -179,6 +183,7 @@ export function normalizeSnapshotArg(
     mode: input.mode ?? 'interactive',
     ...(root ? { root } : {}),
     ...(hasFilters ? { filters } : {}),
+    ...(input.includeFrameList !== undefined ? { includeFrameList: input.includeFrameList } : {}),
     ...(input.limit !== undefined ? { limit: input.limit } : {}),
     ...(hasFrameTarget ? { frameTarget } : {}),
   };

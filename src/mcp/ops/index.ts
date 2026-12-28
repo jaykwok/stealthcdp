@@ -13,6 +13,7 @@ export {
   scriptArgSchema,
   scriptFileSchema,
   scriptSourceSchema,
+  snapshotMaxValueLengthSchema,
   snapshotModeEnum,
   snapshotRoleListSchema,
   snapshotRootCssSchema,
@@ -30,12 +31,15 @@ export {
 } from './schemas.ts';
 export { attachSnapshot, opSnapshot, validateSnapshotArgs } from './snapshot.ts';
 export {
+  assertClonedSessionSourceCurrent,
   opCloseBrowser,
   opCloseTab,
   opDialog,
   opNavigate,
+  readSessionStorageForClone,
   validateCloseTabArgs,
   validateNavigateArgs,
+  type ClonedSessionStorage,
 } from './navigate.ts';
 export {
   opFind,

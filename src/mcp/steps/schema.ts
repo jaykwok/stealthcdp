@@ -161,6 +161,7 @@ export function buildSingleStepSchema(allowUpload: boolean) {
     target: locatorSchema.optional(),
     frameId: frameIdSchema,
     frame: frameLocatorSchema.optional(),
+    optional: z.boolean().optional(),
     clearStrategy: z.enum(['auto', 'dom', 'shortcut']).optional(),
     cadence: cadenceSchema.optional(),
     submit: z.boolean().optional(),
@@ -200,6 +201,7 @@ export function buildSingleStepSchema(allowUpload: boolean) {
       target: locatorSchema.optional(),
       frameId: frameIdSchema,
       frame: frameLocatorSchema.optional(),
+      optional: z.boolean().optional(),
       button: z.enum(['left', 'right', 'middle']).optional(),
       clickCount: z.number().int().min(1).max(3).optional(),
       modifiers: modifiersSchema,
@@ -238,6 +240,7 @@ export function buildSingleStepSchema(allowUpload: boolean) {
       target: locatorSchema.optional(),
       frameId: frameIdSchema,
       frame: frameLocatorSchema.optional(),
+      optional: z.boolean().optional(),
       values: z.array(z.string().max(1000)).min(1).max(50),
     }),
     z.strictObject({
@@ -246,6 +249,7 @@ export function buildSingleStepSchema(allowUpload: boolean) {
       target: locatorSchema.optional(),
       frameId: frameIdSchema,
       frame: frameLocatorSchema.optional(),
+      optional: z.boolean().optional(),
       checked: z.boolean().optional(),
     }),
     z.strictObject({
@@ -304,11 +308,17 @@ function validateRefOrTargetStep(step: {
   target?: LocatorInput;
   frameId?: string;
   frame?: FrameLocatorInput;
+  optional?: boolean;
 }): void {
   if ((step.ref === undefined) === (step.target === undefined)) {
     throw new TypeError(`${step.action} requires exactly one of "ref" or "target"`);
   }
   if (step.ref !== undefined) {
+    if (step.optional === true) {
+      throw new TypeError(
+        `${step.action} with optional: true requires a dynamic "target", not "ref"`,
+      );
+    }
     if (step.frameId !== undefined || step.frame !== undefined) {
       const [refEx, targetEx] = REF_FRAME_EXAMPLES[step.action] ?? [
         `{"action":"${step.action}","ref":"e1"}`,

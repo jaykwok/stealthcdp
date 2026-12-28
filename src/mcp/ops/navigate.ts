@@ -9,7 +9,7 @@ import {
 import type { Frame } from '../../page/frames.ts';
 import type { Tab } from '../../page/tab.ts';
 import { withSentHook } from '../../protocol/connection.ts';
-import { bounded, type WaitOptions } from '../../utils.ts';
+import { bounded, httpOrigin, type WaitOptions } from '../../utils.ts';
 import {
   normalizeCondition,
   waitForDocumentCondition,
@@ -52,8 +52,12 @@ export type NavigateArgs = {
   url?: string;
   background?: boolean;
   tag?: string | null;
+  uniqueTag?: boolean;
+  expectedPreviousTabId?: string;
+  expectedSessionId?: string;
   protected?: boolean;
   ephemeral?: 'connection';
+  cloneSessionStorageFromTabId?: string;
   waitUntil: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
   reloadIfSameDocument?: boolean;
   expect?: ConditionInput;
@@ -68,8 +72,12 @@ export function validateNavigateArgs(args: {
   background?: boolean;
   reloadIfSameDocument?: boolean;
   tag?: string | null;
+  uniqueTag?: boolean;
+  expectedPreviousTabId?: string;
+  expectedSessionId?: string;
   protected?: boolean;
   ephemeral?: 'connection';
+  cloneSessionStorageFromTabId?: string;
   expect?: ConditionInput;
   snapshot?: SnapshotArg;
 }): {
@@ -98,12 +106,49 @@ export function validateNavigateArgs(args: {
       throw new TypeError('ephemeral="connection" cannot be combined with protected=true');
     }
   }
+  if (args.cloneSessionStorageFromTabId !== undefined) {
+    if (args.action !== 'open') {
+      throw new TypeError('cloneSessionStorageFromTabId is only supported with action="open"');
+    }
+    if (!args.cloneSessionStorageFromTabId || args.cloneSessionStorageFromTabId === 'active') {
+      throw new TypeError(
+        'cloneSessionStorageFromTabId requires an explicit tabId such as "t1", not "active"',
+      );
+    }
+    if (!args.url || args.url === 'about:blank') {
+      throw new TypeError(
+        'cloneSessionStorageFromTabId requires an explicit same-origin HTTP(S) url',
+      );
+    }
+  }
   if (
-    (args.tag !== undefined || args.protected !== undefined) &&
+    (args.tag !== undefined ||
+      args.protected !== undefined ||
+      args.uniqueTag !== undefined ||
+      args.expectedPreviousTabId !== undefined ||
+      args.expectedSessionId !== undefined) &&
     args.action !== 'open' &&
     args.action !== 'tab_meta'
   ) {
-    throw new TypeError('tag and protected are only supported with action="open" or "tab_meta"');
+    throw new TypeError(
+      'tag, protected, uniqueTag, expectedPreviousTabId, and expectedSessionId are only supported with action="open" or "tab_meta"',
+    );
+  }
+  if (args.uniqueTag === true && typeof args.tag !== 'string') {
+    throw new TypeError('uniqueTag: true requires a non-empty string "tag"');
+  }
+  if (args.expectedPreviousTabId !== undefined) {
+    if (args.uniqueTag !== true) {
+      throw new TypeError('expectedPreviousTabId requires uniqueTag: true');
+    }
+    if (!args.expectedPreviousTabId || args.expectedPreviousTabId === 'active') {
+      throw new TypeError(
+        'expectedPreviousTabId requires an explicit tabId such as "t1", not "active"',
+      );
+    }
+  }
+  if (args.expectedSessionId !== undefined && args.uniqueTag !== true) {
+    throw new TypeError('expectedSessionId requires uniqueTag: true');
   }
   if (args.action === 'tab_meta') {
     if (!args.tabId || args.tabId === 'active') {
@@ -135,6 +180,198 @@ export function validateNavigateArgs(args: {
   };
 }
 
+const MAX_CLONE_SESSION_STORAGE_BYTES = 2 * 1024 * 1024;
+
+export interface ClonedSessionStorage {
+  readonly origin: string;
+  readonly values: Record<string, string>;
+  readonly sourceTab: Tab;
+  readonly sourceAlias: string;
+  readonly sourceFrame: Frame;
+  readonly sourceGeneration: number;
+  readonly sourceDocumentCommit: number;
+  readonly identity: {
+    readonly sessionId: string;
+    readonly browser: object;
+    readonly context: NonNullable<Tab['context']>;
+  };
+}
+
+/**
+ * Re-verifies that the live `(sessionId, browser, context)` and the source tab's liveness,
+ * dialog-free state, and same-origin document identity remain unchanged since Phase 1.
+ */
+export function assertClonedSessionSourceCurrent(
+  session: McpOpsContext['session'],
+  captured: ClonedSessionStorage,
+): void {
+  const current = session.liveBrowserIdentity();
+  if (
+    !current ||
+    current.sessionId !== captured.identity.sessionId ||
+    current.browser !== captured.identity.browser ||
+    current.context !== captured.identity.context
+  ) {
+    throw new DisconnectedError(
+      'Browser session or context changed while cloning sessionStorage; open aborted',
+    );
+  }
+  const { sourceTab, sourceAlias } = captured;
+  if (sourceTab.closed || !session.tabs().includes(sourceTab)) {
+    throw new DisconnectedError(
+      `Source tab "${sourceAlias}" closed while cloning sessionStorage; open aborted`,
+    );
+  }
+  if (sourceTab.crashed) {
+    throw new DisconnectedError(
+      `Source tab "${sourceAlias}" crashed while cloning sessionStorage; open aborted`,
+    );
+  }
+  if (session.dialog(sourceTab.id)) {
+    throw new ActionabilityError(
+      `Cannot clone sessionStorage while source tab "${sourceAlias}" has an open JavaScript dialog`,
+    );
+  }
+  if (
+    sourceTab.mainFrame !== captured.sourceFrame ||
+    sourceTab.mainFrame.generation !== captured.sourceGeneration ||
+    sourceTab.mainFrame.documentCommit !== captured.sourceDocumentCommit ||
+    httpOrigin(sourceTab.url) !== captured.origin
+  ) {
+    throw new ActionabilityError(
+      `Source tab "${sourceAlias}" navigated while cloning sessionStorage; open aborted`,
+    );
+  }
+}
+
+/**
+ * Phase-1 reader for `cloneSessionStorageFromTabId`: validates same-session, same-context,
+ * strict same-origin liveness, runs `beforeAction` approval BEFORE touching storage, and reads
+ * `sessionStorage` purely in memory within the 2 MiB bound (never echoing values into results,
+ * logs, or errors).
+ */
+export async function readSessionStorageForClone(
+  ops: McpOpsContext,
+  args: NavigateArgs,
+  signal: AbortSignal,
+  exec: ToolExecution,
+): Promise<ClonedSessionStorage> {
+  const { session, guardAction } = ops;
+  const targetOrigin = httpOrigin(args.url ?? '');
+  if (!targetOrigin) {
+    throw new TypeError(
+      'cloneSessionStorageFromTabId requires an explicit same-origin HTTP(S) url',
+    );
+  }
+  const sourceTab = await exec.boundedSignal(
+    (resolveSignal) => session.resolveTab(args.cloneSessionStorageFromTabId, resolveSignal),
+    'Resolving source tab',
+    signal,
+  );
+  const sourceAlias = session.tabAlias(sourceTab.id);
+  const assertSourceReady = () => {
+    if (sourceTab.closed) {
+      throw new DisconnectedError(`Source tab "${sourceAlias}" is closed`);
+    }
+    if (sourceTab.crashed) {
+      throw new DisconnectedError(`Source tab "${sourceAlias}" crashed`);
+    }
+    if (session.dialog(sourceTab.id)) {
+      throw new ActionabilityError(
+        `Cannot clone sessionStorage while source tab "${sourceAlias}" has an open JavaScript dialog`,
+      );
+    }
+    const identity = session.liveBrowserIdentity();
+    if (!identity || sourceTab.context !== identity.context) {
+      throw new DisconnectedError(
+        `Source tab "${sourceAlias}" does not belong to the active browser context`,
+      );
+    }
+    const sourceOrigin = httpOrigin(sourceTab.url);
+    if (!sourceOrigin || sourceOrigin !== targetOrigin) {
+      throw new ActionabilityError(
+        `Cannot clone sessionStorage across origins: source tab "${sourceAlias}" is on ${sourceOrigin ?? 'non-HTTP(S)'}, target url is on ${targetOrigin}`,
+      );
+    }
+    return identity;
+  };
+  const initialIdentity = assertSourceReady();
+  const initialFrame = sourceTab.mainFrame;
+  const initialGeneration = initialFrame.generation;
+  const initialDocumentCommit = initialFrame.documentCommit;
+  if (args.uniqueTag === true) {
+    session.checkUniqueTag({
+      action: 'open',
+      tag: args.tag!,
+      expectedPreviousTabId: args.expectedPreviousTabId,
+      expectedSessionId: args.expectedSessionId,
+    });
+  }
+  await exec.guard(
+    guardAction,
+    { action: 'open', tabId: sourceAlias, tab: sourceTab, args },
+    signal,
+  );
+  const postGuardIdentity = assertSourceReady();
+  if (
+    postGuardIdentity.sessionId !== initialIdentity.sessionId ||
+    postGuardIdentity.browser !== initialIdentity.browser ||
+    postGuardIdentity.context !== initialIdentity.context
+  ) {
+    throw new DisconnectedError(
+      'Browser session or context changed while awaiting approval to clone sessionStorage',
+    );
+  }
+  if (
+    sourceTab.mainFrame !== initialFrame ||
+    sourceTab.mainFrame.generation !== initialGeneration ||
+    sourceTab.mainFrame.documentCommit !== initialDocumentCommit
+  ) {
+    throw new ActionabilityError(
+      `Source tab "${sourceAlias}" navigated while awaiting approval to clone sessionStorage`,
+    );
+  }
+  const values = await initialFrame.storage('session', targetOrigin, exec.remaining(signal));
+  let totalBytes = 0;
+  for (const [k, v] of Object.entries(values)) {
+    totalBytes += Buffer.byteLength(k, 'utf8') + Buffer.byteLength(v, 'utf8');
+    if (totalBytes > MAX_CLONE_SESSION_STORAGE_BYTES) {
+      throw new RangeError(
+        `Source tab "${sourceAlias}" sessionStorage exceeds the ${MAX_CLONE_SESSION_STORAGE_BYTES}-byte clone limit`,
+      );
+    }
+  }
+  const finalIdentity = assertSourceReady();
+  if (
+    finalIdentity.sessionId !== initialIdentity.sessionId ||
+    finalIdentity.browser !== initialIdentity.browser ||
+    finalIdentity.context !== initialIdentity.context
+  ) {
+    throw new DisconnectedError(
+      'Browser session or context changed while reading source sessionStorage',
+    );
+  }
+  if (
+    sourceTab.mainFrame !== initialFrame ||
+    sourceTab.mainFrame.generation !== initialGeneration ||
+    sourceTab.mainFrame.documentCommit !== initialDocumentCommit
+  ) {
+    throw new ActionabilityError(
+      `Source tab "${sourceAlias}" navigated while reading sessionStorage`,
+    );
+  }
+  return {
+    origin: targetOrigin,
+    values,
+    sourceTab,
+    sourceAlias,
+    sourceFrame: initialFrame,
+    sourceGeneration: initialGeneration,
+    sourceDocumentCommit: initialDocumentCommit,
+    identity: finalIdentity,
+  };
+}
+
 export async function opNavigate(
   ops: McpOpsContext,
   args: NavigateArgs,
@@ -144,6 +381,8 @@ export async function opNavigate(
     openGuarded?: boolean;
     browserRecovered?: boolean;
     validated?: ReturnType<typeof validateNavigateArgs>;
+    assertOpenIdentity?: () => void;
+    prepareTab?: (tab: Tab, step: () => WaitOptions) => Promise<void>;
   },
 ): Promise<CallToolResult> {
   const { session, guardAction } = ops;
@@ -241,22 +480,81 @@ export async function opNavigate(
           'ephemeral="connection" requires a persistent socket or stdio connection',
         );
       }
+      if (args.uniqueTag === true) {
+        session.checkUniqueTag({
+          action: 'open',
+          tag: args.tag!,
+          expectedPreviousTabId: args.expectedPreviousTabId,
+          expectedSessionId: args.expectedSessionId,
+        });
+      }
       if (!options?.openGuarded) await guardNav({ action: 'open', args });
+      if (args.uniqueTag === true) {
+        session.checkUniqueTag({
+          action: 'open',
+          tag: args.tag!,
+          expectedPreviousTabId: args.expectedPreviousTabId,
+          expectedSessionId: args.expectedSessionId,
+        });
+      }
+      options?.assertOpenIdentity?.();
       const tab = await runNav(undefined, (navWait) =>
         session.newTab(signal, targetUrl, {
           waitUntil: args.waitUntil,
           ...(args.background ? { background: true } : {}),
-          ...(typeof args.tag === 'string' ? { tag: args.tag } : {}),
+          ...(typeof args.tag === 'string' && args.uniqueTag !== true ? { tag: args.tag } : {}),
           ...(args.protected !== undefined ? { protected: args.protected } : {}),
           ...(args.ephemeral === 'connection' ? { ephemeralScopeId: ops.connectionId } : {}),
+          ...(ops.connectionId !== undefined ? { creatorConnectionId: ops.connectionId } : {}),
+          ...(options?.prepareTab ? { prepareTab: options.prepareTab } : {}),
           onUnrecoveredClose: () => ledger.markUnrecoveredResource(),
           ...navWait,
         }),
       );
+      let clearedTagFrom: string[] | undefined;
+      if (args.uniqueTag === true) {
+        try {
+          ({ clearedTagFrom } = session.commitUniqueTag(
+            tab.id,
+            { tag: args.tag! },
+            {
+              action: 'open',
+              expectedPreviousTabId: args.expectedPreviousTabId,
+              expectedSessionId: args.expectedSessionId,
+            },
+          ));
+        } catch (commitError) {
+          let closeConfirmed = tab.closed;
+          if (!closeConfirmed) {
+            try {
+              const closing = tab.close();
+              session.holdTab(tab.id, closing);
+              await bounded(closing, exec.remaining(signal), 'Closing uncommitted tab');
+              closeConfirmed = true;
+            } catch {
+              if (tab.closed) closeConfirmed = true;
+            }
+          }
+          if (!closeConfirmed) {
+            ledger.markUnrecoveredResource();
+            throw new EnrichedStepError(
+              commitError instanceof EnrichedStepError ? commitError.inner : commitError,
+              {
+                ...(commitError instanceof EnrichedStepError ? commitError.extra : {}),
+                ...ledger.errorFields({
+                  hint: 'Unique tag commit conflicted and the newly opened tab could not be confirmed closed; inspect open tabs.',
+                }),
+              },
+            );
+          }
+          throw commitError;
+        }
+      }
       return await finishWithExpect(
         tab,
         {
           sessionId: session.sessionId,
+          ...(clearedTagFrom ? { clearedTagFrom } : {}),
           ...(options?.browserRecovered ? { browserRecovered: true } : {}),
         },
         true,
@@ -265,6 +563,15 @@ export async function opNavigate(
     case 'tab_meta': {
       const tab = await resolveNavTab();
       const alias = session.tabAlias(tab.id);
+      if (args.uniqueTag === true) {
+        session.checkUniqueTag({
+          action: 'tab_meta',
+          tag: args.tag!,
+          targetRawTabId: tab.id,
+          expectedPreviousTabId: args.expectedPreviousTabId,
+          expectedSessionId: args.expectedSessionId,
+        });
+      }
       await guardNav({ action: 'tab_meta', tabId: alias, tab, args });
       if (tab.closed) throw new DisconnectedError(`Tab "${alias}" is closed`);
       if (args.protected === true && session.isEphemeralTab(tab.id)) {
@@ -272,12 +579,29 @@ export async function opNavigate(
           `Tab "${alias}" is connection-ephemeral and cannot be marked protected: true`,
         );
       }
-      session.setTabMeta(tab.id, {
-        ...(args.tag !== undefined ? { tag: args.tag } : {}),
-        ...(args.protected !== undefined ? { protected: args.protected } : {}),
-      });
+      let clearedTagFrom: string[] | undefined;
+      if (args.uniqueTag === true) {
+        ({ clearedTagFrom } = session.commitUniqueTag(
+          tab.id,
+          {
+            tag: args.tag!,
+            ...(args.protected !== undefined ? { protected: args.protected } : {}),
+          },
+          {
+            action: 'tab_meta',
+            expectedPreviousTabId: args.expectedPreviousTabId,
+            expectedSessionId: args.expectedSessionId,
+          },
+        ));
+      } else {
+        session.setTabMeta(tab.id, {
+          ...(args.tag !== undefined ? { tag: args.tag } : {}),
+          ...(args.protected !== undefined ? { protected: args.protected } : {}),
+        });
+      }
       return result({
         sessionId: session.sessionId,
+        ...(clearedTagFrom ? { clearedTagFrom } : {}),
         ...session.tabInfo(tab, 'compact'),
       });
     }

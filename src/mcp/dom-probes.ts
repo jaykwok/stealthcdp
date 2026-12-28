@@ -31,10 +31,12 @@ import type {
 import type { RefMeta } from './registry.ts';
 import {
   axSubtreeContainsText,
+  extractActiveModalDetails,
   frameGeometry,
   selectActiveDialogNode,
+  type ActiveModalSummary,
   type FrameGeometry,
-  type SnapshotLandmark,
+  type ModalButtonSummary,
 } from './snapshot/index.ts';
 
 export interface DomProbeHost {
@@ -246,7 +248,7 @@ export async function probeActiveModal(
   frameTarget: string | FrameTarget | undefined,
   needleLower: string | undefined,
   wait: WaitOptions,
-): Promise<{ modal: SnapshotLandmark; frameId: string } | undefined> {
+): Promise<{ modal: ActiveModalSummary; frameId: string } | undefined> {
   const frame =
     typeof frameTarget === 'string'
       ? host.frame(tabId, frameTarget)
@@ -319,7 +321,19 @@ export async function probeActiveModal(
   step();
   const role = String(picked.node.role?.value ?? '');
   const dlgName = String(picked.node.name?.value ?? '').slice(0, 200);
-  const modal: SnapshotLandmark = {
+  const details = extractActiveModalDetails(picked.nodesById, picked.node);
+  const buttons: ModalButtonSummary[] = details.buttons.map((btn) => ({
+    ref: btn.node.backendDOMNodeId
+      ? host.addRef(new Element(frame, btn.node.backendDOMNodeId, generation, session), {
+          role: 'button',
+          name: btn.name,
+        })
+      : null,
+    name: btn.name,
+    focused: btn.focused,
+    ...(btn.disabled ? { disabled: true } : {}),
+  }));
+  const modal: ActiveModalSummary = {
     ref: picked.node.backendDOMNodeId
       ? host.addRef(new Element(frame, picked.node.backendDOMNodeId, generation, session), {
           role,
@@ -329,6 +343,8 @@ export async function probeActiveModal(
     role,
     name: dlgName,
     ...(picked.offscreen ? { offscreen: true } : {}),
+    ...(details.text ? { text: details.text } : {}),
+    buttons,
   };
   return { modal, frameId: host.frameAlias(frame.id) };
 }

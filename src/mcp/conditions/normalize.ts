@@ -82,6 +82,11 @@ function validateMatchStepReference(
       `${label} (${matchStepIndex}) must reference an earlier "fill" or "type" (with replace: true and ref) step (e.g. {"action":"wait","matchStepIndex":0,"stableMs":300})`,
     );
   }
+  if (prior.optional === true) {
+    throw new TypeError(
+      `${label} (${matchStepIndex}) cannot reference an optional step (step ${matchStepIndex} may be skipped)`,
+    );
+  }
   if (explicitRef !== undefined && typeof prior.ref === 'string' && prior.ref !== explicitRef) {
     throw new TypeError(
       `${label} (${matchStepIndex}) targets ref ${prior.ref}, which conflicts with ref ${explicitRef}`,

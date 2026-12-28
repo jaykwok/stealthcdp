@@ -9,6 +9,7 @@ import type {
   SnapshotQuery,
   SnapshotRoot,
 } from './types.ts';
+import { DEFAULT_SNAPSHOT_MAX_VALUE_CHARS, MAX_SNAPSHOT_VALUE_CHARS } from './values.ts';
 
 export const MAX_ROLE_FILTERS = 32;
 const MAX_ROLE_NAME_LENGTH = 100;
@@ -59,11 +60,23 @@ export function parseSnapshotFilterOverrides(
   if (input.roles !== undefined && input.excludeRoles !== undefined) {
     throw new TypeError(`Give either "${label}.roles" or "${label}.excludeRoles", not both`);
   }
+  if (
+    input.maxValueLength !== undefined &&
+    (!Number.isSafeInteger(input.maxValueLength) ||
+      input.maxValueLength < 0 ||
+      input.maxValueLength > MAX_SNAPSHOT_VALUE_CHARS)
+  ) {
+    throw new RangeError(
+      `${label}.maxValueLength must be an integer between 0 and ${MAX_SNAPSHOT_VALUE_CHARS}`,
+    );
+  }
   const roles = normalizeRoleList(input.roles, `${label}.roles`);
   const excludeRoles = normalizeRoleList(input.excludeRoles, `${label}.excludeRoles`);
   return {
     ...(input.excludeDisabled !== undefined ? { excludeDisabled: input.excludeDisabled } : {}),
     ...(input.excludeReadonly !== undefined ? { excludeReadonly: input.excludeReadonly } : {}),
+    ...(input.excludeOffscreen !== undefined ? { excludeOffscreen: input.excludeOffscreen } : {}),
+    ...(input.maxValueLength !== undefined ? { maxValueLength: input.maxValueLength } : {}),
     ...(roles !== undefined ? { roles } : {}),
     ...(excludeRoles !== undefined ? { excludeRoles } : {}),
   };
@@ -79,6 +92,8 @@ function resolveSnapshotFilters(
 ): NormalizedSnapshotFilters {
   const excludeDisabled = explicit?.excludeDisabled ?? inherited?.excludeDisabled ?? false;
   const excludeReadonly = explicit?.excludeReadonly ?? inherited?.excludeReadonly ?? false;
+  const excludeOffscreen = explicit?.excludeOffscreen ?? inherited?.excludeOffscreen ?? false;
+  const maxValueLength = explicit?.maxValueLength ?? inherited?.maxValueLength;
   const hasExplicitRoleFilter =
     explicit?.roles !== undefined || explicit?.excludeRoles !== undefined;
   const roles = hasExplicitRoleFilter ? explicit?.roles : inherited?.roles;
@@ -86,6 +101,8 @@ function resolveSnapshotFilters(
   return {
     excludeDisabled,
     excludeReadonly,
+    excludeOffscreen,
+    ...(maxValueLength !== undefined ? { maxValueLength } : {}),
     ...(roles !== undefined ? { roles } : {}),
     ...(excludeRoles !== undefined ? { excludeRoles } : {}),
   };
@@ -141,6 +158,7 @@ export interface FinalizeSnapshotQueryInput {
   readonly inheritedScope?: InteractiveDiffScope;
   readonly defaultIncludeBoxes?: boolean;
   readonly includeBoxes?: boolean;
+  readonly includeFrameList?: boolean;
   readonly limit?: number;
   readonly offset?: number;
   readonly since?: string;
@@ -160,6 +178,7 @@ export function finalizeSnapshotQuery(input: FinalizeSnapshotQueryInput): Snapsh
     input.includeBoxes ??
     input.inheritedScope?.includeBoxes ??
     (interactiveOnly ? false : (input.defaultIncludeBoxes ?? true));
+  const includeFrameList = input.includeFrameList !== false;
   const limit = input.limit ?? input.inheritedScope?.limit ?? 200;
   const offset = input.offset ?? 0;
   const hasFrameTarget =
@@ -172,6 +191,7 @@ export function finalizeSnapshotQuery(input: FinalizeSnapshotQueryInput): Snapsh
     interactiveOnly,
     viewportOnly,
     includeBoxes,
+    includeFrameList,
     ...(input.since !== undefined ? { since: input.since } : {}),
     ...(input.includeViewportChurn !== undefined
       ? { includeViewportChurn: input.includeViewportChurn }
@@ -216,6 +236,7 @@ export function snapshotQueryFromOptions(
     interactiveOnly,
     viewportOnly,
     includeBoxes: options.includeBoxes !== false,
+    includeFrameList: options.includeFrameList !== false,
     ...(options.since !== undefined ? { since: options.since } : {}),
     ...(options.includeViewportChurn !== undefined
       ? { includeViewportChurn: options.includeViewportChurn }
@@ -230,6 +251,8 @@ function serializeSnapshotCacheKey(
     interactiveOnly: boolean;
     excludeDisabled: boolean;
     excludeReadonly: boolean;
+    excludeOffscreen: boolean;
+    maxValueLength?: number;
     roles?: readonly string[];
     excludeRoles?: readonly string[];
     viewportOnly: boolean;
@@ -241,6 +264,8 @@ function serializeSnapshotCacheKey(
     params.interactiveOnly ? 1 : 0,
     params.excludeDisabled ? 1 : 0,
     params.excludeReadonly ? 1 : 0,
+    params.excludeOffscreen ? 1 : 0,
+    params.maxValueLength ?? DEFAULT_SNAPSHOT_MAX_VALUE_CHARS,
     params.roles ?? null,
     params.excludeRoles ?? null,
     params.viewportOnly ? 1 : 0,
@@ -260,6 +285,8 @@ export function snapshotCacheKeyFromQuery(
     interactiveOnly: query.interactiveOnly,
     excludeDisabled: query.filters.excludeDisabled,
     excludeReadonly: query.filters.excludeReadonly,
+    excludeOffscreen: query.filters.excludeOffscreen,
+    maxValueLength: query.filters.maxValueLength,
     roles: query.filters.roles,
     excludeRoles: query.filters.excludeRoles,
     viewportOnly: query.viewportOnly,
@@ -277,6 +304,8 @@ export function snapshotCacheKeyFromOptions(
     | 'interactiveOnly'
     | 'excludeDisabled'
     | 'excludeReadonly'
+    | 'excludeOffscreen'
+    | 'maxValueLength'
     | 'roles'
     | 'excludeRoles'
     | 'viewportOnly'
@@ -289,6 +318,8 @@ export function snapshotCacheKeyFromOptions(
     interactiveOnly: Boolean(options.interactiveOnly),
     excludeDisabled: filters.excludeDisabled,
     excludeReadonly: filters.excludeReadonly,
+    excludeOffscreen: filters.excludeOffscreen,
+    maxValueLength: filters.maxValueLength,
     roles: filters.roles,
     excludeRoles: filters.excludeRoles,
     viewportOnly: Boolean(options.viewportOnly),

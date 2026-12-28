@@ -7,7 +7,12 @@ import { test, type TestContext } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
 import { Client, type CallToolResult } from '@modelcontextprotocol/client';
 import { InMemoryTransport } from '@modelcontextprotocol/server';
+import {
+  readElementControlValue,
+  readPostEditControlInPage,
+} from '../../src/dom/browser-runtime.ts';
 import { Element } from '../../src/dom/element.ts';
+import { TimeoutError } from '../../src/errors.ts';
 import {
   BrowserSessionManager,
   createBrowserMcpServer,
@@ -1601,4 +1606,503 @@ test('expect.modalGone stays pending for never-seen or hash-changed frames and m
     beforeHook = undefined;
     f.session.findActiveModal = origFindModal;
   }
+});
+
+test('expect.modal returns bounded compact summary (text + buttons) in one AX capture and skips input values', async (t) => {
+  const f = await launchedFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+
+  const extraButtons: Protocol.Accessibility.AXNode[] = [];
+  const extraIds: string[] = [];
+  for (let i = 0; i < 15; i++) {
+    const id = `btn-${i}`;
+    extraIds.push(id);
+    extraButtons.push({
+      nodeId: id,
+      parentId: 'dlg',
+      role: { type: 'role', value: 'button' },
+      ignored: false,
+      name: { type: 'computedString', value: i === 1 ? '确认' : `Btn ${i}` },
+      backendDOMNodeId: 600 + i,
+      properties: [
+        ...(i === 1 ? [{ name: 'focused', value: { type: 'boolean', value: true } }] : []),
+        ...(i === 2 ? [{ name: 'disabled', value: { type: 'boolean', value: true } }] : []),
+      ] as Protocol.Accessibility.AXProperty[],
+    });
+  }
+
+  let axReads = 0;
+  f.chrome.handle('Accessibility.getFullAXTree', () => {
+    axReads++;
+    return {
+      nodes: [
+        {
+          nodeId: 'root',
+          role: { type: 'role', value: 'RootWebArea' },
+          ignored: false,
+          childIds: ['dlg'],
+        },
+        {
+          nodeId: 'dlg',
+          parentId: 'root',
+          role: { type: 'role', value: 'dialog' },
+          ignored: false,
+          name: { type: 'computedString', value: '确认操作' },
+          backendDOMNodeId: 500,
+          childIds: ['title-dup', 'body-1', 'secret-input', ...extraIds],
+        },
+        {
+          nodeId: 'title-dup',
+          parentId: 'dlg',
+          role: { type: 'role', value: 'StaticText' },
+          ignored: false,
+          name: { type: 'computedString', value: '确认操作' },
+        },
+        {
+          nodeId: 'body-1',
+          parentId: 'dlg',
+          role: { type: 'role', value: 'StaticText' },
+          ignored: false,
+          name: { type: 'computedString', value: '确认提交当前内容吗？' },
+        },
+        {
+          nodeId: 'secret-input',
+          parentId: 'dlg',
+          role: { type: 'role', value: 'textbox' },
+          ignored: false,
+          name: { type: 'computedString', value: 'OTP' },
+          value: { type: 'string', value: '998877-MUST-NOT-APPEAR' },
+          childIds: ['secret-inner-text'],
+        },
+        {
+          nodeId: 'secret-inner-text',
+          parentId: 'secret-input',
+          role: { type: 'role', value: 'StaticText' },
+          ignored: false,
+          name: { type: 'computedString', value: '998877-MUST-NOT-APPEAR' },
+        },
+        ...extraButtons,
+      ],
+    };
+  });
+
+  const res = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'wait', ms: 1 }],
+    expect: { modal: true },
+  });
+  assert.notEqual(res.isError, true, JSON.stringify(reported(res)));
+  assert.equal(axReads, 1, 'compact modal summary must reuse the single AX tree capture');
+  const data = reported(res) as {
+    activeDialog?: {
+      role: string;
+      name: string;
+      text?: string;
+      buttons?: Array<{ ref: string | null; name: string; focused: boolean; disabled?: boolean }>;
+    };
+    verification?: { modal?: { text?: string; buttons?: unknown[] } };
+  };
+  assert.equal(data.activeDialog?.role, 'dialog');
+  assert.equal(data.activeDialog?.name, '确认操作');
+  assert.equal(data.activeDialog?.text, '确认提交当前内容吗？');
+  assert.ok(!JSON.stringify(data).includes('998877-MUST-NOT-APPEAR'));
+  assert.equal(data.activeDialog?.buttons?.length, 12, 'buttons must be capped at 12');
+  assert.equal(data.activeDialog?.buttons?.[1]?.name, '确认');
+  assert.equal(data.activeDialog?.buttons?.[1]?.focused, true);
+  assert.ok(data.activeDialog?.buttons?.[1]?.ref?.startsWith('e'));
+  assert.equal(data.activeDialog?.buttons?.[2]?.disabled, true);
+  assert.deepEqual(data.verification?.modal, data.activeDialog);
+
+  // Native JS dialog triggered while expect.modal is polling keeps native shape with no fabricated buttons.
+  const rawTab = f.session.tab(tabId);
+  f.chrome.handle('Accessibility.getFullAXTree', () => {
+    f.chrome.emit(
+      'Page.javascriptDialogOpening',
+      {
+        url: 'https://fixture.test/',
+        frameId: rawTab.mainFrame.id,
+        message: 'Native alert!',
+        type: 'alert',
+        hasBrowserHandler: true,
+      },
+      rawTab.session.id,
+    );
+    return { nodes: [] };
+  });
+  const nativeRes = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'wait', ms: 1 }],
+      expect: { modal: true },
+    }),
+  ) as { verification?: { dialog?: { message: string }; modal?: unknown } };
+  assert.equal(nativeRes.verification?.dialog?.message, 'Native alert!');
+  assert.equal(nativeRes.verification?.modal, undefined);
+});
+
+test('browser_act optional steps skip only pre-dispatch target-not-found/target-hidden, track skippedSteps, and fail on guard/ambiguity/frame/post-dispatch', async (t) => {
+  let blockClick = false;
+  const f = await launchedFixture(t, {
+    beforeAction: async (ctx) => {
+      if (blockClick && ctx.action === 'click') {
+        throw new Error('blocked by test hook');
+      }
+    },
+  });
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+
+  let mode: 'missing' | 'hidden' | 'ambiguous' | 'visible' = 'missing';
+  f.chrome.handle('DOM.getDocument', () => ({
+    root: {
+      nodeId: 1,
+      backendNodeId: 1,
+      nodeType: 9,
+      nodeName: '#document',
+      localName: '',
+      nodeValue: '',
+    },
+  }));
+  f.chrome.handle('DOM.resolveNode', (params) => {
+    const bid = (params as { backendNodeId?: number }).backendNodeId ?? 1;
+    return { object: { type: 'object', objectId: `obj-${bid}` } };
+  });
+  f.chrome.handle('DOM.requestNode', (params) => {
+    const oid = String((params as { objectId?: string }).objectId ?? '');
+    return { nodeId: Number(oid.replace('obj-', '')) || 1 };
+  });
+  f.chrome.handle('DOM.describeNode', (params) => {
+    const p = params as { objectId?: string; backendNodeId?: number };
+    const id = p.backendNodeId ?? (p.objectId ? Number(p.objectId.replace('obj-', '')) : 1);
+    return {
+      node: {
+        nodeId: id,
+        backendNodeId: id,
+        nodeType: 1,
+        nodeName: 'BUTTON',
+        localName: 'button',
+        nodeValue: '',
+      },
+    };
+  });
+  f.chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 21 }));
+  f.chrome.handle('Runtime.evaluate', () => ({
+    result: { type: 'object', objectId: 'doc-obj' },
+  }));
+  f.chrome.handle('Runtime.callFunctionOn', (params) => {
+    const fn = String((params as { functionDeclaration?: string }).functionDeclaration ?? '');
+    if (fn.includes('closedByHost')) {
+      const requireVisible =
+        (params as { arguments?: Array<{ value?: unknown }> }).arguments?.[1]?.value === true;
+      if (mode === 'missing') return { result: { type: 'object', objectId: 'arr-empty' } };
+      if (mode === 'hidden') {
+        return {
+          result: { type: 'object', objectId: requireVisible ? 'arr-empty' : 'arr-one' },
+        };
+      }
+      if (mode === 'ambiguous') return { result: { type: 'object', objectId: 'arr-two' } };
+      return { result: { type: 'object', objectId: 'arr-one' } };
+    }
+    return { result: { type: 'boolean', value: true } };
+  });
+  f.chrome.handle('Runtime.getProperties', (params) => {
+    const oid = (params as { objectId?: string }).objectId;
+    if (oid === 'arr-one') {
+      return {
+        result: [
+          {
+            name: '0',
+            configurable: true,
+            enumerable: true,
+            value: { type: 'object', subtype: 'node', objectId: 'obj-70' },
+          },
+        ],
+      };
+    }
+    if (oid === 'arr-two') {
+      return {
+        result: [
+          {
+            name: '0',
+            configurable: true,
+            enumerable: true,
+            value: { type: 'object', subtype: 'node', objectId: 'obj-70' },
+          },
+          {
+            name: '1',
+            configurable: true,
+            enumerable: true,
+            value: { type: 'object', subtype: 'node', objectId: 'obj-71' },
+          },
+        ],
+      };
+    }
+    return { result: [] };
+  });
+
+  // 1. Static validation: optional:true rejects ref and rejects matchStepIndex referencing an optional step.
+  const optRefErr = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click', ref: 'e1', optional: true }],
+  });
+  assert.equal(optRefErr.isError, true);
+  assert.match(String(reported(optRefErr).message), /requires a dynamic "target", not "ref"/);
+
+  const optMatchErr = await f.tool('browser_act', {
+    tabId,
+    steps: [
+      { action: 'fill', target: { css: '#note' }, text: 'hi', optional: true },
+      { action: 'wait', matchStepIndex: 0, stableMs: 100 },
+    ],
+  });
+  assert.equal(optMatchErr.isError, true);
+  assert.match(String(reported(optMatchErr).message), /cannot reference an optional step/);
+
+  // 2. Missing dynamic target skips cleanly, reports skippedSteps: 1 and completedSteps: 1.
+  mode = 'missing';
+  const skippedMiss = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [
+        { action: 'click', target: { css: '.promo-close' }, optional: true },
+        { action: 'wait', ms: 1 },
+      ],
+    }),
+  ) as {
+    completedSteps: number;
+    skippedSteps?: number;
+    totalSteps: number;
+    stepResults: Array<Record<string, unknown>>;
+  };
+  assert.equal(skippedMiss.completedSteps, 1);
+  assert.equal(skippedMiss.skippedSteps, 1);
+  assert.equal(skippedMiss.totalSteps, 2);
+  assert.deepEqual(skippedMiss.stepResults[0], {
+    index: 0,
+    action: 'click',
+    skipped: true,
+    reason: 'target_not_found',
+  });
+
+  // 3. Hidden target skips with reason: 'target_hidden', and all-skipped batch still returns clean tab summary.
+  mode = 'hidden';
+  const allSkipped = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'click', target: { css: '.hidden-tip' }, optional: true }],
+    }),
+  ) as {
+    tabId: string;
+    completedSteps: number;
+    skippedSteps?: number;
+    stepResults: Array<Record<string, unknown>>;
+  };
+  assert.equal(allSkipped.tabId, tabId);
+  assert.equal(allSkipped.completedSteps, 0);
+  assert.equal(allSkipped.skippedSteps, 1);
+  assert.equal(allSkipped.stepResults[0]?.reason, 'target_hidden');
+
+  // 4. Ambiguous target is NEVER skipped by optional:true.
+  mode = 'ambiguous';
+  const ambigRes = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click', target: { css: '.dup-btn' }, optional: true }],
+  });
+  assert.equal(ambigRes.isError, true);
+  assert.match(String(reported(ambigRes).message), /Ambiguous target/);
+
+  // 5. Missing logical frame is NEVER skipped by optional:true.
+  mode = 'missing';
+  const missingFrameRes = await f.tool('browser_act', {
+    tabId,
+    steps: [
+      {
+        action: 'click',
+        target: { css: '.close' },
+        frame: { name: 'no-such-frame' },
+        optional: true,
+      },
+    ],
+  });
+  assert.equal(missingFrameRes.isError, true);
+  assert.match(String(reported(missingFrameRes).message), /No child frame matched/);
+
+  // 6. beforeAction policy denial is NEVER skipped by optional:true.
+  mode = 'visible';
+  blockClick = true;
+  const blockedRes = await f.tool('browser_act', {
+    tabId,
+    steps: [{ action: 'click', target: { css: '.ok' }, optional: true }],
+  });
+  assert.equal(blockedRes.isError, true);
+  assert.match(String(reported(blockedRes).message), /blocked by test hook/);
+  blockClick = false;
+
+  // 7 & 8. Cross-document navigation or TimeoutError during secondary hidden-element probe
+  // must NEVER be swallowed into target-not-found or allow later steps to run on the new page.
+  const origFindByRole = f.session.findByRole.bind(f.session);
+  for (const probeFailure of ['nav', 'timeout'] as const) {
+    let calls = 0;
+    f.session.findByRole = async (frame, ...rest) => {
+      calls++;
+      if (calls === 2) {
+        if (probeFailure === 'nav') {
+          f.chrome.commitNavigation(frame.session.id!, 'https://next.example.test/');
+          for (let i = 0; i < 100 && frame.url !== 'https://next.example.test/'; i++) {
+            await tick();
+          }
+        } else {
+          throw new TimeoutError('secondary hidden probe timed out');
+        }
+      }
+      return [];
+      void rest;
+    };
+    const res = await f.tool('browser_act', {
+      tabId,
+      steps: [
+        { action: 'click', target: { role: 'button', name: 'Optional tip' }, optional: true },
+        { action: 'wait', ms: 1 },
+      ],
+    });
+    assert.equal(res.isError, true, `secondary probe ${probeFailure} must not skip`);
+    assert.equal(reported(res).completedSteps, 0);
+    assert.equal(
+      reported(res).error,
+      probeFailure === 'nav' ? 'StaleElementError' : 'TimeoutError',
+    );
+  }
+  f.session.findByRole = origFindByRole;
+});
+
+test('inline fill receipt returns verified, valueLength, and valueTruncated while preserving sensitive redaction and omitting verified on plain type', async (t) => {
+  const f = await launchedFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const rawTab = f.session.tab(tabId);
+
+  f.chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: 'root',
+        role: { type: 'role', value: 'RootWebArea' },
+        ignored: false,
+        childIds: ['ed1'],
+      },
+      {
+        nodeId: 'ed1',
+        parentId: 'root',
+        role: { type: 'role', value: 'textbox' },
+        ignored: false,
+        name: { type: 'computedString', value: 'Editor' },
+        backendDOMNodeId: 88,
+      },
+    ],
+  }));
+  const snap = reported(await f.tool('browser_snapshot', { tabId })) as {
+    nodes: Array<{ ref: string }>;
+  };
+  const ref = snap.nodes[0]!.ref;
+  const el = f.session.lookupRef(tabId, ref).element;
+
+  let readResponse: {
+    value: string | null;
+    isProxy: boolean;
+    valueLength?: number;
+    valueTruncated?: boolean;
+    verified?: boolean;
+  } = {
+    value: 'a'.repeat(500),
+    isProxy: false,
+    valueTruncated: true,
+    valueLength: 501,
+    verified: true,
+  };
+  let lastExpected: string | undefined;
+  el.fill = async (_text, opts) => {
+    opts?.onFirstDispatch?.();
+  };
+  el.type = async (_text, opts) => {
+    opts?.onFirstDispatch?.();
+    return { method: 'keys', events: 1 } as never;
+  };
+  el.readPostEditControlState = async (_opts, _editTarget, expected) => {
+    lastExpected = expected;
+    return readResponse;
+  };
+
+  // 1. Long fill returns truncated preview + valueLength + valueTruncated + verified:true.
+  const longText = `${'a'.repeat(500)}Z`;
+  const fillRes = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'fill', ref, text: longText }],
+      waitFor: 'none',
+    }),
+  ) as { stepResults: Array<Record<string, unknown>> };
+  assert.equal(lastExpected, longText);
+  assert.equal(fillRes.stepResults[0]?.value, 'a'.repeat(500));
+  assert.equal(fillRes.stepResults[0]?.valueTruncated, true);
+  assert.equal(fillRes.stepResults[0]?.valueLength, 501);
+  assert.equal(fillRes.stepResults[0]?.verified, true);
+
+  // 2. Proxy textarea omits verified and sets valueOmitted.
+  readResponse = { value: null, isProxy: true };
+  const proxyRes = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'fill', ref, text: 'hello' }],
+      waitFor: 'none',
+    }),
+  ) as { stepResults: Array<Record<string, unknown>> };
+  assert.equal(proxyRes.stepResults[0]?.verified, undefined);
+  assert.equal(proxyRes.stepResults[0]?.valueOmitted, 'proxy-textarea');
+
+  // 3. Plain type (replace not true) does NOT pass expected and omits verified.
+  readResponse = { value: 'hello', isProxy: false };
+  const typeRes = reported(
+    await f.tool('browser_act', {
+      tabId,
+      steps: [{ action: 'type', ref, text: 'world' }],
+      waitFor: 'none',
+    }),
+  ) as { stepResults: Array<Record<string, unknown>> };
+  assert.equal(lastExpected, undefined);
+  assert.equal(typeRes.stepResults[0]?.verified, undefined);
+
+  // 4. Public readElementControlValue preserves full >500-char values (zero silent truncation)
+  //    and readPostEditControlInPage omits `verified` on password inputs.
+  const origInput = (globalThis as Record<string, unknown>).HTMLInputElement;
+  const origTextarea = (globalThis as Record<string, unknown>).HTMLTextAreaElement;
+  const origSelect = (globalThis as Record<string, unknown>).HTMLSelectElement;
+  class MockInput {}
+  class MockTextarea {}
+  class MockSelect {}
+  (globalThis as Record<string, unknown>).HTMLInputElement = MockInput;
+  (globalThis as Record<string, unknown>).HTMLTextAreaElement = MockTextarea;
+  (globalThis as Record<string, unknown>).HTMLSelectElement = MockSelect;
+  try {
+    const longInput = Object.assign(new MockInput(), {
+      type: 'text',
+      value: 'X'.repeat(501),
+    }) as unknown as HTMLElement;
+    const fullRead = readElementControlValue(longInput);
+    assert.equal(typeof fullRead, 'string');
+    assert.equal((fullRead as string).length, 501);
+
+    const pwInput = Object.assign(new MockInput(), {
+      type: 'password',
+      value: 'top-secret',
+    }) as unknown as HTMLElement;
+    const pwEdit = readPostEditControlInPage(pwInput, { expected: 'top-secret' });
+    assert.equal('verified' in pwEdit, false);
+    assert.deepEqual(pwEdit, { value: '••••', isProxy: false });
+  } finally {
+    if (origInput === undefined) delete (globalThis as Record<string, unknown>).HTMLInputElement;
+    else (globalThis as Record<string, unknown>).HTMLInputElement = origInput;
+    if (origTextarea === undefined)
+      delete (globalThis as Record<string, unknown>).HTMLTextAreaElement;
+    else (globalThis as Record<string, unknown>).HTMLTextAreaElement = origTextarea;
+    if (origSelect === undefined) delete (globalThis as Record<string, unknown>).HTMLSelectElement;
+    else (globalThis as Record<string, unknown>).HTMLSelectElement = origSelect;
+  }
+  void rawTab;
 });

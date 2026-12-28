@@ -13,6 +13,7 @@ import type {
 } from '../runtime/dispatcher.ts';
 import {
   isEffectiveRuntimeConfig,
+  type DaemonConcurrencyStats,
   type EffectiveRuntimeConfig,
   type RuntimeConfigDiff,
 } from '../runtime/config.ts';
@@ -29,6 +30,7 @@ import type { SaveArtifactOptions } from '../mcp/scripts.ts';
 import { MAX_TIMEOUT, positiveInt, positiveTimeout } from '../utils.ts';
 
 export type {
+  DaemonConcurrencyStats,
   DaemonEnsureResult,
   DaemonRpcStatusPayload,
   EffectiveRuntimeConfig,
@@ -106,14 +108,48 @@ export interface DaemonCallOptions {
   signal?: AbortSignal;
 }
 
+export interface ClientSnapshotOptions {
+  mode?: 'interactive' | 'viewport' | 'full' | 'diff';
+  frameId?: string;
+  frame?: { name?: string; url?: string };
+  root?: string;
+  rootCss?: string;
+  since?: string;
+  excludeDisabled?: boolean;
+  excludeReadonly?: boolean;
+  excludeOffscreen?: boolean;
+  maxValueLength?: number;
+  includeFrameList?: boolean;
+  roles?: readonly string[];
+  excludeRoles?: readonly string[];
+  includeViewportChurn?: boolean;
+  includeBoxes?: boolean;
+  limit?: number;
+  offset?: number;
+  timeout?: number;
+}
+
 export interface OpenTabOptions {
   background?: boolean;
   tag?: string;
+  uniqueTag?: boolean;
+  expectedPreviousTabId?: string;
+  expectedSessionId?: string;
   protected?: boolean;
   ephemeral?: 'connection';
+  cloneSessionStorageFromTabId?: string;
   waitUntil?: 'commit' | 'domcontentloaded' | 'load' | 'networkidle';
   expect?: Record<string, unknown>;
   snapshot?: boolean | Record<string, unknown>;
+  timeout?: number;
+}
+
+export interface TabMetaOptions {
+  tag?: string | null;
+  uniqueTag?: boolean;
+  expectedPreviousTabId?: string;
+  expectedSessionId?: string;
+  protected?: boolean;
   timeout?: number;
 }
 
@@ -161,6 +197,7 @@ export interface DaemonStatusInfo {
   statePath: string;
   version?: string;
   config?: EffectiveRuntimeConfig;
+  concurrency?: DaemonConcurrencyStats;
 }
 
 type DaemonRpcPayload =
@@ -519,10 +556,24 @@ export class DaemonClient {
   // --- Ergonomic Typed Convenience Wrappers ---
 
   tabs(
-    args: { filter?: string; tag?: string; verbose?: boolean } = {},
+    args: {
+      filter?: string;
+      tag?: string;
+      onlyOwned?: boolean;
+      onlyCurrentConnection?: boolean;
+      verbose?: boolean;
+    } = {},
     options?: DaemonCallOptions,
   ) {
     return this.call<Record<string, unknown>>('browser_tabs', args, options);
+  }
+
+  tabMeta(tabId: string, args: TabMetaOptions, options?: DaemonCallOptions) {
+    return this.call<Record<string, unknown>>(
+      'browser_navigate',
+      { action: 'tab_meta', tabId, ...args },
+      options,
+    );
   }
 
   open(url?: string, args: OpenTabOptions = {}, options?: DaemonCallOptions) {
@@ -587,7 +638,7 @@ export class DaemonClient {
     return this.call<{ closed: string }>('browser_close_tab', { tabId, ...args }, options);
   }
 
-  snapshot(tabId?: string, args: Record<string, unknown> = {}, options?: DaemonCallOptions) {
+  snapshot(tabId?: string, args: ClientSnapshotOptions = {}, options?: DaemonCallOptions) {
     return this.call<Record<string, unknown>>(
       'browser_snapshot',
       { ...(tabId !== undefined ? { tabId } : {}), ...args },
@@ -660,6 +711,7 @@ export class DaemonClient {
       url: string;
       redirected: boolean;
       headers: Record<string, string>;
+      contentDispositionFilename?: string;
       file: string;
       path: string;
       sizeBytes: number;

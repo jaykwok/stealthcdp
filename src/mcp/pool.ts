@@ -5,6 +5,7 @@ import type { BrowserMcpOptions } from './policy.ts';
 import { OperationQueue } from './queue.ts';
 import { BrowserScheduler, DEFAULT_MAX_CONCURRENT_TABS } from './scheduler.ts';
 import { defaultMcpLaunchOptions, validateMcpProxyOption } from './auth.ts';
+import type { DaemonConcurrencyStats } from '../runtime/config.ts';
 import { abortReason, bounded, positiveInt, settleAll } from '../utils.ts';
 
 export interface BrowserAllocation {
@@ -292,10 +293,32 @@ export class BrowserPool {
     if (firstError !== undefined) throw firstError;
   }
   stats() {
+    let activeSlots = 0;
+    let waitingOperations = 0;
+    for (const entry of this.entries) {
+      activeSlots += entry.scheduler.activeTabs;
+      waitingOperations += entry.scheduler.waiting;
+    }
+    const activeBrowsers = this.entries.size;
+    const maxBrowsers = this.exclusive ? 1 : this.maxBrowsers;
+    const capacitySlots = activeBrowsers * this.maxConcurrentTabs;
+    const maxCapacitySlots = maxBrowsers * this.maxConcurrentTabs;
+    const concurrency: DaemonConcurrencyStats = {
+      maxConcurrentTabs: this.maxConcurrentTabs,
+      activeBrowsers,
+      maxBrowsers,
+      capacitySlots,
+      maxCapacitySlots,
+      activeSlots,
+      availableSlots: Math.max(0, capacitySlots - activeSlots),
+      waitingOperations,
+      queueLimit: this.queueLimit,
+    };
     return {
-      browsers: this.entries.size,
+      browsers: activeBrowsers,
       allocations: [...this.entries].reduce((n, e) => n + e.users, 0),
       exclusive: this.exclusive,
+      concurrency,
     };
   }
   async close(): Promise<void> {

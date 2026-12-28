@@ -19,6 +19,7 @@ export interface TabCreateHooks {
   readonly claimNewTab?: (targetId: string) => boolean;
   readonly holdPermit?: (work: Promise<unknown>) => void;
   readonly holdTab: (targetId: string, work: Promise<unknown>) => void;
+  readonly prepareTab?: (tab: Tab, step: () => WaitOptions) => Promise<void>;
 }
 
 /**
@@ -149,7 +150,7 @@ export class TabLifecycleTracker {
     options: NewTabOptions & WaitOptions,
     hooks: TabCreateHooks,
   ): Promise<Tab> {
-    const { browser, background, claimNewTab, holdPermit, holdTab } = hooks;
+    const { browser, background, claimNewTab, holdPermit, holdTab, prepareTab } = hooks;
     const gen = this.generation;
     const openToken = Symbol('open');
     this.activeOpens.add(openToken);
@@ -273,6 +274,7 @@ export class TabLifecycleTracker {
           ? await browser.createAndOpenTab(context, url, options, {
               aroundCreate,
               onClosing,
+              ...(prepareTab ? { prepareTab } : {}),
             })
           : await context.newTab(url, options);
       if (this.generation === gen) this.explicitlyOpenedTabIds.add(tab.id);

@@ -80,6 +80,38 @@ export interface EffectiveRuntimeBrowserConnectConfig {
   readonly attach: string;
 }
 
+/** Live scheduler slot occupancy and queue depth reported by daemon status and `client.status()`. */
+export interface DaemonConcurrencyStats {
+  readonly maxConcurrentTabs: number;
+  readonly activeBrowsers: number;
+  readonly maxBrowsers: number;
+  readonly capacitySlots: number;
+  readonly maxCapacitySlots: number;
+  readonly activeSlots: number;
+  readonly availableSlots: number;
+  readonly waitingOperations: number;
+  readonly queueLimit: number;
+}
+
+export function isDaemonConcurrencyStats(value: unknown): value is DaemonConcurrencyStats {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const v = value as Record<string, unknown>;
+  const fields = [
+    'maxConcurrentTabs',
+    'activeBrowsers',
+    'maxBrowsers',
+    'capacitySlots',
+    'maxCapacitySlots',
+    'activeSlots',
+    'availableSlots',
+    'waitingOperations',
+    'queueLimit',
+  ] as const;
+  return fields.every(
+    (k) => typeof v[k] === 'number' && Number.isSafeInteger(v[k]) && (v[k] as number) >= 0,
+  );
+}
+
 export interface EffectiveRuntimeConfig {
   readonly version: string;
   readonly toolset: BrowserMcpToolset;

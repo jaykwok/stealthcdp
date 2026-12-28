@@ -1,5 +1,5 @@
 import type { CallToolResult } from '@modelcontextprotocol/server';
-import { StaleElementError, TimeoutError } from '../../errors.ts';
+import { ActionabilityError, StaleElementError, TimeoutError } from '../../errors.ts';
 import type { Frame } from '../../page/frames.ts';
 import type { Tab } from '../../page/tab.ts';
 import { bounded } from '../../utils.ts';
@@ -15,12 +15,13 @@ import {
 } from '../conditions/index.ts';
 import { DispatchLedger, type ToolExecution } from '../execution.ts';
 import { actWaitOutcomes, type ActFinalizeContext, type WindowOpenEntry } from '../policy.ts';
-import type { SnapshotLandmark } from '../snapshot/types.ts';
+import type { ActiveModalSummary } from '../snapshot/types.ts';
 import {
   executeInteractionStep,
   validateInteractionStep,
   type ExecutableStep,
 } from '../steps/index.ts';
+import { EnrichedStepError } from '../targets.ts';
 import {
   normalizeSnapshotArg,
   result,
@@ -430,6 +431,24 @@ export async function opActSteps(
           }
         }
       } catch (stepError) {
+        const unwrappedError = stepError instanceof EnrichedStepError ? stepError.inner : stepError;
+        if (
+          'optional' in stepItem &&
+          stepItem.optional === true &&
+          !ledger.stepDispatched &&
+          unwrappedError instanceof ActionabilityError &&
+          (unwrappedError.reason === 'target-not-found' ||
+            unwrappedError.reason === 'target-hidden')
+        ) {
+          stepResults.push({
+            index: i,
+            action: stepItem.action,
+            skipped: true,
+            reason:
+              unwrappedError.reason === 'target-hidden' ? 'target_hidden' : 'target_not_found',
+          });
+          continue;
+        }
         const postWait =
           stepError && typeof stepError === 'object' ? actWaitOutcomes.get(stepError) : undefined;
         let postPartial: 'navigated' | 'dialog' | 'tabClosed' | undefined;
@@ -451,6 +470,7 @@ export async function opActSteps(
             stepResults.push({ index: i, ...(postReceipt ?? {}) });
           }
         }
+        const errSkippedSteps = stepResults.filter((r) => r.skipped === true).length;
         return toolError(stepError, {
           ...(postPartialFields ?? {}),
           ...ledger.errorFields(),
@@ -465,7 +485,8 @@ export async function opActSteps(
             : {}),
           failedStepIndex: i,
           failedStepAction: stepItem.action,
-          completedSteps: stepResults.filter((r) => !r.pending).length,
+          completedSteps: stepResults.filter((r) => !r.pending && !r.skipped).length,
+          ...(errSkippedSteps > 0 ? { skippedSteps: errSkippedSteps } : {}),
           stepResults,
           ...(batchNewTabs.size ? { newTabs: [...batchNewTabs.values()] } : {}),
           ...(batchDownloads.size ? { downloads: [...batchDownloads.values()] } : {}),
@@ -474,16 +495,34 @@ export async function opActSteps(
       }
     }
 
-    const completedSteps = stepResults.filter((r) => !r.pending).length;
-    const pendingSteps = stepResults.length - completedSteps;
+    const completedSteps = stepResults.filter((r) => !r.pending && !r.skipped).length;
+    const skippedSteps = stepResults.filter((r) => r.skipped === true).length;
+    const pendingSteps = stepResults.filter((r) => r.pending === true).length;
     const remainingSteps = stopReason
       ? Math.max(
           0,
           stepsToRun.length - (partialStopped ? stepResults.length + 1 : stepResults.length),
         )
       : 0;
+    if (Object.keys(finalSummary).length === 0) {
+      const closed = tab.closed;
+      finalSummary = {
+        tabId: closed ? batchBefore.tabAlias : session.tabAlias(tab.id),
+        url: closed ? null : tab.url,
+        navigated:
+          !closed &&
+          (tab.url !== batchBefore.url ||
+            tab.mainFrame !== batchBefore.frame ||
+            tab.mainFrame.generation !== batchBefore.generation),
+        loading: !closed && tab.mainFrame.loading,
+        tabClosed: closed,
+        newTabs: [],
+        dialog: session.dialog(tab.id) ?? null,
+      };
+    }
     const payload: Record<string, unknown> = {
       completedSteps,
+      ...(skippedSteps > 0 ? { skippedSteps } : {}),
       ...(pendingSteps > 0 ? { pendingSteps } : {}),
       totalSteps: stepsToRun.length,
       ...(stopReason
@@ -530,7 +569,7 @@ export async function opActSteps(
       }
     };
 
-    let expectModal: { modal: SnapshotLandmark; frameId: string } | undefined;
+    let expectModal: { modal: ActiveModalSummary; frameId: string } | undefined;
     let expectPreferredFrame: Frame | undefined;
     if (
       normalizedExpect &&

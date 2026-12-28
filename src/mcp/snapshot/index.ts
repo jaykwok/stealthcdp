@@ -1,7 +1,9 @@
 export type {
+  ActiveModalSummary,
   Box,
   FrameGeometry,
   InteractiveDiffScope,
+  ModalButtonSummary,
   NormalizedFilterOverrides,
   NormalizedSnapshotFilters,
   Snapshot,
@@ -17,7 +19,12 @@ export type {
   SnapshotRoot,
   SnapshotScroll,
 } from './types.ts';
-export { applySnapshotNodeValue, getTruncatedValueDigest } from './values.ts';
+export {
+  applySnapshotNodeValue,
+  DEFAULT_SNAPSHOT_MAX_VALUE_CHARS,
+  getTruncatedValueDigest,
+  MAX_SNAPSHOT_VALUE_CHARS,
+} from './values.ts';
 export {
   finalizeSnapshotQuery,
   MAX_ROLE_FILTERS,
@@ -26,7 +33,12 @@ export {
   snapshotCacheKeyFromOptions,
   snapshotQueryFromOptions,
 } from './query.ts';
-export { axSubtreeContainsText, selectActiveDialogNode, selectNodes } from './select.ts';
+export {
+  axSubtreeContainsText,
+  extractActiveModalDetails,
+  selectActiveDialogNode,
+  selectNodes,
+} from './select.ts';
 export { sliceWithFocus } from './paginate.ts';
 export { extractDocumentLayout, frameGeometry } from './capture.ts';
 export { executeSnapshot, executeSnapshotDiff, type SnapshotHost } from './execute.ts';

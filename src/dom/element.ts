@@ -560,18 +560,27 @@ export class Element {
     );
   }
 
-  /** @internal Reads the edited control's value and proxy-buffer state, following `editTarget` when fill/type resolved a wrapper. */
+  /** @internal Reads the edited control's value, optional full-value verification, and proxy-buffer state, following `editTarget` when fill/type resolved a wrapper. */
   async readPostEditControlState(
     options: WaitOptions = {},
     editTarget?: EditTargetReceipt,
+    expectedValue?: string,
   ): Promise<PostEditControlState> {
     if (editTarget?.editedElement) {
+      const arg = expectedValue !== undefined ? { expected: expectedValue } : undefined;
       return editTarget.editedElement.read('readControlValue', options, () =>
-        editTarget.editedElement!.evaluateIsolated(readPostEditControlInPage),
+        editTarget.editedElement!.evaluateIsolated(readPostEditControlInPage, arg),
       );
     }
+    const arg =
+      expectedValue !== undefined
+        ? {
+            ...(editTarget?.childTarget ? { childTarget: editTarget.childTarget } : {}),
+            expected: expectedValue,
+          }
+        : editTarget?.childTarget;
     return this.read('readControlValue', options, () =>
-      this.evaluateIsolated(readPostEditControlInPage, editTarget?.childTarget),
+      this.evaluateIsolated(readPostEditControlInPage, arg),
     );
   }
 

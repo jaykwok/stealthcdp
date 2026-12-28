@@ -348,48 +348,50 @@ export async function resolveUniqueTarget(
     throw new EnrichedStepError(
       new ActionabilityError(
         `Ambiguous target ${JSON.stringify(target)} matched multiple visible elements in frame ${frameAlias}; narrow the target or use an explicit ref`,
+        { reason: 'target-ambiguous' },
       ),
       candidates.length ? { candidates } : {},
     );
   }
 
   // Distinguish "no element at all" vs "matched hidden element(s)" for clearer agent recovery.
+  // Never swallow probe errors (e.g., navigation, disconnect, timeout) into target-not-found, and
+  // re-verify document identity before classifying as a skippable target miss.
   let hiddenCount = 0;
-  try {
-    const probeWait: WaitOptions = {
-      timeout: Math.min(400, wait.timeout ?? 400),
-      signal: wait.signal,
-    };
-    if (target.kind === 'role') {
-      const attached = await session.findByRole(
-        frame,
-        {
-          role: target.role,
-          ...(target.name !== undefined ? { name: target.name } : {}),
-          ...(target.exact !== undefined ? { exact: target.exact } : {}),
-        },
-        probeWait,
-        { limit: 2 },
-      );
-      hiddenCount = attached.length;
-    } else {
-      const attached = await query(frame, locatorToSelector(target), {
-        limit: 2,
-        visible: false,
-        ...probeWait,
-      });
-      hiddenCount = attached.length;
-    }
-  } catch (error) {
-    if (wait.signal?.aborted) throw error;
-    hiddenCount = 0;
+  const probeWait: WaitOptions = {
+    timeout: Math.min(400, wait.timeout ?? 400),
+    signal: wait.signal,
+  };
+  if (target.kind === 'role') {
+    const attached = await session.findByRole(
+      frame,
+      {
+        role: target.role,
+        ...(target.name !== undefined ? { name: target.name } : {}),
+        ...(target.exact !== undefined ? { exact: target.exact } : {}),
+      },
+      probeWait,
+      { limit: 2 },
+    );
+    hiddenCount = attached.length;
+  } else {
+    const attached = await query(frame, locatorToSelector(target), {
+      limit: 2,
+      visible: false,
+      ...probeWait,
+    });
+    hiddenCount = attached.length;
   }
+  wait.signal?.throwIfAborted();
+  assertDocumentPin(session, tab, pin, 'resolving dynamic target');
   if (hiddenCount > 0) {
     throw new ActionabilityError(
       `Target ${JSON.stringify(target)} matched ${hiddenCount > 1 ? 'hidden elements' : 'a hidden element'} in frame ${frameAlias} (not visible)`,
+      { reason: 'target-hidden' },
     );
   }
   throw new ActionabilityError(
     `Target ${JSON.stringify(target)} matched no element in frame ${frameAlias}`,
+    { reason: 'target-not-found' },
   );
 }

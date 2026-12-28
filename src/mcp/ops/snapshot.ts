@@ -10,9 +10,9 @@ import {
   finalizeSnapshotQuery,
   parseSnapshotFilterOverrides,
   parseSnapshotRoot,
+  type ActiveModalSummary,
   type NormalizedFilterOverrides,
   type SnapshotFrameTarget,
-  type SnapshotLandmark,
   type SnapshotMode,
   type SnapshotRoot,
 } from '../snapshot/index.ts';
@@ -26,7 +26,7 @@ export async function attachSnapshot(
   opts: {
     snapshot: NormalizedSnapshotRequest;
     preferredFrame?: Frame;
-    expectModal?: { modal: SnapshotLandmark; frameId: string };
+    expectModal?: { modal: ActiveModalSummary; frameId: string };
     waitStep: () => WaitOptions;
   },
 ): Promise<CallToolResult> {
@@ -68,6 +68,7 @@ export async function attachSnapshot(
         root,
         filters: req.filters,
         defaultIncludeBoxes,
+        includeFrameList: req.includeFrameList,
         limit: req.limit,
       }),
       opts.waitStep(),
@@ -123,6 +124,7 @@ export async function attachSnapshot(
           root: { kind: 'ref', ref: modalRef },
           filters: req.filters,
           defaultIncludeBoxes,
+          includeFrameList: req.includeFrameList,
           limit: req.limit,
           requireActiveDialogRoot: true,
         }),
@@ -157,6 +159,7 @@ export async function attachSnapshot(
       filters: req.filters,
       inheritedScope: inherited,
       defaultIncludeBoxes,
+      includeFrameList: req.includeFrameList,
       limit: req.limit,
     });
     return session.snapshotDiffQuery(tab.id, query, opts.waitStep());
@@ -225,8 +228,11 @@ export interface SnapshotArgs {
   root?: string;
   rootCss?: string;
   includeBoxes?: boolean;
+  includeFrameList?: boolean;
   excludeDisabled?: boolean;
   excludeReadonly?: boolean;
+  excludeOffscreen?: boolean;
+  maxValueLength?: number;
   roles?: readonly string[];
   excludeRoles?: readonly string[];
   since?: string;
@@ -313,6 +319,7 @@ export async function opSnapshot(
     inheritedScope,
     defaultIncludeBoxes,
     includeBoxes: args.includeBoxes,
+    includeFrameList: args.includeFrameList,
     limit: args.limit,
     offset: args.offset,
     since: args.since,

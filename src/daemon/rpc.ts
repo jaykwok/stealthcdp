@@ -1,6 +1,6 @@
 import type { Socket } from 'node:net';
 import type { BrowserSessionManager } from '../mcp/manager.ts';
-import type { EffectiveRuntimeConfig } from '../runtime/config.ts';
+import type { DaemonConcurrencyStats, EffectiveRuntimeConfig } from '../runtime/config.ts';
 import {
   createRuntimeDispatcher,
   type RuntimeDispatcher,
@@ -46,6 +46,7 @@ export interface DaemonRpcStatusPayload {
   leaseId: string;
   config: EffectiveRuntimeConfig;
   stats: ReturnType<BrowserSessionManager['stats']>;
+  concurrency: DaemonConcurrencyStats;
 }
 
 export interface DaemonRpcLimits {
@@ -213,12 +214,14 @@ export async function serveDaemonRpcConnection(
           }
           result = await dispatcher.readResource(parsed.uri, controller.signal);
         } else if (method === 'status') {
+          const stats = options.manager.stats();
           const status: DaemonRpcStatusPayload = {
             pid: process.pid,
             version: PACKAGE.version,
             leaseId: options.leaseId,
             config: options.manager.effectiveConfig,
-            stats: options.manager.stats(),
+            stats,
+            concurrency: stats.concurrency,
           };
           result = status;
         } else {

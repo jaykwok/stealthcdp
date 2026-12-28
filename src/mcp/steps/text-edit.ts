@@ -45,6 +45,9 @@ async function finishTextEdit(
         (editTarget?.editedElement && session.isSensitiveElement(editTarget.editedElement)))),
   );
   let value: unknown = null;
+  let valueLength: number | undefined;
+  let valueTruncated = false;
+  let valueVerified: boolean | undefined;
   let valueReadOk = false;
   let plainReadIsProxy = false;
   let sensitiveCheck: ElementValueCheck | null = null;
@@ -76,11 +79,18 @@ async function finishTextEdit(
       }
     } else {
       const readState = await element
-        .readPostEditControlState(readbackSlice, editTarget)
+        .readPostEditControlState(
+          readbackSlice,
+          editTarget,
+          verifyFullValue ? writtenText : undefined,
+        )
         .catch(() => null);
       if (readState) {
         valueReadOk = true;
         value = readState.value;
+        valueLength = readState.valueLength;
+        valueTruncated = Boolean(readState.valueTruncated);
+        valueVerified = readState.verified;
         plainReadIsProxy = Boolean(readState.isProxy);
       }
     }
@@ -153,6 +163,19 @@ async function finishTextEdit(
       },
     );
   }
+  const plainValueFields = (requireSameDoc: boolean): Record<string, unknown> => {
+    if (!element) return {};
+    if ((!requireSameDoc || stillSameDoc) && value !== null) {
+      return {
+        value,
+        ...(valueTruncated ? { valueTruncated: true } : {}),
+        ...(valueLength !== undefined ? { valueLength } : {}),
+        ...(valueVerified !== undefined ? { verified: valueVerified } : {}),
+      };
+    }
+    const omitted = getValueOmitted();
+    return omitted ? { valueOmitted: omitted } : {};
+  };
   if (submit && stillSameDoc) {
     let enterStarted = false;
     try {
@@ -204,39 +227,21 @@ async function finishTextEdit(
     } catch (error) {
       const enterNotSent =
         !enterStarted || (error instanceof InputActionError && !inputWasSent(error));
-      const valueOmitted = getValueOmitted();
       throw new EnrichedStepError(error, {
         retryable: false,
         textWritten: true,
         submitted: enterNotSent ? false : 'unknown',
-        ...(sensitive
-          ? redactedValueFields()
-          : element
-            ? value !== null
-              ? { value }
-              : valueOmitted
-                ? { valueOmitted }
-                : {}
-            : {}),
+        ...(sensitive ? redactedValueFields() : plainValueFields(false)),
       });
     }
   }
-  const finalValueOmitted = getValueOmitted();
   return {
     receipt: {
       ...baseReceipt,
       ...(fillRef !== undefined
         ? { filled: submit && !stillSameDoc ? true : fillRef, ref: fillRef }
         : {}),
-      ...(sensitive
-        ? redactedValueFields()
-        : element
-          ? stillSameDoc && value !== null
-            ? { value }
-            : finalValueOmitted
-              ? { valueOmitted: finalValueOmitted }
-              : {}
-          : {}),
+      ...(sensitive ? redactedValueFields() : plainValueFields(true)),
       ...(submit ? (stillSameDoc ? { submitted: true } : { interruptedBy: interrupted }) : {}),
     },
     ...(element ? { preferredFrame: element.frame } : {}),

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pageFetch } from '../../src/dom/browser-runtime.ts';
 import { FetchCancelledError } from '../../src/index.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 
@@ -142,4 +143,36 @@ test('synchronous abort inside beforeSend prevents dispatching pageFetch or abor
   assert.ok(error instanceof FetchCancelledError);
   assert.equal(error.aborted, true);
   assert.deepEqual(events, ['abort']);
+});
+
+test('pageFetch short-circuits non-2xx responses when requireOk is true before body parsing or rejectContentTypes', async (t) => {
+  let bodyCanceled = false;
+  t.mock.method(globalThis, 'fetch', async () => {
+    const res = new Response('<html>403 Forbidden</html>', {
+      status: 403,
+      statusText: 'Forbidden',
+      headers: { 'content-type': 'text/html; charset=utf-8' },
+    });
+    const origCancel = res.body!.cancel.bind(res.body);
+    res.body!.cancel = async () => {
+      bodyCanceled = true;
+      return origCancel();
+    };
+    return res;
+  });
+
+  const out = await pageFetch({
+    id: 'http-403-json',
+    url: 'https://example.test/api/protected',
+    init: {},
+    responseType: 'json',
+    maxBytes: 1024,
+    requireOk: true,
+    rejectContentTypes: ['text/html'],
+  });
+  assert.equal(out.status, 403);
+  assert.equal(out.ok, false);
+  assert.equal(out.rejectedContentType, undefined);
+  assert.equal(out.body, null);
+  assert.equal(bodyCanceled, true);
 });

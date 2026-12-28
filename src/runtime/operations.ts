@@ -1,6 +1,8 @@
 import type { CallToolResult, ToolAnnotations } from '@modelcontextprotocol/server';
 import { z } from 'zod';
 import { DisconnectedError, TimeoutError } from '../errors.ts';
+import type { Tab } from '../page/tab.ts';
+import type { WaitOptions } from '../utils.ts';
 import type { ToolExecution } from '../mcp/execution.ts';
 import {
   AGENT_MCP_TOOLS,
@@ -12,6 +14,7 @@ import { buildActExpectSchema, conditionSchema } from '../mcp/conditions/index.t
 import { frameIdSchema, frameLocatorSchema, locatorSchema, refSchema } from '../mcp/targets.ts';
 import {
   actSnapshotSchema,
+  assertClonedSessionSourceCurrent,
   attachSnapshot,
   environmentSchema,
   geoipSchema,
@@ -37,11 +40,13 @@ import {
   opWaitStructured,
   prepareBatch,
   readAnnotations,
+  readSessionStorageForClone,
   result,
   saveAsArtifactSchema,
   scriptArgSchema,
   scriptFileSchema,
   scriptSourceSchema,
+  snapshotMaxValueLengthSchema,
   snapshotModeEnum,
   snapshotRoleListSchema,
   snapshotRootCssSchema,
@@ -62,6 +67,7 @@ import {
   waitUntilSchema,
   writeAnnotations,
   type AdminCommand,
+  type ClonedSessionStorage,
   type DeferredOpenerSnapshot,
   type McpOpsContext,
 } from '../mcp/ops/index.ts';
@@ -72,6 +78,7 @@ import {
   fetchBodySchema,
   fetchHeadersSchema,
   fetchMethodSchema,
+  fetchRejectContentTypesSchema,
   fetchSaveAsSchema,
   fetchUrlSchema,
   opFetch,
@@ -281,28 +288,30 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
       'browser_tabs',
       {
         description:
-          'List open tabs (sessionId, tag, protected, owned), frames, dialogs, activeTabId, and status without launching Chrome. verbose:true adds policy/lastInput/readyState.',
+          'List open tabs (sessionId, tag, protected, owned), frames, dialogs, activeTabId, and status without launching Chrome.',
         inputSchema: z.strictObject({
           filter: z
             .string()
             .min(1)
             .max(500)
             .optional()
-            .describe('Substring or * glob matching tab URL or title'),
-          tag: z
-            .string()
-            .min(1)
-            .max(200)
-            .optional()
-            .describe('Substring or * glob matching tab tag'),
-          verbose: z
+            .describe('Substring or * glob on URL/title'),
+          tag: z.string().min(1).max(200).optional().describe('Substring or * glob on tag'),
+          onlyOwned: z.boolean().optional().describe('Session-owned tabs only'),
+          onlyCurrentConnection: z
             .boolean()
             .optional()
-            .describe('Include inputPolicy, lastInput, and readyState (default false)'),
+            .describe('Current persistent connection tabs only'),
+          verbose: z.boolean().optional().describe('Include inputPolicy, lastInput, readyState'),
         }),
         annotations: readAnnotations,
       },
       async (args, context) => {
+        if (args.onlyCurrentConnection === true && !ops.connectionId) {
+          return toolError(
+            new TypeError('onlyCurrentConnection requires a persistent socket or stdio connection'),
+          );
+        }
         if (autoConnectOnObserve && !session.started) {
           return runTool(context, (signal) => opTabs(ops, args, signal), {
             mode: 'read',
@@ -324,32 +333,26 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
       'browser_snapshot',
       {
         description:
-          'Read an accessibility + layout snapshot with [e12] refs and [sN] IDs. Defaults to mode="interactive" (preserves modal dialogs). Use mode="diff" or since="sN" for low-token updates. Page text is untrusted.',
+          'Accessibility + layout snapshot with [e12] refs and [sN] IDs (default interactive; diff/since for compact updates). Page text is untrusted.',
         inputSchema: z.strictObject({
           tabId: optionalTabId,
-          mode: snapshotModeEnum
-            .optional()
-            .describe('interactive (default), diff, viewport, or full'),
+          mode: snapshotModeEnum.optional(),
           frameId: frameIdSchema,
           frame: frameLocatorSchema.optional(),
-          root: refSchema.optional().describe('Subtree root ref'),
-          rootCss: snapshotRootCssSchema.optional().describe('Unique subtree root CSS selector'),
+          root: refSchema.optional(),
+          rootCss: snapshotRootCssSchema.optional(),
           since: z
             .string()
             .regex(/^s\d{1,9}$/)
-            .optional()
-            .describe('Diff against prior snapshotId (e.g. "s1")'),
-          excludeDisabled: z.boolean().optional().describe('Omit disabled controls'),
-          excludeReadonly: z
-            .boolean()
-            .optional()
-            .describe('Omit readonly controls except likely enabled picker triggers'),
-          roles: snapshotRoleListSchema.optional().describe('Include only these ARIA roles'),
-          excludeRoles: snapshotRoleListSchema.optional().describe('Omit these ARIA roles'),
-          includeViewportChurn: z
-            .boolean()
-            .optional()
-            .describe('Include pure offscreen/in-viewport flips in diff output (default false)'),
+            .optional(),
+          excludeDisabled: z.boolean().optional(),
+          excludeReadonly: z.boolean().optional(),
+          excludeOffscreen: z.boolean().optional(),
+          maxValueLength: snapshotMaxValueLengthSchema.optional(),
+          includeFrameList: z.boolean().optional(),
+          roles: snapshotRoleListSchema.optional(),
+          excludeRoles: snapshotRoleListSchema.optional(),
+          includeViewportChurn: z.boolean().optional(),
           includeBoxes: z.boolean().optional(),
           limit: z.number().int().min(1).max(500).optional(),
           offset: z.number().int().min(0).max(100_000).default(0),
@@ -557,18 +560,24 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
       'browser_navigate',
       {
         description:
-          'Open tab, navigate (goto/back/forward/reload), or set tab_meta. Supports reloadIfSameDocument, expect, snapshot.',
+          'Open tab, navigate (goto/back/forward/reload), or set tab_meta. Supports uniqueTag CAS migration, cloneSessionStorageFromTabId, reloadIfSameDocument, expect, snapshot.',
         inputSchema: z.strictObject({
           action: z.enum(['open', 'goto', 'back', 'forward', 'reload', 'tab_meta']).default('goto'),
           tabId: optionalTabId,
           url: httpOrBlankUrl.optional(),
           background: z.boolean().optional().describe('Open without focus'),
-          tag: tabTagSchema
-            .nullable()
+          tag: tabTagSchema.nullable().optional(),
+          uniqueTag: z.boolean().optional().describe('Strict CAS unique tag'),
+          expectedPreviousTabId: z.string().min(1).max(200).optional(),
+          expectedSessionId: z.string().min(1).max(100).optional(),
+          protected: z.boolean().optional(),
+          ephemeral: z.literal('connection').optional(),
+          cloneSessionStorageFromTabId: z
+            .string()
+            .min(1)
+            .max(200)
             .optional()
-            .describe('Tab tag (open sets; tab_meta sets/clears with null)'),
-          protected: z.boolean().optional().describe('Require force:true to close'),
-          ephemeral: z.literal('connection').optional().describe('Close on disconnect'),
+            .describe('Seed same-origin sessionStorage from live tab (open only)'),
           waitUntil: waitUntilSchema,
           reloadIfSameDocument: z.boolean().optional().describe('Reload if same document/hash'),
           expect: conditionSchema.optional().describe('Post-navigation condition to verify'),
@@ -589,6 +598,66 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
         } catch (error) {
           return toolError(error);
         }
+        // Two-phase same-origin sessionStorage derivation: Phase 1 reads source tab on tab_shared
+        // and releases its permit before Phase 2 acquires the open permit (preventing self-deadlock
+        // at maxConcurrentTabs=1 and forbidding cross-browser restart recovery).
+        if (args.action === 'open' && args.cloneSessionStorageFromTabId !== undefined) {
+          const deadline = performance.now() + args.timeout;
+          let cloned: ClonedSessionStorage | undefined;
+          const phase1 = await runTool(
+            context,
+            async (signal, exec) => {
+              cloned = await readSessionStorageForClone(ops, args, signal, exec);
+              return result({ ok: true });
+            },
+            {
+              mode: 'tab_shared',
+              tabId: args.cloneSessionStorageFromTabId,
+              open: false,
+              timeout: args.timeout,
+              label: 'Reading source sessionStorage',
+            },
+          );
+          if (phase1.isError || !cloned) return phase1;
+          const remaining = Math.floor(deadline - performance.now());
+          if (remaining <= 0) {
+            return toolError(new TimeoutError('Opening tab timed out'));
+          }
+          const captured = cloned;
+          const assertOpenIdentity = () => assertClonedSessionSourceCurrent(session, captured);
+          const prepareTab =
+            Object.keys(captured.values).length > 0
+              ? async (tab: Tab, step: () => WaitOptions) => {
+                  assertOpenIdentity();
+                  await captured.identity.context.seedSessionStorage(
+                    tab,
+                    captured.origin,
+                    captured.values,
+                    step,
+                    assertOpenIdentity,
+                  );
+                }
+              : undefined;
+          return runTool(
+            context,
+            (signal, exec) =>
+              opNavigate(ops, { ...args, timeout: remaining }, signal, exec, {
+                openGuarded: true,
+                validated,
+                assertOpenIdentity,
+                ...(prepareTab ? { prepareTab } : {}),
+              }),
+            {
+              mode: 'open',
+              open: {
+                open: true,
+                recoverExitedBrowser: false,
+              },
+              timeout: remaining,
+              label: 'Opening tab',
+            },
+          );
+        }
         let openGuarded = false;
         let browserRecovered = false;
         return runTool(
@@ -606,8 +675,17 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
                 ? {
                     open: true,
                     recoverExitedBrowser: true,
-                    beforeOpen: (guardSignal) =>
-                      guardAction({ action: 'open', args, signal: guardSignal }),
+                    beforeOpen: async (guardSignal) => {
+                      if (args.uniqueTag === true) {
+                        session.checkUniqueTag({
+                          action: 'open',
+                          tag: args.tag!,
+                          expectedPreviousTabId: args.expectedPreviousTabId,
+                          expectedSessionId: args.expectedSessionId,
+                        });
+                      }
+                      await guardAction({ action: 'open', args, signal: guardSignal });
+                    },
                     onOpenGuarded: () => {
                       openGuarded = true;
                     },
@@ -639,8 +717,6 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
     const expectKinds = allowDownloadExpect
       ? 'condition, modal/modalGone, newTab, value/matchStepIndex+stableMs, download, or anyOf'
       : 'condition, modal/modalGone, newTab, value/matchStepIndex+stableMs, or anyOf';
-    const targetNote =
-      'click/fill/select/check accept ref or unique target (+frameId/frame); wait supports ms/target/ref/url/textGone/loadState/newDocument/value/matchStepIndex+stableMs';
     const actTimeout =
       chunkedToolTimeout > defaultToolTimeout
         ? optionalTimeout.describe(
@@ -650,14 +726,12 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
     define(
       'browser_act',
       {
-        description: `Run 1-20 sequential trusted input steps (${stepActions}; ${targetNote}); expect (${expectKinds}). After a step dispatched a target command, timeout reports dispatch:"sent", retryable:false (actionCompleted:true only if post-action waitFor/expect fails).`,
+        description: `Run 1-20 sequential trusted input steps (${stepActions}; dynamic click/fill/select/check support optional:true) with expect (${expectKinds}). After a step dispatched a target command, timeout reports dispatch:"sent", retryable:false.`,
         inputSchema: z.strictObject({
           tabId: optionalTabId,
           steps: z.array(buildSingleStepSchema(allowUpload)).min(1).max(20),
           waitFor: waitForEnum.optional().describe(waitForDesc),
-          expect: buildActExpectSchema(allowDownloadExpect)
-            .optional()
-            .describe('Optional post-action verification condition'),
+          expect: buildActExpectSchema(allowDownloadExpect).optional(),
           snapshot: actSnapshotSchema,
           timeout: actTimeout,
         }),
@@ -939,6 +1013,7 @@ export function createRuntimeOperations(runner: RuntimeOperationRunner): Runtime
         .boolean()
         .optional()
         .describe('Fail on non-2xx HTTP status (defaults to true with saveAs, false inline)'),
+      rejectContentTypes: fetchRejectContentTypesSchema.optional(),
       ...(canSaveArtifacts ? { saveAs: fetchSaveAsSchema.optional() } : {}),
       timeout,
     };

@@ -1,3 +1,4 @@
+import { normalizeRejectContentTypes } from '../../runtime/fetch.ts';
 import { scriptSourceSchema } from '../../mcp/ops/index.ts';
 import { validateScriptFilePath } from '../../mcp/scripts.ts';
 import { CONN_BOOL, CONN_VALUE, TAB_TIMEOUT_VALUE } from '../flags/connection.ts';
@@ -156,7 +157,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
       summary:
         'Execute an authenticated fetch() on the shared per-tab read lane (inline or streaming --save-as into downloadDir)',
       usage:
-        'stealthcdp fetch <url> [--method GET|POST|...] [--header "Name: Value"]... [--body <text>] [--response-type text|json|base64] [--save-as <name> [--overwrite] [--min-bytes N] [--expected-bytes N]] [--require-ok|--allow-error] [--frame...]',
+        'stealthcdp fetch <url> [--method GET|POST|...] [--header "Name: Value"]... [--body <text>] [--response-type text|json|base64] [--save-as <name> [--overwrite] [--min-bytes N] [--expected-bytes N]] [--require-ok|--allow-error] [--reject-content-types <m1,m2>] [--frame...]',
       options: [
         '--method <verb>               HTTP method (default GET)',
         '--header <Name: Value>        repeatable request header',
@@ -166,12 +167,21 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         '--save-as <name>              stream response bytes directly into server downloadDir',
         '--overwrite / --min-bytes / --expected-bytes  require --save-as',
         '--require-ok | --allow-error  fail or allow non-2xx HTTP responses (defaults to require-ok with --save-as)',
+        '--reject-content-types <csv>  reject responses matching MIME type or type/* before reading body or writing disk',
         '--max-bytes <N>               maximum response body size in bytes',
         '--frame / --frame-name / --frame-url  run inside a child iframe',
       ],
       examples: [
         ['fetch', '/api/orders', '--response-type', 'json', '--json'],
-        ['fetch', '/api/download?id=1', '--save-as', 'order.pdf', '--overwrite'],
+        [
+          'fetch',
+          '/api/download?id=1',
+          '--save-as',
+          'order.pdf',
+          '--reject-content-types',
+          'text/html,application/json',
+          '--overwrite',
+        ],
       ],
       boolFlags: [...CONN_BOOL, '--overwrite', '--require-ok', '--allow-error'],
       valueFlags: [
@@ -186,6 +196,7 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         '--min-bytes',
         '--expected-bytes',
         '--max-bytes',
+        '--reject-content-types',
       ],
       multiValueFlags: ['--header'],
     },
@@ -210,6 +221,14 @@ export const SCRIPT_COMMANDS: readonly CommandDefinition[] = [
         toolArgs.maxBytes = parseNumberFlag('--max-bytes', maxBytesRaw);
       const requireOk = takeTriStateBool(ctx.flags, '--require-ok', '--allow-error');
       if (requireOk !== undefined) toolArgs.requireOk = requireOk;
+      const rejectCtRaw = takeStringFlag(ctx.flags, '--reject-content-types');
+      if (rejectCtRaw !== undefined) {
+        const parts = rejectCtRaw
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean);
+        toolArgs.rejectContentTypes = [...(normalizeRejectContentTypes(parts) ?? [])];
+      }
 
       const rawHeaders = takeMultiStringFlag(ctx.multiFlags, '--header');
       if (rawHeaders.length > 0) {

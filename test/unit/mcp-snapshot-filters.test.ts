@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import type { Protocol } from 'devtools-protocol';
+import { buildCliPlan } from '../../src/cli/index.ts';
 import { readElementStateInPage } from '../../src/dom/browser-runtime.ts';
 import { renderReadItems } from '../../src/mcp/format.ts';
 import {
@@ -671,4 +672,215 @@ test('U-6: long snapshot values expose valueTruncated/valueLength, detect equal-
     },
   ]);
   assert.match(readText, /\[truncated 1000\/1200\]/);
+});
+
+test('excludeOffscreen, maxValueLength (incl. 0), and includeFrameList work independently of viewportOnly and inherit across diffs', async (t) => {
+  const f = await createAgentFixture(t);
+  const { tabId } = reported(await f.tool('browser_navigate', { action: 'open' }));
+  const rawTab = f.session.tab(tabId);
+  const mainFrameId = rawTab.mainFrame.id;
+  const childFrameId = 'child-frame-snap';
+  f.chrome.emit(
+    'Page.frameAttached',
+    { frameId: childFrameId, parentFrameId: mainFrameId },
+    rawTab.session.id,
+  );
+  f.chrome.commitNavigation(rawTab.session.id!, 'https://child.example.test/embed', {
+    frameId: childFrameId,
+    parentId: mainFrameId,
+  });
+  await rawTab.session.send('Page.getFrameTree');
+
+  let inputVal = '0123456789-tail-A';
+  let secretVal = 'super-secret-password-value';
+
+  const layout = makeLayoutSnapshot([mainFrameId], [[10, 11, 12, 13, 14]]);
+  const doc = layout.documents[0]!;
+  // Node 10 (in-viewport textbox), 11 (offscreen button), 12 (no layout box virtual button -> omit from layout),
+  // 13 (in-viewport password), 14 (in-viewport iframe).
+  doc.nodes.backendNodeId = [10, 11, 13, 14];
+  doc.nodes.nodeType = [1, 1, 1, 1];
+  const sInput = layout.strings.push('INPUT') - 1;
+  const sBtn = layout.strings.push('BUTTON') - 1;
+  const sIframe = layout.strings.push('IFRAME') - 1;
+  const sType = layout.strings.push('type') - 1;
+  const sText = layout.strings.push('text') - 1;
+  const sPass = layout.strings.push('password') - 1;
+  doc.nodes.nodeName = [sInput, sBtn, sInput, sIframe];
+  doc.nodes.parentIndex = [-1, -1, -1, -1];
+  doc.nodes.attributes = [[sType, sText], [], [sType, sPass], []];
+  doc.layout.nodeIndex = [0, 1, 2, 3];
+  doc.layout.bounds = [
+    [10, 10, 200, 30], // 10: in viewport
+    [10, 2500, 100, 30], // 11: offscreen
+    [10, 60, 200, 30], // 13: in viewport password
+    [10, 120, 300, 200], // 14: in viewport iframe
+  ];
+
+  f.chrome.handle('Page.getLayoutMetrics', () => layoutMetrics(1280, 720, 3000));
+  f.chrome.handle('DOMSnapshot.captureSnapshot', () => layout);
+  f.chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      axNode('root', 'RootWebArea', {
+        backendDOMNodeId: 1,
+        childIds: ['heading1', 'tb1', 'offBtn', 'noBoxBtn', 'pw1', 'ifr1'],
+      }),
+      axNode('heading1', 'heading', {
+        parentId: 'root',
+        name: 'Static Heading',
+        backendDOMNodeId: 9,
+      }),
+      axNode('tb1', 'textbox', {
+        parentId: 'root',
+        name: 'Notes',
+        value: inputVal,
+        backendDOMNodeId: 10,
+      }),
+      axNode('offBtn', 'button', {
+        parentId: 'root',
+        name: 'Offscreen Action',
+        backendDOMNodeId: 11,
+      }),
+      axNode('noBoxBtn', 'button', {
+        parentId: 'root',
+        name: 'Virtual Control',
+        backendDOMNodeId: 12,
+      }),
+      axNode('pw1', 'textbox', {
+        parentId: 'root',
+        name: 'Password',
+        value: secretVal,
+        backendDOMNodeId: 13,
+      }),
+      axNode('ifr1', 'Iframe', {
+        parentId: 'root',
+        name: 'Embed Frame',
+        backendDOMNodeId: 14,
+      }),
+    ],
+  }));
+
+  // 1. excludeOffscreen + maxValueLength: 5 + includeFrameList: false in interactive mode
+  //    - omits offscreen button (11) and non-interactive heading (9)
+  //    - preserves no-box virtual control (12) and iframe node with childFrameId
+  //    - omits top-level frames[] list & "Other frames:" text
+  //    - truncates Notes to 5 chars while masking Password with no length/truncation
+  const snap1Res = await f.tool('browser_snapshot', {
+    tabId,
+    mode: 'interactive',
+    excludeOffscreen: true,
+    maxValueLength: 5,
+    includeFrameList: false,
+  });
+  assert.notEqual(snap1Res.isError, true, JSON.stringify(reported(snap1Res)));
+  const snap1 = reported(snap1Res) as unknown as Snapshot;
+  assert.equal(snap1.frames, undefined, 'includeFrameList:false should omit snapshot.frames');
+  assert.doesNotMatch(renderSnapshot(snap1), /Other frames/);
+  assert.deepEqual(
+    snap1.nodes.map((n) => n.name),
+    ['Notes', 'Virtual Control', 'Password', 'Embed Frame'],
+  );
+  const notes1 = snap1.nodes.find((n) => n.name === 'Notes')!;
+  assert.equal(notes1.value, '01234');
+  assert.equal(notes1.valueTruncated, true);
+  assert.equal(notes1.valueLength, inputVal.length);
+  const pw1 = snap1.nodes.find((n) => n.name === 'Password')!;
+  assert.equal(pw1.value, '••••');
+  assert.equal(pw1.valueTruncated, undefined);
+  assert.equal(pw1.valueLength, undefined);
+  const ifr1 = snap1.nodes.find((n) => n.name === 'Embed Frame')!;
+  assert.ok(
+    ifr1.childFrameId,
+    'Iframe node childFrameId must be preserved when includeFrameList:false',
+  );
+  assert.ok(snap1.snapshotId);
+
+  // 2. Implicit mode="diff" & explicit since inherit excludeOffscreen and maxValueLength WITHOUT flipping to viewportOnly!
+  inputVal = '0123456789-tail-B';
+  const diff1 = reported(
+    await f.tool('browser_snapshot', { tabId, mode: 'diff', includeFrameList: false }),
+  ) as {
+    diff?: { changed: Array<{ node: SnapshotNode; changes: string[] }>; added: SnapshotNode[] };
+  };
+  assert.ok(
+    diff1.diff,
+    'diff must hit inherited interactive+excludeOffscreen+maxValueLength baseline',
+  );
+  assert.equal(
+    diff1.diff.added.length,
+    0,
+    'heading must NOT appear (must stay interactive, not viewport)',
+  );
+  assert.equal(diff1.diff.changed.length, 1);
+  assert.deepEqual(diff1.diff.changed[0]!.changes, ['value changed beyond preview']);
+
+  // Explicit since on snap1 also keeps interactive mode (not viewport) and detects the equal-length tail edit.
+  const sinceDiff = reported(
+    await f.tool('browser_snapshot', { tabId, since: snap1.snapshotId }),
+  ) as { diff?: { baselineSnapshotId: string; changed: Array<{ changes: string[] }> } };
+  assert.equal(sinceDiff.diff?.baselineSnapshotId, snap1.snapshotId);
+  assert.equal(sinceDiff.diff?.changed.length, 1);
+
+  // 3. maxValueLength: 0 hides preview while preserving truncation telemetry and full-value diff detection.
+  const zeroBase = reported(
+    await f.tool('browser_snapshot', { tabId, maxValueLength: 0 }),
+  ) as unknown as Snapshot;
+  const zeroNotes = zeroBase.nodes.find((n) => n.name === 'Notes')!;
+  assert.equal(zeroNotes.value, '');
+  assert.equal(zeroNotes.valueTruncated, true);
+  assert.equal(zeroNotes.valueLength, inputVal.length);
+  inputVal = '0123456789-tail-C';
+  const zeroDiff = reported(
+    await f.tool('browser_snapshot', { tabId, since: zeroBase.snapshotId }),
+  ) as { diff?: { changed: Array<{ changes: string[] }> } };
+  assert.equal(zeroDiff.diff?.changed.length, 1);
+  assert.deepEqual(zeroDiff.diff?.changed[0]!.changes, ['value changed beyond preview']);
+
+  // 4. Cache keys separate different excludeOffscreen / maxValueLength values.
+  const kA = snapshotCacheKeyFromOptions('t1', 'f1', {
+    interactiveOnly: true,
+    excludeOffscreen: true,
+    maxValueLength: 50,
+    limit: 200,
+  });
+  const kB = snapshotCacheKeyFromOptions('t1', 'f1', {
+    interactiveOnly: true,
+    excludeOffscreen: false,
+    maxValueLength: 50,
+    limit: 200,
+  });
+  const kC = snapshotCacheKeyFromOptions('t1', 'f1', {
+    interactiveOnly: true,
+    excludeOffscreen: true,
+    maxValueLength: 100,
+    limit: 200,
+  });
+  assert.notEqual(kA, kB);
+  assert.notEqual(kA, kC);
+
+  // 5. CLI snap flags: --mode, --exclude-offscreen, --max-value-length, --no-frame-list, and conflicts.
+  const cliBuilt = await buildCliPlan(
+    ['snap', '--mode', 'full', '--exclude-offscreen', '--max-value-length', '0', '--no-frame-list'],
+    '',
+  );
+  assert.equal(cliBuilt.plan.kind, 'tool');
+  if (cliBuilt.plan.kind === 'tool') {
+    assert.equal(cliBuilt.plan.toolArgs.mode, 'full');
+    assert.equal(cliBuilt.plan.toolArgs.excludeOffscreen, true);
+    assert.equal(cliBuilt.plan.toolArgs.maxValueLength, 0);
+    assert.equal(cliBuilt.plan.toolArgs.includeFrameList, false);
+  }
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--mode', 'full', '--viewport'], ''),
+    /Specify at most one of --mode/,
+  );
+  await assert.rejects(() => buildCliPlan(['snap', '--mode', 'compact'], ''), /Invalid --mode/);
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--max-value-length', '10001'], ''),
+    /between 0 and 10000/,
+  );
+  await assert.rejects(
+    () => buildCliPlan(['snap', '--frame-list', '--no-frame-list'], ''),
+    /not both/,
+  );
 });

@@ -13,7 +13,10 @@ const OPEN_VALUE = [
   '--wait-until',
   '--expect',
   '--tag',
+  '--expected-previous-tab',
+  '--expected-session-id',
   '--ephemeral',
+  '--clone-session-storage-from',
   ...NAV_WAIT_VALUE,
   ...POST_SNAP_VALUE,
 ] as const;
@@ -45,12 +48,16 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       group: 'navigation',
       summary: 'Open a tab (lazily starts local daemon and launches Chrome if needed)',
       usage:
-        'stealthcdp open [url] [--background] [--tag <t>] [--protect] [--wait-until <s>] [--wait-text <t>|--wait-css <sel>|--expect <json>] [--snap|--diff|--snapshot <json>]',
+        'stealthcdp open [url] [--background] [--tag <t> [--unique [--expected-previous-tab <id>] [--expected-session-id <sid>]]] [--protect] [--ephemeral connection] [--clone-session-storage-from <tabId>] [--wait-until <s>] [--wait-text <t>|--wait-css <sel>|--expect <json>] [--snap|--diff|--snapshot <json>]',
       options: [
         '--background                open tab without stealing focus',
         '--tag <tag>                 attach a session-scoped tag to the new tab',
+        '--unique                    enforce unique tag (rejects conflicts unless --expected-previous-tab matches sole unprotected holder)',
+        '--expected-previous-tab <id>  expected previous tabId holding --tag when migrating (requires --unique)',
+        '--expected-session-id <id>  require matching browser sessionId for unique tag migration (requires --unique)',
         '--protect                   protect tab from closing unless --force is passed',
         '--ephemeral <connection>    auto-close tab when a persistent connection closes',
+        '--clone-session-storage-from <tabId>  seed new tab sessionStorage in memory from an explicit same-origin live tab',
         `--wait-until <state>        ${WAIT_UNTIL_CHOICES}`,
         ...NAV_WAIT_HELP_OPTIONS,
         '--expect <json>             verify destination condition after navigation',
@@ -60,7 +67,7 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
         ['open', 'https://example.test', '--wait-until', 'domcontentloaded'],
         ['open', 'https://example.test', '--background', '--tag', 'batch1', '--snap'],
       ],
-      boolFlags: [...NAV_BOOL, '--background', '--protect'],
+      boolFlags: [...NAV_BOOL, '--background', '--protect', '--unique'],
       valueFlags: [...OPEN_VALUE],
     },
     build(ctx) {
@@ -72,12 +79,49 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       if (takeBoolFlag(ctx.flags, '--protect')) toolArgs.protected = true;
       const tag = takeStringFlag(ctx.flags, '--tag');
       if (tag !== undefined) toolArgs.tag = tag;
+      if (takeBoolFlag(ctx.flags, '--unique')) toolArgs.uniqueTag = true;
+      const expectedPreviousTabId = takeStringFlag(ctx.flags, '--expected-previous-tab');
+      if (expectedPreviousTabId !== undefined) {
+        toolArgs.expectedPreviousTabId = expectedPreviousTabId;
+      }
+      const expectedSessionId = takeStringFlag(ctx.flags, '--expected-session-id');
+      if (expectedSessionId !== undefined) toolArgs.expectedSessionId = expectedSessionId;
+      const cloneFrom = takeStringFlag(ctx.flags, '--clone-session-storage-from');
+      if (cloneFrom !== undefined) toolArgs.cloneSessionStorageFromTabId = cloneFrom;
       const ephemeral = takeStringFlag(ctx.flags, '--ephemeral');
       if (ephemeral !== undefined) {
         if (ephemeral !== 'connection') {
           throw new TypeError(`Invalid --ephemeral value: ${ephemeral} (expected "connection")`);
         }
         toolArgs.ephemeral = ephemeral;
+      }
+      if (toolArgs.uniqueTag === true && tag === undefined) {
+        throw new TypeError('Option --unique requires --tag <tag> in stealthcdp open');
+      }
+      if (
+        (expectedPreviousTabId !== undefined || expectedSessionId !== undefined) &&
+        toolArgs.uniqueTag !== true
+      ) {
+        throw new TypeError(
+          'Options --expected-previous-tab and --expected-session-id require --unique in stealthcdp open',
+        );
+      }
+      if (expectedPreviousTabId === 'active') {
+        throw new TypeError(
+          'Option --expected-previous-tab requires an explicit tabId such as "t1", not "active"',
+        );
+      }
+      if (cloneFrom !== undefined) {
+        if (!cloneFrom.trim() || cloneFrom === 'active') {
+          throw new TypeError(
+            'Option --clone-session-storage-from requires an explicit tabId such as "t1", not "active"',
+          );
+        }
+        if (!ctx.positionals[0] || ctx.positionals[0] === 'about:blank') {
+          throw new TypeError(
+            'Option --clone-session-storage-from requires an explicit same-origin HTTP(S) URL in stealthcdp open',
+          );
+        }
       }
       applyNavTopFlags(ctx.flags, toolArgs, 'open');
       ctx.assertNoRemainingFlags();
@@ -215,20 +259,31 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       group: 'navigation',
       summary:
         'List open tabs (sessionId, tag, protected, owned), frames, dialogs, and status without launching Chrome',
-      usage: 'stealthcdp tabs [--filter <pat>] [--tag <pat>] [--verbose]',
+      usage: 'stealthcdp tabs [--filter <pat>] [--tag <pat>] [--only-owned] [--verbose]',
       options: [
         '--filter <pat>              substring or * glob matching tab URL or title',
         '--tag <pat>                 substring or * glob matching session tab tag',
+        '--only-owned                include only tabs opened by this session (excludes external tabs)',
         '--verbose                   include inputPolicy, lastInput, and readyState',
       ],
-      examples: [['tabs'], ['tabs', '--filter', '*example*', '--verbose', '--json']],
-      boolFlags: [...CONN_BOOL, '--verbose'],
+      examples: [
+        ['tabs'],
+        ['tabs', '--filter', '*example*', '--only-owned', '--verbose', '--json'],
+      ],
+      boolFlags: [...CONN_BOOL, '--only-owned', '--verbose'],
       valueFlags: [...CONN_VALUE, '--filter', '--tag'],
     },
     build(ctx) {
-      ctx.assertMaxPositionals(0, 'stealthcdp tabs [--filter <pat>] [--tag <pat>] [--verbose]');
+      ctx.assertMaxPositionals(
+        0,
+        'stealthcdp tabs [--filter <pat>] [--tag <pat>] [--only-owned] [--verbose]',
+      );
       const toolArgs: Record<string, unknown> = {};
-      pickFlags(ctx.flags, toolArgs, { '--filter': 'filter', '--tag': 'tag' });
+      pickFlags(ctx.flags, toolArgs, {
+        '--filter': 'filter',
+        '--tag': 'tag',
+        '--only-owned': ['onlyOwned', 'bool'],
+      });
       if (takeBoolFlag(ctx.flags, '--verbose')) toolArgs.verbose = true;
       ctx.assertNoRemainingFlags();
       return { kind: 'tool', toolName: 'browser_tabs', toolArgs, sourceCommand: 'tabs' };
@@ -239,23 +294,34 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       name: 'tab-meta',
       group: 'navigation',
       summary: 'Update session-scoped tag or close protection on an existing tab',
-      usage: 'stealthcdp tab-meta <tabId> [--tag <tag>|--clear-tag] [--protect|--unprotect]',
+      usage:
+        'stealthcdp tab-meta <tabId> [--tag <tag> [--unique [--expected-previous-tab <id>] [--expected-session-id <sid>]]|--clear-tag] [--protect|--unprotect]',
       options: [
         '--tag <tag>                 set session-scoped tag on the tab',
+        '--unique                    enforce unique tag (rejects conflicts unless --expected-previous-tab matches sole unprotected holder)',
+        '--expected-previous-tab <id>  expected previous tabId holding --tag when migrating (requires --unique)',
+        '--expected-session-id <id>  require matching browser sessionId for unique tag migration (requires --unique)',
         '--clear-tag                 remove any session tag from the tab',
         '--protect | --unprotect     enable or disable close protection (requires --force to close)',
       ],
       examples: [
         ['tab-meta', 't1', '--tag', 'home', '--protect'],
+        ['tab-meta', 't2', '--tag', 'report', '--unique', '--expected-previous-tab', 't1'],
         ['tab-meta', 't1', '--unprotect', '--clear-tag'],
       ],
-      boolFlags: [...CONN_BOOL, '--protect', '--unprotect', '--clear-tag'],
-      valueFlags: [...CONN_VALUE, ...TAB_TIMEOUT_VALUE, '--tag'],
+      boolFlags: [...CONN_BOOL, '--protect', '--unprotect', '--clear-tag', '--unique'],
+      valueFlags: [
+        ...CONN_VALUE,
+        ...TAB_TIMEOUT_VALUE,
+        '--tag',
+        '--expected-previous-tab',
+        '--expected-session-id',
+      ],
     },
     build(ctx) {
       ctx.assertMaxPositionals(
         1,
-        'stealthcdp tab-meta <tabId> [--tag <tag>|--clear-tag] [--protect|--unprotect]',
+        'stealthcdp tab-meta <tabId> [--tag <tag> [--unique ...]|--clear-tag] [--protect|--unprotect]',
       );
       if (ctx.positionals[0] && ctx.tabId !== undefined) {
         throw new TypeError('Pass either a positional tabId or --tab <id> in tab-meta, not both');
@@ -273,8 +339,27 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       }
       const tag = takeStringFlag(ctx.flags, '--tag');
       const clearTag = takeBoolFlag(ctx.flags, '--clear-tag');
+      const uniqueTag = takeBoolFlag(ctx.flags, '--unique');
+      const expectedPreviousTabId = takeStringFlag(ctx.flags, '--expected-previous-tab');
+      const expectedSessionId = takeStringFlag(ctx.flags, '--expected-session-id');
       if (tag !== undefined && clearTag !== undefined) {
         throw new TypeError('Specify either --tag or --clear-tag in stealthcdp tab-meta, not both');
+      }
+      if (uniqueTag === true && tag === undefined) {
+        throw new TypeError('Option --unique requires --tag <tag> in stealthcdp tab-meta');
+      }
+      if (
+        (expectedPreviousTabId !== undefined || expectedSessionId !== undefined) &&
+        uniqueTag !== true
+      ) {
+        throw new TypeError(
+          'Options --expected-previous-tab and --expected-session-id require --unique in stealthcdp tab-meta',
+        );
+      }
+      if (expectedPreviousTabId === 'active') {
+        throw new TypeError(
+          'Option --expected-previous-tab requires an explicit tabId such as "t1", not "active"',
+        );
       }
       const protectedVal = takeTriStateBool(ctx.flags, '--protect', '--unprotect');
       ctx.assertNoRemainingFlags('tab-meta');
@@ -289,6 +374,11 @@ export const NAVIGATION_COMMANDS: readonly CommandDefinition[] = [
       };
       if (tag !== undefined) toolArgs.tag = tag;
       else if (clearTag === true) toolArgs.tag = null;
+      if (uniqueTag === true) toolArgs.uniqueTag = true;
+      if (expectedPreviousTabId !== undefined) {
+        toolArgs.expectedPreviousTabId = expectedPreviousTabId;
+      }
+      if (expectedSessionId !== undefined) toolArgs.expectedSessionId = expectedSessionId;
       if (protectedVal !== undefined) toolArgs.protected = protectedVal;
       if (ctx.timeout !== undefined) toolArgs.timeout = ctx.timeout;
       return { kind: 'tool', toolName: 'browser_navigate', toolArgs, sourceCommand: 'tab-meta' };

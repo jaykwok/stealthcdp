@@ -23,6 +23,10 @@ export interface SnapshotPagination {
 export interface SnapshotFilters {
   excludeDisabled?: boolean;
   excludeReadonly?: boolean;
+  /** Omit nodes confirmed outside the viewport while keeping nodes without layout boxes. */
+  excludeOffscreen?: boolean;
+  /** Maximum UTF-16 characters retained in `node.value` preview (`0..10000`, default `500`). */
+  maxValueLength?: number;
   /** Whitelist of ARIA roles (case-insensitive); mutually exclusive with `excludeRoles`. */
   roles?: readonly string[];
   /** Blacklist of ARIA roles (case-insensitive); mutually exclusive with `roles`. */
@@ -32,6 +36,8 @@ export interface SnapshotFilters {
 export interface NormalizedFilterOverrides {
   readonly excludeDisabled?: boolean;
   readonly excludeReadonly?: boolean;
+  readonly excludeOffscreen?: boolean;
+  readonly maxValueLength?: number;
   readonly roles?: readonly string[];
   readonly excludeRoles?: readonly string[];
 }
@@ -39,6 +45,8 @@ export interface NormalizedFilterOverrides {
 export interface NormalizedSnapshotFilters {
   readonly excludeDisabled: boolean;
   readonly excludeReadonly: boolean;
+  readonly excludeOffscreen: boolean;
+  readonly maxValueLength?: number;
   readonly roles?: readonly string[];
   readonly excludeRoles?: readonly string[];
 }
@@ -52,6 +60,7 @@ export interface SnapshotQuery {
   readonly interactiveOnly: boolean;
   readonly viewportOnly: boolean;
   readonly includeBoxes: boolean;
+  readonly includeFrameList: boolean;
   readonly since?: string;
   readonly includeViewportChurn?: boolean;
   readonly requireActiveDialogRoot?: boolean;
@@ -72,6 +81,8 @@ export interface SnapshotOptions extends SnapshotFilters {
   viewportOnly?: boolean;
   /** Include layout boxes (`@x,y WxH` and `node.box`). Defaults to `true`. */
   includeBoxes?: boolean;
+  /** Include tab-level `frames` directory metadata and `Other frames:` summary (defaults to `true`). */
+  includeFrameList?: boolean;
   /** Ref of an element whose subtree is returned instead of the whole frame. */
   root?: string;
   /** CSS selector (supports `>>>` shadow piercing) matching a unique container root inside the target frame. */
@@ -82,6 +93,8 @@ export interface InteractiveDiffScope {
   readonly generation: number;
   readonly excludeDisabled: boolean;
   readonly excludeReadonly: boolean;
+  readonly excludeOffscreen: boolean;
+  readonly maxValueLength?: number;
   readonly roles?: readonly string[];
   readonly excludeRoles?: readonly string[];
   readonly limit: number;
@@ -139,6 +152,18 @@ export interface SnapshotLandmark {
   offscreen?: boolean;
 }
 
+export interface ModalButtonSummary {
+  ref: string | null;
+  name: string;
+  focused: boolean;
+  disabled?: boolean;
+}
+
+export interface ActiveModalSummary extends SnapshotLandmark {
+  text?: string;
+  buttons?: ModalButtonSummary[];
+}
+
 export type Snapshot = {
   /** Monotonic snapshot identifier usable as `since` on later `mode: 'diff'` requests. */
   snapshotId?: string;
@@ -148,7 +173,7 @@ export type Snapshot = {
   url: string;
   title?: string;
   dialog: { type: string; message: string; defaultPrompt: string } | null;
-  frames: Array<{
+  frames?: Array<{
     frameId: string;
     parentId?: string | null;
     name?: string;

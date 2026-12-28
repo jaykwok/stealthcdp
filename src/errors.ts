@@ -68,8 +68,17 @@ export class StaleElementError extends StealthCdpError {
 export class UnsupportedError extends StealthCdpError {
   override name = 'UnsupportedError';
 }
+export type ActionabilityErrorReason = 'target-not-found' | 'target-hidden' | 'target-ambiguous';
+export interface ActionabilityErrorOptions extends ErrorOptions {
+  reason?: ActionabilityErrorReason;
+}
 export class ActionabilityError extends StealthCdpError {
   override name = 'ActionabilityError';
+  readonly reason?: ActionabilityErrorReason;
+  constructor(message?: string, options?: ActionabilityErrorOptions) {
+    super(message, options);
+    this.reason = options?.reason;
+  }
 }
 export class ProtocolError extends StealthCdpError {
   override name = 'ProtocolError';

@@ -321,6 +321,7 @@ export async function startBrowserMcpSocketServer(
                 pid: process.pid,
                 version: PACKAGE.version,
                 config: manager.effectiveConfig,
+                concurrency: manager.stats().concurrency,
               }) + '\n',
             );
             return;

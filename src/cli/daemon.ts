@@ -9,7 +9,9 @@ import { abortReason, delay } from '../utils.ts';
 import { isOwnerOnlyRealDir, socketAuthExchange } from '../daemon/ipc.ts';
 import {
   diffEffectiveConfigs,
+  isDaemonConcurrencyStats,
   isEffectiveRuntimeConfig,
+  type DaemonConcurrencyStats,
   type EffectiveRuntimeConfig,
   type RuntimeConfigDiff,
 } from '../runtime/config.ts';
@@ -376,6 +378,7 @@ export interface DaemonProbeResult {
   pid?: number;
   version?: string;
   config?: EffectiveRuntimeConfig;
+  concurrency?: DaemonConcurrencyStats;
 }
 
 /**
@@ -408,11 +411,15 @@ async function probeSocketIdentity(
             : undefined;
         const version = typeof reply.version === 'string' ? reply.version : undefined;
         const config = isEffectiveRuntimeConfig(reply.config) ? reply.config : undefined;
+        const concurrency = isDaemonConcurrencyStats(reply.concurrency)
+          ? reply.concurrency
+          : undefined;
         return {
           status: 'alive',
           ...(pid !== undefined ? { pid } : {}),
           ...(version !== undefined ? { version } : {}),
           ...(config !== undefined ? { config } : {}),
+          ...(concurrency !== undefined ? { concurrency } : {}),
         };
       }
       return { status: 'unresponsive' };
@@ -857,6 +864,7 @@ export async function handleDaemonCommand(rest: readonly string[]): Promise<CliO
             statePath,
             ...(probe.version !== undefined ? { version: probe.version } : {}),
             ...(probe.config !== undefined ? { config: probe.config } : {}),
+            ...(probe.concurrency !== undefined ? { concurrency: probe.concurrency } : {}),
           }
         : rec && probe?.status === 'unresponsive'
           ? { running: true, unresponsive: true, pid: rec.pid, path: rec.path, statePath }

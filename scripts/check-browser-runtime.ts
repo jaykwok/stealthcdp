@@ -252,6 +252,11 @@ for (const [name, fn] of exportedEntries) {
     assert.equal(compiled(bad, { op: 'type', selectContent: false, strategy: 'auto' }).ok, false);
   } else if (name === 'readElementControlValue') {
     assert.equal(compiled(mockEl), 'hello');
+    const longInput = Object.assign(new MockHTMLInputElement(), {
+      type: 'text',
+      value: 'X'.repeat(501),
+    });
+    assert.equal(compiled(longInput).length, 501);
     const pw = Object.assign(new MockHTMLInputElement(), { type: 'password', value: 'secret' });
     assert.equal(compiled(pw), '••••');
     const visibleTextarea = Object.assign(new MockHTMLTextAreaElement(), { value: 'plain text' });
@@ -283,6 +288,37 @@ for (const [name, fn] of exportedEntries) {
     assert.deepEqual(
       { ...compiled(wrapper, { path: [0], tag: 'INPUT' }) },
       { value: null, isProxy: false },
+    );
+    const longEditable = {
+      nodeType: 1,
+      tagName: 'DIV',
+      isContentEditable: true,
+      textContent: `${'a'.repeat(500)}Z`,
+      getAttribute: () => null,
+    };
+    assert.deepEqual(
+      { ...compiled(longEditable, { expected: `${'a'.repeat(500)}Z` }) },
+      {
+        value: 'a'.repeat(500),
+        isProxy: false,
+        valueTruncated: true,
+        valueLength: 501,
+        verified: true,
+      },
+    );
+    assert.deepEqual(
+      { ...compiled(longEditable, { expected: `${'a'.repeat(500)}X` }) },
+      {
+        value: 'a'.repeat(500),
+        isProxy: false,
+        valueTruncated: true,
+        valueLength: 501,
+        verified: false,
+      },
+    );
+    assert.deepEqual(
+      { ...compiled(pw, { expected: 'secret' }) },
+      { value: '••••', isProxy: false },
     );
   } else if (name === 'hasVisibleTextInTree') {
     assert.equal(compiled(null, 'Visible sample'), true);
@@ -454,6 +490,15 @@ for (const [name, fn] of exportedEntries) {
       maxBytes: 1024,
     });
     assert.equal(res.status, 200);
+    const rej = await compiled({
+      id: 'f2',
+      url: 'https://example.test/',
+      init: {},
+      responseType: 'text',
+      maxBytes: 1024,
+      rejectContentTypes: ['text/plain'],
+    });
+    assert.equal(rej.rejectedContentType, 'text/plain');
   } else if (name === 'pageFetchBlob') {
     const res = await compiled({
       id: 'fb1',
@@ -464,6 +509,16 @@ for (const [name, fn] of exportedEntries) {
     });
     assert.equal(res.status, 200);
     assert.equal(res.size, 0);
+    const rej = await compiled({
+      id: 'fb2',
+      url: 'https://example.test/',
+      init: {},
+      maxBytes: 1024,
+      requireOk: true,
+      rejectContentTypes: ['text/*'],
+    });
+    assert.equal(rej.rejectedContentType, 'text/plain');
+    assert.equal(rej.kind, 'none');
   } else if (name === 'abortPageFetch') {
     assert.equal(compiled('missing'), false);
   } else if (name === 'waitForFrameInPage') {

@@ -27,6 +27,8 @@ export interface TabMeta {
   readonly tag?: string;
   readonly protected: boolean;
   readonly owned: boolean;
+  /** Internal connection ID that explicitly created this tab via `open` (never serialized publicly). */
+  readonly creatorConnectionId?: string;
 }
 
 export interface StoredRef {
@@ -135,23 +137,49 @@ export class McpRegistry {
 
   setTabMeta(
     rawId: string,
-    patch: { tag?: string | null; protected?: boolean; owned?: boolean },
+    patch: {
+      tag?: string | null;
+      protected?: boolean;
+      owned?: boolean;
+      creatorConnectionId?: string;
+    },
   ): TabMeta {
     const prev = this.getTabMeta(rawId);
     const nextTag = patch.tag === null ? undefined : (patch.tag ?? prev.tag);
     const nextProtected = patch.protected ?? prev.protected;
     const nextOwned = patch.owned ?? prev.owned;
+    const nextCreator = patch.creatorConnectionId ?? prev.creatorConnectionId;
     const next: TabMeta = {
       ...(nextTag !== undefined ? { tag: nextTag } : {}),
       protected: nextProtected,
       owned: nextOwned,
+      ...(nextCreator !== undefined ? { creatorConnectionId: nextCreator } : {}),
     };
-    if (next.tag === undefined && !next.protected && !next.owned) {
+    if (
+      next.tag === undefined &&
+      !next.protected &&
+      !next.owned &&
+      next.creatorConnectionId === undefined
+    ) {
       this.tabMetaMap.delete(rawId);
     } else {
       this.tabMetaMap.set(rawId, next);
     }
     return next;
+  }
+
+  /** Synchronously finds all live tabs holding exact `tag`, excluding `excludeRawId` when provided. */
+  findTabsByTag(
+    tag: string,
+    liveRawIds: ReadonlySet<string>,
+    excludeRawId?: string,
+  ): Array<{ rawId: string; meta: TabMeta }> {
+    const matches: Array<{ rawId: string; meta: TabMeta }> = [];
+    for (const [rawId, meta] of this.tabMetaMap) {
+      if (rawId === excludeRawId || !liveRawIds.has(rawId)) continue;
+      if (meta.tag === tag) matches.push({ rawId, meta });
+    }
+    return matches;
   }
 
   get retainedTabAliases(): number {
@@ -352,6 +380,8 @@ export class McpRegistry {
       | 'interactiveOnly'
       | 'excludeDisabled'
       | 'excludeReadonly'
+      | 'excludeOffscreen'
+      | 'maxValueLength'
       | 'roles'
       | 'excludeRoles'
       | 'viewportOnly'
@@ -381,6 +411,10 @@ export class McpRegistry {
         generation: historyScope.generation,
         excludeDisabled: historyScope.excludeDisabled,
         excludeReadonly: historyScope.excludeReadonly,
+        excludeOffscreen: historyScope.excludeOffscreen,
+        ...(historyScope.maxValueLength !== undefined
+          ? { maxValueLength: historyScope.maxValueLength }
+          : {}),
         ...(historyScope.roles ? { roles: historyScope.roles } : {}),
         ...(historyScope.excludeRoles ? { excludeRoles: historyScope.excludeRoles } : {}),
         limit: historyScope.limit,

@@ -4,6 +4,7 @@ import { Browser, type NewTabOptions } from '../browser/browser.ts';
 import type { BrowserContext } from '../browser/context.ts';
 import type { EditTargetReceipt, Element } from '../dom/element.ts';
 import {
+  ActionBlockedError,
   ActionabilityError,
   DisconnectedError,
   HandoffActiveError,
@@ -89,14 +90,15 @@ import {
   renderSnapshot,
   renderSnapshotDiff,
   snapshotQueryFromOptions,
+  type ActiveModalSummary,
   type Snapshot,
   type SnapshotDiff,
   type SnapshotHost,
-  type SnapshotLandmark,
   type SnapshotOptions,
   type SnapshotQuery,
 } from './snapshot/index.ts';
 import { TabLifecycleTracker, type NewTabAttributionScope } from './tab-lifecycle.ts';
+import { EnrichedStepError } from './targets.ts';
 import { ClientScopeTracker } from '../runtime/scope.ts';
 
 export {
@@ -141,7 +143,9 @@ export {
 /** @internal */
 export { actWaitOutcomes, inputBlockedCause } from './policy.ts';
 export type {
+  ActiveModalSummary,
   Box,
+  ModalButtonSummary,
   Snapshot,
   SnapshotDiff,
   SnapshotFilters,
@@ -959,15 +963,170 @@ export class BrowserMcpSession {
     return this.registry.sessionId;
   }
 
+  /** @internal Snapshot of live session, browser, and context identity for multi-phase open checks. */
+  liveBrowserIdentity():
+    { sessionId: string; browser: Browser; context: BrowserContext } | undefined {
+    if (!this.browser || this.browser.closed) return undefined;
+    return {
+      sessionId: this.registry.sessionId,
+      browser: this.browser,
+      context: this.allocation?.context ?? this.browser.defaultContext,
+    };
+  }
+
   getTabMeta(tabId: string): TabMeta {
     return this.registry.getTabMeta(this.resolveTabId(tabId));
   }
 
   setTabMeta(
     tabId: string,
-    patch: { tag?: string | null; protected?: boolean; owned?: boolean },
+    patch: {
+      tag?: string | null;
+      protected?: boolean;
+      owned?: boolean;
+      creatorConnectionId?: string;
+    },
   ): TabMeta {
     return this.registry.setTabMeta(this.resolveTabId(tabId), patch);
+  }
+
+  /**
+   * Synchronously verifies strict CAS preconditions for `uniqueTag: true` without mutating state.
+   * Rejects session mismatch, unexpected/multiple conflicts, protected conflict tabs, or stale
+   * `expectedPreviousTabId`.
+   */
+  checkUniqueTag(options: {
+    action: 'open' | 'tab_meta';
+    tag: string;
+    targetRawTabId?: string;
+    expectedPreviousTabId?: string;
+    expectedSessionId?: string;
+  }): { migrateFromRawId?: string; migrateFromAlias?: string } {
+    const { action, tag, targetRawTabId, expectedPreviousTabId, expectedSessionId } = options;
+    if (expectedSessionId !== undefined && this.sessionId !== expectedSessionId) {
+      throw new ActionBlockedError(
+        `Session mismatch (expected "${expectedSessionId}", current "${this.sessionId}"); refusing unique tag "${tag}"`,
+        {
+          action,
+          reason: 'session-mismatch',
+          hint: 'Re-list tabs via browser_tabs; the browser session was recreated.',
+        },
+      );
+    }
+    const liveRawIds = new Set(this.tabs().map((t) => t.id));
+    const conflicts = this.registry.findTabsByTag(tag, liveRawIds, targetRawTabId);
+    const conflictAliases = conflicts.map((c) => this.tabAlias(c.rawId));
+    if (conflicts.length === 0) {
+      if (expectedPreviousTabId !== undefined) {
+        throw new ActionBlockedError(
+          `Expected previous holder "${expectedPreviousTabId}" no longer holds tag ${JSON.stringify(tag)}; refusing unique tag migration`,
+          {
+            action,
+            reason: 'tag-conflict',
+            hint: 'Re-list tabs via browser_tabs; the previous tab closed or its tag changed.',
+          },
+        );
+      }
+      return {};
+    }
+    if (conflicts.length > 1) {
+      throw new EnrichedStepError(
+        new ActionBlockedError(
+          `Multiple tabs (${conflictAliases.join(', ')}) currently hold tag ${JSON.stringify(tag)}; refusing unique tag migration`,
+          {
+            action,
+            reason: 'tag-conflict',
+            hint: 'Clear duplicate tags via tab_meta first before assigning a unique tag.',
+          },
+        ),
+        { conflictTabIds: conflictAliases },
+      );
+    }
+    const holder = conflicts[0]!;
+    const holderAlias = conflictAliases[0]!;
+    if (expectedPreviousTabId === undefined) {
+      throw new EnrichedStepError(
+        new ActionBlockedError(
+          `Tag ${JSON.stringify(tag)} is already held by tab "${holderAlias}"; pass expectedPreviousTabId="${holderAlias}" to migrate it`,
+          {
+            action,
+            reason: 'tag-conflict',
+            hint: `Inspect tab "${holderAlias}" and pass expectedPreviousTabId="${holderAlias}" if you intend to migrate the tag.`,
+          },
+        ),
+        { conflictTabIds: [holderAlias] },
+      );
+    }
+    const expectedRawId = this.resolveTabId(expectedPreviousTabId);
+    if (expectedRawId !== holder.rawId) {
+      throw new EnrichedStepError(
+        new ActionBlockedError(
+          `Tag ${JSON.stringify(tag)} is held by tab "${holderAlias}", not expectedPreviousTabId "${expectedPreviousTabId}"; refusing migration`,
+          {
+            action,
+            reason: 'tag-conflict',
+            hint: 'Re-list tabs via browser_tabs; tag ownership changed concurrently.',
+          },
+        ),
+        { conflictTabIds: [holderAlias] },
+      );
+    }
+    if (holder.meta.protected) {
+      throw new EnrichedStepError(
+        new ActionBlockedError(
+          `Tab "${holderAlias}" holds tag ${JSON.stringify(tag)} and is protected; unprotect it before migrating`,
+          {
+            action,
+            reason: 'tab-protected',
+            hint: `Unprotect tab "${holderAlias}" via browser_navigate(action="tab_meta", protected=false) before migrating its tag.`,
+          },
+        ),
+        { conflictTabIds: [holderAlias] },
+      );
+    }
+    return { migrateFromRawId: holder.rawId, migrateFromAlias: holderAlias };
+  }
+
+  /**
+   * Synchronous critical section for strict CAS `uniqueTag`: re-verifies preconditions, clears the
+   * sole expected previous holder's tag (preserving its `protected`, `owned`, and creator metadata),
+   * and applies `patch` to `targetRawTabId` with zero `await` in between.
+   */
+  commitUniqueTag(
+    targetRawTabId: string,
+    patch: {
+      tag: string;
+      protected?: boolean;
+      owned?: boolean;
+      creatorConnectionId?: string;
+    },
+    options: {
+      action: 'open' | 'tab_meta';
+      expectedPreviousTabId?: string;
+      expectedSessionId?: string;
+    },
+  ): { meta: TabMeta; clearedTagFrom?: string[] } {
+    const targetTab = this.tabs().find((t) => t.id === targetRawTabId);
+    if (!targetTab || targetTab.closed) {
+      throw new DisconnectedError(
+        `Target tab "${this.tabAlias(targetRawTabId)}" closed before committing unique tag`,
+      );
+    }
+    const checked = this.checkUniqueTag({
+      action: options.action,
+      tag: patch.tag,
+      targetRawTabId,
+      expectedPreviousTabId: options.expectedPreviousTabId,
+      expectedSessionId: options.expectedSessionId,
+    });
+    if (checked.migrateFromRawId !== undefined) {
+      this.registry.setTabMeta(checked.migrateFromRawId, { tag: null });
+    }
+    const meta = this.registry.setTabMeta(targetRawTabId, patch);
+    return {
+      meta,
+      ...(checked.migrateFromAlias ? { clearedTagFrom: [checked.migrateFromAlias] } : {}),
+    };
   }
 
   status(detail: TabInfoDetail = 'full'): SessionStatus {
@@ -1195,9 +1354,18 @@ export class BrowserMcpSession {
       tag?: string;
       protected?: boolean;
       ephemeralScopeId?: string;
+      creatorConnectionId?: string;
+      prepareTab?: (tab: Tab, step: () => WaitOptions) => Promise<void>;
     } = {},
   ): Promise<Tab> {
-    const { tag, protected: isProtected, ephemeralScopeId, ...newTabOpts } = options;
+    const {
+      tag,
+      protected: isProtected,
+      ephemeralScopeId,
+      creatorConnectionId,
+      prepareTab,
+      ...newTabOpts
+    } = options;
     const baseSignal =
       newTabOpts.signal && newTabOpts.signal !== signal
         ? AbortSignal.any([signal, newTabOpts.signal])
@@ -1229,12 +1397,14 @@ export class BrowserMcpSession {
         claimNewTab: opStore?.claimNewTab,
         holdPermit: opStore?.holdPermit,
         holdTab: (targetId, closing) => scheduler.holdTab(targetId, closing),
+        ...(prepareTab ? { prepareTab } : {}),
       },
     );
     this.registry.setTabMeta(tab.id, {
       owned: true,
       ...(tag !== undefined ? { tag } : {}),
       ...(isProtected !== undefined ? { protected: isProtected } : {}),
+      ...(creatorConnectionId !== undefined ? { creatorConnectionId } : {}),
     });
     if (ephemeralScopeId !== undefined) {
       this.scopes.bind(ephemeralScopeId, tab.id);
@@ -1624,7 +1794,7 @@ export class BrowserMcpSession {
     frameTarget: string | FrameTarget | undefined,
     needleLower: string | undefined,
     wait: WaitOptions,
-  ): Promise<{ modal: SnapshotLandmark; frameId: string } | undefined> {
+  ): Promise<{ modal: ActiveModalSummary; frameId: string } | undefined> {
     return probeActiveModal(this.domProbeHost(), tabId, frameTarget, needleLower, wait);
   }
 

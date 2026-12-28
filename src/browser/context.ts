@@ -200,6 +200,40 @@ export class BrowserContext {
     await this.withTempTab((tab) => this.visitOrigins(tab, list, fn, step), 'about:blank', step);
   }
   /**
+   * @internal Populates `sessionStorage` for a single HTTP(S) `origin` inside `tab` before its
+   * first real navigation using an intercepted empty document (never contacts the site, runs zero
+   * page scripts, and writes nothing to disk).
+   */
+  async seedSessionStorage(
+    tab: Tab,
+    origin: string,
+    values: Record<string, string>,
+    step: () => WaitOptions = () => ({}),
+    beforeWrite?: () => void,
+  ): Promise<void> {
+    this.assertOpen();
+    if (tab.context !== this) throw new TypeError('Tab belongs to another context');
+    const normalizedOrigin = httpOrigin(origin);
+    if (!normalizedOrigin || normalizedOrigin !== origin) {
+      throw new TypeError('seedSessionStorage requires a canonical HTTP(S) origin');
+    }
+    if (Object.keys(values).length === 0) return;
+    await this.visitOrigins(
+      tab,
+      [normalizedOrigin],
+      (frame, currentOrigin) => {
+        step();
+        beforeWrite?.();
+        return frame.setStorage(values, 'session', true, currentOrigin, {
+          ...step(),
+          ...(beforeWrite ? { beforeDispatch: beforeWrite } : {}),
+        });
+      },
+      step,
+    );
+  }
+
+  /**
    * Navigates `tab` to each origin on an empty page that is fulfilled ahead of the tab's own
    * routes, so the site is never contacted, cannot redirect and runs no script, then to
    * about:blank.

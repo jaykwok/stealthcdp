@@ -794,6 +794,7 @@ export class Browser {
       isCancelled?: () => boolean;
       cancelledError?: (cause: unknown) => Error;
       close?: (targetId: string) => Promise<void>;
+      prepareTab?: (tab: Tab, step: () => WaitOptions) => Promise<void>;
     } = {},
   ): Promise<Tab> {
     this.requireHighLevel();
@@ -834,7 +835,8 @@ export class Browser {
     let tab: Tab | undefined;
     let failure: unknown;
     try {
-      if (!hooks.isCancelled?.()) tab = await this.openPage(targetId, url, options, step);
+      if (!hooks.isCancelled?.())
+        tab = await this.openPage(targetId, url, options, step, hooks.prepareTab);
     } catch (error) {
       failure = error;
     }
@@ -926,10 +928,12 @@ export class Browser {
     url: string,
     options: NavigationOptions,
     step: () => WaitOptions,
+    prepareTab?: (tab: Tab, step: () => WaitOptions) => Promise<void>,
   ): Promise<Tab> {
     const { targetInfo } = await this.cdp.sendWith('Target.getTargetInfo', step(), { targetId });
     this.targetInfo.set(targetId, targetInfo);
     const tab = await this.attachForWaiter(targetInfo, step, 'Opening a tab');
+    if (prepareTab) await prepareTab(tab, step);
     if (url !== 'about:blank') await tab.goto(url, { ...options, ...step() });
     return tab;
   }

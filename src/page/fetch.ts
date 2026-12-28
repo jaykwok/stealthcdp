@@ -35,11 +35,15 @@ export interface FetchResponse<T = unknown> {
   type: string;
   headers: Record<string, string>;
   body: T;
+  /** @internal Present when `FrameFetchHooks.rejectContentTypes` rejected the response before reading its body. */
+  rejectedContentType?: string;
 }
 /** @internal Lifecycle hooks used by runtime `opFetch` to record transport dispatch without changing public `Frame.fetch()`. */
 export interface FrameFetchHooks {
   beforeDispatch?: () => void;
   onSent?: () => void;
+  requireOk?: boolean;
+  rejectContentTypes?: readonly string[];
 }
 /** @internal See Frame.fetch(). */
 export async function frameFetch<T>(
@@ -79,7 +83,17 @@ export async function frameFetch<T>(
   // The page request must outlive the caller's wait once dispatched, so it is stopped explicitly below.
   const request = frame.evaluate(
     pageFetch,
-    { id, url, init, responseType, maxBytes },
+    {
+      id,
+      url,
+      init,
+      responseType,
+      maxBytes,
+      ...(hooks?.requireOk !== undefined ? { requireOk: hooks.requireOk } : {}),
+      ...(hooks?.rejectContentTypes?.length
+        ? { rejectContentTypes: [...hooks.rejectContentTypes] }
+        : {}),
+    },
     {
       world: 'isolated',
       timeout: Math.min(timeout + 5_000, MAX_TIMEOUT),

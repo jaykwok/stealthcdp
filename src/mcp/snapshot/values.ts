@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
 import type { SnapshotNode } from './types.ts';
 
-/** Maximum UTF-16 character preview retained in `SnapshotNode.value`. */
-const SNAPSHOT_MAX_VALUE_CHARS = 500;
+/** Default maximum UTF-16 character preview retained in `SnapshotNode.value`. */
+export const DEFAULT_SNAPSHOT_MAX_VALUE_CHARS = 500;
+/** Upper bound accepted by `maxValueLength` on snapshot requests. */
+export const MAX_SNAPSHOT_VALUE_CHARS = 10_000;
 
 /**
  * In-memory SHA-256 digests of full non-sensitive control values that exceeded
- * `SNAPSHOT_MAX_VALUE_CHARS`. Never serialized into MCP responses, logs, or persistence, and
+ * the snapshot's `maxValueLength`. Never serialized into MCP responses, logs, or persistence, and
  * automatically garbage-collected when the owning `SnapshotNode` leaves snapshot history.
  */
 const truncatedValueDigests = new WeakMap<SnapshotNode, string>();
@@ -24,14 +26,15 @@ export function applySnapshotNodeValue(
   item: SnapshotNode,
   rawValue: unknown,
   secret: boolean,
+  maxValueLength = DEFAULT_SNAPSHOT_MAX_VALUE_CHARS,
 ): void {
   if (secret) {
     item.value = '••••';
     return;
   }
   const str = String(rawValue);
-  if (str.length > SNAPSHOT_MAX_VALUE_CHARS) {
-    item.value = str.slice(0, SNAPSHOT_MAX_VALUE_CHARS);
+  if (str.length > maxValueLength) {
+    item.value = str.slice(0, maxValueLength);
     item.valueTruncated = true;
     item.valueLength = str.length;
     truncatedValueDigests.set(item, createHash('sha256').update(str, 'utf8').digest('hex'));

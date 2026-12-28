@@ -247,6 +247,12 @@ export async function executeSnapshot(
       const b = box(node);
       return !!b && isBoxInViewport(b, viewport);
     });
+  } else if (filters.excludeOffscreen && geometry.viewport) {
+    const viewport = geometry.viewport;
+    out = out.filter(({ node }) => {
+      const b = box(node);
+      return !b || isBoxInViewport(b, viewport);
+    });
   }
 
   const { page, nextOffset, pinnedTailStart, omittedBeforeTail } = sliceWithFocus(
@@ -356,7 +362,7 @@ export async function executeSnapshot(
             const type = decodeAttributes(dom?.attributes).type?.toLowerCase();
             secret = !dom || type === 'password';
           }
-          applySnapshotNodeValue(item, value, secret);
+          applySnapshotNodeValue(item, value, secret, filters.maxValueLength);
         } else {
           const placeholder =
             geometry.snapshotPlaceholders?.get(backendId) ??
@@ -424,10 +430,11 @@ export async function executeSnapshot(
 
   step();
   scope.assertCurrent();
-  const info = host.compactTabInfo(frame.tab);
-  const title = geometry.title ?? info.title;
+  const { frames: tabFrames, ...restInfo } = host.compactTabInfo(frame.tab);
+  const title = geometry.title ?? restInfo.title;
   const built: Snapshot = {
-    ...info,
+    ...restInfo,
+    ...(query.includeFrameList && tabFrames ? { frames: tabFrames } : {}),
     ...(title ? { title } : {}),
     frameId: host.frameAlias(frame.id),
     generation,
@@ -457,6 +464,8 @@ export async function executeSnapshot(
       viewportOnly: query.viewportOnly,
       excludeDisabled: filters.excludeDisabled,
       excludeReadonly: filters.excludeReadonly,
+      excludeOffscreen: filters.excludeOffscreen,
+      ...(filters.maxValueLength !== undefined ? { maxValueLength: filters.maxValueLength } : {}),
       ...(filters.roles ? { roles: filters.roles } : {}),
       ...(filters.excludeRoles ? { excludeRoles: filters.excludeRoles } : {}),
       limit: pagination.limit,

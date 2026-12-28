@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/server';
 import { z } from 'zod';
+import { sanitizeDownloadFilename } from '../browser/download.ts';
 import { abortPageFetch, pageFetchBlob } from '../dom/browser-runtime.ts';
 import { EvaluationError, FetchCancelledError, TimeoutError } from '../errors.ts';
 import { decodeStrictBase64 } from '../fs-utils.ts';
@@ -91,6 +92,124 @@ export const fetchSaveAsSchema = z
 
 export const fetchBodySchema = z.string().max(MAX_FETCH_BODY_LENGTH);
 
+const MIME_PATTERN_RE = /^[a-z0-9!#$&^_.+-]+\/(?:\*|[a-z0-9!#$&^_.+-]+)$/;
+export const MAX_REJECT_CONTENT_TYPES = 20;
+
+export const fetchRejectContentTypesSchema = z
+  .array(z.string().trim().min(1).max(200))
+  .min(1)
+  .max(MAX_REJECT_CONTENT_TYPES)
+  .describe(
+    'Reject responses matching any MIME type or type/* pattern before reading body or writing to disk (case-insensitive)',
+  );
+
+/**
+ * Validates and normalizes `rejectContentTypes` entries to deduplicated lowercase MIME types
+ * (`type/subtype` or `type/*`).
+ */
+export function normalizeRejectContentTypes(
+  input: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (input === undefined) return undefined;
+  if (!Array.isArray(input) || input.length === 0) {
+    throw new TypeError('rejectContentTypes must contain at least one MIME type');
+  }
+  if (input.length > MAX_REJECT_CONTENT_TYPES) {
+    throw new RangeError(
+      `rejectContentTypes supports at most ${MAX_REJECT_CONTENT_TYPES} MIME types`,
+    );
+  }
+  const unique = new Set<string>();
+  for (const raw of input) {
+    const base = raw.split(';')[0]?.trim().toLowerCase() ?? '';
+    if (!base || !MIME_PATTERN_RE.test(base) || raw.includes(';')) {
+      throw new TypeError(
+        `Invalid MIME pattern in rejectContentTypes: ${JSON.stringify(raw)} (use "type/subtype" or "type/*")`,
+      );
+    }
+    unique.add(base);
+  }
+  return [...unique];
+}
+
+/**
+ * Parses a safe single-segment filename from a `Content-Disposition` header (RFC 5987 `filename*`
+ * preferred over RFC 6266 `filename`), returning `undefined` when absent or unsafe.
+ */
+export function parseContentDispositionFilename(
+  headerValue: string | undefined,
+): string | undefined {
+  if (!headerValue) return undefined;
+  // 1. RFC 5987 extended parameter: filename*=UTF-8''%E5%90%88%E5%90%8C.pdf
+  const extMatch = /(?:^|;)\s*filename\*\s*=\s*(?:"([^"]*)"|([^;\r\n]+))/i.exec(headerValue);
+  if (extMatch) {
+    const rawExt = (extMatch[1] ?? extMatch[2] ?? '').trim();
+    const firstQuote = rawExt.indexOf("'");
+    const secondQuote = firstQuote >= 0 ? rawExt.indexOf("'", firstQuote + 1) : -1;
+    if (firstQuote > 0 && secondQuote > firstQuote) {
+      const charset = rawExt.slice(0, firstQuote).trim().toLowerCase();
+      const encoded = rawExt.slice(secondQuote + 1).trim();
+      let decoded: string | undefined;
+      if (
+        charset === 'utf-8' ||
+        charset === 'utf8' ||
+        charset === 'us-ascii' ||
+        charset === 'ascii'
+      ) {
+        try {
+          decoded = decodeURIComponent(encoded);
+        } catch {
+          decoded = undefined;
+        }
+      } else if (charset === 'iso-8859-1' || charset === 'latin1') {
+        try {
+          const bytes: number[] = [];
+          for (let i = 0; i < encoded.length; i++) {
+            if (encoded[i] === '%' && i + 2 < encoded.length) {
+              const hex = Number.parseInt(encoded.slice(i + 1, i + 3), 16);
+              if (!Number.isNaN(hex)) {
+                bytes.push(hex);
+                i += 2;
+                continue;
+              }
+            }
+            bytes.push(encoded.charCodeAt(i) & 0xff);
+          }
+          decoded = Buffer.from(bytes).toString('latin1');
+        } catch {
+          decoded = undefined;
+        }
+      }
+      if (decoded) {
+        const sanitized = sanitizeDownloadFilename(decoded, '');
+        if (sanitized) return sanitized;
+      }
+    }
+  }
+  // 2. RFC 6266 standard parameter: filename="report.pdf" or filename=report.pdf
+  const plainMatch = /(?:^|;)\s*filename\s*=\s*(?:"((?:\\.|[^"\\])*)"|([^;\r\n]+))/i.exec(
+    headerValue,
+  );
+  if (plainMatch) {
+    const rawPlain =
+      plainMatch[1] !== undefined
+        ? plainMatch[1].replace(/\\(["\\])/g, '$1')
+        : (plainMatch[2] ?? '').trim();
+    const sanitized = sanitizeDownloadFilename(rawPlain, '');
+    if (sanitized) return sanitized;
+  }
+  return undefined;
+}
+
+function headerContentDisposition(headers: Record<string, string> | undefined): string | undefined {
+  if (!headers) return undefined;
+  if (typeof headers['content-disposition'] === 'string') return headers['content-disposition'];
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === 'content-disposition' && typeof v === 'string') return v;
+  }
+  return undefined;
+}
+
 export interface FetchOpArgs {
   tabId?: string;
   frameId?: string;
@@ -108,6 +227,7 @@ export interface FetchOpArgs {
   responseType?: 'text' | 'json' | 'base64';
   maxBytes?: number;
   requireOk?: boolean;
+  rejectContentTypes?: readonly string[];
   saveAs?: Omit<SaveArtifactOptions, 'encoding'>;
   timeout: number;
 }
@@ -116,6 +236,7 @@ export interface ValidatedFetchArgs {
   readonly frameTarget: FrameTarget;
   readonly maxBytes: number;
   readonly requireOk: boolean;
+  readonly rejectContentTypes?: readonly string[];
 }
 
 const READ_FETCH_META_FN = `function() {
@@ -128,6 +249,7 @@ const READ_FETCH_META_FN = `function() {
     type: this.type,
     headers: this.headers,
     mediaType: typeof this.mediaType === 'string' ? this.mediaType : '',
+    rejectedContentType: typeof this.rejectedContentType === 'string' ? this.rejectedContentType : '',
     size: this.size,
     kind: this.kind,
   };
@@ -151,13 +273,20 @@ export function validateFetchArgs(
   ops: Pick<McpOpsContext, 'effectiveReadOnly' | 'session'>,
   args: Pick<
     FetchOpArgs,
-    'frameId' | 'frame' | 'responseType' | 'maxBytes' | 'requireOk' | 'saveAs'
+    | 'frameId'
+    | 'frame'
+    | 'responseType'
+    | 'maxBytes'
+    | 'requireOk'
+    | 'rejectContentTypes'
+    | 'saveAs'
   >,
 ): ValidatedFetchArgs {
   if (ops.effectiveReadOnly) {
     throw new Error('browser_fetch is disabled in read-only / inspect mode');
   }
   const frameTarget = validateFrameTarget(args.frameId, args.frame, 'frame');
+  const rejectContentTypes = normalizeRejectContentTypes(args.rejectContentTypes);
   if (args.saveAs) {
     if (args.responseType !== undefined) {
       throw new TypeError('responseType cannot be combined with saveAs in browser_fetch');
@@ -177,6 +306,7 @@ export function validateFetchArgs(
       frameTarget,
       maxBytes,
       requireOk: args.requireOk ?? true,
+      ...(rejectContentTypes ? { rejectContentTypes } : {}),
     };
   }
   const maxBytes = args.maxBytes ?? DEFAULT_INLINE_FETCH_MAX_BYTES;
@@ -189,6 +319,7 @@ export function validateFetchArgs(
     frameTarget,
     maxBytes,
     requireOk: args.requireOk ?? false,
+    ...(rejectContentTypes ? { rejectContentTypes } : {}),
   };
 }
 
@@ -280,6 +411,8 @@ export async function opFetch(
             dispatched = true;
             ledger.markDispatched();
           },
+          requireOk: pre.requireOk,
+          ...(pre.rejectContentTypes ? { rejectContentTypes: pre.rejectContentTypes } : {}),
         },
       );
       if (pre.requireOk && !response.ok) {
@@ -297,9 +430,31 @@ export async function opFetch(
           },
         );
       }
+      if (response.rejectedContentType) {
+        return toolError(
+          new Error(
+            `Rejected response Content-Type "${response.rejectedContentType}" fetching ${response.url}`,
+          ),
+          {
+            failedPhase: 'content_type',
+            retryable: false,
+            tabId: tabAlias,
+            status: response.status,
+            statusText: response.statusText,
+            url: response.url,
+            mediaType: response.rejectedContentType,
+            headers: response.headers,
+          },
+        );
+      }
+      const { rejectedContentType: _, ...cleanResponse } = response;
+      const contentDispositionFilename = parseContentDispositionFilename(
+        headerContentDisposition(cleanResponse.headers),
+      );
       return result({
         tabId: tabAlias,
-        ...response,
+        ...cleanResponse,
+        ...(contentDispositionFilename ? { contentDispositionFilename } : {}),
       });
     } catch (error) {
       return toolError(error, {
@@ -338,6 +493,7 @@ export async function opFetch(
         init: buildFetchInit(args),
         maxBytes: pre.maxBytes,
         requireOk: pre.requireOk,
+        ...(pre.rejectContentTypes ? { rejectContentTypes: [...pre.rejectContentTypes] } : {}),
       },
       {
         world: 'isolated',
@@ -438,6 +594,7 @@ export async function opFetch(
       type: string;
       headers: Record<string, string>;
       mediaType: string;
+      rejectedContentType?: string;
       size: number;
       kind: 'none' | 'blob' | 'buffer';
     };
@@ -455,6 +612,23 @@ export async function opFetch(
           status: meta.status,
           statusText: meta.statusText,
           url: meta.url,
+          headers: meta.headers,
+        },
+      );
+    }
+    if (meta.rejectedContentType) {
+      return toolError(
+        new Error(
+          `Rejected response Content-Type "${meta.rejectedContentType}" fetching ${meta.url}`,
+        ),
+        {
+          failedPhase: 'content_type',
+          retryable: false,
+          tabId: tabAlias,
+          status: meta.status,
+          statusText: meta.statusText,
+          url: meta.url,
+          mediaType: meta.rejectedContentType,
           headers: meta.headers,
         },
       );
@@ -538,6 +712,9 @@ export async function opFetch(
         'Saving fetched artifact',
         signal,
       );
+      const contentDispositionFilename = parseContentDispositionFilename(
+        headerContentDisposition(meta.headers),
+      );
       return result({
         saved: true,
         tabId: tabAlias,
@@ -547,6 +724,7 @@ export async function opFetch(
         url: meta.url,
         redirected: meta.redirected,
         headers: meta.headers,
+        ...(contentDispositionFilename ? { contentDispositionFilename } : {}),
         ...artifact,
       });
     } catch (saveCause) {

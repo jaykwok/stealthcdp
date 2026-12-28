@@ -24,16 +24,27 @@ import { result, type McpOpsContext } from './schemas.ts';
 
 export async function opTabs(
   ops: McpOpsContext,
-  options: { filter?: string; tag?: string; verbose?: boolean } = {},
+  options: {
+    filter?: string;
+    tag?: string;
+    onlyOwned?: boolean;
+    onlyCurrentConnection?: boolean;
+    verbose?: boolean;
+  } = {},
   signal: AbortSignal,
 ): Promise<CallToolResult> {
-  const { filter, tag, verbose } = {
+  const { filter, tag, onlyOwned, onlyCurrentConnection, verbose } = {
     filter: options.filter,
     tag: options.tag,
+    onlyOwned: options.onlyOwned === true,
+    onlyCurrentConnection: options.onlyCurrentConnection === true,
     verbose: options.verbose === true,
   };
+  if (onlyCurrentConnection && !ops.connectionId) {
+    throw new TypeError('onlyCurrentConnection requires a persistent socket or stdio connection');
+  }
   const status = await ops.session.statusWithActivity(signal, verbose ? 'full' : 'compact');
-  if (!filter && !tag) return result(status);
+  if (!filter && !tag && !onlyOwned && !onlyCurrentConnection) return result(status);
   const filtered = status.tabs.filter((t) => {
     if (filter && !matchesPattern(t.url, filter) && !matchesPattern(t.title ?? '', filter)) {
       return false;
@@ -41,10 +52,24 @@ export async function opTabs(
     if (tag && (!t.tag || !matchesPattern(t.tag, tag))) {
       return false;
     }
+    if (onlyOwned && !t.owned) {
+      return false;
+    }
+    if (
+      onlyCurrentConnection &&
+      ops.session.getTabMeta(t.tabId).creatorConnectionId !== ops.connectionId
+    ) {
+      return false;
+    }
     return true;
   });
+  const activeTabId =
+    status.activeTabId && filtered.some((t) => t.tabId === status.activeTabId)
+      ? status.activeTabId
+      : null;
   return result({
     ...status,
+    activeTabId,
     totalTabs: status.tabs.length,
     tabs: filtered,
   });

@@ -509,6 +509,10 @@ export class BrowserScheduler {
     return this.permits.active;
   }
 
+  get waiting(): number {
+    return this.waitBudget.size;
+  }
+
   get trackedTabQueues(): number {
     return this.tabQueues.size;
   }

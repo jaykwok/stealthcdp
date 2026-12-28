@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdtemp, readdir, readFile } from 'node:fs/promises';
+import { mkdtemp, readdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -11,8 +11,10 @@ import {
   daemonStatus,
   ensureDaemon,
   ToolCallError,
+  type ClientSnapshotOptions,
 } from '../../src/client/index.ts';
 import { runCliSubcommand } from '../../src/cli/index.ts';
+import { createBrowserMcpHttpService } from '../../src/mcp/http.ts';
 import { startBrowserMcpSocketServer } from '../../src/mcp/socket.ts';
 import { ScriptedChrome } from '../../src/testing/index.ts';
 import { poll, removeTree } from '../../src/utils.ts';
@@ -855,4 +857,683 @@ test('connectDaemon enforces localPath before connecting and honors cancellation
   discAbort2.abort(new Error('discovery ensure aborted'));
   await assert.rejects(() => discEnsure, /discovery ensure aborted/);
   assert.ok(Date.now() - discStart2 < 750, 'ensureDaemon discovery probe must cancel immediately');
+});
+
+test('fetchToFile and browser_fetch enforce rejectContentTypes before disk write, expose sanitized contentDispositionFilename, and support CLI --reject-content-types', async (t) => {
+  const chrome = await ScriptedChrome.start();
+  t.after(() => chrome.close());
+  const sessionFrameIds = new Map<string, string>();
+  chrome.handle('Page.navigate', (params, cmd) => {
+    const res = chrome.commitNavigation(
+      cmd.sessionId!,
+      String((params as { url?: string }).url ?? ''),
+    );
+    sessionFrameIds.set(cmd.sessionId!, res.frameId);
+    return res;
+  });
+  chrome.handle('Browser.setDownloadBehavior', () => undefined);
+  chrome.handle('Page.bringToFront', () => undefined);
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Runtime.releaseObject', () => undefined);
+
+  const dir = await mkdtemp(join(tmpdir(), 'stealthcdp-fetch-mime-'));
+  t.after(() => removeTree(dir));
+  const existingPath = join(dir, 'report.xlsx');
+  await writeFile(existingPath, Buffer.from('original-report-bytes'));
+
+  const token = randomBytes(24).toString('hex');
+  const server = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'cli' },
+    browser: {
+      connect: { endpoint: chrome.endpoint, attach: 'all' },
+      downloadDir: dir,
+      extensions: ['downloads', 'fetch'],
+    },
+  });
+  t.after(() => server.close());
+
+  const client = await connectDaemon({ socketPath: server.path, token });
+  t.after(() => client.close());
+  const { tabId } = await client.open('https://erp.test/reports');
+
+  const pdfBytes = Buffer.from('%PDF-1.7\nreport-content');
+  const seenRejectArgs: Array<string[] | undefined> = [];
+  let blobChunkReadCalled = 0;
+
+  chrome.handle('Runtime.callFunctionOn', (params) => {
+    const p = params as {
+      functionDeclaration?: string;
+      arguments?: Array<{ value?: unknown }>;
+      objectId?: string;
+    };
+    const decl = p.functionDeclaration ?? '';
+    if (decl.includes('responseType')) {
+      const arg = (p.arguments?.[0]?.value ?? {}) as {
+        url?: string;
+        rejectContentTypes?: string[];
+      };
+      seenRejectArgs.push(arg.rejectContentTypes);
+      return {
+        result: {
+          type: 'object',
+          value: {
+            url: 'https://erp.test/inline-html',
+            status: 200,
+            statusText: 'OK',
+            ok: true,
+            redirected: false,
+            type: 'basic',
+            headers: { 'content-type': 'text/html; charset=utf-8' },
+            mediaType: 'text/html',
+            rejectedContentType: 'text/html',
+            body: null,
+          },
+        },
+      };
+    }
+    if (decl.includes('pageFetchBlob') || decl.includes('__scdpFetches')) {
+      const arg = (p.arguments?.[0]?.value ?? {}) as {
+        url?: string;
+        rejectContentTypes?: string[];
+      };
+      seenRejectArgs.push(arg.rejectContentTypes);
+      const url = String(arg.url ?? '');
+      if (url.includes('/login-redirect'))
+        return { result: { type: 'object', objectId: 'obj-html' } };
+      if (url.includes('/error-500')) return { result: { type: 'object', objectId: 'obj-500' } };
+      if (url.includes('/utf8-name')) return { result: { type: 'object', objectId: 'obj-utf8' } };
+      return { result: { type: 'object', objectId: 'obj-ascii' } };
+    }
+    if (p.objectId && decl.includes('this.statusText')) {
+      if (p.objectId === 'obj-html') {
+        return {
+          result: {
+            type: 'object',
+            value: {
+              url: 'https://erp.test/login',
+              status: 200,
+              statusText: 'OK',
+              ok: true,
+              redirected: true,
+              type: 'basic',
+              headers: { 'content-type': 'Text/HTML; charset=utf-8' },
+              mediaType: 'text/html',
+              size: 0,
+              kind: 'none',
+              rejectedContentType: 'text/html',
+            },
+          },
+        };
+      }
+      if (p.objectId === 'obj-500') {
+        return {
+          result: {
+            type: 'object',
+            value: {
+              url: 'https://erp.test/error-500',
+              status: 500,
+              statusText: 'Internal Server Error',
+              ok: false,
+              redirected: false,
+              type: 'basic',
+              headers: { 'content-type': 'text/html' },
+              mediaType: 'text/html',
+              size: 0,
+              kind: 'none',
+            },
+          },
+        };
+      }
+      if (p.objectId === 'obj-utf8') {
+        return {
+          result: {
+            type: 'object',
+            value: {
+              url: 'https://erp.test/utf8-name',
+              status: 200,
+              statusText: 'OK',
+              ok: true,
+              redirected: false,
+              type: 'basic',
+              headers: {
+                'content-type': 'application/pdf',
+                'content-disposition':
+                  'attachment; filename="fallback.pdf"; filename*=UTF-8\'\'..%2F..%2F%E6%9C%88%E5%BA%A6%E6%8A%A5%E8%A1%A8.pdf',
+              },
+              mediaType: 'application/pdf',
+              size: pdfBytes.byteLength,
+              kind: 'blob',
+            },
+          },
+        };
+      }
+      return {
+        result: {
+          type: 'object',
+          value: {
+            url: 'https://erp.test/ascii-name',
+            status: 200,
+            statusText: 'OK',
+            ok: true,
+            redirected: false,
+            type: 'basic',
+            headers: {
+              'content-type': 'application/pdf',
+              'content-disposition': 'attachment; filename="..\\secret\\Q4:report.pdf"',
+            },
+            mediaType: 'application/pdf',
+            size: pdfBytes.byteLength,
+            kind: 'blob',
+          },
+        },
+      };
+    }
+    if (p.objectId && decl.includes('arrayBuffer')) {
+      blobChunkReadCalled++;
+      const start = Number(p.arguments?.[0]?.value ?? 0);
+      const end = Number(p.arguments?.[1]?.value ?? pdfBytes.byteLength);
+      return {
+        result: { type: 'string', value: pdfBytes.subarray(start, end).toString('base64') },
+      };
+    }
+    return { result: { type: 'undefined' } };
+  });
+
+  // 1. HTTP 200 text/html; charset=utf-8 rejected before reading body or touching existing report.xlsx
+  await assert.rejects(
+    () =>
+      client.fetchToFile(
+        '/login-redirect',
+        { name: 'report.xlsx', overwrite: true },
+        { tabId, rejectContentTypes: ['Text/HTML', 'application/json'] },
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.equal(err.structured?.failedPhase, 'content_type');
+      assert.equal(err.structured?.retryable, false);
+      assert.equal(err.structured?.status, 200);
+      assert.equal(err.structured?.url, 'https://erp.test/login');
+      assert.equal(err.structured?.mediaType, 'text/html');
+      return true;
+    },
+  );
+  assert.equal(blobChunkReadCalled, 0, 'rejected response must never stream chunks');
+  assert.deepEqual(await readFile(existingPath, 'utf8'), 'original-report-bytes');
+  assert.deepEqual(seenRejectArgs[0], ['text/html', 'application/json']);
+
+  // 2. HTTP 500 with requireOk: true reports failedPhase: 'http' (precedence over rejectContentTypes)
+  await assert.rejects(
+    () =>
+      client.fetchToFile(
+        '/error-500',
+        { name: 'never-created.pdf' },
+        { tabId, rejectContentTypes: ['text/html'] },
+      ),
+    (err: unknown) => {
+      assert.ok(err instanceof ToolCallError);
+      assert.equal(err.structured?.failedPhase, 'http');
+      assert.equal(err.structured?.status, 500);
+      return true;
+    },
+  );
+  assert.deepEqual(await readdir(dir), ['report.xlsx']);
+
+  // 3. RFC 5987 filename* takes precedence over filename and is sanitized against traversal
+  const utf8Res = await client.fetchToFile('/utf8-name', { name: 'saved-utf8.pdf' }, { tabId });
+  assert.equal(utf8Res.saved, true);
+  assert.equal(utf8Res.contentDispositionFilename, '月度报表.pdf');
+  assert.equal(utf8Res.sha256, createHash('sha256').update(pdfBytes).digest('hex'));
+
+  // 4. Fallback RFC 6266 filename is also sanitized against Windows path separators & reserved chars
+  const asciiRes = await client.fetchToFile('/ascii-name', { name: 'saved-ascii.pdf' }, { tabId });
+  assert.equal(asciiRes.saved, true);
+  assert.equal(asciiRes.contentDispositionFilename, 'Q4_report.pdf');
+
+  // 5. CLI fetch --reject-content-types forwards normalized patterns to browser_fetch
+  const cliRes = await runCliSubcommand(
+    [
+      'fetch',
+      '/inline-html',
+      '--tab',
+      tabId,
+      '--reject-content-types',
+      'text/*,application/json',
+      '--json',
+    ],
+    { path: server.path, token, leaseId: 'cli' },
+  );
+  assert.equal(cliRes.exitCode, 1);
+  assert.equal((cliRes.data as { failedPhase?: string })?.failedPhase, 'content_type');
+  assert.deepEqual(seenRejectArgs.at(-1), ['text/*', 'application/json']);
+
+  // 6. Invalid MIME pattern (or parameter suffix) is rejected eagerly
+  await assert.rejects(
+    () =>
+      client.fetchToFile(
+        '/utf8-name',
+        { name: 'bad.pdf' },
+        { tabId, rejectContentTypes: ['not-a-mime'] },
+      ),
+    ToolCallError,
+  );
+  await assert.rejects(
+    () =>
+      client.fetchToFile(
+        '/utf8-name',
+        { name: 'bad.pdf' },
+        { tabId, rejectContentTypes: ['text/html; charset=utf-8'] },
+      ),
+    ToolCallError,
+  );
+});
+
+test('DaemonClient multi-agent onlyCurrentConnection/onlyOwned filtering, live concurrency slots, and typed ClientSnapshotOptions', async (t) => {
+  // Pre-existing external tab (owned: false, creatorConnectionId: undefined)
+  const chrome = await ScriptedChrome.start({
+    pages: [{ url: 'https://external.test/', title: 'External Page' }],
+  });
+  t.after(() => chrome.close());
+  const sessionFrameIds = new Map<string, string>();
+  chrome.handle('Page.navigate', (params, cmd) => {
+    const res = chrome.commitNavigation(
+      cmd.sessionId!,
+      String((params as { url?: string }).url ?? ''),
+    );
+    sessionFrameIds.set(cmd.sessionId!, res.frameId);
+    return res;
+  });
+  chrome.handle('Browser.setDownloadBehavior', () => undefined);
+  chrome.handle('Page.bringToFront', () => undefined);
+  chrome.handle('Page.createIsolatedWorld', () => ({ executionContextId: 1 }));
+  chrome.handle('Runtime.releaseObject', () => undefined);
+  chrome.handle('Accessibility.getFullAXTree', () => ({
+    nodes: [
+      {
+        nodeId: '1',
+        ignored: false,
+        role: { type: 'role', value: 'RootWebArea' },
+        name: { type: 'computedString', value: 'Multi' },
+        childIds: ['2'],
+      },
+      {
+        nodeId: '2',
+        ignored: false,
+        backendDOMNodeId: 10,
+        role: { type: 'role', value: 'textbox' },
+        name: { type: 'computedString', value: 'Bio' },
+        value: { type: 'string', value: '0123456789abcdef' },
+        childIds: [],
+      },
+    ],
+  }));
+  chrome.handle('Page.getLayoutMetrics', () => ({
+    layoutViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 720 },
+    visualViewport: {
+      offsetX: 0,
+      offsetY: 0,
+      pageX: 0,
+      pageY: 0,
+      clientWidth: 1280,
+      clientHeight: 720,
+      scale: 1,
+      zoom: 1,
+    },
+    contentSize: { x: 0, y: 0, width: 1280, height: 720 },
+    cssLayoutViewport: { pageX: 0, pageY: 0, clientWidth: 1280, clientHeight: 720 },
+    cssVisualViewport: {
+      offsetX: 0,
+      offsetY: 0,
+      pageX: 0,
+      pageY: 0,
+      clientWidth: 1280,
+      clientHeight: 720,
+      scale: 1,
+      zoom: 1,
+    },
+    cssContentSize: { x: 0, y: 0, width: 1280, height: 720 },
+  }));
+  chrome.handle('DOMSnapshot.captureSnapshot', (_params, cmd) => ({
+    documents: [
+      {
+        documentURL: 0,
+        title: 1,
+        baseURL: 0,
+        contentLanguage: 2,
+        encodingName: 3,
+        publicId: 2,
+        systemId: 2,
+        frameId: 4,
+        nodes: {
+          parentIndex: [-1],
+          nodeType: [1],
+          nodeName: [5],
+          nodeValue: [2],
+          backendNodeId: [10],
+          attributes: [[6, 7]],
+          inputValue: { index: [0], value: [8] },
+        },
+        layout: {
+          nodeIndex: [0],
+          styles: [],
+          bounds: [[10, 10, 100, 30]],
+          text: [2],
+          stackingContexts: { index: [] },
+        },
+        textBoxes: { layoutIndex: [], bounds: [], start: [], length: [] },
+        scrollOffsetX: 0,
+        scrollOffsetY: 0,
+        contentWidth: 1280,
+        contentHeight: 720,
+      },
+    ],
+    strings: [
+      'https://multi.test/b1',
+      'Multi',
+      '',
+      'UTF-8',
+      cmd.sessionId ? (sessionFrameIds.get(cmd.sessionId) ?? '') : '',
+      'INPUT',
+      'type',
+      'text',
+      '0123456789abcdef',
+    ],
+  }));
+  chrome.handle('DOM.getBoxModel', () => ({
+    model: {
+      content: [10, 10, 110, 10, 110, 40, 10, 40],
+      padding: [10, 10, 110, 10, 110, 40, 10, 40],
+      border: [10, 10, 110, 10, 110, 40, 10, 40],
+      margin: [10, 10, 110, 10, 110, 40, 10, 40],
+      width: 100,
+      height: 30,
+    },
+  }));
+  chrome.handle('Runtime.evaluate', (params) => {
+    const expr = String((params as { expression?: string }).expression ?? '');
+    if (expr.includes('innerWidth')) {
+      return { result: { type: 'object', value: { width: 1280, height: 720 } } };
+    }
+    return { result: { type: 'string', value: 'ok' } };
+  });
+
+  const gates = new Map<string, ReturnType<typeof deferred<void>>>();
+  let fetchCount = 0;
+  chrome.handle('Runtime.callFunctionOn', async (params) => {
+    const p = params as { functionDeclaration?: string; arguments?: Array<{ value?: unknown }> };
+    if ((p.functionDeclaration ?? '').includes('responseType')) {
+      const url = String((p.arguments?.[0]?.value as { url?: string } | undefined)?.url ?? '');
+      const key = `f-${++fetchCount}-${url}`;
+      const gate = deferred<void>();
+      gates.set(key, gate);
+      await gate.promise;
+      return {
+        result: {
+          type: 'object',
+          value: {
+            url: `https://multi.test${url}`,
+            status: 200,
+            statusText: 'OK',
+            ok: true,
+            redirected: false,
+            type: 'basic',
+            headers: { 'content-type': 'application/json' },
+            body: { ok: true },
+          },
+        },
+      };
+    }
+    return { result: { type: 'object', value: { ok: true } } };
+  });
+
+  const stateDir = await mkdtemp(join(tmpdir(), 'stealthcdp-multi-status-'));
+  const origState = process.env.STEALTHCDP_CLI_STATE;
+  const statePath = join(stateDir, 'daemon.json');
+  process.env.STEALTHCDP_CLI_STATE = statePath;
+  t.after(async () => {
+    if (origState === undefined) delete process.env.STEALTHCDP_CLI_STATE;
+    else process.env.STEALTHCDP_CLI_STATE = origState;
+    await removeTree(stateDir);
+  });
+
+  const token = randomBytes(24).toString('hex');
+  const server = await startBrowserMcpSocketServer({
+    tokens: { [token]: 'cli' },
+    browser: {
+      connect: { endpoint: chrome.endpoint, attach: 'all' },
+      extensions: ['fetch'],
+      maxConcurrentTabs: 2,
+      queueLimit: 16,
+    },
+  });
+  t.after(() => server.close());
+
+  await writeFile(
+    statePath,
+    JSON.stringify({ pid: process.pid, path: server.path, token, startedAt: Date.now() }),
+    'utf8',
+  );
+
+  // Two persistent connections on the SAME lease 'cli'
+  const clientA = await connectDaemon({ socketPath: server.path, token, leaseId: 'cli' });
+  const clientB = await connectDaemon({ socketPath: server.path, token, leaseId: 'cli' });
+  t.after(async () => {
+    await clientA.close().catch(() => {});
+    await clientB.close().catch(() => {});
+  });
+
+  // Cold start concurrency stats (browser not yet launched -> activeBrowsers: 0, capacitySlots: 0)
+  const coldStatus = await clientA.status();
+  assert.equal(coldStatus.concurrency?.maxConcurrentTabs, 2);
+  assert.equal(coldStatus.concurrency?.activeBrowsers, 0);
+  assert.equal(coldStatus.concurrency?.capacitySlots, 0);
+  assert.equal(
+    coldStatus.concurrency?.maxCapacitySlots,
+    2 * (coldStatus.concurrency?.maxBrowsers ?? 0),
+  );
+  assert.equal(coldStatus.concurrency?.activeSlots, 0);
+  assert.equal(coldStatus.concurrency?.availableSlots, 0);
+  assert.equal(coldStatus.concurrency?.waitingOperations, 0);
+
+  // Open persistent & ephemeral tabs on A and persistent tab on B
+  const tabAPersist = await clientA.open('https://multi.test/a1', { tag: 'agent-a:main' });
+  const tabAEphemeral = await clientA.open('https://multi.test/a2', {
+    tag: 'agent-a:temp',
+    ephemeral: 'connection',
+  });
+  const tabBPersist = await clientB.open('https://multi.test/b1', { tag: 'agent-b:main' });
+
+  // Mutating tab meta via client.tabMeta must preserve creatorConnectionId!
+  await clientA.tabMeta(tabAPersist.tabId, { tag: 'agent-a:renamed', protected: true });
+
+  // All tabs includes external + A's 2 tabs + B's 1 tab
+  const allTabs = (await clientA.tabs()) as {
+    tabs: Array<{ tabId: string; owned: boolean; tag?: string }>;
+    activeTabId: string | null;
+  };
+  assert.equal(allTabs.tabs.length, 4);
+
+  // onlyOwned excludes the pre-existing external tab
+  const ownedTabs = (await clientA.tabs({ onlyOwned: true })) as {
+    tabs: Array<{ tabId: string; owned: boolean }>;
+    totalTabs: number;
+  };
+  assert.equal(ownedTabs.totalTabs, 4);
+  assert.equal(ownedTabs.tabs.length, 3);
+  assert.ok(ownedTabs.tabs.every((tab) => tab.owned === true));
+
+  // onlyCurrentConnection on A returns only A's 2 tabs (including renamed tabAPersist);
+  // activeTabId is tabBPersist (last opened), which is filtered out -> activeTabId must be null!
+  const aMine = (await clientA.tabs({ onlyCurrentConnection: true })) as {
+    tabs: Array<{ tabId: string; tag?: string }>;
+    activeTabId: string | null;
+    totalTabs: number;
+  };
+  assert.equal(aMine.totalTabs, 4);
+  assert.deepEqual(
+    aMine.tabs.map((tab) => tab.tabId).sort(),
+    [tabAPersist.tabId, tabAEphemeral.tabId].sort(),
+  );
+  assert.equal(aMine.activeTabId, null, 'activeTabId outside filtered list must become null');
+
+  // onlyCurrentConnection on B returns only B's tab, and activeTabId stays tabBPersist
+  const bMine = (await clientB.tabs({ onlyCurrentConnection: true })) as {
+    tabs: Array<{ tabId: string }>;
+    activeTabId: string | null;
+  };
+  assert.deepEqual(
+    bMine.tabs.map((tab) => tab.tabId),
+    [tabBPersist.tabId],
+  );
+  assert.equal(bMine.activeTabId, tabBPersist.tabId);
+
+  // Disconnecting clientA reaps ONLY tabAEphemeral; tabAPersist survives and does NOT become clientB's
+  await clientA.close();
+  await poll(
+    async () => {
+      const cur = (await clientB.tabs()) as { tabs: Array<{ tabId: string }> };
+      return cur.tabs.some((tab) => tab.tabId === tabAEphemeral.tabId) ? undefined : true;
+    },
+    { timeout: 3000 },
+  );
+  const afterCloseAll = (await clientB.tabs()) as { tabs: Array<{ tabId: string }> };
+  assert.ok(
+    afterCloseAll.tabs.some((tab) => tab.tabId === tabAPersist.tabId),
+    'persistent tab must survive creator disconnect',
+  );
+  const bMineAfter = (await clientB.tabs({ onlyCurrentConnection: true })) as {
+    tabs: Array<{ tabId: string }>;
+  };
+  assert.deepEqual(
+    bMineAfter.tabs.map((tab) => tab.tabId),
+    [tabBPersist.tabId],
+  );
+
+  // Live concurrency slot observation under contention: maxConcurrentTabs=2 with 3 concurrent fetches
+  const f1 = clientB.fetch('/1', { tabId: tabBPersist.tabId });
+  const f2 = clientB.fetch('/2', { tabId: tabBPersist.tabId });
+  const f3 = clientB.fetch('/3', { tabId: tabBPersist.tabId });
+  await poll(
+    async () => {
+      const st = await clientB.status();
+      return st.concurrency?.activeSlots === 2 && st.concurrency?.waitingOperations === 1
+        ? st
+        : undefined;
+    },
+    { timeout: 3000 },
+  );
+  const busyStatus = await clientB.status();
+  assert.equal(busyStatus.concurrency?.activeBrowsers, 1);
+  assert.equal(busyStatus.concurrency?.capacitySlots, 2);
+  assert.equal(busyStatus.concurrency?.activeSlots, 2);
+  assert.equal(busyStatus.concurrency?.availableSlots, 0);
+  assert.equal(busyStatus.concurrency?.waitingOperations, 1);
+  assert.equal(busyStatus.concurrency?.queueLimit, 16);
+
+  const liveDaemon = await daemonStatus();
+  assert.equal(liveDaemon.running, true);
+  assert.equal(liveDaemon.concurrency?.activeSlots, 2);
+  assert.equal(liveDaemon.concurrency?.availableSlots, 0);
+  assert.equal(liveDaemon.concurrency?.waitingOperations, 1);
+
+  // Release all fetches (wait for 3rd gate once one of the first two finishes)
+  for (const g of gates.values()) g.resolve();
+  await poll(
+    async () => {
+      for (const g of gates.values()) g.resolve();
+      return gates.size >= 3 ? true : undefined;
+    },
+    { timeout: 3000 },
+  );
+  for (const g of gates.values()) g.resolve();
+  await Promise.all([f1, f2, f3]);
+
+  const idleStatus = await clientB.status();
+  assert.equal(idleStatus.concurrency?.activeSlots, 0);
+  assert.equal(idleStatus.concurrency?.availableSlots, 2);
+  assert.equal(idleStatus.concurrency?.waitingOperations, 0);
+
+  // Typed ClientSnapshotOptions works end-to-end
+  const snapOpts: ClientSnapshotOptions = {
+    mode: 'interactive',
+    excludeOffscreen: true,
+    includeFrameList: false,
+    maxValueLength: 5,
+  };
+  const snap = (await clientB.snapshot(tabBPersist.tabId, snapOpts)) as {
+    frames?: unknown;
+    nodes?: Array<{ value?: string; valueTruncated?: boolean; valueLength?: number }>;
+  };
+  assert.equal(snap.frames, undefined);
+  assert.equal(snap.nodes?.[0]?.value, '01234');
+  assert.equal(snap.nodes?.[0]?.valueTruncated, true);
+  assert.equal(snap.nodes?.[0]?.valueLength, 16);
+
+  // Stateless HTTP rejects browser_tabs({ onlyCurrentConnection: true })
+  const httpToken = randomBytes(24).toString('hex');
+  const httpSvc = createBrowserMcpHttpService({
+    tokens: { [httpToken]: 'http-user' },
+    browser: { connect: { endpoint: chrome.endpoint, attach: 'all' } },
+  });
+  t.after(() => httpSvc.close());
+  const initRes = await httpSvc.fetch(
+    new Request('http://127.0.0.1:3100/mcp', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1:3100',
+        authorization: `Bearer ${httpToken}`,
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-11-25',
+          capabilities: {},
+          clientInfo: { name: 'test', version: '1.0' },
+        },
+      }),
+    }),
+  );
+  assert.equal(initRes.status, 200);
+  const sid = initRes.headers.get('mcp-session-id')!;
+  await initRes.text();
+  const notifRes = await httpSvc.fetch(
+    new Request('http://127.0.0.1:3100/mcp', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1:3100',
+        authorization: `Bearer ${httpToken}`,
+        'mcp-session-id': sid,
+        'mcp-protocol-version': '2025-11-25',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+    }),
+  );
+  assert.equal(notifRes.status, 202);
+  const callRes = await httpSvc.fetch(
+    new Request('http://127.0.0.1:3100/mcp', {
+      method: 'POST',
+      headers: {
+        host: '127.0.0.1:3100',
+        authorization: `Bearer ${httpToken}`,
+        'mcp-session-id': sid,
+        'mcp-protocol-version': '2025-11-25',
+        'content-type': 'application/json',
+        accept: 'application/json, text/event-stream',
+      },
+      body: JSON.stringify({
+        jsonrpc: '2.0',
+        id: 2,
+        method: 'tools/call',
+        params: { name: 'browser_tabs', arguments: { onlyCurrentConnection: true } },
+      }),
+    }),
+  );
+  assert.equal(callRes.status, 200);
+  const callText = await callRes.text();
+  assert.match(callText, /onlyCurrentConnection requires a persistent socket or stdio connection/i);
 });

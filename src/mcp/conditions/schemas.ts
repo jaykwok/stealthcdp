@@ -9,7 +9,7 @@ import type {
   FrameTarget,
   NewTabAttributionScope,
 } from '../policy.ts';
-import type { SnapshotLandmark } from '../snapshot/types.ts';
+import type { ActiveModalSummary } from '../snapshot/types.ts';
 import {
   frameIdSchema,
   frameLocatorSchema,
@@ -147,6 +147,7 @@ export interface MatchStepCandidate {
   readonly ref?: unknown;
   readonly target?: unknown;
   readonly replace?: unknown;
+  readonly optional?: unknown;
 }
 
 export interface FrameCommitBaseline {
@@ -252,7 +253,7 @@ export interface ExpectationVerification {
   interruptedByDialog?: boolean;
   dialog?: { type: string; message: string; defaultPrompt: string };
   detail?: Record<string, unknown>;
-  modal?: SnapshotLandmark;
+  modal?: ActiveModalSummary;
   frameId?: string;
   newTab?: { tabId: string; url: string };
   download?: DownloadEntry;
