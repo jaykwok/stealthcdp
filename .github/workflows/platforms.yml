@@ -51,23 +51,32 @@ jobs:
       - name: Install native environment test locales
         if: runner.os == 'Linux'
         run: sudo locale-gen fr_FR.UTF-8
-      - name: Resolve the previous Chrome major
-        if: matrix.chrome == 'previous'
-        id: previous
+      # Resolve exact Chrome for Testing version:
+      # - previous: major version before current Stable.
+      # - macOS stable: exact 4-part version so browser-actions/setup-chrome@v2 preserves the
+      #   .app bundle instead of stripping it (browser-actions/setup-chrome#658).
+      - name: Resolve Chrome for Testing version
+        if: matrix.chrome == 'previous' || (runner.os == 'macOS' && matrix.chrome == 'stable')
+        id: resolved
         shell: bash
         run: |
           stable=$(curl -fsSL --retry 3 https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions.json |
             node -p "JSON.parse(require('fs').readFileSync(0, 'utf8')).channels.Stable.version")
-          major=${stable%%.*}
-          case "$major" in '' | *[!0-9]*) echo "::error::Unexpected stable version: $stable"; exit 1 ;; esac
-          echo "Stable Chrome for Testing is $stable; installing milestone $((major - 1))"
-          echo "milestone=$((major - 1))" >> "$GITHUB_OUTPUT"
+          case "$stable" in [0-9]*.[0-9]*.[0-9]*.[0-9]*) ;; *) echo "::error::Unexpected stable version: $stable"; exit 1 ;; esac
+          if [ "${{ matrix.chrome }}" = "previous" ]; then
+            major=${stable%%.*}
+            echo "Stable Chrome for Testing is $stable; installing milestone $((major - 1))"
+            echo "version=$((major - 1))" >> "$GITHUB_OUTPUT"
+          else
+            echo "Resolved Chrome for Testing stable version: $stable"
+            echo "version=$stable" >> "$GITHUB_OUTPUT"
+          fi
       - name: Chrome for Testing
         if: matrix.chrome
         id: chrome
         uses: browser-actions/setup-chrome@v2
         with:
-          chrome-version: ${{ steps.previous.outputs.milestone || matrix.chrome }}
+          chrome-version: ${{ steps.resolved.outputs.version || matrix.chrome }}
           install-dependencies: ${{ runner.os == 'Linux' }}
       # Ubuntu restricts unprivileged user namespaces through AppArmor, which leaves an unpackaged
       # Chrome without a usable sandbox. Lift the restriction instead of passing --no-sandbox.
@@ -75,10 +84,13 @@ jobs:
         if: matrix.chrome
         shell: bash
         run: |
+          chrome_path="${{ steps.chrome.outputs.chrome-path }}"
           if [ "${{ runner.os }}" = "Linux" ]; then
             sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            case "$chrome_path" in *.app/Contents/MacOS/*) ;; *) echo "::error::Expected macOS .app bundle path, got: $chrome_path"; exit 1 ;; esac
           fi
-          echo "CHROME_PATH=${{ steps.chrome.outputs.chrome-path }}" >> "$GITHUB_ENV"
+          echo "CHROME_PATH=$chrome_path" >> "$GITHUB_ENV"
       - name: Use Edge
         if: matrix.edge
         shell: bash
